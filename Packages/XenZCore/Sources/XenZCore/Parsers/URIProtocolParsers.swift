@@ -180,7 +180,7 @@ public enum URIProtocolParsers {
         let tlsEnabled = security == "tls" || security == "reality"
         let tls = tlsEnabled ? VPNTLSConfig(
             enabled: true,
-            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? host,
+            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? nonEmpty(params["host"]) ?? host,
             insecure: parseBool(params["allowinsecure"] ?? params["insecure"]),
             alpn: parseCSV(params["alpn"]),
             fingerprint: nonEmpty(params["fp"]),
@@ -192,7 +192,9 @@ public enum URIProtocolParsers {
             typeString: params["type"] ?? "tcp",
             path: params["path"],
             host: params["host"],
-            serviceName: params["servicename"]
+            serviceName: params["servicename"],
+            headerType: params["headertype"],
+            sniFallback: params["sni"]
         )
 
         return VPNNode(
@@ -242,7 +244,9 @@ public enum URIProtocolParsers {
                 typeString: net,
                 path: stringValue(dict["path"]),
                 host: stringValue(dict["host"]),
-                serviceName: stringValue(dict["path"])
+                serviceName: stringValue(dict["path"]),
+                headerType: stringValue(dict["type"]),
+                sniFallback: nonEmpty(stringValue(dict["sni"]))
             )
 
             return VPNNode(
@@ -275,7 +279,7 @@ public enum URIProtocolParsers {
         let tlsEnabled = security == "tls" || parseBool(params["tls"])
         let tls = tlsEnabled ? VPNTLSConfig(
             enabled: true,
-            serverName: nonEmpty(params["sni"]) ?? host,
+            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["host"]) ?? host,
             insecure: parseBool(params["allowinsecure"] ?? params["insecure"]),
             alpn: parseCSV(params["alpn"]),
             fingerprint: nonEmpty(params["fp"])
@@ -284,7 +288,9 @@ public enum URIProtocolParsers {
             typeString: params["type"] ?? params["net"] ?? "tcp",
             path: params["path"],
             host: params["host"],
-            serviceName: params["servicename"]
+            serviceName: params["servicename"],
+            headerType: params["headertype"],
+            sniFallback: params["sni"]
         )
 
         return VPNNode(
@@ -319,7 +325,7 @@ public enum URIProtocolParsers {
         let tlsEnabled = sec != "none"
         let tls = tlsEnabled ? VPNTLSConfig(
             enabled: true,
-            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? host,
+            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? nonEmpty(params["host"]) ?? host,
             insecure: parseBool(params["allowinsecure"] ?? params["insecure"]),
             alpn: parseCSV(params["alpn"]),
             fingerprint: nonEmpty(params["fp"]),
@@ -331,7 +337,9 @@ public enum URIProtocolParsers {
             typeString: params["type"] ?? "tcp",
             path: params["path"],
             host: params["host"],
-            serviceName: params["servicename"]
+            serviceName: params["servicename"],
+            headerType: params["headertype"],
+            sniFallback: params["sni"]
         )
 
         return VPNNode(
@@ -513,21 +521,79 @@ public enum URIProtocolParsers {
 
     // MARK: - Shared Helpers
 
+    public static func extractWebSocketEarlyData(from rawPath: String?) -> (path: String, maxEarlyData: Int?, headerName: String?) {
+        let decoded = (rawPath?.removingPercentEncoding ?? rawPath)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "/"
+        guard !decoded.isEmpty else {
+            return ("/", nil, nil)
+        }
+
+        let pathPartRaw: String
+        let queryPartRaw: String?
+        if let qIdx = decoded.firstIndex(of: "?") {
+            pathPartRaw = String(decoded[..<qIdx])
+            queryPartRaw = String(decoded[decoded.index(after: qIdx)...])
+        } else {
+            pathPartRaw = decoded
+            queryPartRaw = nil
+        }
+
+        var pathPart = pathPartRaw.isEmpty ? "/" : pathPartRaw
+        if !pathPart.hasPrefix("/") {
+            pathPart = "/" + pathPart
+        }
+
+        guard let queryPartRaw, !queryPartRaw.isEmpty else {
+            return (pathPart, nil, nil)
+        }
+
+        var maxEarlyData: Int?
+        var remainingPairs: [String] = []
+        for pair in queryPartRaw.split(separator: "&", omittingEmptySubsequences: true) {
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let key = String(parts[0])
+            let val = parts.count > 1 ? String(parts[1]) : ""
+            if key.lowercased() == "ed", let parsed = Int(val), parsed > 0 {
+                maxEarlyData = parsed
+            } else {
+                remainingPairs.append(String(pair))
+            }
+        }
+
+        let cleanPath = remainingPairs.isEmpty
+            ? pathPart
+            : "\(pathPart)?\(remainingPairs.joined(separator: "&"))"
+        return (cleanPath, maxEarlyData, maxEarlyData != nil ? "Sec-WebSocket-Protocol" : nil)
+    }
+
     private static func parseTransport(
         typeString: String,
         path: String?,
         host: String?,
-        serviceName: String?
+        serviceName: String?,
+        headerType: String? = nil,
+        sniFallback: String? = nil
     ) -> VPNTransportConfig? {
         let lower = typeString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedHost = nonEmpty(host) ?? nonEmpty(sniFallback)
         switch lower {
         case "", "tcp", "raw", "none":
+            if headerType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "http" {
+                return VPNTransportConfig(
+                    type: .http,
+                    path: nonEmpty(path?.removingPercentEncoding ?? path) ?? "/",
+                    host: resolvedHost
+                )
+            }
             return nil
         case "ws", "websocket":
+            let extracted = extractWebSocketEarlyData(from: path)
             return VPNTransportConfig(
                 type: .ws,
-                path: nonEmpty(path?.removingPercentEncoding ?? path) ?? "/",
-                host: nonEmpty(host)
+                path: extracted.path,
+                host: resolvedHost,
+                maxEarlyData: extracted.maxEarlyData,
+                earlyDataHeaderName: extracted.headerName
             )
         case "grpc":
             return VPNTransportConfig(
@@ -538,13 +604,13 @@ public enum URIProtocolParsers {
             return VPNTransportConfig(
                 type: .http,
                 path: nonEmpty(path?.removingPercentEncoding ?? path) ?? "/",
-                host: nonEmpty(host)
+                host: resolvedHost
             )
         case "httpupgrade":
             return VPNTransportConfig(
                 type: .httpupgrade,
                 path: nonEmpty(path?.removingPercentEncoding ?? path) ?? "/",
-                host: nonEmpty(host)
+                host: resolvedHost
             )
         default:
             return nil

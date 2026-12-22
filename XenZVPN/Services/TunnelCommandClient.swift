@@ -316,7 +316,8 @@ final class TunnelCommandClient: ObservableObject {
             var items: [TunnelLogItem] = []
             while messageList.hasNext() {
                 if let entry = messageList.next() {
-                    items.append(TunnelLogItem(level: entry.level, message: entry.message))
+                    let cleaned = SingBoxConfigGenerator.stripANSICodes(entry.message)
+                    items.append(TunnelLogItem(level: entry.level, message: cleaned))
                 }
             }
             Task { @MainActor [weak owner, token] in

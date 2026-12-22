@@ -27,10 +27,11 @@ public enum ClashYAMLParser {
         case "vless":
             guard let uuid = nonEmpty(stringValue(dict["uuid"])) else { return nil }
             let tlsEnabled = boolValue(dict["tls"])
+            let transport = parseClashTransport(dict)
             let realityOpts = dict["reality-opts"] as? [String: Any]
             let tls = tlsEnabled ? VPNTLSConfig(
                 enabled: true,
-                serverName: nonEmpty(stringValue(dict["servername"])) ?? server,
+                serverName: nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(transport?.host) ?? server,
                 insecure: boolValue(dict["skip-cert-verify"]),
                 alpn: stringArray(dict["alpn"]),
                 fingerprint: nonEmpty(stringValue(dict["client-fingerprint"])),
@@ -45,7 +46,7 @@ public enum ClashYAMLParser {
                 uuid: uuid,
                 flow: nonEmpty(stringValue(dict["flow"])),
                 packetEncoding: nonEmpty(stringValue(dict["packet-encoding"])),
-                transport: parseClashTransport(dict),
+                transport: transport,
                 tls: tls,
                 subscriptionID: subscriptionID
             )
@@ -53,9 +54,10 @@ public enum ClashYAMLParser {
         case "vmess":
             guard let uuid = nonEmpty(stringValue(dict["uuid"])) else { return nil }
             let tlsEnabled = boolValue(dict["tls"])
+            let transport = parseClashTransport(dict)
             let tls = tlsEnabled ? VPNTLSConfig(
                 enabled: true,
-                serverName: nonEmpty(stringValue(dict["servername"])) ?? server,
+                serverName: nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(transport?.host) ?? server,
                 insecure: boolValue(dict["skip-cert-verify"]),
                 alpn: stringArray(dict["alpn"]),
                 fingerprint: nonEmpty(stringValue(dict["client-fingerprint"]))
@@ -68,16 +70,17 @@ public enum ClashYAMLParser {
                 uuid: uuid,
                 security: nonEmpty(stringValue(dict["cipher"])) ?? "auto",
                 alterId: intValue(dict["alterId"]) ?? 0,
-                transport: parseClashTransport(dict),
+                transport: transport,
                 tls: tls,
                 subscriptionID: subscriptionID
             )
 
         case "trojan":
             guard let password = nonEmpty(stringValue(dict["password"])) else { return nil }
+            let transport = parseClashTransport(dict)
             let tls = VPNTLSConfig(
                 enabled: true,
-                serverName: nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(stringValue(dict["servername"])) ?? server,
+                serverName: nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(transport?.host) ?? server,
                 insecure: boolValue(dict["skip-cert-verify"]),
                 alpn: stringArray(dict["alpn"]),
                 fingerprint: nonEmpty(stringValue(dict["client-fingerprint"]))
@@ -88,7 +91,7 @@ public enum ClashYAMLParser {
                 server: server,
                 port: port,
                 password: password,
-                transport: parseClashTransport(dict),
+                transport: transport,
                 tls: tls,
                 subscriptionID: subscriptionID
             )
@@ -175,11 +178,30 @@ public enum ClashYAMLParser {
             var strHeaders: [String: String] = [:]
             headers?.forEach { strHeaders[$0.key] = String(describing: $0.value) }
             let host = strHeaders["Host"] ?? strHeaders["host"]
+            let rawPath = nonEmpty(stringValue(opts?["path"])) ?? "/"
+            var maxEarlyData = intValue(opts?["max-early-data"])
+            var earlyDataHeader = nonEmpty(stringValue(opts?["early-data-header-name"]))
+            let normalizedPath: String
+            if let ed = maxEarlyData, ed > 0 {
+                normalizedPath = rawPath
+                if earlyDataHeader == nil {
+                    earlyDataHeader = "Sec-WebSocket-Protocol"
+                }
+            } else {
+                let extracted = URIProtocolParsers.extractWebSocketEarlyData(from: rawPath)
+                normalizedPath = extracted.path
+                maxEarlyData = extracted.maxEarlyData
+                if earlyDataHeader == nil {
+                    earlyDataHeader = extracted.headerName
+                }
+            }
             return VPNTransportConfig(
                 type: .ws,
-                path: nonEmpty(stringValue(opts?["path"])) ?? "/",
+                path: normalizedPath,
                 host: nonEmpty(host),
-                headers: strHeaders.isEmpty ? nil : strHeaders
+                headers: strHeaders.isEmpty ? nil : strHeaders,
+                maxEarlyData: (maxEarlyData ?? 0) > 0 ? maxEarlyData : nil,
+                earlyDataHeaderName: (maxEarlyData ?? 0) > 0 ? earlyDataHeader : nil
             )
         case "grpc":
             let opts = dict["grpc-opts"] as? [String: Any]

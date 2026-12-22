@@ -115,7 +115,8 @@ enum LatencyTester {
         tcpOptions.noDelay = true
         tcpOptions.connectionTimeout = max(1, Int(ceil(timeout)))
         let parameters = NWParameters(tls: nil, tcp: tcpOptions)
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
+        let probeHost = SingBoxConfigGenerator.extractEmbeddedIP(from: host) ?? host
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(probeHost), port: nwPort)
         let connection = NWConnection(to: endpoint, using: parameters)
         let box = TCPProbeBox(connection: connection)
 
@@ -126,6 +127,81 @@ enum LatencyTester {
         } onCancel: {
             box.cancel()
         }
+    }
+
+    static func resolveHost(_ host: String, ipv4Only: Bool = false, timeout: TimeInterval = 2.0) async -> [String] {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, trimmed, &ipv4) == 1 {
+            return [trimmed]
+        }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, trimmed, &ipv6) == 1 {
+            return ipv4Only ? [] : [trimmed]
+        }
+        if let embedded = SingBoxConfigGenerator.extractEmbeddedIP(from: trimmed) {
+            return [embedded]
+        }
+
+        let timeoutNs = UInt64(max(0.2, timeout) * 1_000_000_000)
+        return await withTaskGroup(of: [String]?.self) { group in
+            group.addTask(priority: .utility) {
+                Self.resolveHostBlocking(trimmed, ipv4Only: ipv4Only)
+            }
+            group.addTask(priority: .utility) {
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                return []
+            }
+            let first = await group.next() ?? []
+            group.cancelAll()
+            return first ?? []
+        }
+    }
+
+    private static func resolveHostBlocking(_ host: String, ipv4Only: Bool) -> [String] {
+        var hints = addrinfo()
+        hints.ai_family = ipv4Only ? AF_INET : AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+
+        var resultPointer: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(host, nil, &hints, &resultPointer)
+        guard status == 0, let first = resultPointer else { return [] }
+        defer { freeaddrinfo(first) }
+
+        var addresses: [String] = []
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor {
+            let family = current.pointee.ai_family
+            if family == AF_INET, let sa = current.pointee.ai_addr {
+                var sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(INET_ADDRSTRLEN)) { buf in
+                    if let base = buf.baseAddress,
+                       inet_ntop(AF_INET, &sin, base, socklen_t(INET_ADDRSTRLEN)) != nil
+                    {
+                        let ip = String(cString: base)
+                        if !addresses.contains(ip) {
+                            addresses.append(ip)
+                        }
+                    }
+                }
+            } else if !ipv4Only, family == AF_INET6, let sa = current.pointee.ai_addr {
+                var sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(INET6_ADDRSTRLEN)) { buf in
+                    if let base = buf.baseAddress,
+                       inet_ntop(AF_INET6, &sin6, base, socklen_t(INET6_ADDRSTRLEN)) != nil
+                    {
+                        let ip = String(cString: base)
+                        if !addresses.contains(ip) {
+                            addresses.append(ip)
+                        }
+                    }
+                }
+            }
+            cursor = current.pointee.ai_next
+        }
+        return addresses
     }
 
     /// Probes each unique host:port endpoint once and fans out results to all matching nodes.

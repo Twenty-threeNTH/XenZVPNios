@@ -85,6 +85,15 @@ struct SettingsView: View {
                             .autocorrectionDisabled()
                             .font(.subheadline.monospaced())
                     }
+                    HStack(spacing: 8) {
+                        Text("Remote")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        remoteDNSPresetButton("1.1.1.1 DoH", value: "https://1.1.1.1/dns-query")
+                        remoteDNSPresetButton("8.8.8.8 DoH", value: "https://8.8.8.8/dns-query")
+                        remoteDNSPresetButton("1.1.1.1 UDP", value: "1.1.1.1")
+                    }
                     HStack {
                         Text("Direct DNS")
                         Spacer()
@@ -95,7 +104,7 @@ struct SettingsView: View {
                             .font(.subheadline.monospaced())
                     }
                     HStack(spacing: 8) {
-                        Text("Presets")
+                        Text("Direct")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -195,6 +204,20 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
+    }
+
+    private func remoteDNSPresetButton(_ label: String, value: String) -> some View {
+        let isSelected = subscriptionService.settings.remoteDNS == value
+        return Button(label) {
+            subscriptionService.updateSettings { $0.remoteDNS = value }
+        }
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(isSelected ? .black : .white)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(isSelected ? XenZTheme.cyan : XenZTheme.background, in: Capsule())
+        .overlay(Capsule().stroke(XenZTheme.cardBorder, lineWidth: isSelected ? 0 : 1))
+        .buttonStyle(.plain)
     }
 
     private func dnsPresetButton(_ label: String, value: String) -> some View {

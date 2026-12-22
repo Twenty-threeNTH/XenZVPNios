@@ -47,19 +47,25 @@ public struct VPNTransportConfig: Codable, Hashable, Sendable {
     public var host: String?
     public var serviceName: String?
     public var headers: [String: String]?
+    public var maxEarlyData: Int?
+    public var earlyDataHeaderName: String?
 
     public init(
         type: VPNTransportType = .tcp,
         path: String? = nil,
         host: String? = nil,
         serviceName: String? = nil,
-        headers: [String: String]? = nil
+        headers: [String: String]? = nil,
+        maxEarlyData: Int? = nil,
+        earlyDataHeaderName: String? = nil
     ) {
         self.type = type
         self.path = path
         self.host = host
         self.serviceName = serviceName
         self.headers = headers
+        self.maxEarlyData = maxEarlyData
+        self.earlyDataHeaderName = earlyDataHeaderName
     }
 }
 
@@ -196,6 +202,39 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
             return "[\(server)]:\(port)"
         }
         return "\(server):\(port)"
+    }
+
+    public var singBoxCompatibilityWarning: String? {
+        guard let originalURI, !originalURI.isEmpty else { return nil }
+        let trimmed = originalURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        let basePart = trimmed.split(separator: "#", maxSplits: 1).first.map(String.init) ?? trimmed
+        guard let components = URLComponents(string: basePart)
+            ?? URLComponents(string: basePart.replacingOccurrences(of: " ", with: "%20")),
+              let items = components.queryItems
+        else {
+            return nil
+        }
+
+        var params: [String: String] = [:]
+        for item in items {
+            params[item.name.lowercased()] = item.value ?? ""
+        }
+
+        if let transportType = params["type"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           ["xhttp", "splithttp", "kcp", "mkcp"].contains(transportType)
+        {
+            return "Uses '\(transportType)' transport (Xray-core only). sing-box supports TCP, WebSocket, gRPC, HTTP, and HTTPUpgrade."
+        }
+
+        if `protocol` == .vless,
+           let encryption = params["encryption"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !encryption.isEmpty,
+           encryption != "none"
+        {
+            return "Uses Xray VLESS Encryption (encryption != none), which is not supported by sing-box."
+        }
+
+        return nil
     }
 }
 

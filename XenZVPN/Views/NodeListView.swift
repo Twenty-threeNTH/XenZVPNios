@@ -261,10 +261,22 @@ private struct NodeDetailSheet: View {
                     .listRowBackground(XenZTheme.card)
                 }
 
+                if let compatWarning = node.singBoxCompatibilityWarning {
+                    Section("Compatibility Notice") {
+                        Label(compatWarning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(XenZTheme.amber)
+                    }
+                    .listRowBackground(XenZTheme.card)
+                }
+
                 Section("Server") {
                     detailRow("Name", node.name)
                     detailRow("Protocol", node.protocol.displayName)
                     detailRow("Host", node.server)
+                    if let embeddedIP = SingBoxConfigGenerator.extractEmbeddedIP(from: node.server) {
+                        detailRow("Embedded IP", embeddedIP)
+                    }
                     detailRow("Port", "\(node.port)")
                     if let latency = node.latencyMs, latency > 0 {
                         detailRow("Latency", "\(latency) ms")
@@ -285,6 +297,9 @@ private struct NodeDetailSheet: View {
                         if let host = transport.host { detailRow("Host", host) }
                         if let path = transport.path { detailRow("Path", path) }
                         if let svc = transport.serviceName { detailRow("Service", svc) }
+                        if let ed = transport.maxEarlyData, ed > 0 {
+                            detailRow("Early Data", "\(ed) bytes")
+                        }
                     }
                 }
             }

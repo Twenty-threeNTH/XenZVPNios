@@ -91,12 +91,18 @@ final class VPNConnectionManager: ObservableObject {
         nodes: [VPNNode],
         activeNodeID: UUID?,
         activeSubscription: SubscriptionProfile?,
-        settings: VPNSettings
+        settings: VPNSettings,
+        preResolvedHosts: [String: [String]] = [:]
     ) throws -> String {
         if let activeSubscription, activeSubscription.useRawConfig, let raw = activeSubscription.rawSingBoxConfig, !raw.isEmpty {
             return try SingBoxConfigGenerator.normalizeRawSingBoxConfig(raw, settings: settings)
         }
-        return try SingBoxConfigGenerator.generate(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
+        return try SingBoxConfigGenerator.generate(
+            nodes: nodes,
+            activeNodeID: activeNodeID,
+            settings: settings,
+            preResolvedHosts: preResolvedHosts
+        )
     }
 
     func validateConfigAsync(_ json: String) async throws {
@@ -130,12 +136,16 @@ final class VPNConnectionManager: ObservableObject {
         }
 
         do {
+            stageText = "Resolving server…"
+            let preResolvedHosts = await preResolveNodes(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
+
             stageText = "Generating config…"
             let configJSON = try generateConfig(
                 nodes: nodes,
                 activeNodeID: activeNodeID,
                 activeSubscription: activeSubscription,
-                settings: settings
+                settings: settings,
+                preResolvedHosts: preResolvedHosts
             )
 
             stageText = "Validating config…"
@@ -323,6 +333,59 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     // MARK: - Private Helpers
+
+    private func preResolveNodes(
+        nodes: [VPNNode],
+        activeNodeID: UUID?,
+        settings: VPNSettings
+    ) async -> [String: [String]] {
+        let targets: [VPNNode]
+        if settings.autoSelectFastest {
+            targets = Array(nodes.prefix(5))
+        } else if let activeNodeID, let match = nodes.first(where: { $0.id == activeNodeID }) {
+            targets = [match]
+        } else if let first = nodes.first {
+            targets = [first]
+        } else {
+            return [:]
+        }
+
+        var uniqueHosts: [String] = []
+        for node in targets {
+            let trimmed = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = trimmed.lowercased()
+            guard !key.isEmpty,
+                  SingBoxConfigGenerator.extractEmbeddedIP(from: key) == nil,
+                  !uniqueHosts.contains(key)
+            else {
+                continue
+            }
+            var ipv4 = in_addr()
+            var ipv6 = in6_addr()
+            if inet_pton(AF_INET, trimmed, &ipv4) == 1 || inet_pton(AF_INET6, trimmed, &ipv6) == 1 {
+                continue
+            }
+            uniqueHosts.append(key)
+        }
+        guard !uniqueHosts.isEmpty else { return [:] }
+
+        let ipv4Only = !settings.enableIPv6
+        return await withTaskGroup(of: (String, [String]).self) { group in
+            for host in uniqueHosts {
+                group.addTask {
+                    let addrs = await LatencyTester.resolveHost(host, ipv4Only: ipv4Only, timeout: 1.8)
+                    return (host, addrs)
+                }
+            }
+            var map: [String: [String]] = [:]
+            for await (host, addrs) in group {
+                if !addrs.isEmpty {
+                    map[host] = addrs
+                }
+            }
+            return map
+        }
+    }
 
     private func findMatchingManager(in managers: [NETunnelProviderManager]) -> NETunnelProviderManager? {
         if let exact = managers.first(where: {

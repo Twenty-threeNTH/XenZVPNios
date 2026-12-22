@@ -82,6 +82,7 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
                 }
             }
 
+            var hasDefaultRoute = false
             if !ipv4Addresses.isEmpty {
                 let ipv4Settings = NEIPv4Settings(addresses: ipv4Addresses, subnetMasks: ipv4Masks)
                 var ipv4Routes: [NEIPv4Route] = []
@@ -105,6 +106,9 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
                     }
                 }
 
+                hasDefaultRoute = ipv4Routes.contains {
+                    $0.destinationAddress == "0.0.0.0" && $0.destinationSubnetMask == "0.0.0.0"
+                }
                 ipv4Settings.includedRoutes = ipv4Routes
                 ipv4Settings.excludedRoutes = ipv4ExcludeRoutes
                 settings.ipv4Settings = ipv4Settings
@@ -139,8 +143,12 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
             }
 
             if let dnsSettings {
-                dnsSettings.matchDomains = [""]
-                dnsSettings.matchDomainsNoSearch = true
+                // Only force matchDomains=[""] without a default route; setting it alongside
+                // 0.0.0.0/0 causes mDNSResponder to trap sing-box's local server lookups on iOS.
+                if !hasDefaultRoute {
+                    dnsSettings.matchDomains = [""]
+                    dnsSettings.matchDomainsNoSearch = true
+                }
                 settings.dnsSettings = dnsSettings
             }
         } else {
@@ -294,6 +302,9 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
         }
         if !path.availableInterfaces.isEmpty {
             parts.append("interfaces=" + path.availableInterfaces.map { "\($0.name)#\($0.index)/\($0.type)" }.joined(separator: ","))
+        }
+        if !path.gateways.isEmpty {
+            parts.append("gateways=" + path.gateways.map { "\($0)" }.sorted().joined(separator: ","))
         }
         if path.supportsIPv4 { parts.append("ipv4") }
         if path.supportsIPv6 { parts.append("ipv6") }

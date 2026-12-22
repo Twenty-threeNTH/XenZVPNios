@@ -33,6 +33,23 @@ struct DashboardView: View {
                     }
 
                     activeServerCard
+
+                    if !subscriptionService.settings.autoSelectFastest,
+                       let compatWarning = subscriptionService.activeNode?.singBoxCompatibilityWarning
+                    {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(XenZTheme.amber)
+                            Text(compatWarning)
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.9))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(12)
+                        .background(XenZTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.amber.opacity(0.45), lineWidth: 1))
+                    }
+
                     routingModeCard
                     liveTelemetryCard
 

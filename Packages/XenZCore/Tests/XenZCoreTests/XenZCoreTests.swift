@@ -416,4 +416,115 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertEqual(decoded.routingMode, .global)
         XCTAssertEqual(decoded.killSwitchEnabled, false)
     }
+
+    func testEmbeddedIPExtractionAndBootstrapHosts() throws {
+        XCTAssertEqual(SingBoxConfigGenerator.extractEmbeddedIP(from: "172-64-151-167.sslip.io"), "172.64.151.167")
+        XCTAssertEqual(SingBoxConfigGenerator.extractEmbeddedIP(from: "proxy-104-16-132-229.nip.io"), "104.16.132.229")
+        XCTAssertEqual(SingBoxConfigGenerator.extractEmbeddedIP(from: "sub.172.64.151.167.xip.io"), "172.64.151.167")
+        XCTAssertNil(SingBoxConfigGenerator.extractEmbeddedIP(from: "999-1-2-3.sslip.io"))
+        XCTAssertNil(SingBoxConfigGenerator.extractEmbeddedIP(from: "example.com"))
+
+        let nodes = [
+            VPNNode(
+                name: "SSLIP",
+                protocol: .vless,
+                server: "172-64-151-167.sslip.io",
+                port: 443,
+                uuid: "11111111-2222-3333-4444-555555555555"
+            ),
+            VPNNode(
+                name: "PreResolved",
+                protocol: .trojan,
+                server: "edge.example.com",
+                port: 443,
+                password: "secret"
+            ),
+        ]
+
+        var settingsV4 = VPNSettings()
+        settingsV4.enableIPv6 = false
+        let jsonStr = try SingBoxConfigGenerator.generate(
+            nodes: nodes,
+            activeNodeID: nodes[0].id,
+            settings: settingsV4,
+            preResolvedHosts: ["edge.example.com": ["2001:db8::1", "198.51.100.20"]]
+        )
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any])
+        let dns = try XCTUnwrap(json["dns"] as? [String: Any])
+        let servers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+        let hostsServer = try XCTUnwrap(servers.first(where: { $0["tag"] as? String == "bootstrap-hosts" }))
+        XCTAssertEqual(hostsServer["type"] as? String, "hosts")
+        let predefined = try XCTUnwrap(hostsServer["predefined"] as? [String: [String]])
+        XCTAssertEqual(predefined["172-64-151-167.sslip.io"], ["172.64.151.167"])
+        XCTAssertEqual(predefined["edge.example.com"], ["198.51.100.20"])
+
+        let outbounds = try XCTUnwrap(json["outbounds"] as? [[String: Any]])
+        XCTAssertEqual(outbounds[0]["domain_resolver"] as? String, "bootstrap-hosts")
+        XCTAssertEqual(outbounds[1]["domain_resolver"] as? String, "bootstrap-hosts")
+    }
+
+    func testXrayStyleVLESSWebSocketEarlyDataAndSNIFallback() throws {
+        let uri = "vless://11111111-2222-3333-4444-555555555555@172-64-151-167.sslip.io:443?security=tls&type=ws&host=cdn.example.com&fp=randomized&path=%2F%3Fed%3D2048#SG%20WS"
+        let node = try XCTUnwrap(URIProtocolParsers.parseNode(from: uri))
+        XCTAssertEqual(node.tls?.serverName, "cdn.example.com")
+        XCTAssertEqual(node.transport?.type, .ws)
+        XCTAssertEqual(node.transport?.path, "/")
+        XCTAssertEqual(node.transport?.maxEarlyData, 2048)
+        XCTAssertEqual(node.transport?.earlyDataHeaderName, "Sec-WebSocket-Protocol")
+        XCTAssertNil(node.singBoxCompatibilityWarning)
+
+        // Ensure legacy stored nodes with raw ?ed=2048 inside path still normalize cleanly on generate
+        let legacyNode = VPNNode(
+            name: "LegacyWS",
+            protocol: .vless,
+            server: "172-64-151-167.sslip.io",
+            port: 443,
+            uuid: "11111111-2222-3333-4444-555555555555",
+            transport: VPNTransportConfig(type: .ws, path: "/ws?foo=1&ed=2560", host: nil),
+            tls: VPNTLSConfig(enabled: true, serverName: "cdn.example.com", fingerprint: "randomizednoalpn")
+        )
+        let jsonStr = try SingBoxConfigGenerator.generate(nodes: [legacyNode], activeNodeID: legacyNode.id, settings: VPNSettings())
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any])
+        let outbounds = try XCTUnwrap(json["outbounds"] as? [[String: Any]])
+        let transport = try XCTUnwrap(outbounds[0]["transport"] as? [String: Any])
+        XCTAssertEqual(transport["path"] as? String, "/ws?foo=1")
+        XCTAssertEqual(transport["max_early_data"] as? Int, 2560)
+        XCTAssertEqual(transport["early_data_header_name"] as? String, "Sec-WebSocket-Protocol")
+        let headers = try XCTUnwrap(transport["headers"] as? [String: String])
+        XCTAssertEqual(headers["Host"], "cdn.example.com")
+        let tls = try XCTUnwrap(outbounds[0]["tls"] as? [String: Any])
+        let utls = try XCTUnwrap(tls["utls"] as? [String: Any])
+        XCTAssertEqual(utls["fingerprint"] as? String, "randomized")
+
+        // headerType=http TCP camouflage
+        let httpURI = "vless://11111111-2222-3333-4444-555555555555@example.com:80?type=tcp&headerType=http&host=bug.example.com#HTTP"
+        let httpNode = try XCTUnwrap(URIProtocolParsers.parseNode(from: httpURI))
+        XCTAssertEqual(httpNode.transport?.type, .http)
+        XCTAssertEqual(httpNode.transport?.host, "bug.example.com")
+
+        // xhttp warning detection
+        let xhttpURI = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&type=xhttp&pbk=abc#XHTTP"
+        let xhttpNode = try XCTUnwrap(URIProtocolParsers.parseNode(from: xhttpURI))
+        XCTAssertNotNil(xhttpNode.singBoxCompatibilityWarning)
+    }
+
+    func testANSIStrippingAndLegacyTransportDecoding() throws {
+        let raw = "[36mINFO[0m[0031] [[38;5;109m2386583901[0m 0ms] inbound/tun[tun-in]: inbound DNS packet from 172.19.0.1:50389"
+        XCTAssertEqual(
+            SingBoxConfigGenerator.stripANSICodes(raw),
+            "INFO[0031] [2386583901 0ms] inbound/tun[tun-in]: inbound DNS packet from 172.19.0.1:50389"
+        )
+
+        let escRaw = "\u{001B}[31mERROR\u{001B}[0m[0038] dns: exchange failed"
+        XCTAssertEqual(
+            SingBoxConfigGenerator.stripANSICodes(escRaw),
+            "ERROR[0038] dns: exchange failed"
+        )
+
+        let legacyTransportJSON = #"{"type":"ws","path":"/","host":"cdn.example.com"}"#
+        let decoded = try JSONDecoder().decode(VPNTransportConfig.self, from: Data(legacyTransportJSON.utf8))
+        XCTAssertEqual(decoded.type, .ws)
+        XCTAssertNil(decoded.maxEarlyData)
+        XCTAssertNil(decoded.earlyDataHeaderName)
+    }
 }

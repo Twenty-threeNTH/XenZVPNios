@@ -12,6 +12,9 @@ struct DiagnosticsView: View {
     @State private var actionFeedback: String?
     @State private var crashLogTail: String?
     @State private var showRemoveConfirm = false
+    @State private var isTestingServer = false
+    @State private var serverCheckResult: String?
+    @State private var serverCheckOK: Bool?
 
     private let store = SharedContainerStore.shared
     private var profile: ProvisioningProfileInfo { store.provisioningProfile }
@@ -19,6 +22,7 @@ struct DiagnosticsView: View {
     var body: some View {
         NavigationStack {
             List {
+                activeServerSection
                 appAndExtensionSection
                 signingSection
                 storageAndIPCSection
@@ -56,6 +60,78 @@ struct DiagnosticsView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             }
+        }
+    }
+
+    private var activeServerSection: some View {
+        Section("Active Server & Connectivity") {
+            if let node = subscriptionService.activeNode {
+                diagRow("Node", node.name)
+                diagRow("Endpoint", "\(node.protocol.shortTag) • \(node.endpointDescription)")
+                if let embeddedIP = SingBoxConfigGenerator.extractEmbeddedIP(from: node.server) {
+                    diagRow("Embedded IP", embeddedIP)
+                }
+                if let transport = node.transport {
+                    let edSuffix = (transport.maxEarlyData ?? 0) > 0 ? " (ed=\(transport.maxEarlyData!))" : ""
+                    diagRow("Transport", transport.type.rawValue.uppercased() + edSuffix)
+                }
+                if let sni = node.tls?.serverName, !sni.isEmpty {
+                    diagRow("SNI", sni)
+                }
+                if let compatWarning = node.singBoxCompatibilityWarning {
+                    Label(compatWarning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(XenZTheme.amber)
+                }
+
+                Button {
+                    testActiveServer(node)
+                } label: {
+                    HStack {
+                        Label("Test Active Server (DNS + TCP)", systemImage: "antenna.radiowaves.left.and.right")
+                            .foregroundStyle(XenZTheme.cyan)
+                        Spacer()
+                        if isTestingServer {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(isTestingServer)
+
+                if let serverCheckResult {
+                    Text(serverCheckResult)
+                        .font(.caption.monospaced())
+                        .foregroundStyle((serverCheckOK ?? false) ? XenZTheme.emerald : XenZTheme.rose)
+                        .textSelection(.enabled)
+                }
+            } else {
+                Text("No active server selected. Import a subscription or add a server first.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private func testActiveServer(_ node: VPNNode) {
+        isTestingServer = true
+        serverCheckResult = nil
+        serverCheckOK = nil
+        let ipv4Only = !subscriptionService.settings.enableIPv6
+        Task {
+            let ips = await LatencyTester.resolveHost(node.server, ipv4Only: ipv4Only, timeout: 3.0)
+            let tcpTarget = ips.first ?? node.server
+            let latency = await LatencyTester.measureTCP(host: tcpTarget, port: node.port, timeout: 3.0)
+
+            let dnsText = ips.isEmpty ? "DNS: failed" : "DNS: \(ips.joined(separator: ", "))"
+            if let latency {
+                serverCheckResult = "\(dnsText)\nTCP \(tcpTarget):\(node.port) -> \(latency) ms"
+                serverCheckOK = true
+            } else {
+                serverCheckResult = "\(dnsText)\nTCP \(tcpTarget):\(node.port) -> timeout/failed"
+                serverCheckOK = false
+            }
+            isTestingServer = false
         }
     }
 

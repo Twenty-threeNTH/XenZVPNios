@@ -18,15 +18,45 @@ public enum SingBoxConfigGenerator {
         }
     }
 
-    private static let reservedTags: Set<String> = ["direct", "proxy", "auto", "tun-in", "block", "remote", "local"]
+    private static let reservedTags: Set<String> = ["direct", "proxy", "auto", "tun-in", "block", "remote", "local", "bootstrap-hosts"]
+
+    private static let validUTLSFingerprints: Set<String> = [
+        "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized",
+    ]
+
+    private static let ansiRegex = try? NSRegularExpression(pattern: "(?:\\u{001B}\\[[0-9;]*[A-Za-z]|\\[[0-9;]+m)")
 
     public static func generate(
         nodes: [VPNNode],
         activeNodeID: UUID?,
-        settings: VPNSettings
+        settings: VPNSettings,
+        preResolvedHosts: [String: [String]] = [:]
     ) throws -> String {
         guard !nodes.isEmpty else {
             throw GeneratorError.noNodes
+        }
+
+        // Build deterministic bootstrap hosts for sslip.io/nip.io/xip.io and pre-resolved servers
+        var bootstrapHosts: [String: [String]] = [:]
+        for node in nodes {
+            let key = node.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty, !isIPAddress(key), bootstrapHosts[key] == nil else { continue }
+            if let embeddedIP = extractEmbeddedIP(from: key) {
+                bootstrapHosts[key] = [embeddedIP]
+            } else if let resolved = preResolvedHosts[key] ?? preResolvedHosts[node.server] {
+                let filtered = resolved.filter { addr in
+                    let trimmed = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard isIPAddress(trimmed) else { return false }
+                    return settings.enableIPv6 || !trimmed.contains(":")
+                }
+                if !filtered.isEmpty {
+                    var unique: [String] = []
+                    for ip in filtered where !unique.contains(ip) {
+                        unique.append(ip)
+                    }
+                    bootstrapHosts[key] = unique
+                }
+            }
         }
 
         var usedTags: Set<String> = reservedTags
@@ -39,11 +69,13 @@ public enum SingBoxConfigGenerator {
             let tag = makeUniqueTag(from: node.name, fallback: node.protocol.shortTag, used: &usedTags)
             nodeTagsByID[node.id] = tag
             allNodeTags.append(tag)
+            let serverKey = node.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let domainResolver = bootstrapHosts[serverKey] != nil ? "bootstrap-hosts" : nil
 
             if node.protocol == .wireguard {
-                endpoints.append(buildWireGuardEndpoint(node: node, tag: tag))
+                endpoints.append(buildWireGuardEndpoint(node: node, tag: tag, domainResolver: domainResolver))
             } else {
-                outbounds.append(buildOutbound(node: node, tag: tag))
+                outbounds.append(buildOutbound(node: node, tag: tag, domainResolver: domainResolver))
             }
         }
 
@@ -87,9 +119,17 @@ public enum SingBoxConfigGenerator {
         // Build DNS servers using sing-box v1.14 typed server format
         let localDNSServer = buildDNSServer(tag: "local", input: settings.directDNS, defaultType: "udp", detour: nil)
         let remoteDNSServer = buildDNSServer(tag: "remote", input: settings.remoteDNS, defaultType: "https", detour: "proxy")
+        var dnsServers: [[String: Any]] = [remoteDNSServer, localDNSServer]
+        if !bootstrapHosts.isEmpty {
+            dnsServers.append([
+                "tag": "bootstrap-hosts",
+                "type": "hosts",
+                "predefined": bootstrapHosts,
+            ])
+        }
 
         let dnsConfig: [String: Any] = [
-            "servers": [remoteDNSServer, localDNSServer],
+            "servers": dnsServers,
             "rules": [
                 ["clash_mode": "direct", "server": "local"],
                 ["clash_mode": "global", "server": "remote"],
@@ -213,12 +253,25 @@ public enum SingBoxConfigGenerator {
 
     // MARK: - Protocol Builders
 
-    private static func buildOutbound(node: VPNNode, tag: String) -> [String: Any] {
+    private static func buildOutbound(node: VPNNode, tag: String, domainResolver: String? = nil) -> [String: Any] {
         var obj: [String: Any] = [
             "tag": tag,
             "server": node.server,
             "server_port": node.port,
         ]
+        if let domainResolver, !domainResolver.isEmpty {
+            obj["domain_resolver"] = domainResolver
+        }
+
+        let fallbackHost: String? = {
+            guard let sni = node.tls?.serverName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !sni.isEmpty,
+                  sni.lowercased() != node.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            else {
+                return nil
+            }
+            return sni
+        }()
 
         switch node.protocol {
         case .vless:
@@ -233,7 +286,7 @@ public enum SingBoxConfigGenerator {
             if let tls = buildTLS(node.tls) {
                 obj["tls"] = tls
             }
-            if let transport = buildTransport(node.transport) {
+            if let transport = buildTransport(node.transport, fallbackHost: fallbackHost) {
                 obj["transport"] = transport
             }
 
@@ -245,7 +298,7 @@ public enum SingBoxConfigGenerator {
             if let tls = buildTLS(node.tls) {
                 obj["tls"] = tls
             }
-            if let transport = buildTransport(node.transport) {
+            if let transport = buildTransport(node.transport, fallbackHost: fallbackHost) {
                 obj["transport"] = transport
             }
 
@@ -255,7 +308,7 @@ public enum SingBoxConfigGenerator {
             if let tls = buildTLS(node.tls) {
                 obj["tls"] = tls
             }
-            if let transport = buildTransport(node.transport) {
+            if let transport = buildTransport(node.transport, fallbackHost: fallbackHost) {
                 obj["transport"] = transport
             }
 
@@ -293,7 +346,7 @@ public enum SingBoxConfigGenerator {
         return obj
     }
 
-    private static func buildWireGuardEndpoint(node: VPNNode, tag: String) -> [String: Any] {
+    private static func buildWireGuardEndpoint(node: VPNNode, tag: String, domainResolver: String? = nil) -> [String: Any] {
         let allowed = ((node.allowedIPs?.isEmpty == false) ? node.allowedIPs! : ["0.0.0.0/0", "::/0"]).map { normalizeCIDR($0) }
         var peer: [String: Any] = [
             "address": node.server,
@@ -309,7 +362,7 @@ public enum SingBoxConfigGenerator {
         }
 
         let addresses = ((node.localAddresses?.isEmpty == false) ? node.localAddresses! : ["10.0.0.2/32"]).map { normalizeCIDR($0) }
-        return [
+        var endpoint: [String: Any] = [
             "type": "wireguard",
             "tag": tag,
             "address": addresses,
@@ -317,12 +370,24 @@ public enum SingBoxConfigGenerator {
             "mtu": node.mtu ?? 1420,
             "peers": [peer],
         ]
+        if let domainResolver, !domainResolver.isEmpty {
+            endpoint["domain_resolver"] = domainResolver
+        }
+        return endpoint
     }
 
     private static func normalizeCIDR(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("/") else { return trimmed }
         return trimmed.contains(":") ? "\(trimmed)/128" : "\(trimmed)/32"
+    }
+
+    private static func normalizeUTLSFingerprint(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "randomizednoalpn" {
+            return "randomized"
+        }
+        return validUTLSFingerprints.contains(lower) ? lower : "chrome"
     }
 
     private static func buildTLS(_ config: VPNTLSConfig?) -> [String: Any]? {
@@ -343,7 +408,7 @@ public enum SingBoxConfigGenerator {
         if let fp = config.fingerprint, !fp.isEmpty {
             tls["utls"] = [
                 "enabled": true,
-                "fingerprint": fp,
+                "fingerprint": normalizeUTLSFingerprint(fp),
             ]
         } else if hasReality {
             // sing-box v1.14 requires uTLS to be enabled for Reality handshakes
@@ -365,22 +430,44 @@ public enum SingBoxConfigGenerator {
         return tls
     }
 
-    private static func buildTransport(_ config: VPNTransportConfig?) -> [String: Any]? {
+    private static func buildTransport(_ config: VPNTransportConfig?, fallbackHost: String? = nil) -> [String: Any]? {
         guard let config, config.type != .tcp else { return nil }
         switch config.type {
         case .tcp:
             return nil
         case .ws:
+            let wsPath: String
+            let maxEarlyData: Int?
+            let earlyDataHeaderName: String?
+            if let ed = config.maxEarlyData, ed > 0 {
+                wsPath = config.path ?? "/"
+                maxEarlyData = ed
+                earlyDataHeaderName = config.earlyDataHeaderName ?? "Sec-WebSocket-Protocol"
+            } else {
+                let extracted = URIProtocolParsers.extractWebSocketEarlyData(from: config.path)
+                wsPath = extracted.path
+                maxEarlyData = extracted.maxEarlyData
+                earlyDataHeaderName = extracted.headerName
+            }
+
             var ws: [String: Any] = [
                 "type": "ws",
-                "path": config.path ?? "/",
+                "path": wsPath,
             ]
             var headers = config.headers ?? [:]
-            if let host = config.host, !host.isEmpty, headers["Host"] == nil {
-                headers["Host"] = host
+            if headers["Host"] == nil {
+                if let host = config.host, !host.isEmpty {
+                    headers["Host"] = host
+                } else if let fallbackHost, !fallbackHost.isEmpty {
+                    headers["Host"] = fallbackHost
+                }
             }
             if !headers.isEmpty {
                 ws["headers"] = headers
+            }
+            if let maxEarlyData, maxEarlyData > 0 {
+                ws["max_early_data"] = maxEarlyData
+                ws["early_data_header_name"] = earlyDataHeaderName ?? "Sec-WebSocket-Protocol"
             }
             return ws
         case .grpc:
@@ -395,6 +482,8 @@ public enum SingBoxConfigGenerator {
             ]
             if let host = config.host, !host.isEmpty {
                 http["host"] = [host]
+            } else if let fallbackHost, !fallbackHost.isEmpty {
+                http["host"] = [fallbackHost]
             }
             return http
         case .httpupgrade:
@@ -404,6 +493,8 @@ public enum SingBoxConfigGenerator {
             ]
             if let host = config.host, !host.isEmpty {
                 upgrade["host"] = host
+            } else if let fallbackHost, !fallbackHost.isEmpty {
+                upgrade["host"] = fallbackHost
             }
             return upgrade
         }
@@ -465,6 +556,54 @@ public enum SingBoxConfigGenerator {
             obj["domain_resolver"] = "local"
         }
         return obj
+    }
+
+    /// Extracts deterministic IPv4 addresses embedded in sslip.io, nip.io, or xip.io hostnames.
+    public static func extractEmbeddedIP(from host: String) -> String? {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let suffixes = [".sslip.io", ".nip.io", ".xip.io"]
+        guard let suffix = suffixes.first(where: { trimmed.hasSuffix($0) }) else { return nil }
+        let prefix = String(trimmed.dropLast(suffix.count))
+        guard !prefix.isEmpty else { return nil }
+
+        // Dot-separated suffix (e.g. 172.64.151.167.sslip.io or sub.172.64.151.167.nip.io)
+        let dotParts = prefix.split(separator: ".", omittingEmptySubsequences: false)
+        if dotParts.count >= 4, let ip = validatedIPv4(dotParts.suffix(4).map(String.init)) {
+            return ip
+        }
+
+        // Dash-separated label (e.g. 172-64-151-167.sslip.io or proxy-104-16-132-229.nip.io)
+        if let lastLabel = dotParts.last {
+            let dashParts = lastLabel.split(separator: "-", omittingEmptySubsequences: false)
+            if dashParts.count >= 4, let ip = validatedIPv4(dashParts.suffix(4).map(String.init)) {
+                return ip
+            }
+        }
+        return nil
+    }
+
+    private static func validatedIPv4(_ octets: [String]) -> String? {
+        guard octets.count == 4 else { return nil }
+        for part in octets {
+            guard !part.isEmpty,
+                  part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let val = Int(part),
+                  (0...255).contains(val)
+            else {
+                return nil
+            }
+        }
+        let candidate = octets.joined(separator: ".")
+        var addr = in_addr()
+        return inet_pton(AF_INET, candidate, &addr) == 1 ? candidate : nil
+    }
+
+    /// Removes ANSI CSI escape sequences and ESC-stripped SGR codes (e.g. `[36m`, `[0m`).
+    public static func stripANSICodes(_ text: String) -> String {
+        guard let regex = ansiRegex else { return text }
+        let range = NSRange(text.startIndex..., in: text)
+        let stripped = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
+        return stripped.trimmingCharacters(in: .whitespaces)
     }
 
     private static func isIPAddress(_ value: String) -> Bool {
