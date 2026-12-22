@@ -41,6 +41,9 @@ jobs:
         run: |
           echo "Available Xcode installations:"
           ls -la /Applications | grep Xcode || true
+          if [ -d "/Applications/Xcode_26.3.app/Contents/Developer" ]; then
+            sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+          fi
           xcodebuild -version
 
       - name: Install XcodeGen and ldid
@@ -62,7 +65,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: Frameworks/Libbox.xcframework
-          key: libbox-v1.14.10-ios-arm64-go126-v1
+          key: libbox-v1.14.10-ios-arm64-xcode263-go126-v2
 
       - name: Build Libbox.xcframework
         if: steps.cache-libbox.outputs.cache-hit != 'true'

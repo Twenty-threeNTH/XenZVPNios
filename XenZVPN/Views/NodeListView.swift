@@ -1,4 +1,6 @@
+import CoreImage
 import SwiftUI
+import UIKit
 import XenZCore
 
 struct NodeListView: View {
@@ -157,11 +159,41 @@ struct NodeListView: View {
 
 private struct NodeDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var subscriptionService: SubscriptionService
     let node: VPNNode
+
+    private var shareURI: String {
+        SingBoxConfigGenerator.buildURI(for: node)
+    }
 
     var body: some View {
         NavigationStack {
             List {
+                if let qrImage = makeQRCodeImage(from: shareURI) {
+                    Section("Share QR Code") {
+                        HStack {
+                            Spacer()
+                            Image(uiImage: qrImage)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 180, height: 180)
+                                .padding(10)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+                            Spacer()
+                        }
+                        .padding(.vertical, 6)
+                        Button {
+                            UIPasteboard.general.string = shareURI
+                            subscriptionService.showToast("Node URI copied")
+                        } label: {
+                            Label("Copy Node URI", systemImage: "doc.on.doc")
+                                .foregroundStyle(XenZTheme.cyan)
+                        }
+                    }
+                    .listRowBackground(XenZTheme.card)
+                }
+
                 Section("Server") {
                     detailRow("Name", node.name)
                     detailRow("Protocol", node.protocol.displayName)
@@ -208,5 +240,20 @@ private struct NodeDetailSheet: View {
             Text(value).foregroundStyle(.white).font(.subheadline.monospaced())
         }
         .listRowBackground(XenZTheme.card)
+    }
+
+    private func makeQRCodeImage(from string: String) -> UIImage? {
+        guard let data = string.data(using: .utf8),
+              let filter = CIFilter(name: "CIQRCodeGenerator")
+        else {
+            return nil
+        }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        let context = CIContext()
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
     }
 }

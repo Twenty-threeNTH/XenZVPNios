@@ -231,6 +231,93 @@ final class XenZCoreTests: XCTestCase {
             let experimental = try XCTUnwrap(json["experimental"] as? [String: Any])
             let clashAPI = try XCTUnwrap(experimental["clash_api"] as? [String: Any])
             XCTAssertEqual(clashAPI["default_mode"] as? String, mode.rawValue)
+
+            // Verify upgraded defaults: local DNS and mixed TUN stack
+            let dns = try XCTUnwrap(json["dns"] as? [String: Any])
+            let servers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+            let localServer = try XCTUnwrap(servers.first(where: { $0["tag"] as? String == "local" }))
+            XCTAssertEqual(localServer["type"] as? String, "local")
+
+            let inbounds = try XCTUnwrap(json["inbounds"] as? [[String: Any]])
+            XCTAssertEqual(inbounds[0]["stack"] as? String, "mixed")
         }
+    }
+
+    func testBuildURIRoundTrip() {
+        let nodes = [
+            VPNNode(
+                name: "SG VLESS",
+                protocol: .vless,
+                server: "v.example.com",
+                port: 443,
+                uuid: "11111111-2222-3333-4444-555555555555",
+                flow: "xtls-rprx-vision",
+                tls: VPNTLSConfig(enabled: true, serverName: "www.apple.com", fingerprint: "chrome", realityPublicKey: "pbk123", realityShortId: "ab12")
+            ),
+            VPNNode(
+                name: "US Trojan",
+                protocol: .trojan,
+                server: "tr.example.com",
+                port: 443,
+                password: "secret",
+                tls: VPNTLSConfig(enabled: true, serverName: "tr.example.com", insecure: true)
+            ),
+            VPNNode(
+                name: "JP SS",
+                protocol: .shadowsocks,
+                server: "ss.example.com",
+                port: 8388,
+                password: "pass",
+                method: "aes-256-gcm"
+            ),
+            VPNNode(
+                name: "HK HY2",
+                protocol: .hysteria2,
+                server: "hy.example.com",
+                port: 8443,
+                password: "hy2pass",
+                obfsType: "salamander",
+                obfsPassword: "obfs",
+                upMbps: 100,
+                downMbps: 300,
+                tls: VPNTLSConfig(enabled: true, serverName: "hy.example.com", insecure: true)
+            ),
+            VPNNode(
+                name: "EU WG",
+                protocol: .wireguard,
+                server: "wg.example.com",
+                port: 51820,
+                privateKey: "privkey",
+                publicKey: "pubkey",
+                localAddresses: ["10.0.0.2/32"],
+                mtu: 1420
+            ),
+        ]
+
+        for node in nodes {
+            let uri = SingBoxConfigGenerator.buildURI(for: node)
+            let parsed = URIProtocolParsers.parseNode(from: uri)
+            XCTAssertNotNil(parsed, "Failed round-trip for \(node.protocol.rawValue): \(uri)")
+            XCTAssertEqual(parsed?.protocol, node.protocol)
+            XCTAssertEqual(parsed?.server, node.server)
+            XCTAssertEqual(parsed?.port, node.port)
+        }
+    }
+
+    func testSharedContainerStoreErrorPersistence() {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("xenzcore-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = SharedContainerStore(overrideBaseDirectory: tempDir)
+        XCTAssertNil(store.loadLastTunnelError())
+        XCTAssertTrue(store.usesLoopbackIPC)
+
+        store.saveLastTunnelError("Tunnel startup failed")
+        let loaded = store.loadLastTunnelError()
+        XCTAssertNotNil(loaded)
+        XCTAssertTrue(loaded?.contains("Tunnel startup failed") == true)
+
+        store.clearLastTunnelError()
+        XCTAssertNil(store.loadLastTunnelError())
     }
 }

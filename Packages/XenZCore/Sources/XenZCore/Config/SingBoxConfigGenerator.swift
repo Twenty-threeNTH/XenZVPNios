@@ -479,4 +479,184 @@ public enum SingBoxConfigGenerator {
         }
         return string
     }
+
+    // MARK: - URI Export
+
+    /// Builds a shareable URI for any VPNNode (falling back to reconstructing from node fields).
+    public static func buildURI(for node: VPNNode) -> String {
+        if let original = node.originalURI?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !original.isEmpty,
+           original.contains("://")
+        {
+            return original
+        }
+
+        let fragment = node.name.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) ?? node.name
+        let host = node.server.contains(":") ? "[\(node.server)]" : node.server
+
+        switch node.protocol {
+        case .vless:
+            var comps = URLComponents()
+            comps.scheme = "vless"
+            comps.user = node.uuid ?? ""
+            comps.host = node.server
+            comps.port = node.port
+            var items: [URLQueryItem] = [URLQueryItem(name: "encryption", value: "none")]
+            if let flow = node.flow, !flow.isEmpty {
+                items.append(URLQueryItem(name: "flow", value: flow))
+            }
+            if let tls = node.tls, tls.enabled {
+                if let pbk = tls.realityPublicKey, !pbk.isEmpty {
+                    items.append(URLQueryItem(name: "security", value: "reality"))
+                    items.append(URLQueryItem(name: "pbk", value: pbk))
+                    if let sid = tls.realityShortId, !sid.isEmpty {
+                        items.append(URLQueryItem(name: "sid", value: sid))
+                    }
+                } else {
+                    items.append(URLQueryItem(name: "security", value: "tls"))
+                }
+                if let sni = tls.serverName, !sni.isEmpty {
+                    items.append(URLQueryItem(name: "sni", value: sni))
+                }
+                if let fp = tls.fingerprint, !fp.isEmpty {
+                    items.append(URLQueryItem(name: "fp", value: fp))
+                }
+                if !tls.alpn.isEmpty {
+                    items.append(URLQueryItem(name: "alpn", value: tls.alpn.joined(separator: ",")))
+                }
+                if tls.insecure {
+                    items.append(URLQueryItem(name: "allowInsecure", value: "1"))
+                }
+            }
+            appendTransportItems(node.transport, into: &items)
+            comps.queryItems = items
+            comps.fragment = node.name
+            return comps.string ?? "vless://\(node.uuid ?? "")@\(host):\(node.port)#\(fragment)"
+
+        case .vmess:
+            var dict: [String: Any] = [
+                "v": "2",
+                "ps": node.name,
+                "add": node.server,
+                "port": String(node.port),
+                "id": node.uuid ?? "",
+                "aid": String(node.alterId ?? 0),
+                "scy": node.security ?? "auto",
+                "net": node.transport?.type.rawValue ?? "tcp",
+                "tls": (node.tls?.enabled == true) ? "tls" : "",
+            ]
+            if let sni = node.tls?.serverName, !sni.isEmpty { dict["sni"] = sni }
+            if let fp = node.tls?.fingerprint, !fp.isEmpty { dict["fp"] = fp }
+            if let hostHeader = node.transport?.host, !hostHeader.isEmpty { dict["host"] = hostHeader }
+            if let path = node.transport?.path ?? node.transport?.serviceName, !path.isEmpty { dict["path"] = path }
+            if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) {
+                return "vmess://\(data.base64EncodedString())"
+            }
+            return "vmess://\(node.uuid ?? "")@\(host):\(node.port)#\(fragment)"
+
+        case .trojan:
+            var comps = URLComponents()
+            comps.scheme = "trojan"
+            comps.user = node.password ?? ""
+            comps.host = node.server
+            comps.port = node.port
+            var items: [URLQueryItem] = []
+            if let tls = node.tls, tls.enabled {
+                items.append(URLQueryItem(name: "security", value: "tls"))
+                if let sni = tls.serverName, !sni.isEmpty {
+                    items.append(URLQueryItem(name: "sni", value: sni))
+                }
+                if !tls.alpn.isEmpty {
+                    items.append(URLQueryItem(name: "alpn", value: tls.alpn.joined(separator: ",")))
+                }
+                if tls.insecure {
+                    items.append(URLQueryItem(name: "allowInsecure", value: "1"))
+                }
+                if let fp = tls.fingerprint, !fp.isEmpty {
+                    items.append(URLQueryItem(name: "fp", value: fp))
+                }
+            }
+            appendTransportItems(node.transport, into: &items)
+            if !items.isEmpty { comps.queryItems = items }
+            comps.fragment = node.name
+            return comps.string ?? "trojan://\(node.password ?? "")@\(host):\(node.port)#\(fragment)"
+
+        case .shadowsocks:
+            let userInfo = "\(node.method ?? "aes-256-gcm"):\(node.password ?? "")"
+            let encoded = Data(userInfo.utf8).base64EncodedString()
+            return "ss://\(encoded)@\(host):\(node.port)#\(fragment)"
+
+        case .hysteria2:
+            var comps = URLComponents()
+            comps.scheme = "hysteria2"
+            comps.user = node.password ?? ""
+            comps.host = node.server
+            comps.port = node.port
+            var items: [URLQueryItem] = []
+            if let sni = node.tls?.serverName, !sni.isEmpty {
+                items.append(URLQueryItem(name: "sni", value: sni))
+            }
+            if node.tls?.insecure == true {
+                items.append(URLQueryItem(name: "insecure", value: "1"))
+            }
+            if let obfsType = node.obfsType, !obfsType.isEmpty {
+                items.append(URLQueryItem(name: "obfs", value: obfsType))
+                if let obfsPass = node.obfsPassword, !obfsPass.isEmpty {
+                    items.append(URLQueryItem(name: "obfs-password", value: obfsPass))
+                }
+            }
+            if let up = node.upMbps, up > 0 {
+                items.append(URLQueryItem(name: "upmbps", value: String(up)))
+            }
+            if let down = node.downMbps, down > 0 {
+                items.append(URLQueryItem(name: "downmbps", value: String(down)))
+            }
+            if !items.isEmpty { comps.queryItems = items }
+            comps.fragment = node.name
+            return comps.string ?? "hysteria2://\(node.password ?? "")@\(host):\(node.port)#\(fragment)"
+
+        case .wireguard:
+            var comps = URLComponents()
+            comps.scheme = "wireguard"
+            comps.user = node.privateKey ?? ""
+            comps.host = node.server
+            comps.port = node.port
+            var items: [URLQueryItem] = []
+            if let pub = node.publicKey, !pub.isEmpty {
+                items.append(URLQueryItem(name: "publickey", value: pub))
+            }
+            if let psk = node.preSharedKey, !psk.isEmpty {
+                items.append(URLQueryItem(name: "presharedkey", value: psk))
+            }
+            if let addrs = node.localAddresses, !addrs.isEmpty {
+                items.append(URLQueryItem(name: "address", value: addrs.joined(separator: ",")))
+            }
+            if let mtu = node.mtu, mtu > 0 {
+                items.append(URLQueryItem(name: "mtu", value: String(mtu)))
+            }
+            if let reserved = node.reserved, reserved.count == 3 {
+                items.append(URLQueryItem(name: "reserved", value: reserved.map(String.init).joined(separator: ",")))
+            }
+            comps.queryItems = items
+            comps.fragment = node.name
+            return comps.string ?? "wireguard://\(host):\(node.port)#\(fragment)"
+        }
+    }
+
+    private static func appendTransportItems(_ transport: VPNTransportConfig?, into items: inout [URLQueryItem]) {
+        guard let transport, transport.type != .tcp else {
+            items.append(URLQueryItem(name: "type", value: "tcp"))
+            return
+        }
+        items.append(URLQueryItem(name: "type", value: transport.type.rawValue))
+        if let host = transport.host, !host.isEmpty {
+            items.append(URLQueryItem(name: "host", value: host))
+        }
+        if let path = transport.path, !path.isEmpty {
+            items.append(URLQueryItem(name: "path", value: path))
+        }
+        if let svc = transport.serviceName, !svc.isEmpty {
+            items.append(URLQueryItem(name: "serviceName", value: svc))
+        }
+    }
 }

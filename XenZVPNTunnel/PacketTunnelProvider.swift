@@ -31,6 +31,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override public init() {
         LibboxPrepareCrashSignalHandlers()
+        LibboxReinstallCrashSignalHandlers()
         super.init()
     }
 
@@ -40,6 +41,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 try await startTunnelAsync(options: options)
                 completionHandler(nil)
             } catch {
+                store.saveLastTunnelError(error.localizedDescription)
                 Self.logger.error("startTunnel failed: \(error.localizedDescription, privacy: .public)")
                 completionHandler(error)
             }
@@ -48,12 +50,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func startTunnelAsync(options: [String: NSObject]?) async throws {
         store.ensureDirectories()
+        store.clearLastTunnelError()
         serviceStopped = false
 
+        let protoConfig = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         let configContent: String
         if let provided = options?["configContent"] as? String, !provided.isEmpty {
             configContent = provided
             try? store.saveActiveConfig(provided)
+        } else if let fromProto = protoConfig?["configContent"] as? String, !fromProto.isEmpty {
+            configContent = fromProto
+            try? store.saveActiveConfig(fromProto)
         } else if let persisted = store.loadActiveConfig(), !persisted.isEmpty {
             configContent = persisted
         } else {
@@ -65,16 +72,24 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         setupOptions.basePath = store.baseDirectory.path
         setupOptions.workingPath = store.workingDirectory.path
         setupOptions.tempPath = store.tempDirectory.path
-        setupOptions.logMaxLines = 500
+        setupOptions.logMaxLines = 1000
         setupOptions.oomKillerEnabled = true
         setupOptions.crashReportSource = "tunnel"
         setupOptions.debug = false
+
+        let useLoopback = store.usesLoopbackIPC || ((protoConfig?["useLoopbackIPC"] as? Bool) == true)
+        if useLoopback {
+            setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
+            setupOptions.commandServerSecret = SharedContainerStore.loopbackCommandSecret
+        }
 
         var setupError: NSError?
         LibboxSetup(setupOptions, &setupError)
         if let setupError {
             throw makeError("Libbox setup failed: \(setupError.localizedDescription)")
         }
+        LibboxPromoteOOMDraft()
+        LibboxDiscardPowerReportDraft()
 
         var serverError: NSError?
         guard let server = LibboxNewCommandServer(platformInterface, platformInterface, &serverError) else {
@@ -94,7 +109,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             try startServiceLocked(configContent: configContent)
         }
 
-        writeMessage("(XenZVPN) Tunnel started with sing-box \(LibboxVersion())")
+        writeMessage("(XenZVPN) Tunnel started with sing-box \(LibboxVersion()) [IPC: \(useLoopback ? "TCP" : "Unix")]")
     }
 
     private func startServiceLocked(configContent: String) throws {

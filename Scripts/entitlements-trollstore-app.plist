@@ -2,8 +2,6 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>application-identifier</key>
-	<string>TEAMID.__BASE_BUNDLE_IDENTIFIER__</string>
 	<key>com.apple.developer.networking.networkextension</key>
 	<array>
 		<string>packet-tunnel-provider</string>
@@ -12,9 +10,5 @@
 	<array>
 		<string>group.__BASE_BUNDLE_IDENTIFIER__</string>
 	</array>
-	<key>platform-application</key>
-	<true/>
-	<key>com.apple.private.security.no-container</key>
-	<false/>
 </dict>
 </plist>

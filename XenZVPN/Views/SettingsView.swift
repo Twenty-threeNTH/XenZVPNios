@@ -8,6 +8,7 @@ struct SettingsView: View {
     @EnvironmentObject private var storeKitManager: StoreKitManager
 
     @State private var showPaywall = false
+    @State private var showDiagnostics = false
     @State private var bypassDomainsText = ""
 
     var body: some View {
@@ -82,11 +83,20 @@ struct SettingsView: View {
                     HStack {
                         Text("Direct DNS")
                         Spacer()
-                        TextField("1.1.1.1", text: binding(\.directDNS))
+                        TextField("local", text: binding(\.directDNS))
                             .multilineTextAlignment(.trailing)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .font(.subheadline.monospaced())
+                    }
+                    HStack(spacing: 8) {
+                        Text("Presets")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        dnsPresetButton("System", value: "local")
+                        dnsPresetButton("1.1.1.1", value: "1.1.1.1")
+                        dnsPresetButton("8.8.8.8", value: "8.8.8.8")
                     }
                 }
                 .listRowBackground(XenZTheme.card)
@@ -119,11 +129,24 @@ struct SettingsView: View {
                 .listRowBackground(XenZTheme.card)
 
                 Section("Diagnostics") {
+                    Button {
+                        showDiagnostics = true
+                    } label: {
+                        HStack {
+                            Label("Connection Diagnostics & Health", systemImage: "stethoscope")
+                                .foregroundStyle(XenZTheme.cyan)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     infoRow("Core Engine", "sing-box \(LibboxVersion())")
                     infoRow("Bundle ID", SharedContainerStore.shared.baseBundleIdentifier)
                     infoRow("Tunnel ID", SharedContainerStore.shared.tunnelBundleIdentifier)
                     infoRow("App Group", SharedContainerStore.shared.appGroupIdentifier)
-                    infoRow("Container", SharedContainerStore.shared.isUsingAppGroup ? "Shared App Group" : "Fallback Sandbox")
+                    infoRow("Container", SharedContainerStore.shared.isUsingAppGroup ? "Shared App Group" : "Temp Fallback")
+                    infoRow("IPC Mode", SharedContainerStore.shared.ipcTransportDescription)
                 }
                 .listRowBackground(XenZTheme.card)
             }
@@ -135,6 +158,9 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showPaywall) {
                 PaywallView()
+            }
+            .sheet(isPresented: $showDiagnostics) {
+                DiagnosticsView()
             }
         }
     }
@@ -157,5 +183,19 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
+    }
+
+    private func dnsPresetButton(_ label: String, value: String) -> some View {
+        let isSelected = subscriptionService.settings.directDNS == value
+        return Button(label) {
+            subscriptionService.updateSettings { $0.directDNS = value }
+        }
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(isSelected ? .black : .white)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(isSelected ? XenZTheme.cyan : XenZTheme.background, in: Capsule())
+        .overlay(Capsule().stroke(XenZTheme.cardBorder, lineWidth: isSelected ? 0 : 1))
+        .buttonStyle(.plain)
     }
 }

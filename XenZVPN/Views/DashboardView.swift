@@ -1,5 +1,6 @@
 import NetworkExtension
 import SwiftUI
+import UIKit
 import XenZCore
 
 struct DashboardView: View {
@@ -10,6 +11,10 @@ struct DashboardView: View {
 
     @State private var showNodePicker = false
     @State private var showProSheet = false
+    @State private var showDiagnostics = false
+    @State private var showQuickSetup = false
+    @State private var pulseExpanded = false
+    @State private var spinDegrees: Double = 0
     @State private var now = Date()
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -23,6 +28,10 @@ struct DashboardView: View {
 
                     if let error = vpnManager.lastError {
                         errorBanner(error)
+                    }
+
+                    if vpnManager.isConnected {
+                        ipVerifyCard
                     }
 
                     activeServerCard
@@ -47,6 +56,14 @@ struct DashboardView: View {
             .navigationTitle("XenZVPN")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        showDiagnostics = true
+                    } label: {
+                        Image(systemName: "stethoscope")
+                            .foregroundStyle(XenZTheme.cyan)
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     if storeKitManager.isPro {
                         Button {
@@ -72,9 +89,40 @@ struct DashboardView: View {
             .sheet(isPresented: $showProSheet) {
                 PaywallView()
             }
+            .sheet(isPresented: $showDiagnostics) {
+                DiagnosticsView()
+            }
+            .sheet(isPresented: $showQuickSetup) {
+                QuickSetupSheet()
+            }
             .onReceive(timer) { tick in
                 now = tick
             }
+            .onAppear {
+                updateAnimations(for: vpnManager.status)
+            }
+            .onChange(of: vpnManager.status) { newStatus in
+                updateAnimations(for: newStatus)
+            }
+        }
+    }
+
+    private func updateAnimations(for status: NEVPNStatus) {
+        if status == .connected {
+            withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
+                pulseExpanded = true
+            }
+            spinDegrees = 0
+        } else if status == .connecting || status == .reasserting || status == .disconnecting {
+            pulseExpanded = false
+            withAnimation(.linear(duration: 1.2).repeatForever(autoreverses: false)) {
+                spinDegrees = 360
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.3)) {
+                pulseExpanded = false
+            }
+            spinDegrees = 0
         }
     }
 
@@ -101,19 +149,21 @@ struct DashboardView: View {
         } label: {
             ZStack {
                 Circle()
-                    .fill(statusColor.opacity(vpnManager.isConnected ? 0.18 : 0.08))
+                    .fill(statusColor.opacity(vpnManager.isConnected ? 0.22 : 0.08))
                     .frame(width: 196, height: 196)
-                    .blur(radius: vpnManager.isConnected ? 18 : 8)
+                    .scaleEffect(pulseExpanded ? 1.07 : 0.96)
+                    .blur(radius: vpnManager.isConnected ? 20 : 8)
 
                 Circle()
                     .stroke(
                         AngularGradient(
-                            colors: [statusColor.opacity(0.25), statusColor, statusColor.opacity(0.25)],
+                            colors: [statusColor.opacity(0.2), statusColor, statusColor.opacity(0.2)],
                             center: .center
                         ),
                         lineWidth: vpnManager.isTransitioning ? 4 : 3
                     )
                     .frame(width: 170, height: 170)
+                    .rotationEffect(.degrees(vpnManager.isTransitioning ? spinDegrees : 0))
 
                 Circle()
                     .fill(
@@ -131,33 +181,50 @@ struct DashboardView: View {
                     if vpnManager.isBusy || vpnManager.isTransitioning {
                         ProgressView()
                             .tint(statusColor)
-                            .scaleEffect(1.3)
+                            .scaleEffect(1.25)
                     } else {
                         Image(systemName: "power")
                             .font(.system(size: 46, weight: .light))
                             .foregroundStyle(statusColor)
                             .shadow(color: statusColor.opacity(0.6), radius: 8)
                     }
-                    Text(vpnManager.isConnected ? "TAP TO STOP" : "TAP TO CONNECT")
+                    Text(powerButtonLabel)
                         .font(.caption2.weight(.bold))
                         .tracking(1.0)
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(.white.opacity(0.78))
                 }
             }
+            .frame(width: 196, height: 196)
+            .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PowerButtonStyle())
         .disabled(vpnManager.isBusy)
         .padding(.vertical, 6)
     }
 
+    private var powerButtonLabel: String {
+        if vpnManager.isConnected { return "TAP TO STOP" }
+        if vpnManager.isTransitioning { return "TAP TO CANCEL" }
+        if subscriptionService.activeNodesForConfig.isEmpty { return "SETUP VPN" }
+        return "TAP TO CONNECT"
+    }
+
     private var uptimeAndStatusText: some View {
         VStack(spacing: 4) {
-            if vpnManager.isConnected, let connectedDate = vpnManager.connectedDate {
+            if let stage = vpnManager.stageText {
+                Text(stage)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(XenZTheme.amber)
+            } else if vpnManager.isConnected, let connectedDate = vpnManager.connectedDate {
                 Text(formatDuration(since: connectedDate))
                     .font(.system(.title3, design: .monospaced).weight(.semibold))
                     .foregroundStyle(.white)
+            } else if subscriptionService.activeNodesForConfig.isEmpty {
+                Text("Tap above to import a subscription or add a server")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             } else {
-                Text(subscriptionService.activeNode == nil ? "Import a subscription to begin" : "Ready to connect")
+                Text("Ready to connect")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -165,19 +232,34 @@ struct DashboardView: View {
     }
 
     private func errorBanner(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(XenZTheme.rose)
-            Text(message)
-                .font(.footnote)
-                .foregroundStyle(.white.opacity(0.92))
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button {
-                vpnManager.clearError()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(XenZTheme.rose)
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    vpnManager.clearError()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                Button {
+                    showDiagnostics = true
+                } label: {
+                    Label("Open Diagnostics", systemImage: "stethoscope")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(XenZTheme.cyan, in: Capsule())
+                }
+                Spacer()
             }
         }
         .padding(12)
@@ -185,9 +267,60 @@ struct DashboardView: View {
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.rose.opacity(0.45), lineWidth: 1))
     }
 
+    private var ipVerifyCard: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "network.badge.shield.half.filled")
+                .font(.title3)
+                .foregroundStyle(XenZTheme.emerald)
+
+            VStack(alignment: .leading, spacing: 2) {
+                if let info = vpnManager.ipInfo {
+                    Text("\(info.ip) • \(info.country)")
+                        .font(.subheadline.monospaced().weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text(info.isp)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else {
+                    Text("Tunnel Active")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text("Verify your public exit IP through the VPN")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer()
+
+            Button {
+                Task { await vpnManager.checkExternalIP() }
+            } label: {
+                if vpnManager.isCheckingIP {
+                    ProgressView().tint(.white)
+                } else {
+                    Text(vpnManager.ipInfo == nil ? "Verify IP" : "Refresh")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(XenZTheme.emerald, in: Capsule())
+                }
+            }
+        }
+        .padding(12)
+        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(XenZTheme.emerald.opacity(0.35), lineWidth: 1))
+    }
+
     private var activeServerCard: some View {
         Button {
-            showNodePicker = true
+            if subscriptionService.activeNodesForConfig.isEmpty {
+                showQuickSetup = true
+            } else {
+                showNodePicker = true
+            }
         } label: {
             HStack(spacing: 14) {
                 ZStack {
@@ -371,7 +504,7 @@ struct DashboardView: View {
         if subscriptionService.settings.autoSelectFastest {
             return "Auto (Fastest Server)"
         }
-        return subscriptionService.activeNode?.name ?? "Select Server"
+        return subscriptionService.activeNode?.name ?? "Add or Select Server"
     }
 
     private var activeServerSubtitle: String {
@@ -381,21 +514,32 @@ struct DashboardView: View {
         if let node = subscriptionService.activeNode {
             return "\(node.protocol.displayName) • \(node.endpointDescription)"
         }
-        return "Tap Subscriptions tab to import configs"
+        return "Tap to import a subscription or add a server"
     }
 
     private func toggleConnection() {
+        let impact = UIImpactFeedbackGenerator(style: .medium)
+        impact.impactOccurred()
+
         if vpnManager.isConnected || vpnManager.isTransitioning {
             vpnManager.disconnect()
-        } else {
-            Task {
-                await vpnManager.connect(
-                    nodes: subscriptionService.activeNodesForConfig,
-                    activeNodeID: subscriptionService.activeNodeID,
-                    activeSubscription: subscriptionService.activeSubscription,
-                    settings: subscriptionService.settings
-                )
-            }
+            return
+        }
+
+        if subscriptionService.activeNodesForConfig.isEmpty {
+            let warn = UINotificationFeedbackGenerator()
+            warn.notificationOccurred(.warning)
+            showQuickSetup = true
+            return
+        }
+
+        Task {
+            await vpnManager.connect(
+                nodes: subscriptionService.activeNodesForConfig,
+                activeNodeID: subscriptionService.activeNodeID,
+                activeSubscription: subscriptionService.activeSubscription,
+                settings: subscriptionService.settings
+            )
         }
     }
 
@@ -411,6 +555,113 @@ struct DashboardView: View {
         if ms < 150 { return XenZTheme.emerald }
         if ms < 350 { return XenZTheme.amber }
         return XenZTheme.rose
+    }
+}
+
+private struct PowerButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.93 : 1.0)
+            .opacity(configuration.isPressed ? 0.9 : 1.0)
+            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+    }
+}
+
+private struct QuickSetupSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var subscriptionService: SubscriptionService
+
+    @State private var subURL = ""
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Quick Import Subscription") {
+                    TextField("https://example.com/sub", text: $subURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    Button {
+                        importURL()
+                    } label: {
+                        HStack {
+                            Label("Add Subscription URL", systemImage: "link.badge.plus")
+                                .foregroundStyle(XenZTheme.cyan)
+                            Spacer()
+                            if isLoading { ProgressView() }
+                        }
+                    }
+                    .disabled(subURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("Other Options") {
+                    Button {
+                        pasteClipboard()
+                    } label: {
+                        Label("Import from Clipboard", systemImage: "doc.on.clipboard")
+                            .foregroundStyle(.white)
+                    }
+                    Text("You can also open the Subscriptions tab to scan a QR code, import a file, or create a server manually.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .listRowBackground(XenZTheme.card)
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(XenZTheme.rose)
+                    }
+                    .listRowBackground(XenZTheme.card)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(XenZTheme.background)
+            .navigationTitle("Quick Setup")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func importURL() {
+        isLoading = true
+        errorMessage = nil
+        Task {
+            do {
+                try await subscriptionService.addRemoteSubscription(urlString: subURL, customName: nil)
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+                isLoading = false
+            }
+        }
+    }
+
+    private func pasteClipboard() {
+        guard let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+            errorMessage = "Clipboard is empty."
+            return
+        }
+        if text.lowercased().hasPrefix("http://") || text.lowercased().hasPrefix("https://") {
+            subURL = text
+            importURL()
+            return
+        }
+        do {
+            try subscriptionService.importPayload(text, name: "Clipboard Import")
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 }
 

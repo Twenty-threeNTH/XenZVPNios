@@ -55,32 +55,40 @@ final class TunnelCommandClient: ObservableObject {
             options.addCommand(LibboxCommandGroup)
             options.statusInterval = Int64(NSEC_PER_SEC)
 
-            let handler = ClientHandler(owner: self, token: token)
-            guard let newClient = LibboxNewCommandClient(handler, options) else {
-                await MainActor.run {
-                    if self.connectionToken == token {
-                        self.connectTask = nil
+            let maxAttempts = 6
+            for attempt in 1...maxAttempts {
+                if Task.isCancelled { break }
+                let stillActive = await MainActor.run { self.connectionToken == token }
+                if !stillActive { break }
+
+                let handler = ClientHandler(owner: self, token: token)
+                guard let newClient = LibboxNewCommandClient(handler, options) else {
+                    break
+                }
+
+                do {
+                    try newClient.connect()
+                    await MainActor.run {
+                        if self.connectionToken == token {
+                            self.client = newClient
+                            self.connectTask = nil
+                        } else {
+                            try? newClient.disconnect()
+                        }
+                    }
+                    return
+                } catch {
+                    try? newClient.disconnect()
+                    if attempt < maxAttempts {
+                        try? await Task.sleep(nanoseconds: 450 * NSEC_PER_MSEC)
                     }
                 }
-                return
             }
 
-            do {
-                try newClient.connect()
-                await MainActor.run {
-                    if self.connectionToken == token {
-                        self.client = newClient
-                        self.connectTask = nil
-                    } else {
-                        try? newClient.disconnect()
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    if self.connectionToken == token {
-                        self.isConnected = false
-                        self.connectTask = nil
-                    }
+            await MainActor.run {
+                if self.connectionToken == token {
+                    self.isConnected = false
+                    self.connectTask = nil
                 }
             }
         }
@@ -101,7 +109,6 @@ final class TunnelCommandClient: ObservableObject {
         logs.removeAll()
         Task.detached {
             guard let standalone = LibboxNewStandaloneCommandClient() else { return }
-            try? standalone.connect()
             try? standalone.clearLogs()
             try? standalone.disconnect()
         }
@@ -111,7 +118,6 @@ final class TunnelCommandClient: ObservableObject {
         activeMode = mode.rawValue
         Task.detached {
             guard let standalone = LibboxNewStandaloneCommandClient() else { return }
-            try? standalone.connect()
             try? standalone.setClashMode(mode.rawValue)
             try? standalone.disconnect()
         }
@@ -120,7 +126,6 @@ final class TunnelCommandClient: ObservableObject {
     func selectOutbound(groupTag: String = "proxy", outboundTag: String) {
         Task.detached {
             guard let standalone = LibboxNewStandaloneCommandClient() else { return }
-            try? standalone.connect()
             try? standalone.selectOutbound(groupTag, outboundTag: outboundTag)
             try? standalone.disconnect()
         }

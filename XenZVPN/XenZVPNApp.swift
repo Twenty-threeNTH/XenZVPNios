@@ -16,9 +16,13 @@ struct XenZVPNApp: App {
         setupOptions.basePath = store.baseDirectory.path
         setupOptions.workingPath = store.workingDirectory.path
         setupOptions.tempPath = store.tempDirectory.path
-        setupOptions.logMaxLines = 500
+        setupOptions.logMaxLines = 1000
         setupOptions.crashReportSource = "app"
         setupOptions.debug = false
+        if store.usesLoopbackIPC {
+            setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
+            setupOptions.commandServerSecret = SharedContainerStore.loopbackCommandSecret
+        }
         var setupError: NSError?
         LibboxSetup(setupOptions, &setupError)
     }

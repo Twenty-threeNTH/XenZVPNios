@@ -1,16 +1,49 @@
 import Foundation
 
+public struct ProvisioningProfileInfo: Sendable {
+    public let isPresent: Bool
+    public let name: String?
+    public let teamName: String?
+    public let expirationDate: Date?
+    public let applicationGroups: [String]
+    public let networkExtensionCapabilities: [String]
+
+    public var hasPacketTunnelEntitlement: Bool {
+        networkExtensionCapabilities.contains("packet-tunnel-provider")
+    }
+
+    public init(
+        isPresent: Bool = false,
+        name: String? = nil,
+        teamName: String? = nil,
+        expirationDate: Date? = nil,
+        applicationGroups: [String] = [],
+        networkExtensionCapabilities: [String] = []
+    ) {
+        self.isPresent = isPresent
+        self.name = name
+        self.teamName = teamName
+        self.expirationDate = expirationDate
+        self.applicationGroups = applicationGroups
+        self.networkExtensionCapabilities = networkExtensionCapabilities
+    }
+}
+
 public final class SharedContainerStore: @unchecked Sendable {
     public static let defaultBaseBundleIdentifier = "com.xenzvpn.ios"
     public static let defaultAppGroupIdentifier = "group.com.xenzvpn.ios"
+    public static let loopbackCommandPort: Int32 = 18976
+    public static let loopbackCommandSecret = "xenzvpn-local-ipc"
 
     public static let shared = SharedContainerStore()
 
     public let baseBundleIdentifier: String
     public let appGroupIdentifier: String
     public let tunnelBundleIdentifier: String
+    public let isTunnelExtensionBundled: Bool
     public let baseDirectory: URL
     public let isUsingAppGroup: Bool
+    public let provisioningProfile: ProvisioningProfileInfo
 
     private let fileManager = FileManager.default
     private let lock = NSLock()
@@ -23,28 +56,75 @@ public final class SharedContainerStore: @unchecked Sendable {
         overrideBaseDirectory: URL? = nil
     ) {
         let info = Bundle.main.infoDictionary
-        let resolvedBase = baseBundleIdentifier
-            ?? (info?["BasePackageIdentifier"] as? String).flatMap { $0.contains("$(") ? nil : $0 }
-            ?? Self.defaultBaseBundleIdentifier
-        let resolvedGroup = appGroupIdentifier
-            ?? (info?["AppGroupIdentifier"] as? String).flatMap { $0.contains("$(") ? nil : $0 }
-            ?? "group.\(resolvedBase)"
+        let isExtension = Bundle.main.bundlePath.hasSuffix(".appex")
+        let profile = Self.inspectProvisioningProfile()
+        self.provisioningProfile = profile
 
+        let rawBundleID = Bundle.main.bundleIdentifier
+        let derivedMainFromBundle: String? = {
+            guard let id = rawBundleID, !id.isEmpty else { return nil }
+            if isExtension, let lastDot = id.lastIndex(of: ".") {
+                return String(id[..<lastDot])
+            }
+            return id
+        }()
+
+        let infoBase = (info?["BasePackageIdentifier"] as? String).flatMap { $0.contains("$(") || $0.isEmpty ? nil : $0 }
+        let resolvedBase = baseBundleIdentifier
+            ?? derivedMainFromBundle
+            ?? infoBase
+            ?? Self.defaultBaseBundleIdentifier
+
+        let discoveredExtension = Self.discoverPacketTunnelBundleID(isExtension: isExtension, fallbackMainID: resolvedBase)
         self.baseBundleIdentifier = resolvedBase
-        self.appGroupIdentifier = resolvedGroup
-        self.tunnelBundleIdentifier = "\(resolvedBase).tunnel"
+        self.tunnelBundleIdentifier = discoveredExtension.bundleID
+        self.isTunnelExtensionBundled = discoveredExtension.isBundled
+
+        // Build ordered deduplicated list of App Group candidates
+        var candidates: [String] = []
+        func appendCandidate(_ raw: String?) {
+            guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty,
+                  !value.contains("$("),
+                  !candidates.contains(value)
+            else {
+                return
+            }
+            candidates.append(value)
+        }
+
+        appendCandidate(appGroupIdentifier)
+        for group in profile.applicationGroups {
+            appendCandidate(group)
+        }
+        appendCandidate("group.\(resolvedBase)")
+        appendCandidate(info?["AppGroupIdentifier"] as? String)
+        appendCandidate(Self.defaultAppGroupIdentifier)
 
         if let overrideBaseDirectory {
             self.baseDirectory = overrideBaseDirectory
+            self.appGroupIdentifier = candidates.first ?? Self.defaultAppGroupIdentifier
             self.isUsingAppGroup = false
-        } else if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: resolvedGroup) {
-            self.baseDirectory = groupURL
-            self.isUsingAppGroup = true
         } else {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            self.baseDirectory = appSupport.appendingPathComponent("XenZVPNShared", isDirectory: true)
-            self.isUsingAppGroup = false
+            var matchedURL: URL?
+            var matchedGroup: String?
+            for candidate in candidates {
+                if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: candidate) {
+                    matchedURL = url
+                    matchedGroup = candidate
+                    break
+                }
+            }
+            if let matchedURL, let matchedGroup {
+                self.baseDirectory = matchedURL
+                self.appGroupIdentifier = matchedGroup
+                self.isUsingAppGroup = true
+            } else {
+                // Short fallback path avoids exceeding iOS UNIX_PATH_MAX (104 bytes)
+                self.baseDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("xz", isDirectory: true)
+                self.appGroupIdentifier = candidates.first ?? Self.defaultAppGroupIdentifier
+                self.isUsingAppGroup = false
+            }
         }
 
         let enc = JSONEncoder()
@@ -71,6 +151,15 @@ public final class SharedContainerStore: @unchecked Sendable {
         baseDirectory.appendingPathComponent("command.sock")
     }
 
+    /// Uses loopback TCP when App Group container is unavailable or Unix socket path approaches the 104-byte limit.
+    public var usesLoopbackIPC: Bool {
+        !isUsingAppGroup || commandSocketURL.path.utf8.count >= 100
+    }
+
+    public var ipcTransportDescription: String {
+        usesLoopbackIPC ? "Loopback TCP :\(Self.loopbackCommandPort)" : "Unix Socket"
+    }
+
     public var subscriptionsURL: URL {
         baseDirectory.appendingPathComponent("subscriptions.json")
     }
@@ -85,6 +174,14 @@ public final class SharedContainerStore: @unchecked Sendable {
 
     public var activeMetaURL: URL {
         baseDirectory.appendingPathComponent("active_meta.json")
+    }
+
+    public var lastTunnelErrorURL: URL {
+        baseDirectory.appendingPathComponent("last_tunnel_error.txt")
+    }
+
+    public var tunnelCrashLogURL: URL {
+        workingDirectory.appendingPathComponent("CrashReport-tunnel.log")
     }
 
     public func ensureDirectories() {
@@ -166,9 +263,110 @@ public final class SharedContainerStore: @unchecked Sendable {
         try? fileManager.removeItem(at: activeConfigURL)
     }
 
+    public func saveLastTunnelError(_ message: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        try? ensureDirectoryLocked(baseDirectory)
+        let stamped = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)"
+        try? stamped.data(using: .utf8)?.write(to: lastTunnelErrorURL, options: .atomic)
+    }
+
+    public func loadLastTunnelError() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try? Data(contentsOf: lastTunnelErrorURL),
+              let text = String(data: data, encoding: .utf8)
+        else {
+            return nil
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public func clearLastTunnelError() {
+        lock.lock()
+        defer { lock.unlock() }
+        try? fileManager.removeItem(at: lastTunnelErrorURL)
+    }
+
+    public func loadCrashReportTail(maxBytes: Int = 8192) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try? Data(contentsOf: tunnelCrashLogURL), !data.isEmpty else {
+            return nil
+        }
+        let slice = data.count > maxBytes ? data.suffix(maxBytes) : data[...]
+        let text = String(decoding: slice, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
     private func ensureDirectoryLocked(_ dir: URL) throws {
         if !fileManager.fileExists(atPath: dir.path) {
             try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         }
+    }
+
+    // MARK: - Provisioning & Extension Discovery
+
+    public static func inspectProvisioningProfile(in bundle: Bundle = .main) -> ProvisioningProfileInfo {
+        guard let url = bundle.url(forResource: "embedded", withExtension: "mobileprovision"),
+              let rawData = try? Data(contentsOf: url),
+              let startRange = rawData.range(of: Data("<?xml".utf8)),
+              let endRange = rawData.range(of: Data("</plist>".utf8), in: startRange.lowerBound..<rawData.endIndex)
+        else {
+            return ProvisioningProfileInfo()
+        }
+
+        let plistData = rawData[startRange.lowerBound..<endRange.upperBound]
+        guard let dict = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any] else {
+            return ProvisioningProfileInfo(isPresent: true)
+        }
+
+        let entitlements = dict["Entitlements"] as? [String: Any]
+        let groups = (entitlements?["com.apple.security.application-groups"] as? [String]) ?? []
+        let neCaps = (entitlements?["com.apple.developer.networking.networkextension"] as? [String]) ?? []
+
+        return ProvisioningProfileInfo(
+            isPresent: true,
+            name: dict["Name"] as? String,
+            teamName: dict["TeamName"] as? String,
+            expirationDate: dict["ExpirationDate"] as? Date,
+            applicationGroups: groups,
+            networkExtensionCapabilities: neCaps
+        )
+    }
+
+    private static func discoverPacketTunnelBundleID(isExtension: Bool, fallbackMainID: String) -> (bundleID: String, isBundled: Bool) {
+        if isExtension {
+            return (Bundle.main.bundleIdentifier ?? "\(fallbackMainID).tunnel", true)
+        }
+
+        if let plugInsURL = Bundle.main.builtInPlugInsURL,
+           let entries = try? FileManager.default.contentsOfDirectory(
+               at: plugInsURL,
+               includingPropertiesForKeys: nil,
+               options: [.skipsHiddenFiles]
+           )
+        {
+            for entry in entries where entry.pathExtension == "appex" {
+                let infoURL = entry.appendingPathComponent("Info.plist")
+                guard let data = try? Data(contentsOf: infoURL),
+                      let plist = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
+                else {
+                    continue
+                }
+                let ext = plist["NSExtension"] as? [String: Any]
+                let pointID = ext?["NSExtensionPointIdentifier"] as? String
+                if pointID == "com.apple.networkextension.packet-tunnel",
+                   let bundleID = plist["CFBundleIdentifier"] as? String,
+                   !bundleID.isEmpty,
+                   !bundleID.contains("$(")
+                {
+                    return (bundleID, true)
+                }
+            }
+        }
+
+        return ("\(fallbackMainID).tunnel", false)
     }
 }

@@ -106,14 +106,6 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
                 ipv4Settings.includedRoutes = ipv4Routes
                 ipv4Settings.excludedRoutes = ipv4ExcludeRoutes
                 settings.ipv4Settings = ipv4Settings
-
-                let hasDefaultRoute = ipv4Routes.contains {
-                    $0.destinationAddress == "0.0.0.0" && $0.destinationSubnetMask == "0.0.0.0"
-                }
-                if !hasDefaultRoute {
-                    dnsSettings?.matchDomains = [""]
-                    dnsSettings?.matchDomainsNoSearch = true
-                }
             }
 
             if !ipv6Addresses.isEmpty {
@@ -144,7 +136,11 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
                 settings.ipv6Settings = ipv6Settings
             }
 
-            settings.dnsSettings = dnsSettings
+            if let dnsSettings {
+                dnsSettings.matchDomains = [""]
+                dnsSettings.matchDomainsNoSearch = true
+                settings.dnsSettings = dnsSettings
+            }
         } else {
             if !ipv4Addresses.isEmpty {
                 let ipv4Settings = NEIPv4Settings(addresses: ipv4Addresses, subnetMasks: ipv4Masks)
