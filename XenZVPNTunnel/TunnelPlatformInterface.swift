@@ -201,9 +201,7 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
             settings.proxySettings = proxySettings
         }
 
-        stateLock.lock()
-        networkSettings = settings
-        stateLock.unlock()
+        setNetworkSettings(settings)
         try await tunnel.setTunnelNetworkSettings(settings)
 
         if let tunFd = tunnel.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, tunFd >= 0 {
@@ -219,6 +217,12 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
                 NSLocalizedDescriptionKey: "Missing TUN file descriptor",
             ])
         }
+    }
+
+    private func setNetworkSettings(_ settings: NEPacketTunnelNetworkSettings?) {
+        stateLock.lock()
+        networkSettings = settings
+        stateLock.unlock()
     }
 
     // MARK: - Interface Monitoring
