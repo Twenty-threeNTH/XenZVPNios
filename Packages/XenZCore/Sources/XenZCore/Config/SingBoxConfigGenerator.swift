@@ -297,7 +297,9 @@ public enum SingBoxConfigGenerator {
 
         // Build routing rules using sing-box v1.14 rule actions
         var routeRules: [[String: Any]] = [
-            ["action": "sniff", "timeout": "150ms"],
+            // Skip sniffing on port 53 so DNS packets never wait on the sniff timeout.
+            ["action": "sniff", "timeout": "150ms", "port": [53], "invert": true],
+            ["port": [53], "action": "hijack-dns"],
             ["protocol": "dns", "action": "hijack-dns"],
             ["clash_mode": "direct", "outbound": "direct"],
         ]

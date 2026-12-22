@@ -145,10 +145,10 @@ struct SettingsView: View {
                             s.tunStack = .mixed
                             s.blockQUIC = true
                             s.enableFakeIP = true
-                            s.enableTCPFastOpen = true
+                            s.enableTCPFastOpen = false
                             s.enableMultiplex = false
-                            s.remoteDNS = "tcp://1.1.1.1"
-                            s.urlTestURL = "http://cp.cloudflare.com/generate_204"
+                            s.remoteDNS = "tcp://8.8.8.8"
+                            s.urlTestURL = "https://www.gstatic.com/generate_204"
                         }
                         speedProfileButton("Balanced") { s in
                             s.tunMTU = 1400
