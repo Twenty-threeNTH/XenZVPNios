@@ -16,6 +16,7 @@ struct OnDemandSettingsView: View {
                     get: { subscriptionService.settings.killSwitchEnabled },
                     set: { value in
                         subscriptionService.updateSettings { $0.killSwitchEnabled = value }
+                        applyOnDemand()
                     }
                 ))
                 VStack(alignment: .leading, spacing: 6) {

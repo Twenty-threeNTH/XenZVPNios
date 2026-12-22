@@ -57,7 +57,8 @@ struct NodeEditorSheet: View {
     @State private var wgPublicKey = ""
     @State private var wgPSK = ""
     @State private var wgAddress = "10.0.0.2/32"
-    @State private var wgMTU = "1420"
+    @State private var wgMTU = "1380"
+    @State private var wgReserved = ""
 
     // Proxy Chaining (Detour)
     @State private var detourNodeID: UUID?
@@ -133,8 +134,11 @@ struct NodeEditorSheet: View {
                         TextField("Local Address (10.0.0.2/32)", text: $wgAddress)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        TextField("MTU (1420)", text: $wgMTU)
+                        TextField("MTU (1380)", text: $wgMTU)
                             .keyboardType(.numberPad)
+                        TextField("Reserved (optional, e.g. 1,2,3 or Base64)", text: $wgReserved)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
                     }
                     .listRowBackground(XenZTheme.card)
                 } else {
@@ -297,7 +301,7 @@ struct NodeEditorSheet: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 Toggle("Allow Insecure Certificate", isOn: $insecure)
-                if selectedProtocol == .vless || selectedProtocol == .anytls || selectedProtocol == .shadowtls || selectedProtocol == .trojan {
+                if selectedProtocol == .vless || selectedProtocol == .vmess || selectedProtocol == .anytls || selectedProtocol == .shadowtls || selectedProtocol == .trojan {
                     TextField("uTLS Fingerprint (chrome)", text: $fingerprint)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -385,7 +389,8 @@ struct NodeEditorSheet: View {
         wgPublicKey = node.publicKey ?? ""
         wgPSK = node.preSharedKey ?? ""
         wgAddress = node.localAddresses?.joined(separator: ", ") ?? "10.0.0.2/32"
-        wgMTU = String(node.mtu ?? 1420)
+        wgMTU = String(node.mtu ?? 1380)
+        wgReserved = node.reserved?.map(String.init).joined(separator: ",") ?? ""
         detourNodeID = node.detourNodeID
     }
 
@@ -408,14 +413,6 @@ struct NodeEditorSheet: View {
         let cleanTransportPath = transportPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTransportHost = transportHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanGRPCService = grpcServiceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let transport: VPNTransportConfig? = (!supportsTransport || transportType == .tcp) ? nil : VPNTransportConfig(
-            type: transportType,
-            path: transportType == .grpc ? nil : (cleanTransportPath.isEmpty ? "/" : cleanTransportPath),
-            host: cleanTransportHost.isEmpty ? nil : cleanTransportHost,
-            serviceName: transportType == .grpc ? cleanGRPCService : nil,
-            maxEarlyData: (transportType == .ws && (earlyDataInt ?? 0) > 0) ? earlyDataInt : nil,
-            earlyDataHeaderName: (transportType == .ws && (earlyDataInt ?? 0) > 0) ? "Sec-WebSocket-Protocol" : nil
-        )
 
         let alpnList = alpnText
             .split(separator: ",")
@@ -446,6 +443,12 @@ struct NodeEditorSheet: View {
         }
 
         let addrs = wgAddress.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let parsedReserved: [Int]? = selectedProtocol == .wireguard ? parseWireGuardReserved(wgReserved) : nil
+        let cleanReserved = wgReserved.trimmingCharacters(in: .whitespacesAndNewlines)
+        if selectedProtocol == .wireguard && !cleanReserved.isEmpty && parsedReserved == nil {
+            errorMessage = "WireGuard Reserved must be 3 bytes (e.g. 1,2,3) or a 3-byte Base64 string."
+            return
+        }
         let cleanUUID = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanMethod = method.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -454,6 +457,19 @@ struct NodeEditorSheet: View {
         let cleanIdleCheck = idleCheckInterval.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanIdleTimeout = idleTimeout.trimmingCharacters(in: .whitespacesAndNewlines)
         let keepPassword = selectedProtocol != .wireguard && !(selectedProtocol == .shadowtls && shadowTLSVersion == 1)
+        let preservedHeaders = (editingNode?.transport?.type == transportType) ? editingNode?.transport?.headers : nil
+        let preservedEarlyDataHeader: String? = (transportType == .ws && (earlyDataInt ?? 0) > 0)
+            ? (editingNode?.transport?.earlyDataHeaderName ?? "Sec-WebSocket-Protocol")
+            : nil
+        let finalTransport: VPNTransportConfig? = (!supportsTransport || transportType == .tcp) ? nil : VPNTransportConfig(
+            type: transportType,
+            path: transportType == .grpc ? nil : (cleanTransportPath.isEmpty ? "/" : cleanTransportPath),
+            host: cleanTransportHost.isEmpty ? nil : cleanTransportHost,
+            serviceName: transportType == .grpc ? cleanGRPCService : nil,
+            headers: preservedHeaders,
+            maxEarlyData: (transportType == .ws && (earlyDataInt ?? 0) > 0) ? earlyDataInt : nil,
+            earlyDataHeaderName: preservedEarlyDataHeader
+        )
 
         let endpointChanged: Bool = {
             guard let existing = editingNode else { return false }
@@ -470,6 +486,7 @@ struct NodeEditorSheet: View {
             flow: (selectedProtocol == .vless && !flow.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? flow.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
             security: selectedProtocol == .vmess ? vmessSecurity : nil,
             alterId: selectedProtocol == .vmess ? (Int(vmessAlterId.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) : nil,
+            packetEncoding: (editingNode?.protocol == selectedProtocol) ? editingNode?.packetEncoding : nil,
             password: keepPassword ? (password.isEmpty ? nil : password) : nil,
             method: selectedProtocol == .shadowsocks ? (cleanMethod.isEmpty ? "aes-256-gcm" : cleanMethod) : nil,
             obfsType: (selectedProtocol == .hysteria2 && !cleanObfsPassword.isEmpty) ? "salamander" : nil,
@@ -480,7 +497,9 @@ struct NodeEditorSheet: View {
             publicKey: selectedProtocol == .wireguard ? wgPublicKey.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
             preSharedKey: (selectedProtocol == .wireguard && !wgPSK.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? wgPSK.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
             localAddresses: selectedProtocol == .wireguard ? (addrs.isEmpty ? ["10.0.0.2/32"] : addrs) : nil,
-            mtu: selectedProtocol == .wireguard ? (Int(wgMTU.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1420) : nil,
+            mtu: selectedProtocol == .wireguard ? (Int(wgMTU.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1380) : nil,
+            reserved: parsedReserved,
+            allowedIPs: selectedProtocol == .wireguard ? (editingNode?.allowedIPs ?? ["0.0.0.0/0", "::/0"]) : nil,
             username: ((selectedProtocol == .socks || selectedProtocol == .http) && !cleanUser.isEmpty) ? cleanUser : nil,
             congestionControl: selectedProtocol == .tuic ? congestionControl : nil,
             udpRelayMode: selectedProtocol == .tuic ? udpRelayMode : nil,
@@ -491,7 +510,7 @@ struct NodeEditorSheet: View {
             minIdleSession: selectedProtocol == .anytls ? Int(minIdleSession.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
             shadowTLSVersion: selectedProtocol == .shadowtls ? shadowTLSVersion : nil,
             detourNodeID: detourNodeID,
-            transport: transport,
+            transport: finalTransport,
             tls: tls,
             subscriptionID: subscriptionID ?? editingNode?.subscriptionID,
             latencyMs: endpointChanged ? nil : editingNode?.latencyMs,
@@ -500,7 +519,7 @@ struct NodeEditorSheet: View {
 
         if let existing = editingNode, let targetSubID = subscriptionID ?? existing.subscriptionID {
             subscriptionService.updateNode(node, in: targetSubID)
-            if vpnManager.isConnected && (subscriptionService.activeNodeID == node.id || subscriptionService.settings.autoSelectFastest) {
+            if vpnManager.isConnected && subscriptionService.activeSubscription?.id == targetSubID {
                 Task {
                     await vpnManager.hotReload(
                         nodes: subscriptionService.activeNodesForConfig,
@@ -514,5 +533,20 @@ struct NodeEditorSheet: View {
             subscriptionService.addManualNode(node)
         }
         dismiss()
+    }
+
+    private func parseWireGuardReserved(_ raw: String) -> [Int]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains(",") {
+            let parts = trimmed.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard parts.count == 3 else { return nil }
+            let ints = parts.compactMap(Int.init).filter { (0...255).contains($0) }
+            return ints.count == 3 ? ints : nil
+        }
+        if let data = Base64Helper.decodeData(trimmed), data.count == 3 {
+            return data.map(Int.init)
+        }
+        return nil
     }
 }

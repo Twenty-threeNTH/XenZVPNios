@@ -1,4 +1,4 @@
-# XenZVPN (`XenZVPN.ipa`) — v1.4.2
+# XenZVPN (`XenZVPN.ipa`) — v1.4.3
 
 Multi-protocol iOS VPN client (`iOS 16.0+`) with full subscription management, speed/protocol tuning, smart routing, real-time diagnostics, widgets/Live Activity, and Apple Silicon hardware optimization, powered by **`sing-box v1.14.10`** (`Libbox.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension.
 
@@ -19,9 +19,9 @@ Multi-protocol iOS VPN client (`iOS 16.0+`) with full subscription management, s
   - **SOCKS5** & **HTTP / HTTPS** proxies
   - **Chained Proxies (`detour`)**: cycle-safe multi-hop entry → exit routing across any nodes
 - **Speed Profiles, DNS Cache & Protocol Tuning**:
-  - One-tap **Speed Profiles** (**Balanced** / **Turbo** / **Compat**) plus individual toggles for **Block QUIC** (default on, evaluated before global routing), **FakeIP** instant DNS (auto-disabled with WireGuard), **TCP Fast Open** (safely excluded on AnyTLS, UDP protocols, and detoured hops), and **`h2mux` Multiplex** (VLESS without flow, VMess, Trojan, Shadowsocks).
-  - Optimized defaults: **TUN MTU 1400**, `udp_timeout: 5m`, `urltest.idle_timeout: 30m`, `sniff` timeout `300ms`, `udp_fragment: true`, DNS `cache_capacity: 4096` with **optimistic caching** enabled.
-  - **DNS Presets** (`1.1.1.1 DoH`, `8.8.8.8 DoH`, `Quad9 DoH`, `1.1.1.1 UDP`), persistent `cache_file`, and a **Flush DNS Cache** button.
+  - One-tap **Speed Profiles** (**Low Latency** / **Balanced** / **Compat**) plus individual toggles for **Block QUIC** (default on, evaluated before global routing), **FakeIP** instant DNS (auto-disabled with WireGuard), **TCP Fast Open** (safely excluded on AnyTLS, UDP protocols, and detoured hops), and **`h2mux` Multiplex** (VLESS without flow, VMess, Trojan, Shadowsocks).
+  - Optimized defaults: **TUN MTU 1400**, `udp_timeout: 5m`, `urltest.idle_timeout: 30m`, `sniff` timeout `150ms`, `udp_fragment: true`, DNS `cache_capacity: 4096` with **optimistic caching** enabled.
+  - **DNS Presets** (`8.8.8.8 TCP`, `1.1.1.1 TCP`, `1.1.1.1 DoH`, `8.8.8.8 DoH`, `Quad9 DoH`, `1.1.1.1 UDP`), persistent `cache_file`, and a **Flush DNS Cache** button.
   - Top-level **Apply Changes to Active Tunnel** button with 12-second IPC timeout protection.
 - **Smart Routing & Subscriptions**:
   - Remote subscription URLs (**Base64 / plaintext URI lists**, **Clash / Mihomo YAML via `Yams 6.4.1`**, **sing-box JSON**, and **WireGuard `.conf`**).
@@ -91,7 +91,7 @@ swift test --package-path Packages/XenZCore
 ## Repository Layout
 
 ```text
-Config/Base.xcconfig                     # Bundle ID, App Group, version (1.4.2), deployment target
+Config/Base.xcconfig                     # Bundle ID, App Group, version (1.4.3), deployment target
 project.yml                              # XcodeGen project specification (App, Tunnel, Widget)
 Packages/XenZCore/                       # Shared Swift package (models, parsers, crypto, ad rules, sing-box v1.14 generator, tests)
 XenZVPN/                                 # Main SwiftUI iOS app, services, hardware engine, intents, views, StoreKit 2
@@ -100,6 +100,15 @@ XenZVPNWidget/                           # Home/Lock Screen Widgets, Live Activi
 Scripts/                                 # build_libbox.sh, package_ipa.sh, TrollStore entitlement templates
 .github/workflows/build-ipa.yml          # Automated macOS CI building XenZVPN.ipa
 ```
+
+---
+
+## v1.4.3 Checkup, Accurate Latency & Stability Fixes
+
+- **Eliminated fake `1 ms` pings on inactive profiles**: Prohibited VPN (`.other`) interface types and added `.waiting` terminal error fail-fast checks in `LatencyTester`, honored Kill Switch during connected probes, avoided overwriting blocked inactive profile latencies with timeouts, excluded active profile nodes by ID, and distinguished explicit `urltest` timeouts (`-1`) from untested nodes in `TunnelCommandClient`.
+- **ATS failover fix, atomic hot-reload & foreground sync**: Upgraded HTTP failover probes to HTTPS (with `https://www.gstatic.com/generate_204` fallback) so iOS ATS never blocks idle checks with `-1022`; made `hotReload` atomic with a `Bool` result checked by `SettingsView` and `RoutingRulesView`; synced `includeAllNetworks`, `excludeLocalNetworks`, and On-Demand rules immediately; and refreshed tunnel status/IPC when returning from background.
+- **UI, picker, diagnostics & Cloudflare DNS polish**: Rebuilt `Select Server` rows with plain button styling, card backgrounds, protocol pills, color-coded latency/Timeout badges, active profile header badge, and live `Auto` latency; scoped **Fastest** to the active profile while connected; added **`8.8.8.8 TCP`** DNS preset + Cloudflare CDN guidance; enhanced `DiagnosticsView` with in-tunnel URLTest alongside direct probes; fixed credentialed `http(s)://` proxy URI imports and `EditSubscriptionSheet` URL validation; and listed all 11 protocols consistently.
+- **Editor, camera, async I/O, entitlements & parser hardening**: Preserved `allowedIPs`, `packetEncoding`, `transport.headers`, and `earlyDataHeaderName` in `NodeEditorSheet` plus added WireGuard `Reserved` bytes, default MTU `1380`, and VMess uTLS fingerprint; serialized `QRScannerView` camera start/stop and guarded torch locking; moved incoming file/backup reads and iCloud checks off the main actor; deferred notification permission prompts until alerts fire; added `com.apple.developer.networking.wifi-info` to the app entitlements; and hardened `SubscriptionParser` and `SingBoxConfigGenerator` (port/server bounds, disabled `utls`/`reality` flags, WS early-data round-trip, case-insensitive `Host` dedup, and `httpupgrade` custom headers).
 
 ---
 

@@ -137,9 +137,16 @@ struct RootTabView: View {
                 hasAutoPromptedLock = false
                 authManager.lockIfNeeded(appLockEnabled: subscriptionService.settings.appLockEnabled)
             case .active:
-                commandClient.resumeFromBackground(vpnConnected: vpnManager.isConnected)
-                syncWidget()
                 promptUnlockIfNeeded()
+                Task { @MainActor in
+                    await vpnManager.refreshStatus()
+                    if vpnManager.isConnected {
+                        commandClient.connect()
+                    } else {
+                        commandClient.disconnect()
+                    }
+                    syncWidget()
+                }
             default:
                 break
             }

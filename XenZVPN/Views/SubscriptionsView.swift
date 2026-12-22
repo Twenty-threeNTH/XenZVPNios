@@ -67,18 +67,28 @@ struct SubscriptionsView: View {
                     if !subscriptionService.allNodes.isEmpty {
                         Button {
                             Task {
+                                let targetSubID = vpnManager.isConnected ? subscriptionService.activeSubscription?.id : nil
                                 await subscriptionService.testLatency(
+                                    for: targetSubID,
                                     commandClient: commandClient,
                                     vpnConnected: vpnManager.isConnected
                                 )
-                                if let fastest = subscriptionService.selectFastestNode(), vpnManager.isConnected {
+                                if let fastest = subscriptionService.selectFastestNode(in: targetSubID), vpnManager.isConnected {
+                                    let quota: String? = {
+                                        guard let info = subscriptionService.activeSubscription?.userInfo else { return nil }
+                                        if info.total > 0 {
+                                            return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
+                                        }
+                                        return SubscriptionUserInfo.formatBytes(info.usedBytes)
+                                    }()
                                     await vpnManager.switchNodeOrReload(
                                         targetNode: fastest,
                                         nodes: subscriptionService.activeNodesForConfig,
                                         activeNodeID: subscriptionService.activeNodeID,
                                         activeSubscription: subscriptionService.activeSubscription,
                                         settings: subscriptionService.settings,
-                                        commandClient: commandClient
+                                        commandClient: commandClient,
+                                        quotaSummary: quota
                                     )
                                 }
                             }
@@ -266,6 +276,12 @@ struct SubscriptionsView: View {
         .padding(.vertical, 4)
     }
 
+    private func isRemoteSubscriptionURL(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return false }
+        return URLComponents(string: text)?.user?.isEmpty ?? true
+    }
+
     private func importFromClipboard() {
         guard let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty
@@ -273,7 +289,7 @@ struct SubscriptionsView: View {
             alertMessage = "Clipboard is empty."
             return
         }
-        if text.lowercased().hasPrefix("http://") || text.lowercased().hasPrefix("https://") {
+        if isRemoteSubscriptionURL(text) {
             Task {
                 do {
                     try await subscriptionService.addRemoteSubscription(urlString: text, customName: nil)
@@ -292,7 +308,7 @@ struct SubscriptionsView: View {
 
     private func handleScannedCode(_ code: String) {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+        if isRemoteSubscriptionURL(trimmed) {
             Task {
                 do {
                     try await subscriptionService.addRemoteSubscription(urlString: trimmed, customName: nil)
@@ -329,12 +345,14 @@ private struct AddSubscriptionSheet: View {
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                 }
+                .listRowBackground(XenZTheme.card)
 
                 Section {
-                    Text("Supports Base64 URI lists, plain URIs (VLESS, VMess, Trojan, Shadowsocks, Hysteria2, WireGuard), Clash/Mihomo YAML, and sing-box JSON.")
+                    Text("Supports Base64 URI lists, plain URIs (VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC, AnyTLS, ShadowTLS, WireGuard, SOCKS5, HTTP), Clash/Mihomo YAML, and sing-box JSON.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                .listRowBackground(XenZTheme.card)
 
                 if let errorMessage {
                     Section {
@@ -342,6 +360,7 @@ private struct AddSubscriptionSheet: View {
                             .foregroundStyle(XenZTheme.rose)
                             .font(.footnote)
                     }
+                    .listRowBackground(XenZTheme.card)
                 }
             }
             .scrollContentBackground(.hidden)
@@ -398,6 +417,7 @@ private struct ManualImportSheet: View {
                 Section("Profile Name") {
                     TextField("Name", text: $name)
                 }
+                .listRowBackground(XenZTheme.card)
                 Section("Configuration / URIs") {
                     TextEditor(text: $text)
                         .font(.system(.caption, design: .monospaced))
@@ -405,12 +425,14 @@ private struct ManualImportSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
+                .listRowBackground(XenZTheme.card)
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
                             .foregroundStyle(XenZTheme.rose)
                             .font(.footnote)
                     }
+                    .listRowBackground(XenZTheme.card)
                 }
             }
             .scrollContentBackground(.hidden)
@@ -445,6 +467,20 @@ private struct EditSubscriptionSheet: View {
     @State private var name: String = ""
     @State private var url: String = ""
     @State private var intervalHours: Int = 24
+    @State private var errorMessage: String?
+
+    private func validatedRemoteURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = URL(string: trimmed),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = parsed.host,
+              !host.isEmpty
+        else {
+            return nil
+        }
+        return trimmed
+    }
 
     var body: some View {
         NavigationStack {
@@ -460,6 +496,15 @@ private struct EditSubscriptionSheet: View {
                     }
                 }
                 .listRowBackground(XenZTheme.card)
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(XenZTheme.rose)
+                    }
+                    .listRowBackground(XenZTheme.card)
+                }
             }
             .scrollContentBackground(.hidden)
             .background(XenZTheme.background)
@@ -476,16 +521,22 @@ private struct EditSubscriptionSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
+                        errorMessage = nil
+                        var validURL: String?
+                        if subscription.isRemote {
+                            guard let checked = validatedRemoteURL(url) else {
+                                errorMessage = "Enter a valid http:// or https:// subscription URL."
+                                return
+                            }
+                            validURL = checked
+                        }
                         if let idx = subscriptionService.subscriptions.firstIndex(where: { $0.id == subscription.id }) {
                             let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !cleanName.isEmpty {
                                 subscriptionService.subscriptions[idx].name = cleanName
                             }
-                            if subscription.isRemote {
-                                let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !cleanURL.isEmpty {
-                                    subscriptionService.subscriptions[idx].url = cleanURL
-                                }
+                            if subscription.isRemote, let validURL {
+                                subscriptionService.subscriptions[idx].url = validURL
                                 subscriptionService.subscriptions[idx].autoUpdateIntervalHours = intervalHours
                             }
                             subscriptionService.save()

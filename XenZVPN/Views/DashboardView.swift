@@ -801,7 +801,10 @@ private struct QuickSetupSheet: View {
             errorMessage = "Clipboard is empty."
             return
         }
-        if text.lowercased().hasPrefix("http://") || text.lowercased().hasPrefix("https://") {
+        let lower = text.lowercased()
+        let isCredentialedProxyURI = (lower.hasPrefix("http://") || lower.hasPrefix("https://"))
+            && !(URLComponents(string: text)?.user?.isEmpty ?? true)
+        if !isCredentialedProxyURI && (lower.hasPrefix("http://") || lower.hasPrefix("https://")) {
             subURL = text
             importURL()
             return
@@ -857,6 +860,16 @@ private struct QuickNodePickerSheet: View {
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var commandClient: TunnelCommandClient
 
+    private var autoLiveLatency: Int? {
+        guard vpnManager.isConnected else { return nil }
+        let tag = commandClient.autoSelectedNodeTag
+        guard !tag.isEmpty, let live = commandClient.groupItemDelays[tag] else { return nil }
+        if live > 0 && live <= TunnelCommandClient.maxValidDelayMs {
+            return live
+        }
+        return live < 0 ? -1 : nil
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -866,37 +879,59 @@ private struct QuickNodePickerSheet: View {
                         switchIfConnected(targetNode: nil)
                         dismiss()
                     } label: {
-                        HStack {
-                            Label(
-                                commandClient.autoSelectedNodeTag.isEmpty
-                                    ? "Auto (Fastest Server)"
-                                    : "Auto → \(commandClient.autoSelectedNodeTag)",
-                                systemImage: "bolt.fill"
-                            )
-                            .foregroundStyle(.white)
+                        HStack(spacing: 12) {
+                            Image(systemName: "bolt.fill")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(XenZTheme.cyan)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(
+                                    commandClient.autoSelectedNodeTag.isEmpty
+                                        ? "Auto (Fastest Server)"
+                                        : "Auto → \(commandClient.autoSelectedNodeTag)"
+                                )
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                if let activeSub = subscriptionService.activeSubscription {
+                                    Text(activeSub.name)
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.white.opacity(0.6))
+                                        .lineLimit(1)
+                                }
+                            }
                             Spacer()
+                            latencyBadge(autoLiveLatency)
                             if subscriptionService.settings.autoSelectFastest {
                                 Image(systemName: "checkmark")
                                     .foregroundStyle(XenZTheme.cyan)
                             }
                         }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .listRowBackground(XenZTheme.card)
                 }
 
                 let activeTagMap: [UUID: String] = vpnManager.isConnected
                     ? subscriptionService.activeOutboundTagMap
                     : [:]
                 ForEach(subscriptionService.subscriptions) { sub in
-                    Section(sub.name) {
+                    let isActiveSub = subscriptionService.activeSubscription?.id == sub.id
+                    Section {
                         ForEach(sub.nodes) { node in
                             let liveMs: Int? = {
-                                if subscriptionService.activeSubscription?.id == sub.id,
+                                if isActiveSub,
                                    let tag = activeTagMap[node.id],
-                                   let live = commandClient.groupItemDelays[tag],
-                                   live > 0,
-                                   live <= TunnelCommandClient.maxValidDelayMs
+                                   let live = commandClient.groupItemDelays[tag]
                                 {
-                                    return live
+                                    if live > 0 && live <= TunnelCommandClient.maxValidDelayMs {
+                                        return live
+                                    }
+                                    if live < 0 {
+                                        return -1
+                                    }
                                 }
                                 return node.latencyMs
                             }()
@@ -905,31 +940,54 @@ private struct QuickNodePickerSheet: View {
                                 switchIfConnected(targetNode: node)
                                 dismiss()
                             } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 4) {
                                         Text(node.name)
                                             .font(.subheadline.weight(.medium))
                                             .foregroundStyle(.white)
-                                        Text("\(node.protocol.shortTag) • \(node.endpointDescription)")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            Text(node.protocol.shortTag)
+                                                .font(.system(size: 10, weight: .bold))
+                                                .foregroundStyle(.black)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background(protocolColor(node.protocol), in: RoundedRectangle(cornerRadius: 4))
+                                            Text(node.endpointDescription)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(Color.white.opacity(0.6))
+                                                .lineLimit(1)
+                                        }
                                     }
                                     Spacer()
-                                    if let ms = liveMs, ms > 0 {
-                                        Text("\(ms) ms")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
+                                    latencyBadge(liveMs)
                                     if !subscriptionService.settings.autoSelectFastest && subscriptionService.activeNodeID == node.id {
                                         Image(systemName: "checkmark")
                                             .foregroundStyle(XenZTheme.cyan)
                                     }
                                 }
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .listRowBackground(XenZTheme.card)
+                        }
+                    } header: {
+                        HStack(spacing: 6) {
+                            Text(sub.name)
+                            if isActiveSub {
+                                Text("ACTIVE")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(XenZTheme.cyan, in: Capsule())
                             }
                         }
                     }
                 }
             }
+            .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(XenZTheme.background)
             .navigationTitle("Select Server")
@@ -955,6 +1013,41 @@ private struct QuickNodePickerSheet: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func latencyBadge(_ ms: Int?) -> some View {
+        if let ms {
+            if ms < 0 {
+                Text("Timeout")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(XenZTheme.rose)
+            } else {
+                let color: Color = ms < 150 ? XenZTheme.emerald : (ms < 350 ? XenZTheme.amber : XenZTheme.rose)
+                Text("\(ms) ms")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(color.opacity(0.14), in: Capsule())
+            }
+        }
+    }
+
+    private func protocolColor(_ proto: VPNProtocol) -> Color {
+        switch proto {
+        case .vless: return XenZTheme.cyan
+        case .vmess: return Color.purple.opacity(0.9)
+        case .trojan: return XenZTheme.amber
+        case .shadowsocks: return XenZTheme.emerald
+        case .hysteria2: return Color.orange
+        case .wireguard: return Color.mint
+        case .tuic: return Color.indigo
+        case .anytls: return Color.teal
+        case .shadowtls: return Color.pink
+        case .socks: return Color.gray
+        case .http: return Color.blue
         }
     }
 

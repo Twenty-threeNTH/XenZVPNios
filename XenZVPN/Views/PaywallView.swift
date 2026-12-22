@@ -44,7 +44,7 @@ struct PaywallView: View {
 
                     VStack(alignment: .leading, spacing: 12) {
                         featureRow("bolt.fill", "Unlimited subscription profiles & auto-refresh", unlocked: storeKitManager.isPro)
-                        featureRow("shield.checkered", "VLESS Reality, VMess, Trojan, SS, HY2 & WireGuard", unlocked: storeKitManager.isPro)
+                        featureRow("shield.checkered", "VLESS Reality, VMess, Trojan, SS, HY2, TUIC, AnyTLS, ShadowTLS, WG, SOCKS5 & HTTP", unlocked: storeKitManager.isPro)
                         featureRow("speedometer", "Concurrent latency testing & automatic failover", unlocked: storeKitManager.isPro)
                         featureRow("terminal.fill", "Live packet-tunnel diagnostics & log streaming", unlocked: storeKitManager.isPro)
                     }

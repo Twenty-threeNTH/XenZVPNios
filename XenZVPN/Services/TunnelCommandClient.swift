@@ -696,7 +696,11 @@ final class TunnelCommandClient: ObservableObject {
                                 maxURLTestTime = item.urlTestTime
                             }
                             let raw = Int(item.urlTestDelay)
-                            autoDelays[item.tag] = (raw > 0 && raw <= TunnelCommandClient.maxValidDelayMs) ? raw : 0
+                            if raw > 0 && raw <= TunnelCommandClient.maxValidDelayMs {
+                                autoDelays[item.tag] = raw
+                            } else if item.urlTestTime > 0 {
+                                autoDelays[item.tag] = -1
+                            }
                         }
                     }
                 }

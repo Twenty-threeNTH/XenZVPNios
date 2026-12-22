@@ -25,11 +25,10 @@ final class SubscriptionAlertService {
 
     func evaluateAlerts(subscriptions: [SubscriptionProfile], enabled: Bool) async {
         guard enabled, !subscriptions.isEmpty else { return }
-        let authorized = await requestPermissionIfNeeded()
-        guard authorized else { return }
 
         let dayFormatter = ISO8601DateFormatter()
         dayFormatter.formatOptions = [.withFullDate]
+        var pending: [(key: String, title: String, body: String)] = []
 
         for sub in subscriptions {
             guard let userInfo = sub.userInfo else { continue }
@@ -44,15 +43,14 @@ final class SubscriptionAlertService {
                 } else if progress >= 0.80 {
                     let key = progress >= 0.95 ? key95 : key80
                     if !defaults.bool(forKey: key) {
-                        defaults.set(true, forKey: key)
                         let percent = Int((progress * 100).rounded())
                         let usedStr = SubscriptionUserInfo.formatBytes(userInfo.usedBytes)
                         let totalStr = SubscriptionUserInfo.formatBytes(userInfo.total)
-                        await postNotification(
-                            id: key,
+                        pending.append((
+                            key: key,
                             title: "Data Quota Warning (\(percent)%)",
                             body: "\(sub.name): \(usedStr) of \(totalStr) used."
-                        )
+                        ))
                     }
                 }
             }
@@ -63,17 +61,25 @@ final class SubscriptionAlertService {
                 let state = userInfo.isExpired ? "expired" : "3d"
                 let key = "alert.expiry.\(sub.id.uuidString).\(expireKey).\(state)"
                 if !defaults.bool(forKey: key) {
-                    defaults.set(true, forKey: key)
                     let body = userInfo.isExpired
                         ? "\(sub.name) has expired. Renew your plan to keep connecting."
                         : "\(sub.name) expires in \(days) day\(days == 1 ? "" : "s")."
-                    await postNotification(
-                        id: key,
+                    pending.append((
+                        key: key,
                         title: userInfo.isExpired ? "Subscription Expired" : "Subscription Expiring Soon",
                         body: body
-                    )
+                    ))
                 }
             }
+        }
+
+        guard !pending.isEmpty else { return }
+        let authorized = await requestPermissionIfNeeded()
+        guard authorized else { return }
+
+        for item in pending {
+            defaults.set(true, forKey: item.key)
+            await postNotification(id: item.key, title: item.title, body: item.body)
         }
     }
 

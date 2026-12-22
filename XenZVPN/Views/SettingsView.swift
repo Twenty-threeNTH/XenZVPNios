@@ -54,13 +54,15 @@ struct SettingsView: View {
                     Section {
                         Button {
                             Task {
-                                await vpnManager.hotReload(
+                                let ok = await vpnManager.hotReload(
                                     nodes: subscriptionService.activeNodesForConfig,
                                     activeNodeID: subscriptionService.activeNodeID,
                                     activeSubscription: subscriptionService.activeSubscription,
                                     settings: subscriptionService.settings
                                 )
-                                subscriptionService.showToast("Settings applied to active tunnel")
+                                subscriptionService.showToast(
+                                    ok ? "Settings applied to active tunnel" : (vpnManager.lastError ?? "Reload failed")
+                                )
                             }
                         } label: {
                             HStack {
@@ -209,7 +211,7 @@ struct SettingsView: View {
                 }
                 .listRowBackground(XenZTheme.card)
 
-                Section("DNS") {
+                Section {
                     HStack {
                         Text("Remote DNS")
                         Spacer()
@@ -224,6 +226,7 @@ struct SettingsView: View {
                             Text("Remote")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            remoteDNSPresetButton("8.8.8.8 TCP", value: "tcp://8.8.8.8")
                             remoteDNSPresetButton("1.1.1.1 TCP", value: "tcp://1.1.1.1")
                             remoteDNSPresetButton("1.1.1.1 DoH", value: "https://1.1.1.1/dns-query")
                             remoteDNSPresetButton("8.8.8.8 DoH", value: "https://8.8.8.8/dns-query")
@@ -258,6 +261,10 @@ struct SettingsView: View {
                     } label: {
                         Label("Flush DNS Cache", systemImage: "trash")
                     }
+                } header: {
+                    Text("DNS")
+                } footer: {
+                    Text("For Cloudflare CDN/Worker VLESS nodes, tcp://8.8.8.8 Remote DNS and http://www.gstatic.com/generate_204 URLTest often work more reliably than 1.1.1.1.")
                 }
                 .listRowBackground(XenZTheme.card)
 

@@ -49,7 +49,7 @@ final class SubscriptionService: ObservableObject {
     private var debouncedSaveTask: Task<Void, Never>?
 
     init() {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.2"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.3"
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -590,14 +590,36 @@ final class SubscriptionService: ObservableObject {
 
         let probeNodes: [VPNNode]
         if usedInTunnelURLTest, let activeSub = activeSubscription, subscriptionID == nil {
-            probeNodes = targetNodes.filter { $0.subscriptionID != activeSub.id }
+            let activeNodeIDs = Set(activeSub.nodes.map(\.id))
+            probeNodes = targetNodes.filter { !activeNodeIDs.contains($0.id) }
         } else {
             probeNodes = targetNodes
         }
         guard !probeNodes.isEmpty else { return }
 
-        let (results, probedIDs) = await LatencyTester.measureAll(nodes: probeNodes, ipv4Only: !settings.enableIPv6)
+        if vpnConnected && settings.killSwitchEnabled {
+            showToast(
+                usedInTunnelURLTest
+                    ? "Tested active profile (Kill Switch blocks direct probes for other profiles)"
+                    : "Disconnect or disable Kill Switch to test inactive profiles."
+            )
+            return
+        }
+
+        let (results, probedIDs) = await LatencyTester.measureAll(
+            nodes: probeNodes,
+            ipv4Only: !settings.enableIPv6,
+            bypassVPN: true
+        )
         guard !probedIDs.isEmpty else { return }
+        if vpnConnected && results.isEmpty {
+            showToast(
+                usedInTunnelURLTest
+                    ? "Tested active profile via tunnel (switch profile to URLTest others)"
+                    : "Switch to this profile or disconnect VPN to test latency"
+            )
+            return
+        }
         var updated = subscriptions
         for sIdx in updated.indices {
             if let subscriptionID, updated[sIdx].id != subscriptionID { continue }

@@ -89,11 +89,14 @@ public enum SubscriptionParser {
         if let outbounds = json["outbounds"] as? [[String: Any]] {
             for outbound in outbounds {
                 guard let type = (outbound["type"] as? String)?.lowercased(),
-                      let server = outbound["server"] as? String,
-                      let port = outbound["server_port"] as? Int
+                      let rawServer = outbound["server"] as? String,
+                      !rawServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      let port = outbound["server_port"] as? Int,
+                      (1...65535).contains(port)
                 else {
                     continue
                 }
+                let server = rawServer.trimmingCharacters(in: .whitespacesAndNewlines)
                 let tag = (outbound["tag"] as? String) ?? "\(type.uppercased()) \(server)"
                 let detourTag = outbound["detour"] as? String
                 let tls = parseSingBoxTLS(outbound["tls"] as? [String: Any])
@@ -234,11 +237,14 @@ public enum SubscriptionParser {
                       type == "wireguard",
                       let peers = endpoint["peers"] as? [[String: Any]],
                       let peer = peers.first,
-                      let server = peer["address"] as? String,
-                      let port = peer["port"] as? Int
+                      let rawServer = peer["address"] as? String,
+                      !rawServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      let port = peer["port"] as? Int,
+                      (1...65535).contains(port)
                 else {
                     continue
                 }
+                let server = rawServer.trimmingCharacters(in: .whitespacesAndNewlines)
                 let tag = (endpoint["tag"] as? String) ?? "WG \(server)"
                 let detourTag = endpoint["detour"] as? String
                 appendNode(VPNNode(
@@ -272,14 +278,16 @@ public enum SubscriptionParser {
         guard let dict, (dict["enabled"] as? Bool) == true else { return nil }
         let utls = dict["utls"] as? [String: Any]
         let reality = dict["reality"] as? [String: Any]
+        let utlsEnabled = (utls?["enabled"] as? Bool) != false
+        let realityEnabled = (reality?["enabled"] as? Bool) != false
         return VPNTLSConfig(
             enabled: true,
             serverName: dict["server_name"] as? String,
             insecure: (dict["insecure"] as? Bool) ?? false,
             alpn: (dict["alpn"] as? [String]) ?? [],
-            fingerprint: utls?["fingerprint"] as? String,
-            realityPublicKey: reality?["public_key"] as? String,
-            realityShortId: reality?["short_id"] as? String
+            fingerprint: utlsEnabled ? (utls?["fingerprint"] as? String) : nil,
+            realityPublicKey: realityEnabled ? (reality?["public_key"] as? String) : nil,
+            realityShortId: realityEnabled ? (reality?["short_id"] as? String) : nil
         )
     }
 
@@ -303,7 +311,9 @@ public enum SubscriptionParser {
             path: dict["path"] as? String,
             host: hostVal,
             serviceName: dict["service_name"] as? String,
-            headers: headers
+            headers: headers,
+            maxEarlyData: dict["max_early_data"] as? Int,
+            earlyDataHeaderName: dict["early_data_header_name"] as? String
         )
     }
 }

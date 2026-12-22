@@ -1243,4 +1243,115 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertEqual(SubscriptionUserInfo.formatBytes(1_073_741_824), "1.00 GB")
         XCTAssertEqual(SubscriptionUserInfo.formatRate(1536), "1.50 KB/s")
     }
+
+    func testV143SingBoxParserEarlyDataPortGuardTLSAndTransportHeaders() throws {
+        let rawConfig = """
+        {
+          "outbounds": [
+            {
+              "type": "vless",
+              "tag": "WS-LowerHost",
+              "server": "172-64-151-167.sslip.io",
+              "server_port": 443,
+              "uuid": "11111111-2222-3333-4444-555555555555",
+              "tls": {
+                "enabled": true,
+                "server_name": "cdn.example.com",
+                "utls": { "enabled": false, "fingerprint": "chrome" },
+                "reality": { "enabled": false, "public_key": "ignored-pbk", "short_id": "00" }
+              },
+              "transport": {
+                "type": "ws",
+                "path": "/ws",
+                "headers": { "host": "lower.example.com" },
+                "max_early_data": 2048,
+                "early_data_header_name": "Sec-WebSocket-Protocol"
+              }
+            },
+            {
+              "type": "vless",
+              "tag": "HU-Headers",
+              "server": "1.2.3.4",
+              "server_port": 443,
+              "uuid": "11111111-2222-3333-4444-555555555555",
+              "tls": { "enabled": true, "server_name": "up.example.com" },
+              "transport": {
+                "type": "httpupgrade",
+                "path": "/up",
+                "host": "up.example.com",
+                "headers": { "Host": "up.example.com", "X-Custom": "abc" }
+              }
+            },
+            {
+              "type": "trojan",
+              "tag": "BadPort",
+              "server": "bad.example.com",
+              "server_port": 70000,
+              "password": "pw"
+            },
+            {
+              "type": "vless",
+              "tag": "EmptyServer",
+              "server": "   ",
+              "server_port": 443,
+              "uuid": "11111111-2222-3333-4444-555555555555"
+            }
+          ],
+          "endpoints": [
+            {
+              "type": "wireguard",
+              "tag": "WG-BadPort",
+              "private_key": "priv",
+              "address": ["10.0.0.2/32"],
+              "peers": [{ "address": "1.2.3.5", "port": 0, "public_key": "pub" }]
+            },
+            {
+              "type": "wireguard",
+              "tag": "WG-Valid",
+              "private_key": "priv",
+              "address": ["10.0.0.2/32"],
+              "peers": [{ "address": "1.2.3.5", "port": 51820, "public_key": "pub" }]
+            }
+          ]
+        }
+        """
+
+        let parsed = try SubscriptionParser.parse(rawPayload: rawConfig)
+        XCTAssertEqual(parsed.nodes.count, 3)
+
+        let wsNode = try XCTUnwrap(parsed.nodes.first(where: { $0.name == "WS-LowerHost" }))
+        XCTAssertNil(wsNode.tls?.fingerprint)
+        XCTAssertNil(wsNode.tls?.realityPublicKey)
+        XCTAssertNil(wsNode.tls?.realityShortId)
+        XCTAssertEqual(wsNode.transport?.maxEarlyData, 2048)
+        XCTAssertEqual(wsNode.transport?.earlyDataHeaderName, "Sec-WebSocket-Protocol")
+
+        let huNode = try XCTUnwrap(parsed.nodes.first(where: { $0.name == "HU-Headers" }))
+        XCTAssertEqual(huNode.transport?.type, .httpupgrade)
+        XCTAssertEqual(huNode.transport?.headers?["X-Custom"], "abc")
+
+        XCTAssertNotNil(parsed.nodes.first(where: { $0.name == "WG-Valid" }))
+        XCTAssertNil(parsed.nodes.first(where: { $0.name == "WG-BadPort" }))
+        XCTAssertNil(parsed.nodes.first(where: { $0.name == "BadPort" }))
+        XCTAssertNil(parsed.nodes.first(where: { $0.name == "EmptyServer" }))
+
+        let generatedJSON = try SingBoxConfigGenerator.generate(nodes: parsed.nodes, activeNodeID: wsNode.id, settings: VPNSettings())
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(generatedJSON.utf8)) as? [String: Any])
+        let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
+
+        let wsOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "WS-LowerHost" }))
+        let wsTransport = try XCTUnwrap(wsOB["transport"] as? [String: Any])
+        let wsHeaders = try XCTUnwrap(wsTransport["headers"] as? [String: String])
+        XCTAssertEqual(wsHeaders["host"], "lower.example.com")
+        XCTAssertNil(wsHeaders["Host"])
+        XCTAssertEqual(wsTransport["max_early_data"] as? Int, 2048)
+        XCTAssertEqual(wsTransport["early_data_header_name"] as? String, "Sec-WebSocket-Protocol")
+
+        let huOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "HU-Headers" }))
+        let huTransport = try XCTUnwrap(huOB["transport"] as? [String: Any])
+        XCTAssertEqual(huTransport["host"] as? String, "up.example.com")
+        let huHeaders = try XCTUnwrap(huTransport["headers"] as? [String: String])
+        XCTAssertEqual(huHeaders["X-Custom"], "abc")
+        XCTAssertNil(huHeaders["Host"])
+    }
 }

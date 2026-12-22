@@ -43,9 +43,7 @@ struct BackupRestoreSheet: View {
     @State private var feedbackMessage: String?
     @State private var isError = false
 
-    private var iCloudAvailable: Bool {
-        subscriptionService.iCloudBackupURL() != nil
-    }
+    @State private var iCloudAvailable = false
 
     var body: some View {
         NavigationStack {
@@ -111,6 +109,12 @@ struct BackupRestoreSheet: View {
             .background(XenZTheme.background)
             .navigationTitle("Backup & Sync")
             .navigationBarTitleDisplayMode(.inline)
+            .task {
+                let avail = await Task.detached(priority: .utility) {
+                    FileManager.default.url(forUbiquityContainerIdentifier: nil) != nil
+                }.value
+                iCloudAvailable = avail
+            }
             .onAppear {
                 if let incoming = subscriptionService.pendingBackupImportData {
                     pendingImportData = incoming
@@ -147,30 +151,40 @@ struct BackupRestoreSheet: View {
                 switch result {
                 case .success(let urls):
                     guard let url = urls.first else { return }
-                    let accessed = url.startAccessingSecurityScopedResource()
-                    defer {
-                        if accessed { url.stopAccessingSecurityScopedResource() }
-                    }
-                    do {
-                        if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-                           fileSize > Self.maxBackupBytes
-                        {
+                    let maxBytes = Self.maxBackupBytes
+                    isWorking = true
+                    isError = false
+                    feedbackMessage = nil
+                    Task {
+                        do {
+                            let data = try await Task.detached(priority: .userInitiated) { () -> Data in
+                                let accessed = url.startAccessingSecurityScopedResource()
+                                defer {
+                                    if accessed { url.stopAccessingSecurityScopedResource() }
+                                }
+                                if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                                   fileSize > maxBytes
+                                {
+                                    throw NSError(domain: "BackupRestoreSheet", code: 413, userInfo: [
+                                        NSLocalizedDescriptionKey: "Backup file exceeds the 20 MB safety limit.",
+                                    ])
+                                }
+                                let content = try Data(contentsOf: url)
+                                guard content.count <= maxBytes else {
+                                    throw NSError(domain: "BackupRestoreSheet", code: 413, userInfo: [
+                                        NSLocalizedDescriptionKey: "Backup file exceeds the 20 MB safety limit.",
+                                    ])
+                                }
+                                return content
+                            }.value
+                            pendingImportData = data
+                            importPassword = ""
+                            showImportPasswordAlert = true
+                        } catch {
                             isError = true
-                            feedbackMessage = "Backup file exceeds the 20 MB safety limit."
-                            return
+                            feedbackMessage = error.localizedDescription
                         }
-                        let data = try Data(contentsOf: url)
-                        guard data.count <= Self.maxBackupBytes else {
-                            isError = true
-                            feedbackMessage = "Backup file exceeds the 20 MB safety limit."
-                            return
-                        }
-                        pendingImportData = data
-                        importPassword = ""
-                        showImportPasswordAlert = true
-                    } catch {
-                        isError = true
-                        feedbackMessage = error.localizedDescription
+                        isWorking = false
                     }
                 case .failure(let error):
                     isError = true

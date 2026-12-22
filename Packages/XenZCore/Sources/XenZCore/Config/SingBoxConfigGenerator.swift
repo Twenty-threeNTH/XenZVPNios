@@ -890,7 +890,8 @@ public enum SingBoxConfigGenerator {
                 "path": wsPath,
             ]
             var headers = config.headers ?? [:]
-            if headers["Host"] == nil {
+            let hasHostHeader = headers.keys.contains { $0.caseInsensitiveCompare("Host") == .orderedSame }
+            if !hasHostHeader {
                 if let host = config.host, !host.isEmpty {
                     headers["Host"] = host
                 } else if let fallbackHost, !fallbackHost.isEmpty {
@@ -930,6 +931,12 @@ public enum SingBoxConfigGenerator {
                 upgrade["host"] = host
             } else if let fallbackHost, !fallbackHost.isEmpty {
                 upgrade["host"] = fallbackHost
+            }
+            if let headers = config.headers {
+                let extraHeaders = headers.filter { $0.key.caseInsensitiveCompare("Host") != .orderedSame }
+                if !extraHeaders.isEmpty {
+                    upgrade["headers"] = extraHeaders
+                }
             }
             return upgrade
         }

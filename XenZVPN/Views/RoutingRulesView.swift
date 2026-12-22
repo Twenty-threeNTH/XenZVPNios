@@ -103,13 +103,15 @@ struct RoutingRulesView: View {
                 Section {
                     Button {
                         Task {
-                            await vpnManager.hotReload(
+                            let ok = await vpnManager.hotReload(
                                 nodes: subscriptionService.activeNodesForConfig,
                                 activeNodeID: subscriptionService.activeNodeID,
                                 activeSubscription: subscriptionService.activeSubscription,
                                 settings: subscriptionService.settings
                             )
-                            subscriptionService.showToast("Routing rules applied")
+                            subscriptionService.showToast(
+                                ok ? "Routing rules applied" : (vpnManager.lastError ?? "Reload failed")
+                            )
                         }
                     } label: {
                         HStack {

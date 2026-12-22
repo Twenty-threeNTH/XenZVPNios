@@ -220,14 +220,15 @@ final class VPNConnectionManager: ObservableObject {
         manager?.connection.stopVPNTunnel()
     }
 
+    @discardableResult
     func hotReload(
         nodes: [VPNNode],
         activeNodeID: UUID?,
         activeSubscription: SubscriptionProfile?,
         settings: VPNSettings
-    ) async {
+    ) async -> Bool {
         guard status == .connected, let session = manager?.connection as? NETunnelProviderSession else {
-            return
+            return false
         }
         do {
             let preResolvedHosts = await preResolveNodes(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
@@ -239,16 +240,18 @@ final class VPNConnectionManager: ObservableObject {
                 preResolvedHosts: preResolvedHosts
             )
             try await validateConfigAsync(configJSON)
+
+            guard let data = configJSON.data(using: .utf8) else { return false }
+            try await Self.sendProviderMessageWithTimeout(session: session, data: data, timeoutSeconds: 12)
             try? store.saveActiveConfig(configJSON)
             activeConfigJSON = configJSON
             loadedSubscriptionID = activeSubscription?.id
             loadedNodeTagMap = SingBoxConfigGenerator.outboundTagMap(for: nodes)
-
-            guard let data = configJSON.data(using: .utf8) else { return }
-            try await Self.sendProviderMessageWithTimeout(session: session, data: data, timeoutSeconds: 12)
             ipInfo = nil
+            return true
         } catch {
             lastError = "Reload failed: \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -472,7 +475,16 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     private static func probeActiveTunnel(urlString: String) async -> Bool {
-        guard let url = URL(string: urlString) else { return false }
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let upgraded: String
+        if trimmed.lowercased().hasPrefix("http://") {
+            upgraded = "https://" + trimmed.dropFirst("http://".count)
+        } else {
+            upgraded = trimmed
+        }
+        let fallbackURL = "https://www.gstatic.com/generate_204"
+        let candidates = (upgraded.lowercased() == fallbackURL.lowercased()) ? [upgraded] : [upgraded, fallbackURL]
+
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -482,15 +494,19 @@ final class VPNConnectionManager: ObservableObject {
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
 
-        var request = URLRequest(url: url, timeoutInterval: 4)
-        request.httpMethod = "HEAD"
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        guard let (_, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse
-        else {
-            return false
+        for candidate in candidates {
+            guard let url = URL(string: candidate) else { continue }
+            var request = URLRequest(url: url, timeoutInterval: 4)
+            request.httpMethod = "HEAD"
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            if let (_, response) = try? await session.data(for: request),
+               let http = response as? HTTPURLResponse,
+               (200...399).contains(http.statusCode)
+            {
+                return true
+            }
         }
-        return (200...399).contains(http.statusCode)
+        return false
     }
 
     func stopFailoverMonitor() {
@@ -546,15 +562,35 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     func updateOnDemand(settings: VPNSettings) async {
+        if manager == nil {
+            await loadManager()
+        }
         guard let manager else { return }
         do {
             try await manager.loadFromPreferences()
+            if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
+                proto.includeAllNetworks = settings.killSwitchEnabled
+                proto.excludeLocalNetworks = settings.bypassLAN
+                manager.protocolConfiguration = proto
+            }
             manager.isOnDemandEnabled = settings.onDemandEnabled
             manager.onDemandRules = buildOnDemandRules(settings: settings)
             try await manager.saveToPreferences()
         } catch {
             lastError = describeError(error, context: "Failed to update On-Demand setting")
         }
+    }
+
+    func refreshStatus() async {
+        guard let manager else {
+            await loadManager()
+            return
+        }
+        try? await manager.loadFromPreferences()
+        let liveStatus = manager.connection.status
+        previousStatus = liveStatus
+        status = liveStatus
+        connectedDate = manager.connection.connectedDate
     }
 
     func syncWidgetStatus(

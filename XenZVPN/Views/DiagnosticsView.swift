@@ -136,37 +136,74 @@ struct DiagnosticsView: View {
         serverCheckOK = nil
         let ipv4Only = !subscriptionService.settings.enableIPv6
         let kind = LatencyTester.offlineProbeKind(for: node)
+        let isConnected = vpnManager.isConnected
+        let killSwitch = subscriptionService.settings.killSwitchEnabled
+        let isInActiveSub = subscriptionService.activeSubscription?.nodes.contains(where: { $0.id == node.id }) == true
+        let useRawConfig = subscriptionService.activeSubscription?.useRawConfig == true
+        let nodeTag = subscriptionService.activeOutboundTagMap[node.id]
         Task {
-            let ips = await LatencyTester.resolveHost(node.server, ipv4Only: ipv4Only, timeout: 3.0)
-            let dnsText = ips.isEmpty ? "DNS: failed" : "DNS: \(ips.joined(separator: ", "))"
-            guard let target = ips.first else {
-                serverCheckResult = "\(dnsText)\nUnreachable (DNS resolution failed)"
-                serverCheckOK = false
-                isTestingServer = false
-                return
+            var lines: [String] = []
+            var anySuccess = false
+
+            if isConnected && killSwitch {
+                lines.append("Direct probe skipped (Kill Switch blocks non-VPN sockets)")
+            } else {
+                let ips = await LatencyTester.resolveHost(node.server, ipv4Only: ipv4Only, timeout: 3.0)
+                let dnsText = ips.isEmpty ? "DNS: failed" : "DNS: \(ips.joined(separator: ", "))"
+                lines.append(dnsText)
+                if let target = ips.first {
+                    switch kind {
+                    case .tcp:
+                        if let latency = await LatencyTester.measureTCP(host: target, port: node.port, ipv4Only: ipv4Only, bypassVPN: true, timeout: 3.0) {
+                            lines.append("Direct TCP \(target):\(node.port) -> \(latency) ms")
+                            anySuccess = true
+                        } else {
+                            lines.append(
+                                isConnected
+                                    ? "Direct TCP \(target):\(node.port) -> blocked/timeout while VPN is active"
+                                    : "Direct TCP \(target):\(node.port) -> timeout/failed"
+                            )
+                        }
+                    case .quic:
+                        if let latency = await LatencyTester.measureQUICProbe(host: target, port: node.port, ipv4Only: ipv4Only, bypassVPN: true, timeout: 3.0) {
+                            lines.append("Direct QUIC UDP \(target):\(node.port) -> \(latency) ms")
+                            anySuccess = true
+                        } else {
+                            lines.append(
+                                isConnected
+                                    ? "Direct QUIC UDP \(target):\(node.port) -> blocked/timeout while VPN is active"
+                                    : "Direct QUIC UDP \(target):\(node.port) -> timeout/failed"
+                            )
+                        }
+                    case .silentUDP:
+                        lines.append("\(node.protocol.displayName) uses silent UDP handshake — use in-tunnel URLTest when connected")
+                        if !isConnected {
+                            anySuccess = true
+                        }
+                    }
+                } else {
+                    lines.append("Unreachable (DNS resolution failed)")
+                }
             }
 
-            switch kind {
-            case .tcp:
-                if let latency = await LatencyTester.measureTCP(host: target, port: node.port, ipv4Only: ipv4Only, timeout: 3.0) {
-                    serverCheckResult = "\(dnsText)\nTCP \(target):\(node.port) -> \(latency) ms"
-                    serverCheckOK = true
-                } else {
-                    serverCheckResult = "\(dnsText)\nTCP \(target):\(node.port) -> timeout/failed"
-                    serverCheckOK = false
+            if isConnected && isInActiveSub && !useRawConfig, let tag = nodeTag {
+                var live = commandClient.groupItemDelays[tag]
+                if live == nil || live == 0 {
+                    let delays = await commandClient.runURLTest(groupTag: "auto")
+                    live = delays[tag]
                 }
-            case .quic:
-                if let latency = await LatencyTester.measureQUICProbe(host: target, port: node.port, ipv4Only: ipv4Only, timeout: 3.0) {
-                    serverCheckResult = "\(dnsText)\nQUIC UDP \(target):\(node.port) -> \(latency) ms"
-                    serverCheckOK = true
+                if let live, live > 0, live <= TunnelCommandClient.maxValidDelayMs {
+                    lines.append("In-tunnel URLTest -> \(live) ms")
+                    anySuccess = true
+                } else if let live, live < 0 {
+                    lines.append("In-tunnel URLTest -> timeout/failed")
                 } else {
-                    serverCheckResult = "\(dnsText)\nQUIC UDP \(target):\(node.port) -> timeout/failed"
-                    serverCheckOK = false
+                    lines.append("In-tunnel URLTest -> unavailable")
                 }
-            case .silentUDP:
-                serverCheckResult = "\(dnsText)\n\(node.protocol.displayName) uses silent UDP handshake — connect VPN to test real latency via URLTest"
-                serverCheckOK = !ips.isEmpty
             }
+
+            serverCheckResult = lines.joined(separator: "\n")
+            serverCheckOK = anySuccess
             isTestingServer = false
         }
     }

@@ -88,6 +88,7 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
         var onError: ((String) -> Void)?
 
         private let session = AVCaptureSession()
+        private let sessionQueue = DispatchQueue(label: "com.xenzvpn.ios.qr.session", qos: .userInitiated)
         private var previewLayer: AVCaptureVideoPreviewLayer?
         private var hasDeliveredResult = false
 
@@ -148,8 +149,9 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
                 view.layer.addSublayer(preview)
                 previewLayer = preview
 
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    self?.session.startRunning()
+                sessionQueue.async { [weak self] in
+                    guard let self, !self.session.isRunning else { return }
+                    self.session.startRunning()
                 }
             } catch {
                 onError?("Camera error: \(error.localizedDescription)")
@@ -163,18 +165,21 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
 
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
-            if session.isRunning {
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    self?.session.stopRunning()
-                }
+            sessionQueue.async { [weak self] in
+                guard let self, self.session.isRunning else { return }
+                self.session.stopRunning()
             }
         }
 
         func setTorch(_ enabled: Bool) {
-            guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
-            try? device.lockForConfiguration()
+            guard let device = AVCaptureDevice.default(for: .video),
+                  device.hasTorch,
+                  (try? device.lockForConfiguration()) != nil
+            else {
+                return
+            }
+            defer { device.unlockForConfiguration() }
             device.torchMode = enabled ? .on : .off
-            device.unlockForConfiguration()
         }
 
         func metadataOutput(_: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from _: AVCaptureConnection) {
@@ -187,7 +192,10 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
             hasDeliveredResult = true
             let haptic = UINotificationFeedbackGenerator()
             haptic.notificationOccurred(.success)
-            session.stopRunning()
+            sessionQueue.async { [weak self] in
+                guard let self, self.session.isRunning else { return }
+                self.session.stopRunning()
+            }
             onScan?(value)
         }
     }

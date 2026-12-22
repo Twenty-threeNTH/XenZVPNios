@@ -55,12 +55,13 @@ struct NodeListView: View {
     }
 
     private func displayedLatency(for node: VPNNode, tagMap: [UUID: String]) -> Int? {
-        if let tag = tagMap[node.id],
-           let live = commandClient.groupItemDelays[tag],
-           live > 0,
-           live <= TunnelCommandClient.maxValidDelayMs
-        {
-            return live
+        if let tag = tagMap[node.id], let live = commandClient.groupItemDelays[tag] {
+            if live > 0 && live <= TunnelCommandClient.maxValidDelayMs {
+                return live
+            }
+            if live < 0 {
+                return -1
+            }
         }
         return node.latencyMs
     }

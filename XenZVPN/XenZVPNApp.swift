@@ -21,8 +21,8 @@ struct XenZVPNApp: App {
         setupOptions.logMaxLines = 1000
         setupOptions.crashReportSource = "app"
         setupOptions.debug = false
-        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "11"
-        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.2"
+        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "12"
+        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.3"
         setupOptions.platformMetadata = DeviceHardwareInfo.platformMetadataJSON()
         if store.usesLoopbackIPC {
             setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
@@ -101,19 +101,27 @@ struct XenZVPNApp: App {
             }
         }
         if url.isFileURL {
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessed { url.stopAccessingSecurityScopedResource() }
-            }
-            if let data = try? Data(contentsOf: url), data.count <= 20 * 1024 * 1024 {
+            let maxBytes = 20 * 1024 * 1024
+            let backupData: Data? = await Task.detached(priority: .userInitiated) {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed { url.stopAccessingSecurityScopedResource() }
+                }
+                if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, fileSize > maxBytes {
+                    return nil
+                }
+                guard let data = try? Data(contentsOf: url), data.count <= maxBytes else {
+                    return nil
+                }
                 let isBackupExt = url.pathExtension.lowercased() == "xenzbackup"
                 let dec = JSONDecoder()
                 dec.dateDecodingStrategy = .iso8601
                 let isBackupJSON = (try? dec.decode(EncryptedBackupEnvelope.self, from: data)) != nil
-                if isBackupExt || isBackupJSON {
-                    subscriptionService.pendingBackupImportData = data
-                    return
-                }
+                return (isBackupExt || isBackupJSON) ? data : nil
+            }.value
+            if let backupData {
+                subscriptionService.pendingBackupImportData = backupData
+                return
             }
         }
         await subscriptionService.handleDeepLink(url)

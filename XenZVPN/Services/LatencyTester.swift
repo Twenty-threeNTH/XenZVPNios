@@ -12,14 +12,16 @@ enum LatencyTester {
     private final class TCPProbeBox: @unchecked Sendable {
         private let lock = NSLock()
         private let connection: NWConnection
+        private let rejectVPNPath: Bool
         private let startTime: CFAbsoluteTime
         private var continuation: CheckedContinuation<Int?, Never>?
         private var timeoutWorkItem: DispatchWorkItem?
         private var finished = false
         private var cancelledBeforeAttach = false
 
-        init(connection: NWConnection) {
+        init(connection: NWConnection, rejectVPNPath: Bool) {
             self.connection = connection
+            self.rejectVPNPath = rejectVPNPath
             self.startTime = CFAbsoluteTimeGetCurrent()
         }
 
@@ -43,8 +45,16 @@ enum LatencyTester {
                 guard let self else { return }
                 switch state {
                 case .ready:
+                    if self.rejectVPNPath && self.connection.currentPath?.usesInterfaceType(.other) == true {
+                        self.finish(nil)
+                        return
+                    }
                     let elapsedMs = max(1, Int((CFAbsoluteTimeGetCurrent() - self.startTime) * 1000))
                     self.finish(elapsedMs)
+                case .waiting(let error):
+                    if LatencyTester.isTerminalWaitingError(error) {
+                        self.finish(nil)
+                    }
                 case .failed, .cancelled:
                     self.finish(nil)
                 default:
@@ -144,7 +154,18 @@ enum LatencyTester {
         return resolved.first
     }
 
-    static func measureTCP(host: String, port: Int, ipv4Only: Bool = true, timeout: TimeInterval = 2.5) async -> Int? {
+    private static func isTerminalWaitingError(_ error: NWError) -> Bool {
+        guard case .posix(let code) = error else { return false }
+        switch code {
+        case .ECONNREFUSED, .ENETUNREACH, .EHOSTUNREACH, .EHOSTDOWN,
+             .EACCES, .EPERM, .EADDRNOTAVAIL, .ENETDOWN:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func measureTCP(host: String, port: Int, ipv4Only: Bool = true, bypassVPN: Bool = true, timeout: TimeInterval = 2.5) async -> Int? {
         guard (1...65535).contains(port),
               let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
               let resolvedIP = await resolveIPForProbe(host, ipv4Only: ipv4Only, timeout: timeout)
@@ -156,6 +177,9 @@ enum LatencyTester {
         tcpOptions.noDelay = true
         tcpOptions.connectionTimeout = max(1, Int(ceil(timeout)))
         let parameters = NWParameters(tls: nil, tcp: tcpOptions)
+        if bypassVPN {
+            parameters.prohibitedInterfaceTypes = [.other]
+        }
         if let family = ipLiteralFamily(resolvedIP),
            let ipOptions = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options
         {
@@ -163,7 +187,7 @@ enum LatencyTester {
         }
         let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(resolvedIP), port: nwPort)
         let connection = NWConnection(to: endpoint, using: parameters)
-        let box = TCPProbeBox(connection: connection)
+        let box = TCPProbeBox(connection: connection, rejectVPNPath: bypassVPN)
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -316,6 +340,7 @@ enum LatencyTester {
     private final class QUICProbeBox: @unchecked Sendable {
         private let lock = NSLock()
         private let connection: NWConnection
+        private let rejectVPNPath: Bool
         private let packet: Data
         private var startTime: CFAbsoluteTime?
         private var continuation: CheckedContinuation<Int?, Never>?
@@ -323,9 +348,10 @@ enum LatencyTester {
         private var finished = false
         private var cancelledBeforeAttach = false
 
-        init(connection: NWConnection, packet: Data) {
+        init(connection: NWConnection, packet: Data, rejectVPNPath: Bool) {
             self.connection = connection
             self.packet = packet
+            self.rejectVPNPath = rejectVPNPath
         }
 
         func attach(continuation: CheckedContinuation<Int?, Never>, timeout: TimeInterval, queue: DispatchQueue) {
@@ -347,6 +373,10 @@ enum LatencyTester {
                 guard let self else { return }
                 switch state {
                 case .ready:
+                    if self.rejectVPNPath && self.connection.currentPath?.usesInterfaceType(.other) == true {
+                        self.finish(nil)
+                        return
+                    }
                     var shouldSend = false
                     self.lock.lock()
                     if !self.finished && self.startTime == nil {
@@ -376,6 +406,10 @@ enum LatencyTester {
                             self?.finish(nil)
                         }
                     })
+                case .waiting(let error):
+                    if LatencyTester.isTerminalWaitingError(error) {
+                        self.finish(nil)
+                    }
                 case .failed, .cancelled:
                     self.finish(nil)
                 default:
@@ -449,7 +483,7 @@ enum LatencyTester {
         return packet
     }
 
-    static func measureQUICProbe(host: String, port: Int, ipv4Only: Bool = true, timeout: TimeInterval = 2.0) async -> Int? {
+    static func measureQUICProbe(host: String, port: Int, ipv4Only: Bool = true, bypassVPN: Bool = true, timeout: TimeInterval = 2.0) async -> Int? {
         guard (1...65535).contains(port),
               let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
               let resolvedIP = await resolveIPForProbe(host, ipv4Only: ipv4Only, timeout: timeout)
@@ -458,6 +492,9 @@ enum LatencyTester {
         }
 
         let parameters = NWParameters.udp
+        if bypassVPN {
+            parameters.prohibitedInterfaceTypes = [.other]
+        }
         if let family = ipLiteralFamily(resolvedIP),
            let ipOptions = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options
         {
@@ -465,7 +502,7 @@ enum LatencyTester {
         }
         let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(resolvedIP), port: nwPort)
         let connection = NWConnection(to: endpoint, using: parameters)
-        let box = QUICProbeBox(connection: connection, packet: makeQUICVersionNegotiationProbe())
+        let box = QUICProbeBox(connection: connection, packet: makeQUICVersionNegotiationProbe(), rejectVPNPath: bypassVPN)
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -481,6 +518,7 @@ enum LatencyTester {
     static func measureAll(
         nodes: [VPNNode],
         ipv4Only: Bool = true,
+        bypassVPN: Bool = true,
         maxConcurrency: Int = 6
     ) async -> (latencies: [UUID: Int], probedIDs: Set<UUID>) {
         var probedIDs = Set<UUID>()
@@ -572,9 +610,9 @@ enum LatencyTester {
                     group.addTask {
                         let ms: Int?
                         if target.kind == .quic {
-                            ms = await measureQUICProbe(host: target.ip, port: target.port, ipv4Only: ipv4Only)
+                            ms = await measureQUICProbe(host: target.ip, port: target.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
                         } else {
-                            ms = await measureTCP(host: target.ip, port: target.port, ipv4Only: ipv4Only)
+                            ms = await measureTCP(host: target.ip, port: target.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
                         }
                         return (target.nodeIDs, ms)
                     }
@@ -594,9 +632,9 @@ enum LatencyTester {
                     group.addTask {
                         let ms: Int?
                         if nextTarget.kind == .quic {
-                            ms = await measureQUICProbe(host: nextTarget.ip, port: nextTarget.port, ipv4Only: ipv4Only)
+                            ms = await measureQUICProbe(host: nextTarget.ip, port: nextTarget.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
                         } else {
-                            ms = await measureTCP(host: nextTarget.ip, port: nextTarget.port, ipv4Only: ipv4Only)
+                            ms = await measureTCP(host: nextTarget.ip, port: nextTarget.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
                         }
                         return (nextTarget.nodeIDs, ms)
                     }
