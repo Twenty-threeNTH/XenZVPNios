@@ -114,7 +114,7 @@ public enum BackupCrypto {
         let passwordData = Data(password.utf8)
         var derived = [UInt8](repeating: 0, count: 32)
         defer {
-            derived.withUnsafeMutableBytes { $0.initializeMemory(as: UInt8.self, repeating: 0) }
+            _ = derived.withUnsafeMutableBytes { $0.initializeMemory(as: UInt8.self, repeating: 0) }
         }
         let status = passwordData.withUnsafeBytes { passPtr in
             salt.withUnsafeBytes { saltPtr in

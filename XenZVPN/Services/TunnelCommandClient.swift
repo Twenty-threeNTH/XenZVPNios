@@ -126,7 +126,7 @@ final class TunnelCommandClient: ObservableObject {
     private var logFlushTask: Task<Void, Never>?
     private var isPausedForBackground = false
     private let maxLogCount = 350
-    static let maxValidDelayMs = 65_534
+    nonisolated static let maxValidDelayMs = 65_534
     private var connectionMap: [String: ActiveConnectionItem] = [:]
     private let maxConnections = 250
     private var latestURLTestTime: Int64 = 0
