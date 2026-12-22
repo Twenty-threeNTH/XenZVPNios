@@ -24,7 +24,7 @@ public enum SingBoxConfigGenerator {
         "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized",
     ]
 
-    private static let ansiRegex = try? NSRegularExpression(pattern: "(?:\\u{001B}\\[[0-9;]*[A-Za-z]|\\[[0-9;]+m)")
+    private static let ansiRegex = try? NSRegularExpression(pattern: "(?:\\x1B\\[[0-9;]*[A-Za-z]|\\[[0-9;]+m)")
 
     public static func generate(
         nodes: [VPNNode],
