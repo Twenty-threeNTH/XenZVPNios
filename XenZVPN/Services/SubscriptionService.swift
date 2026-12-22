@@ -41,9 +41,10 @@ final class SubscriptionService: ObservableObject {
     private let sessionDelegate = SubscriptionSessionDelegate()
     private let persistenceQueue = DispatchQueue(label: "com.xenzvpn.ios.persistence", qos: .utility)
     private var toastTask: Task<Void, Never>?
+    private var debouncedSaveTask: Task<Void, Never>?
 
     init() {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.1"
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -92,6 +93,8 @@ final class SubscriptionService: ObservableObject {
     }
 
     func save() {
+        debouncedSaveTask?.cancel()
+        debouncedSaveTask = nil
         let snapshot = PersistedAppState(
             subscriptions: subscriptions,
             activeNodeID: activeNodeID,
@@ -104,9 +107,24 @@ final class SubscriptionService: ObservableObject {
         }
     }
 
+    func scheduleDebouncedSave() {
+        debouncedSaveTask?.cancel()
+        debouncedSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            self?.debouncedSaveTask = nil
+            self?.save()
+        }
+    }
+
     func updateSettings(_ update: (inout VPNSettings) -> Void) {
         update(&settings)
         save()
+    }
+
+    func updateSettingsDebounced(_ update: (inout VPNSettings) -> Void) {
+        update(&settings)
+        scheduleDebouncedSave()
     }
 
     func selectNode(_ node: VPNNode) {
@@ -432,6 +450,10 @@ final class SubscriptionService: ObservableObject {
 
     func importEncryptedBackup(data: Data, password: String) throws {
         let restored = try BackupCrypto.decrypt(data: data, password: password)
+        applyRestoredState(restored)
+    }
+
+    func applyRestoredState(_ restored: PersistedAppState) {
         subscriptions = restored.subscriptions
         activeSubscriptionID = restored.activeSubscriptionID
         activeNodeID = restored.activeNodeID
@@ -462,7 +484,11 @@ final class SubscriptionService: ObservableObject {
     }
 
     func deleteSubscription(_ id: UUID) {
+        let removedNodeIDs = Set(
+            subscriptions.filter { $0.id == id }.flatMap(\.nodes).map(\.id)
+        )
         subscriptions.removeAll { $0.id == id }
+        clearDanglingDetours(removedIDs: removedNodeIDs)
         normalizeSelection()
         save()
     }
@@ -470,10 +496,24 @@ final class SubscriptionService: ObservableObject {
     func deleteNode(_ nodeID: UUID, from subscriptionID: UUID) {
         guard let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) else { return }
         subscriptions[idx].nodes.removeAll { $0.id == nodeID }
+        clearDanglingDetours(removedIDs: [nodeID])
         if activeNodeID == nodeID {
             activeNodeID = subscriptions[idx].nodes.first?.id ?? allNodes.first?.id
         }
         save()
+    }
+
+    private func clearDanglingDetours(removedIDs: Set<UUID>) {
+        guard !removedIDs.isEmpty else { return }
+        for sIdx in subscriptions.indices {
+            for nIdx in subscriptions[sIdx].nodes.indices {
+                if let detourID = subscriptions[sIdx].nodes[nIdx].detourNodeID,
+                   removedIDs.contains(detourID)
+                {
+                    subscriptions[sIdx].nodes[nIdx].detourNodeID = nil
+                }
+            }
+        }
     }
 
     func sortNodesByLatency(in subscriptionID: UUID) {

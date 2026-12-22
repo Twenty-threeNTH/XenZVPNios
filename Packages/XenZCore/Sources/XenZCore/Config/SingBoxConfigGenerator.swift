@@ -19,7 +19,7 @@ public enum SingBoxConfigGenerator {
     }
 
     private static let reservedTags: Set<String> = [
-        "direct", "proxy", "auto", "tun-in", "block", "remote", "local", "bootstrap-hosts", "geosite-ads", "fakeip",
+        "direct", "proxy", "auto", "tun-in", "block", "remote", "local", "system-bootstrap", "bootstrap-hosts", "geosite-ads", "fakeip",
     ]
 
     private static let validUTLSFingerprints: Set<String> = [
@@ -133,9 +133,15 @@ public enum SingBoxConfigGenerator {
         outbounds.append(directOutbound)
 
         // Build DNS servers using sing-box v1.14 typed server format
-        let localDNSServer = buildDNSServer(tag: "local", input: settings.directDNS, defaultType: "udp", detour: nil)
-        let remoteDNSServer = buildDNSServer(tag: "remote", input: settings.remoteDNS, defaultType: "https", detour: "proxy")
-        var dnsServers: [[String: Any]] = [remoteDNSServer, localDNSServer]
+        let localDNSResult = buildDNSServer(tag: "local", input: settings.directDNS, defaultType: "udp", detour: nil)
+        let remoteDNSResult = buildDNSServer(tag: "remote", input: settings.remoteDNS, defaultType: "https", detour: "proxy")
+        var dnsServers: [[String: Any]] = [remoteDNSResult.server, localDNSResult.server]
+        if localDNSResult.needsSystemBootstrap {
+            dnsServers.append([
+                "tag": "system-bootstrap",
+                "type": "local",
+            ])
+        }
         if !bootstrapHosts.isEmpty {
             dnsServers.append([
                 "tag": "bootstrap-hosts",
@@ -916,7 +922,7 @@ public enum SingBoxConfigGenerator {
         input: String,
         defaultType: String,
         detour: String?
-    ) -> [String: Any] {
+    ) -> (server: [String: Any], needsSystemBootstrap: Bool) {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let effective = trimmed.isEmpty ? "1.1.1.1" : trimmed
 
@@ -924,49 +930,105 @@ public enum SingBoxConfigGenerator {
 
         if effective.lowercased() == "local" {
             obj["type"] = "local"
-            return obj
+            return (obj, false)
         }
 
         if let url = URL(string: effective), let scheme = url.scheme?.lowercased(), let host = url.host, !host.isEmpty {
+            let cleanedHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
             switch scheme {
             case "https", "doh":
                 obj["type"] = "https"
-                obj["server"] = host
+                obj["server"] = cleanedHost
+                if let port = url.port { obj["server_port"] = port }
+                if !url.path.isEmpty && url.path != "/" {
+                    obj["path"] = url.path
+                }
+            case "h3":
+                obj["type"] = "h3"
+                obj["server"] = cleanedHost
                 if let port = url.port { obj["server_port"] = port }
                 if !url.path.isEmpty && url.path != "/" {
                     obj["path"] = url.path
                 }
             case "tls", "dot":
                 obj["type"] = "tls"
-                obj["server"] = host
+                obj["server"] = cleanedHost
                 if let port = url.port { obj["server_port"] = port }
             case "quic", "doq":
                 obj["type"] = "quic"
-                obj["server"] = host
+                obj["server"] = cleanedHost
+                if let port = url.port { obj["server_port"] = port }
+            case "tcp":
+                obj["type"] = "tcp"
+                obj["server"] = cleanedHost
                 if let port = url.port { obj["server_port"] = port }
             default:
                 obj["type"] = "udp"
-                obj["server"] = host
+                obj["server"] = cleanedHost
                 if let port = url.port { obj["server_port"] = port }
             }
             if let detour, !detour.isEmpty {
                 obj["detour"] = detour
             }
-            if !isIPAddress(host), tag != "local" {
-                obj["domain_resolver"] = "local"
+            var needsSystemBootstrap = false
+            if !isIPAddress(cleanedHost) {
+                if tag == "local" {
+                    obj["domain_resolver"] = "system-bootstrap"
+                    needsSystemBootstrap = true
+                } else {
+                    obj["domain_resolver"] = "local"
+                }
             }
-            return obj
+            return (obj, needsSystemBootstrap)
         }
 
+        var serverHost = effective
+        var serverPort: Int?
+        if !isIPAddress(effective) {
+            if effective.hasPrefix("["), let closeIdx = effective.firstIndex(of: "]") {
+                let inside = String(effective[effective.index(after: effective.startIndex)..<closeIdx])
+                let remainder = effective[effective.index(after: closeIdx)...]
+                if remainder.isEmpty, isIPAddress(inside) {
+                    serverHost = inside
+                } else if remainder.hasPrefix(":"),
+                          let port = Int(remainder.dropFirst()),
+                          (1...65535).contains(port)
+                {
+                    serverHost = inside
+                    serverPort = port
+                }
+            } else if let colonIdx = effective.lastIndex(of: ":"),
+                      effective.firstIndex(of: ":") == colonIdx,
+                      let port = Int(effective[effective.index(after: colonIdx)...]),
+                      (1...65535).contains(port)
+            {
+                let candidateHost = String(effective[..<colonIdx])
+                if !candidateHost.isEmpty {
+                    serverHost = candidateHost
+                    serverPort = port
+                }
+            }
+        }
+        let cleanedHost = serverHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+
         obj["type"] = defaultType
-        obj["server"] = effective
+        obj["server"] = cleanedHost
+        if let serverPort {
+            obj["server_port"] = serverPort
+        }
         if let detour, !detour.isEmpty {
             obj["detour"] = detour
         }
-        if !isIPAddress(effective), tag != "local" {
-            obj["domain_resolver"] = "local"
+        var needsSystemBootstrap = false
+        if !isIPAddress(cleanedHost) {
+            if tag == "local" {
+                obj["domain_resolver"] = "system-bootstrap"
+                needsSystemBootstrap = true
+            } else {
+                obj["domain_resolver"] = "local"
+            }
         }
-        return obj
+        return (obj, needsSystemBootstrap)
     }
 
     /// Extracts deterministic IPv4 addresses embedded in sslip.io, nip.io, or xip.io hostnames.

@@ -88,7 +88,9 @@ struct RoutingRulesView: View {
                             .split(separator: ",")
                             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                             .filter { !$0.isEmpty }
-                        subscriptionService.updateSettings { $0.customBypassDomains = domains }
+                        if domains != subscriptionService.settings.customBypassDomains {
+                            subscriptionService.updateSettingsDebounced { $0.customBypassDomains = domains }
+                        }
                     }
             } header: {
                 Text("Quick Bypass Suffixes")
@@ -128,6 +130,9 @@ struct RoutingRulesView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             bypassDomainsText = subscriptionService.settings.customBypassDomains.joined(separator: ", ")
+        }
+        .onDisappear {
+            subscriptionService.save()
         }
         .sheet(isPresented: $showAddRule) {
             AddRoutingRuleSheet()

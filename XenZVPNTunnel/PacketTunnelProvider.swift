@@ -66,7 +66,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         } else {
             throw makeError("Missing VPN configuration. Open XenZVPN and select a server node.")
         }
-        activeConfigContent = configContent
 
         let setupOptions = LibboxSetupOptions()
         setupOptions.basePath = store.baseDirectory.path
@@ -76,8 +75,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         setupOptions.oomKillerEnabled = true
         setupOptions.crashReportSource = "tunnel"
         setupOptions.debug = false
-        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7"
-        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1"
+        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "10"
+        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.1"
         let tunnelMeta: [String: Any] = [
             "source": "tunnel",
             "ios": ProcessInfo.processInfo.operatingSystemVersionString,
@@ -121,8 +120,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             throw makeError("Failed to start command server: \(error.localizedDescription)")
         }
 
-        try await runOnServiceQueue { [self] in
-            try startServiceLocked(configContent: configContent)
+        do {
+            try await runOnServiceQueue { [self] in
+                activeConfigContent = configContent
+                try startServiceLocked(configContent: configContent)
+            }
+        } catch {
+            server.close()
+            commandServer = nil
+            throw error
         }
 
         writeMessage("(XenZVPN) Tunnel started with sing-box \(LibboxVersion()) [IPC: \(useLoopback ? "TCP" : "Unix")]")
@@ -130,7 +136,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func persistWidgetStatus(isConnected: Bool, statusText: String) {
-        let existing = store.loadWidgetStatus()
+        if let existing = store.loadWidgetStatus() {
+            store.saveWidgetStatus(WidgetVPNStatus(
+                isConnected: isConnected,
+                statusText: statusText,
+                activeServerName: existing.activeServerName,
+                activeProtocol: existing.activeProtocol,
+                routingMode: existing.routingMode,
+                quotaSummary: existing.quotaSummary,
+                updatedAt: Date()
+            ))
+            return
+        }
         let state = store.loadAppState()
         let activeNode = state.activeNodeID.flatMap { id in
             state.subscriptions.flatMap(\.nodes).first(where: { $0.id == id })
@@ -139,7 +156,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             state.subscriptions.first(where: { $0.id == id })
         } ?? state.subscriptions.first
         let quotaSummary: String? = {
-            guard let info = activeSub?.userInfo else { return existing?.quotaSummary }
+            guard let info = activeSub?.userInfo else { return nil }
             if info.total > 0 {
                 return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
             }
@@ -147,10 +164,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }()
         let serverName = state.settings.autoSelectFastest
             ? "Auto (Fastest)"
-            : (activeNode?.name ?? existing?.activeServerName ?? "XenZVPN")
+            : (activeNode?.name ?? "XenZVPN")
         let protocolTag = state.settings.autoSelectFastest
             ? "AUTO"
-            : (activeNode?.protocol.shortTag ?? existing?.activeProtocol ?? "")
+            : (activeNode?.protocol.shortTag ?? "")
         store.saveWidgetStatus(WidgetVPNStatus(
             isConnected: isConnected,
             statusText: statusText,
@@ -183,10 +200,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         platformInterface.reset()
     }
 
-    func reloadService() async throws {
+    func reloadService(newConfig: String? = nil) async throws {
         try await runOnServiceQueue { [self] in
             guard !serviceStopped else {
                 throw makeError("Service is already stopped.")
+            }
+            if let newConfig {
+                activeConfigContent = newConfig
+                try? store.saveActiveConfig(newConfig)
             }
             guard let configContent = activeConfigContent ?? store.loadActiveConfig() else {
                 throw makeError("Missing configuration for reload.")
@@ -225,9 +246,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     completionHandler?("Empty configuration payload".data(using: .utf8))
                     return
                 }
-                activeConfigContent = configContent
-                try? store.saveActiveConfig(configContent)
-                try await reloadService()
+                try await reloadService(newConfig: configContent)
                 completionHandler?(nil)
             } catch {
                 completionHandler?(error.localizedDescription.data(using: .utf8))

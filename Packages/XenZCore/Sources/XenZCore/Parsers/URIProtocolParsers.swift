@@ -179,7 +179,7 @@ public enum URIProtocolParsers {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let uuid = nonEmpty(components.user),
               let host = nonEmpty(components.host),
-              let port = components.port, port > 0
+              let port = validatedPort(components.port)
         else {
             return nil
         }
@@ -187,14 +187,15 @@ public enum URIProtocolParsers {
         let params = queryDictionary(components)
         let name = fragmentName ?? "VLESS \(host)"
         let security = params["security"]?.lowercased() ?? "none"
-        let tlsEnabled = security == "tls" || security == "reality"
+        let realityPubKey = nonEmpty(params["pbk"])
+        let tlsEnabled = security == "tls" || security == "reality" || realityPubKey != nil
         let tls = tlsEnabled ? VPNTLSConfig(
             enabled: true,
             serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? nonEmpty(params["host"]) ?? host,
             insecure: parseBool(params["allowinsecure"] ?? params["insecure"]),
             alpn: parseCSV(params["alpn"]),
             fingerprint: nonEmpty(params["fp"]),
-            realityPublicKey: nonEmpty(params["pbk"]),
+            realityPublicKey: realityPubKey,
             realityShortId: nonEmpty(params["sid"])
         ) : nil
 
@@ -232,7 +233,7 @@ public enum URIProtocolParsers {
         if let jsonData = Base64Helper.decodeData(payloadWithoutFragment),
            let dict = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any],
            let host = nonEmpty(stringValue(dict["add"])),
-           let port = intValue(dict["port"]), port > 0,
+           let port = validatedPort(intValue(dict["port"])),
            let uuid = nonEmpty(stringValue(dict["id"]))
         {
             let name = nonEmpty(stringValue(dict["ps"])) ?? "VMess \(host)"
@@ -278,7 +279,7 @@ public enum URIProtocolParsers {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let uuid = nonEmpty(components.user),
               let host = nonEmpty(components.host),
-              let port = components.port, port > 0
+              let port = validatedPort(components.port)
         else {
             return nil
         }
@@ -324,7 +325,7 @@ public enum URIProtocolParsers {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let password = nonEmpty(components.user?.removingPercentEncoding ?? components.user),
               let host = nonEmpty(components.host),
-              let port = components.port, port > 0
+              let port = validatedPort(components.port)
         else {
             return nil
         }
@@ -388,7 +389,8 @@ public enum URIProtocolParsers {
         if let atIdx = rest.lastIndex(of: "@") {
             // SIP002: base64(method:password)@host:port or plaintext method:password@host:port
             let userInfoRaw = String(rest[..<atIdx])
-            let serverPart = String(rest[rest.index(after: atIdx)...])
+            var serverPart = String(rest[rest.index(after: atIdx)...])
+            while serverPart.hasSuffix("/") { serverPart.removeLast() }
             guard let (h, p) = splitHostPort(serverPart) else { return nil }
             host = h
             port = p
@@ -412,7 +414,8 @@ public enum URIProtocolParsers {
                 return nil
             }
             let credentials = String(decoded[..<atIdx])
-            let serverPart = String(decoded[decoded.index(after: atIdx)...])
+            var serverPart = String(decoded[decoded.index(after: atIdx)...])
+            while serverPart.hasSuffix("/") { serverPart.removeLast() }
             guard let (h, p) = splitHostPort(serverPart) else { return nil }
             let pair = credentials.split(separator: ":", maxSplits: 1)
             guard pair.count == 2 else { return nil }
@@ -423,7 +426,7 @@ public enum URIProtocolParsers {
         }
 
         guard let finalHost = nonEmpty(host),
-              let finalPort = port, finalPort > 0,
+              let finalPort = validatedPort(port),
               let finalMethod = nonEmpty(method),
               let finalPassword = password
         else {
@@ -450,7 +453,7 @@ public enum URIProtocolParsers {
             : uri
         guard let (components, fragmentName) = splitFragmentAndParseComponents(normalizedURI),
               let host = nonEmpty(components.host),
-              let port = components.port ?? 443 as Int?, port > 0
+              let port = validatedPort(components.port ?? 443)
         else {
             return nil
         }
@@ -499,7 +502,7 @@ public enum URIProtocolParsers {
     private static func parseWireGuardURI(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let host = nonEmpty(components.host),
-              let port = components.port, port > 0,
+              let port = validatedPort(components.port),
               let privateKey = nonEmpty(components.user?.removingPercentEncoding ?? components.user)
         else {
             return nil
@@ -534,7 +537,7 @@ public enum URIProtocolParsers {
     private static func parseTUIC(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let host = nonEmpty(components.host),
-              let port = components.port ?? 443 as Int?, port > 0,
+              let port = validatedPort(components.port ?? 443),
               let uuid = nonEmpty(components.user?.removingPercentEncoding ?? components.user)
         else {
             return nil
@@ -573,7 +576,7 @@ public enum URIProtocolParsers {
     private static func parseAnyTLS(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let host = nonEmpty(components.host),
-              let port = components.port ?? 443 as Int?, port > 0,
+              let port = validatedPort(components.port ?? 443),
               let password = nonEmpty(components.user?.removingPercentEncoding ?? components.user)
         else {
             return nil
@@ -609,7 +612,7 @@ public enum URIProtocolParsers {
     private static func parseShadowTLS(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let host = nonEmpty(components.host),
-              let port = components.port ?? 443 as Int?, port > 0
+              let port = validatedPort(components.port ?? 443)
         else {
             return nil
         }
@@ -652,7 +655,7 @@ public enum URIProtocolParsers {
         }
         guard let (components, fragmentName) = splitFragmentAndParseComponents(normalizedURI),
               let host = nonEmpty(components.host),
-              let port = components.port, port > 0
+              let port = validatedPort(components.port)
         else {
             return nil
         }
@@ -699,7 +702,7 @@ public enum URIProtocolParsers {
             return nil
         }
         let isTLS = components.scheme?.lowercased() == "https"
-        guard let port = components.port ?? (isTLS ? 443 : 80) as Int?, port > 0 else {
+        guard let port = validatedPort(components.port ?? (isTLS ? 443 : 80)) else {
             return nil
         }
 
@@ -864,7 +867,7 @@ public enum URIProtocolParsers {
             let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
             let afterBracket = trimmed[trimmed.index(after: closeIdx)...]
             guard afterBracket.hasPrefix(":"),
-                  let port = Int(afterBracket.dropFirst()), port > 0
+                  let port = validatedPort(Int(afterBracket.dropFirst()))
             else {
                 return nil
             }
@@ -873,11 +876,16 @@ public enum URIProtocolParsers {
         guard let colonIdx = trimmed.lastIndex(of: ":") else { return nil }
         let host = String(trimmed[..<colonIdx])
         guard !host.isEmpty,
-              let port = Int(trimmed[trimmed.index(after: colonIdx)...]), port > 0
+              let port = validatedPort(Int(trimmed[trimmed.index(after: colonIdx)...]))
         else {
             return nil
         }
         return (host, port)
+    }
+
+    private static func validatedPort(_ port: Int?) -> Int? {
+        guard let port, (1...65535).contains(port) else { return nil }
+        return port
     }
 
     private static func cleanIPv6Host(_ host: String) -> String {
@@ -907,11 +915,16 @@ public enum URIProtocolParsers {
 
     private static func parseReserved(_ value: String?) -> [Int]? {
         guard let value = nonEmpty(value) else { return nil }
-        let ints = value
-            .split(separator: ",")
-            .compactMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            .filter { (0...255).contains($0) }
-        return ints.count == 3 ? ints : nil
+        if value.contains(",") {
+            let parts = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard parts.count == 3 else { return nil }
+            let ints = parts.compactMap(Int.init).filter { (0...255).contains($0) }
+            return ints.count == 3 ? ints : nil
+        }
+        if let data = Base64Helper.decodeData(value), data.count == 3 {
+            return data.map(Int.init)
+        }
+        return nil
     }
 
     private static func stringValue(_ value: Any?) -> String? {

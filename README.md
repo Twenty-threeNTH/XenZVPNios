@@ -1,4 +1,4 @@
-# XenZVPN (`XenZVPN.ipa`) — v1.4.0
+# XenZVPN (`XenZVPN.ipa`) — v1.4.1
 
 Multi-protocol iOS VPN client (`iOS 16.0+`) with full subscription management, speed/protocol tuning, smart routing, real-time diagnostics, widgets/Live Activity, and Apple Silicon hardware optimization, powered by **`sing-box v1.14.10`** (`Libbox.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension.
 
@@ -91,7 +91,7 @@ swift test --package-path Packages/XenZCore
 ## Repository Layout
 
 ```text
-Config/Base.xcconfig                     # Bundle ID, App Group, version (1.4.0), deployment target
+Config/Base.xcconfig                     # Bundle ID, App Group, version (1.4.1), deployment target
 project.yml                              # XcodeGen project specification (App, Tunnel, Widget)
 Packages/XenZCore/                       # Shared Swift package (models, parsers, crypto, ad rules, sing-box v1.14 generator, tests)
 XenZVPN/                                 # Main SwiftUI iOS app, services, hardware engine, intents, views, StoreKit 2
@@ -100,3 +100,11 @@ XenZVPNWidget/                           # Home/Lock Screen Widgets, Live Activi
 Scripts/                                 # build_libbox.sh, package_ipa.sh, TrollStore entitlement templates
 .github/workflows/build-ipa.yml          # Automated macOS CI building XenZVPN.ipa
 ```
+
+---
+
+## v1.4.1 Reliability & Optimization Fixes
+
+- **DNS bootstrap & parser correctness**: Added `system-bootstrap` local resolver for hostname-based `directDNS`, support for `h3://`/`tcp://`/bare `host:port`/bracketed IPv6 DNS, SIP002 trailing `/` stripping before `?plugin=`, implicit Reality TLS when `pbk=`/`reality-opts` is set, strict `1...65535` port validation, WireGuard 3-byte Base64/CSV `reserved` support, and Clash `httpupgrade` + 2-pass `dialer-proxy` detour chaining.
+- **Non-blocking DNS & tunnel stability**: Replaced blocking `getaddrinfo` inside Swift `withTaskGroup` with a cancellable GCD `DNSProbeBox`, pre-resolved chained `detourNodeID` entry hops, closed `commandServer` on failed tunnel startup, serialized `activeConfigContent` mutations on `serviceQueue`, avoided decoding `subscriptions.json` in `persistWidgetStatus` inside the 50 MiB Jetsam limit, and checked notification authorization status before posting from the extension.
+- **UI, widget & backup performance**: Deduplicated unchanged `WidgetCenter`/`ControlCenter` reloads, gated connection sorting/publishing behind observer refcounting with a cached `activeConnectionCount`, cached `ConfigPreviewSheet` raw/redacted output, debounced `RoutingRulesView` bypass domain writes, cleared dangling `detourNodeID` references on deletion, capped imported backups at 20 MB, and moved PBKDF2-SHA256 encryption/decryption off the main actor.

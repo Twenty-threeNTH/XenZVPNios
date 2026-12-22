@@ -1043,4 +1043,119 @@ final class XenZCoreTests: XCTestCase {
         let wgCache = try XCTUnwrap(wgExp["cache_file"] as? [String: Any])
         XCTAssertEqual(wgCache["store_fakeip"] as? Bool, false)
     }
+
+    func testV141DNSBootstrapSIP002ClashDialerProxyAndPortGuards() throws {
+        let baseNode = VPNNode(name: "Node", protocol: .trojan, server: "1.2.3.4", port: 443, password: "pw", tls: VPNTLSConfig(enabled: true, serverName: "example.com"))
+
+        // 1. Hostname directDNS gets domain_resolver: "system-bootstrap" + local system-bootstrap server
+        var settings = VPNSettings()
+        settings.directDNS = "https://dns.alidns.com/dns-query"
+        settings.remoteDNS = "h3://dns.google/dns-query"
+        let json = try SingBoxConfigGenerator.generate(nodes: [baseNode], activeNodeID: baseNode.id, settings: settings)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        let dns = try XCTUnwrap(root["dns"] as? [String: Any])
+        let servers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+        let localDNS = try XCTUnwrap(servers.first(where: { $0["tag"] as? String == "local" }))
+        XCTAssertEqual(localDNS["type"] as? String, "https")
+        XCTAssertEqual(localDNS["server"] as? String, "dns.alidns.com")
+        XCTAssertEqual(localDNS["path"] as? String, "/dns-query")
+        XCTAssertEqual(localDNS["domain_resolver"] as? String, "system-bootstrap")
+        let bootstrapDNS = try XCTUnwrap(servers.first(where: { $0["tag"] as? String == "system-bootstrap" }))
+        XCTAssertEqual(bootstrapDNS["type"] as? String, "local")
+        let remoteDNS = try XCTUnwrap(servers.first(where: { $0["tag"] as? String == "remote" }))
+        XCTAssertEqual(remoteDNS["type"] as? String, "h3")
+        XCTAssertEqual(remoteDNS["server"] as? String, "dns.google")
+        XCTAssertEqual(remoteDNS["path"] as? String, "/dns-query")
+        XCTAssertEqual(remoteDNS["domain_resolver"] as? String, "local")
+
+        // 2. tcp:// scheme, bare host:port, and IPv6 DoH (no brackets, no domain_resolver)
+        settings.directDNS = "1.1.1.1:5353"
+        settings.remoteDNS = "tcp://8.8.8.8:53"
+        let portJSON = try SingBoxConfigGenerator.generate(nodes: [baseNode], activeNodeID: baseNode.id, settings: settings)
+        let portRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(portJSON.utf8)) as? [String: Any])
+        let portServers = try XCTUnwrap((portRoot["dns"] as? [String: Any])?["servers"] as? [[String: Any]])
+        let localPort = try XCTUnwrap(portServers.first(where: { $0["tag"] as? String == "local" }))
+        XCTAssertEqual(localPort["server"] as? String, "1.1.1.1")
+        XCTAssertEqual(localPort["server_port"] as? Int, 5353)
+        XCTAssertNil(localPort["domain_resolver"])
+        XCTAssertFalse(portServers.contains(where: { $0["tag"] as? String == "system-bootstrap" }))
+        let remoteTCP = try XCTUnwrap(portServers.first(where: { $0["tag"] as? String == "remote" }))
+        XCTAssertEqual(remoteTCP["type"] as? String, "tcp")
+        XCTAssertEqual(remoteTCP["server"] as? String, "8.8.8.8")
+        XCTAssertEqual(remoteTCP["server_port"] as? Int, 53)
+
+        settings.directDNS = "https://[2606:4700:4700::1111]/dns-query"
+        settings.remoteDNS = "https://[2001:4860:4860::8888]:443/dns-query"
+        let ipv6JSON = try SingBoxConfigGenerator.generate(nodes: [baseNode], activeNodeID: baseNode.id, settings: settings)
+        let ipv6Root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ipv6JSON.utf8)) as? [String: Any])
+        let ipv6Servers = try XCTUnwrap((ipv6Root["dns"] as? [String: Any])?["servers"] as? [[String: Any]])
+        let ipv6Local = try XCTUnwrap(ipv6Servers.first(where: { $0["tag"] as? String == "local" }))
+        XCTAssertEqual(ipv6Local["server"] as? String, "2606:4700:4700::1111")
+        XCTAssertNil(ipv6Local["domain_resolver"])
+        let ipv6Remote = try XCTUnwrap(ipv6Servers.first(where: { $0["tag"] as? String == "remote" }))
+        XCTAssertEqual(ipv6Remote["server"] as? String, "2001:4860:4860::8888")
+        XCTAssertEqual(ipv6Remote["server_port"] as? Int, 443)
+        XCTAssertNil(ipv6Remote["domain_resolver"])
+
+        // 3. SIP002 trailing slash before query, VLESS pbk= without security=, invalid port > 65535, WG base64 reserved
+        let ssUser = Data("aes-256-gcm:secret".utf8).base64EncodedString()
+        let ssNode = try XCTUnwrap(URIProtocolParsers.parseNode(from: "ss://\(ssUser)@example.com:8388/?plugin=obfs-local#SS-Slash"))
+        XCTAssertEqual(ssNode.server, "example.com")
+        XCTAssertEqual(ssNode.port, 8388)
+        XCTAssertEqual(ssNode.name, "SS-Slash")
+
+        let realityNode = try XCTUnwrap(URIProtocolParsers.parseNode(from: "vless://11111111-1111-1111-1111-111111111111@example.com:443?pbk=testkey123&sid=abcd&sni=cdn.example.com#Reality-Implicit"))
+        XCTAssertEqual(realityNode.tls?.enabled, true)
+        XCTAssertEqual(realityNode.tls?.realityPublicKey, "testkey123")
+        XCTAssertEqual(realityNode.tls?.realityShortId, "abcd")
+
+        XCTAssertNil(URIProtocolParsers.parseNode(from: "trojan://pw@example.com:70000#BadPort"))
+        XCTAssertNil(URIProtocolParsers.parseNode(from: "ss://\(ssUser)@example.com:70000#BadSSPort"))
+
+        let wgURINode = try XCTUnwrap(URIProtocolParsers.parseNode(from: "wireguard://privKey@1.2.3.4:51820?publickey=pubKey&reserved=AQID#WG-B64"))
+        XCTAssertEqual(wgURINode.reserved, [1, 2, 3])
+
+        // 4. Clash YAML: VLESS reality-opts without tls: true, httpupgrade, 2-pass dialer-proxy, WG base64 reserved, port guard
+        let yaml = """
+        proxies:
+          - name: Exit
+            type: vless
+            server: exit.example.com
+            port: 443
+            uuid: 11111111-1111-1111-1111-111111111111
+            sni: sni.example.com
+            network: httpupgrade
+            httpupgrade-opts:
+              path: /up
+              host: up.example.com
+            reality-opts:
+              public-key: rpubkey
+              short-id: 0102
+            dialer-proxy: Entry
+          - name: Entry
+            type: wireguard
+            server: 1.2.3.4
+            port: 51820
+            private-key: priv
+            public-key: pub
+            reserved: AQID
+          - name: BadPort
+            type: trojan
+            server: bad.example.com
+            port: 70000
+            password: pw
+        """
+        let clashNodes = ClashYAMLParser.parse(yamlString: yaml)
+        XCTAssertEqual(clashNodes.count, 2)
+        let exitNode = try XCTUnwrap(clashNodes.first(where: { $0.name == "Exit" }))
+        let entryNode = try XCTUnwrap(clashNodes.first(where: { $0.name == "Entry" }))
+        XCTAssertEqual(exitNode.tls?.enabled, true)
+        XCTAssertEqual(exitNode.tls?.realityPublicKey, "rpubkey")
+        XCTAssertEqual(exitNode.tls?.serverName, "sni.example.com")
+        XCTAssertEqual(exitNode.transport?.type, .httpupgrade)
+        XCTAssertEqual(exitNode.transport?.path, "/up")
+        XCTAssertEqual(exitNode.transport?.host, "up.example.com")
+        XCTAssertEqual(exitNode.detourNodeID, entryNode.id)
+        XCTAssertEqual(entryNode.reserved, [1, 2, 3])
+    }
 }

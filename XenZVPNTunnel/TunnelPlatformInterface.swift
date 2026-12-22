@@ -421,6 +421,13 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     public func send(_ notification: LibboxNotification?) throws {
         guard let notification else { return }
         let center = UNUserNotificationCenter.current()
+        let settings = runBlocking {
+            await center.notificationSettings()
+        }
+        let status = settings.authorizationStatus
+        guard status == .authorized || status == .provisional || status == .ephemeral else {
+            return
+        }
         let content = UNMutableNotificationContent()
         content.title = notification.title
         content.subtitle = notification.subtitle
@@ -428,7 +435,6 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
         content.interruptionLevel = .active
         let request = UNNotificationRequest(identifier: notification.identifier, content: content, trigger: nil)
         try runBlocking {
-            try await center.requestAuthorization(options: [.alert])
             try await center.add(request)
         }
     }

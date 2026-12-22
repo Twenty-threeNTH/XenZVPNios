@@ -9,16 +9,36 @@ public enum ClashYAMLParser {
             return []
         }
 
-        return proxies.compactMap { proxy in
-            parseProxy(proxy, subscriptionID: subscriptionID)
+        var nodes: [VPNNode] = []
+        var dialerProxyLinks: [(index: Int, targetName: String)] = []
+        for proxy in proxies {
+            guard let node = parseProxy(proxy, subscriptionID: subscriptionID) else { continue }
+            let index = nodes.count
+            nodes.append(node)
+            if let dialer = nonEmpty(stringValue(proxy["dialer-proxy"])) {
+                dialerProxyLinks.append((index: index, targetName: dialer))
+            }
         }
+
+        if !dialerProxyLinks.isEmpty {
+            var idByName: [String: UUID] = [:]
+            for node in nodes where idByName[node.name] == nil {
+                idByName[node.name] = node.id
+            }
+            for link in dialerProxyLinks {
+                if let targetID = idByName[link.targetName], targetID != nodes[link.index].id {
+                    nodes[link.index].detourNodeID = targetID
+                }
+            }
+        }
+        return nodes
     }
 
     private static func parseProxy(_ dict: [String: Any], subscriptionID: UUID?) -> VPNNode? {
         guard let type = stringValue(dict["type"])?.lowercased(),
               let name = nonEmpty(stringValue(dict["name"])),
               let server = nonEmpty(stringValue(dict["server"])),
-              let port = intValue(dict["port"]), port > 0
+              let port = validatedPort(intValue(dict["port"]))
         else {
             return nil
         }
@@ -26,16 +46,17 @@ public enum ClashYAMLParser {
         switch type {
         case "vless":
             guard let uuid = nonEmpty(stringValue(dict["uuid"])) else { return nil }
-            let tlsEnabled = boolValue(dict["tls"])
             let transport = parseClashTransport(dict)
             let realityOpts = dict["reality-opts"] as? [String: Any]
+            let realityPubKey = nonEmpty(stringValue(realityOpts?["public-key"]))
+            let tlsEnabled = boolValue(dict["tls"]) || realityPubKey != nil
             let tls = tlsEnabled ? VPNTLSConfig(
                 enabled: true,
-                serverName: nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(transport?.host) ?? server,
+                serverName: nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(transport?.host) ?? server,
                 insecure: boolValue(dict["skip-cert-verify"]),
                 alpn: stringArray(dict["alpn"]),
                 fingerprint: nonEmpty(stringValue(dict["client-fingerprint"])),
-                realityPublicKey: nonEmpty(stringValue(realityOpts?["public-key"])),
+                realityPublicKey: realityPubKey,
                 realityShortId: nonEmpty(stringValue(realityOpts?["short-id"]))
             ) : nil
             return VPNNode(
@@ -57,7 +78,7 @@ public enum ClashYAMLParser {
             let transport = parseClashTransport(dict)
             let tls = tlsEnabled ? VPNTLSConfig(
                 enabled: true,
-                serverName: nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(transport?.host) ?? server,
+                serverName: nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(transport?.host) ?? server,
                 insecure: boolValue(dict["skip-cert-verify"]),
                 alpn: stringArray(dict["alpn"]),
                 fingerprint: nonEmpty(stringValue(dict["client-fingerprint"]))
@@ -147,7 +168,7 @@ public enum ClashYAMLParser {
             if let ipv6 = nonEmpty(stringValue(dict["ipv6"])) {
                 addresses.append(ipv6.contains("/") ? ipv6 : "\(ipv6)/128")
             }
-            let reserved = (dict["reserved"] as? [Any])?.compactMap { intValue($0) }
+            let reserved = parseReserved(dict["reserved"])
 
             return VPNNode(
                 name: name,
@@ -159,7 +180,7 @@ public enum ClashYAMLParser {
                 preSharedKey: nonEmpty(stringValue(dict["pre-shared-key"]) ?? stringValue(dict["preshared-key"])),
                 localAddresses: addresses.isEmpty ? ["10.0.0.2/32"] : addresses,
                 mtu: intValue(dict["mtu"]) ?? 1420,
-                reserved: (reserved?.count == 3) ? reserved : nil,
+                reserved: reserved,
                 allowedIPs: ["0.0.0.0/0", "::/0"],
                 subscriptionID: subscriptionID
             )
@@ -313,9 +334,45 @@ public enum ClashYAMLParser {
                 path: nonEmpty(pathVal) ?? "/",
                 host: nonEmpty(hostVal)
             )
+        case "httpupgrade":
+            let opts = (dict["httpupgrade-opts"] as? [String: Any]) ?? (dict["ws-opts"] as? [String: Any])
+            let headers = opts?["headers"] as? [String: Any]
+            var strHeaders: [String: String] = [:]
+            headers?.forEach { strHeaders[$0.key] = String(describing: $0.value) }
+            let host = nonEmpty(stringValue(opts?["host"])) ?? strHeaders["Host"] ?? strHeaders["host"]
+            let rawPath = nonEmpty(stringValue(opts?["path"])) ?? "/"
+            return VPNTransportConfig(
+                type: .httpupgrade,
+                path: rawPath,
+                host: nonEmpty(host),
+                headers: strHeaders.isEmpty ? nil : strHeaders
+            )
         default:
             return nil
         }
+    }
+
+    private static func validatedPort(_ port: Int?) -> Int? {
+        guard let port, (1...65535).contains(port) else { return nil }
+        return port
+    }
+
+    private static func parseReserved(_ value: Any?) -> [Int]? {
+        if let arr = value as? [Any] {
+            let ints = arr.compactMap { intValue($0) }.filter { (0...255).contains($0) }
+            return (arr.count == 3 && ints.count == 3) ? ints : nil
+        }
+        guard let str = nonEmpty(stringValue(value)) else { return nil }
+        if str.contains(",") {
+            let parts = str.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard parts.count == 3 else { return nil }
+            let ints = parts.compactMap(Int.init).filter { (0...255).contains($0) }
+            return ints.count == 3 ? ints : nil
+        }
+        if let data = Base64Helper.decodeData(str), data.count == 3 {
+            return data.map(Int.init)
+        }
+        return nil
     }
 
     private static func stringValue(_ value: Any?) -> String? {

@@ -25,7 +25,7 @@ struct LogsView: View {
             VStack(spacing: 0) {
                 Picker("View", selection: $selectedSection) {
                     Text("Logs").tag(0)
-                    Text("Connections (\(commandClient.connections.filter(\.isActive).count))").tag(1)
+                    Text("Connections (\(commandClient.activeConnectionCount))").tag(1)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
@@ -55,7 +55,7 @@ struct LogsView: View {
                         } label: {
                             Image(systemName: "xmark.circle")
                         }
-                        .disabled(commandClient.connections.filter(\.isActive).isEmpty)
+                        .disabled(commandClient.activeConnectionCount == 0)
                     } else {
                         HStack(spacing: 14) {
                             Button {
@@ -164,18 +164,11 @@ private struct ConfigPreviewSheet: View {
     @EnvironmentObject private var authManager: BiometricAuthManager
 
     @State private var showSecrets = false
-
-    private var rawConfigText: String {
-        vpnManager.previewConfig(
-            nodes: subscriptionService.activeNodesForConfig,
-            activeNodeID: subscriptionService.activeNodeID,
-            activeSubscription: subscriptionService.activeSubscription,
-            settings: subscriptionService.settings
-        )
-    }
+    @State private var cachedRawConfig = ""
+    @State private var cachedRedactedConfig = ""
 
     private var displayedConfigText: String {
-        showSecrets ? rawConfigText : SingBoxConfigGenerator.redactSecrets(in: rawConfigText)
+        showSecrets ? cachedRawConfig : cachedRedactedConfig
     }
 
     var body: some View {
@@ -191,6 +184,16 @@ private struct ConfigPreviewSheet: View {
             .background(XenZTheme.background)
             .navigationTitle("Active Config JSON")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                let raw = vpnManager.previewConfig(
+                    nodes: subscriptionService.activeNodesForConfig,
+                    activeNodeID: subscriptionService.activeNodeID,
+                    activeSubscription: subscriptionService.activeSubscription,
+                    settings: subscriptionService.settings
+                )
+                cachedRawConfig = raw
+                cachedRedactedConfig = SingBoxConfigGenerator.redactSecrets(in: raw)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }

@@ -129,6 +129,69 @@ enum LatencyTester {
         }
     }
 
+    private final class DNSProbeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<[String], Never>?
+        private var timeoutWorkItem: DispatchWorkItem?
+        private var finished = false
+        private var cancelledBeforeAttach = false
+
+        func attach(
+            host: String,
+            ipv4Only: Bool,
+            timeout: TimeInterval,
+            continuation: CheckedContinuation<[String], Never>,
+            queue: DispatchQueue
+        ) {
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.finish([])
+            }
+            lock.lock()
+            if finished || cancelledBeforeAttach || Task.isCancelled {
+                finished = true
+                lock.unlock()
+                continuation.resume(returning: [])
+                return
+            }
+            self.continuation = continuation
+            timeoutWorkItem = workItem
+            lock.unlock()
+
+            queue.asyncAfter(deadline: .now() + max(0.2, timeout), execute: workItem)
+            queue.async { [weak self] in
+                let addresses = LatencyTester.resolveHostBlocking(host, ipv4Only: ipv4Only)
+                self?.finish(addresses)
+            }
+        }
+
+        func cancel() {
+            finish([])
+        }
+
+        private func finish(_ addresses: [String]) {
+            let pendingContinuation: CheckedContinuation<[String], Never>?
+            let pendingTimeout: DispatchWorkItem?
+
+            lock.lock()
+            cancelledBeforeAttach = true
+            if !finished, let existing = continuation {
+                finished = true
+                continuation = nil
+                pendingContinuation = existing
+                pendingTimeout = timeoutWorkItem
+                timeoutWorkItem = nil
+            } else {
+                pendingContinuation = nil
+                pendingTimeout = timeoutWorkItem
+                timeoutWorkItem = nil
+            }
+            lock.unlock()
+
+            pendingTimeout?.cancel()
+            pendingContinuation?.resume(returning: addresses)
+        }
+    }
+
     static func resolveHost(_ host: String, ipv4Only: Bool = false, timeout: TimeInterval = 2.0) async -> [String] {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
@@ -145,18 +208,19 @@ enum LatencyTester {
             return [embedded]
         }
 
-        let timeoutNs = UInt64(max(0.2, timeout) * 1_000_000_000)
-        return await withTaskGroup(of: [String]?.self) { group in
-            group.addTask(priority: .utility) {
-                Self.resolveHostBlocking(trimmed, ipv4Only: ipv4Only)
+        let box = DNSProbeBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                box.attach(
+                    host: trimmed,
+                    ipv4Only: ipv4Only,
+                    timeout: timeout,
+                    continuation: continuation,
+                    queue: sharedQueue
+                )
             }
-            group.addTask(priority: .utility) {
-                try? await Task.sleep(nanoseconds: timeoutNs)
-                return []
-            }
-            let first = await group.next() ?? []
-            group.cancelAll()
-            return first ?? []
+        } onCancel: {
+            box.cancel()
         }
     }
 

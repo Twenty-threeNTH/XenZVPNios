@@ -106,6 +106,7 @@ final class TunnelCommandClient: ObservableObject {
     @Published private(set) var groupItemDelays: [String: Int] = [:]
     @Published private(set) var isRunningURLTest = false
     @Published private(set) var connections: [ActiveConnectionItem] = []
+    @Published private(set) var activeConnectionCount: Int = 0
     @Published private(set) var isPowerSavingActive = false
 
     var uplinkBps: Int64 { telemetry.uplinkBps }
@@ -128,6 +129,7 @@ final class TunnelCommandClient: ObservableObject {
     private let maxLogCount = 350
     nonisolated static let maxValidDelayMs = 65_534
     private var connectionMap: [String: ActiveConnectionItem] = [:]
+    private var connectionObserversCount = 0
     private let maxConnections = 250
     private var latestURLTestTime: Int64 = 0
     private var lastURLTestUpdateSeq: UInt64 = 0
@@ -256,6 +258,7 @@ final class TunnelCommandClient: ObservableObject {
         if clearRuntimeState {
             connectionMap.removeAll()
             connections.removeAll()
+            activeConnectionCount = 0
             autoSelectedNodeTag = ""
             selectedGroupTag = ""
             groupItemDelays.removeAll()
@@ -499,16 +502,40 @@ final class TunnelCommandClient: ObservableObject {
         }
     }
 
+    func beginConnectionsObserving() {
+        connectionObserversCount += 1
+        if connectionObserversCount == 1 {
+            publishConnectionsSnapshot()
+        }
+    }
+
+    func endConnectionsObserving() {
+        connectionObserversCount = max(0, connectionObserversCount - 1)
+    }
+
+    private func publishConnectionsSnapshot() {
+        var sorted = Array(connectionMap.values).sorted { $0.createdAtMs > $1.createdAtMs }
+        if sorted.count > maxConnections {
+            for item in sorted[maxConnections...] {
+                connectionMap.removeValue(forKey: item.id)
+            }
+            sorted = Array(sorted.prefix(maxConnections))
+        }
+        connections = sorted
+    }
+
     private func applyConnectionEvents(reset: Bool, events: [ParsedConnectionEvent], token: UInt64) {
         guard isCurrent(token: token) else { return }
         if reset {
             connectionMap.removeAll()
         }
 
+        var mutated = reset
         for event in events {
             switch event {
             case .added(let item):
                 connectionMap[item.id] = item
+                mutated = true
             case .updated(let id, let upDelta, let downDelta):
                 if var existing = connectionMap[id] {
                     existing.uplinkBps = upDelta
@@ -516,6 +543,7 @@ final class TunnelCommandClient: ObservableObject {
                     existing.uplinkTotal += upDelta
                     existing.downlinkTotal += downDelta
                     connectionMap[id] = existing
+                    mutated = true
                 }
             case .closed(let id, let closedAtMs, let snapshot):
                 if var item = snapshot ?? connectionMap[id] {
@@ -523,24 +551,36 @@ final class TunnelCommandClient: ObservableObject {
                     item.uplinkBps = 0
                     item.downlinkBps = 0
                     connectionMap[id] = item
+                    mutated = true
                 }
             }
         }
 
         let cutoffMs = Int64(Date().timeIntervalSince1970 * 1000) - 120_000
+        let countBeforeEvict = connectionMap.count
         connectionMap = connectionMap.filter { _, item in
             item.closedAtMs == 0 || item.closedAtMs >= cutoffMs
         }
+        let evicted = connectionMap.count != countBeforeEvict
 
-        var sorted = Array(connectionMap.values).sorted { $0.createdAtMs > $1.createdAtMs }
-        if sorted.count > maxConnections {
-            let overflow = sorted[maxConnections...]
-            for item in overflow {
-                connectionMap.removeValue(forKey: item.id)
+        guard mutated || evicted else { return }
+
+        if connectionObserversCount > 0 {
+            publishConnectionsSnapshot()
+        } else if connectionMap.count > maxConnections {
+            let overflowKeys = connectionMap.values
+                .sorted { $0.createdAtMs > $1.createdAtMs }
+                .dropFirst(maxConnections)
+                .map(\.id)
+            for id in overflowKeys {
+                connectionMap.removeValue(forKey: id)
             }
-            sorted = Array(sorted.prefix(maxConnections))
         }
-        connections = sorted
+
+        let newActiveCount = connectionMap.values.reduce(0) { $0 + ($1.isActive ? 1 : 0) }
+        if activeConnectionCount != newActiveCount {
+            activeConnectionCount = newActiveCount
+        }
     }
 
     // MARK: - ObjC LibboxCommandClientHandlerProtocol Bridge

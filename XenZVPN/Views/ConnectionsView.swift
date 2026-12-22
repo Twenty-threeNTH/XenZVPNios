@@ -40,7 +40,7 @@ struct ConnectionsView: View {
                         } label: {
                             Label("Close All", systemImage: "xmark.circle")
                         }
-                        .disabled(commandClient.connections.filter(\.isActive).isEmpty)
+                        .disabled(commandClient.activeConnectionCount == 0)
                     }
                 }
         }
@@ -132,6 +132,12 @@ struct ConnectionsContentView: View {
             } else {
                 connectionsList(items, now: Date())
             }
+        }
+        .onAppear {
+            commandClient.beginConnectionsObserving()
+        }
+        .onDisappear {
+            commandClient.endConnectionsObserving()
         }
     }
 

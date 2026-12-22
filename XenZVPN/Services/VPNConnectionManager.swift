@@ -520,13 +520,26 @@ final class VPNConnectionManager: ObservableObject {
         quotaSummary: String? = nil
     ) {
         let existing = store.loadWidgetStatus()
+        let newIsConnected = (status == .connected)
+        let newStatusText = statusText
+        let resolvedQuota = quotaSummary ?? existing?.quotaSummary
+        if let existing,
+           existing.isConnected == newIsConnected,
+           existing.statusText == newStatusText,
+           existing.activeServerName == activeServerName,
+           existing.activeProtocol == activeProtocol,
+           existing.routingMode == routingMode,
+           existing.quotaSummary == resolvedQuota
+        {
+            return
+        }
         store.saveWidgetStatus(WidgetVPNStatus(
-            isConnected: status == .connected,
-            statusText: statusText,
+            isConnected: newIsConnected,
+            statusText: newStatusText,
             activeServerName: activeServerName,
             activeProtocol: activeProtocol,
             routingMode: routingMode,
-            quotaSummary: quotaSummary ?? existing?.quotaSummary,
+            quotaSummary: resolvedQuota,
             updatedAt: Date()
         ))
         WidgetCenter.shared.reloadAllTimelines()
@@ -614,15 +627,26 @@ final class VPNConnectionManager: ObservableObject {
         activeNodeID: UUID?,
         settings: VPNSettings
     ) async -> [String: [String]] {
-        let targets: [VPNNode]
+        let roots: [VPNNode]
         if settings.autoSelectFastest {
-            targets = Array(nodes.prefix(5))
+            roots = Array(nodes.prefix(5))
         } else if let activeNodeID, let match = nodes.first(where: { $0.id == activeNodeID }) {
-            targets = [match]
+            roots = [match]
         } else if let first = nodes.first {
-            targets = [first]
+            roots = [first]
         } else {
             return [:]
+        }
+
+        let nodesByID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var targets: [VPNNode] = []
+        var visited = Set<UUID>()
+        for root in roots {
+            var current: VPNNode? = root
+            while let node = current, visited.insert(node.id).inserted {
+                targets.append(node)
+                current = node.detourNodeID.flatMap { nodesByID[$0] }
+            }
         }
 
         var uniqueHosts: [String] = []

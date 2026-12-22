@@ -24,6 +24,8 @@ struct BackupFileDocument: FileDocument {
 }
 
 struct BackupRestoreSheet: View {
+    private static let maxBackupBytes = 20 * 1024 * 1024
+
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var subscriptionService: SubscriptionService
 
@@ -37,6 +39,7 @@ struct BackupRestoreSheet: View {
     @State private var showImporter = false
     @State private var showImportPasswordAlert = false
 
+    @State private var isWorking = false
     @State private var feedbackMessage: String?
     @State private var isError = false
 
@@ -53,10 +56,16 @@ struct BackupRestoreSheet: View {
                     Button {
                         prepareExport()
                     } label: {
-                        Label("Export Encrypted Backup (.xenzbackup)", systemImage: "square.and.arrow.up")
-                            .foregroundStyle(XenZTheme.cyan)
+                        HStack(spacing: 8) {
+                            Label("Export Encrypted Backup (.xenzbackup)", systemImage: "square.and.arrow.up")
+                                .foregroundStyle(XenZTheme.cyan)
+                            if isWorking {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
                     }
-                    .disabled(exportPassword.count < BackupCrypto.minimumPasswordLength || exportPassword != confirmPassword)
+                    .disabled(isWorking || exportPassword.count < BackupCrypto.minimumPasswordLength || exportPassword != confirmPassword)
 
                     if iCloudAvailable {
                         Button {
@@ -65,7 +74,7 @@ struct BackupRestoreSheet: View {
                             Label("Sync Backup to iCloud Container", systemImage: "icloud.and.arrow.up")
                                 .foregroundStyle(XenZTheme.emerald)
                         }
-                        .disabled(exportPassword.count < BackupCrypto.minimumPasswordLength || exportPassword != confirmPassword)
+                        .disabled(isWorking || exportPassword.count < BackupCrypto.minimumPasswordLength || exportPassword != confirmPassword)
                     }
                 } header: {
                     Text("Export (AES-256-GCM)")
@@ -81,6 +90,7 @@ struct BackupRestoreSheet: View {
                         Label("Restore from Files / iCloud Drive", systemImage: "square.and.arrow.down")
                             .foregroundStyle(XenZTheme.amber)
                     }
+                    .disabled(isWorking)
                 } header: {
                     Text("Restore")
                 } footer: {
@@ -142,7 +152,20 @@ struct BackupRestoreSheet: View {
                         if accessed { url.stopAccessingSecurityScopedResource() }
                     }
                     do {
-                        pendingImportData = try Data(contentsOf: url)
+                        if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                           fileSize > Self.maxBackupBytes
+                        {
+                            isError = true
+                            feedbackMessage = "Backup file exceeds the 20 MB safety limit."
+                            return
+                        }
+                        let data = try Data(contentsOf: url)
+                        guard data.count <= Self.maxBackupBytes else {
+                            isError = true
+                            feedbackMessage = "Backup file exceeds the 20 MB safety limit."
+                            return
+                        }
+                        pendingImportData = data
                         importPassword = ""
                         showImportPasswordAlert = true
                     } catch {
@@ -168,40 +191,83 @@ struct BackupRestoreSheet: View {
         }
     }
 
+    private func currentStateSnapshot() -> PersistedAppState {
+        PersistedAppState(
+            subscriptions: subscriptionService.subscriptions,
+            activeNodeID: subscriptionService.activeNodeID,
+            activeSubscriptionID: subscriptionService.activeSubscriptionID,
+            settings: subscriptionService.settings
+        )
+    }
+
     private func prepareExport() {
-        do {
-            let encrypted = try subscriptionService.exportEncryptedBackup(password: exportPassword)
-            exportDocument = BackupFileDocument(data: encrypted)
-            showExporter = true
-            isError = false
-            feedbackMessage = nil
-        } catch {
-            isError = true
-            feedbackMessage = error.localizedDescription
+        guard !isWorking else { return }
+        let snapshot = currentStateSnapshot()
+        let password = exportPassword
+        isWorking = true
+        isError = false
+        feedbackMessage = nil
+        Task {
+            do {
+                let encrypted = try await Task.detached(priority: .userInitiated) {
+                    try BackupCrypto.encrypt(state: snapshot, password: password)
+                }.value
+                exportDocument = BackupFileDocument(data: encrypted)
+                showExporter = true
+            } catch {
+                isError = true
+                feedbackMessage = error.localizedDescription
+            }
+            isWorking = false
         }
     }
 
     private func saveDirectToiCloud() {
-        do {
-            let url = try subscriptionService.saveBackupToiCloud(password: exportPassword)
-            isError = false
-            feedbackMessage = "Synced encrypted backup to \(url.lastPathComponent)."
-        } catch {
+        guard !isWorking else { return }
+        guard let url = subscriptionService.iCloudBackupURL() else {
             isError = true
-            feedbackMessage = error.localizedDescription
+            feedbackMessage = "iCloud container is unavailable on this build. Use Export Backup to save directly to iCloud Drive in Files."
+            return
+        }
+        let snapshot = currentStateSnapshot()
+        let password = exportPassword
+        isWorking = true
+        isError = false
+        feedbackMessage = nil
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    let encrypted = try BackupCrypto.encrypt(state: snapshot, password: password)
+                    try encrypted.write(to: url, options: [.atomic])
+                }.value
+                feedbackMessage = "Synced encrypted backup to \(url.lastPathComponent)."
+            } catch {
+                isError = true
+                feedbackMessage = error.localizedDescription
+            }
+            isWorking = false
         }
     }
 
     private func restorePendingBackup() {
-        guard let data = pendingImportData else { return }
-        do {
-            try subscriptionService.importEncryptedBackup(data: data, password: importPassword)
-            isError = false
-            feedbackMessage = "Backup restored successfully."
-            pendingImportData = nil
-        } catch {
-            isError = true
-            feedbackMessage = error.localizedDescription
+        guard !isWorking, let data = pendingImportData else { return }
+        let password = importPassword
+        isWorking = true
+        isError = false
+        feedbackMessage = nil
+        Task {
+            do {
+                let restored = try await Task.detached(priority: .userInitiated) {
+                    try BackupCrypto.decrypt(data: data, password: password)
+                }.value
+                subscriptionService.applyRestoredState(restored)
+                feedbackMessage = "Backup restored successfully."
+                pendingImportData = nil
+            } catch {
+                isError = true
+                feedbackMessage = error.localizedDescription
+            }
+            isWorking = false
         }
     }
 }
