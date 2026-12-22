@@ -244,16 +244,40 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
-    func updateOnDemand(enabled: Bool) async {
+    /// Builds On-Demand rules: trusted SSIDs disconnect, Wi-Fi / cellular connect, everything else ignored.
+    static func onDemandRules(for settings: VPNSettings) -> [NEOnDemandRule] {
+        var rules: [NEOnDemandRule] = []
+        let ssids = settings.trustedSSIDs.filter { !$0.isEmpty }
+        if !ssids.isEmpty {
+            let trusted = NEOnDemandRuleDisconnect()
+            trusted.interfaceTypeMatch = .wiFi
+            trusted.ssidMatch = ssids
+            rules.append(trusted)
+        }
+        let probe = URL(string: "http://captive.apple.com")
+        if settings.onDemandWiFi {
+            let wifi = NEOnDemandRuleConnect()
+            wifi.interfaceTypeMatch = .wiFi
+            wifi.probeURL = probe
+            rules.append(wifi)
+        }
+        if settings.onDemandCellular {
+            let cell = NEOnDemandRuleConnect()
+            cell.interfaceTypeMatch = .cellular
+            cell.probeURL = probe
+            rules.append(cell)
+        }
+        rules.append(NEOnDemandRuleIgnore())
+        return rules
+    }
+
+    func updateOnDemand(enabled: Bool, settings: VPNSettings) async {
         guard let manager else { return }
         do {
             try await manager.loadFromPreferences()
             manager.isOnDemandEnabled = enabled
             if enabled {
-                let rule = NEOnDemandRuleConnect()
-                rule.interfaceTypeMatch = .any
-                rule.probeURL = URL(string: "http://captive.apple.com")
-                manager.onDemandRules = [rule]
+                manager.onDemandRules = Self.onDemandRules(for: settings)
             } else {
                 manager.onDemandRules = nil
             }
@@ -460,10 +484,7 @@ final class VPNConnectionManager: ObservableObject {
         target.isEnabled = true
         target.isOnDemandEnabled = settings.onDemandEnabled
         if settings.onDemandEnabled {
-            let rule = NEOnDemandRuleConnect()
-            rule.interfaceTypeMatch = .any
-            rule.probeURL = URL(string: "http://captive.apple.com")
-            target.onDemandRules = [rule]
+            target.onDemandRules = Self.onDemandRules(for: settings)
         } else {
             target.onDemandRules = nil
         }

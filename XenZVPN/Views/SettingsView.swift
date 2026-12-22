@@ -1,5 +1,6 @@
 import Libbox
 import SwiftUI
+import UniformTypeIdentifiers
 import XenZCore
 
 struct SettingsView: View {
@@ -9,6 +10,8 @@ struct SettingsView: View {
 
     @State private var showPaywall = false
     @State private var showDiagnostics = false
+    @State private var trustedSSIDText = ""
+    @State private var showBackupImporter = false
     @AppStorage("autoFailover") private var autoFailover = true
     @State private var bypassDomainsText = ""
 
@@ -108,9 +111,30 @@ struct SettingsView: View {
                         get: { subscriptionService.settings.onDemandEnabled },
                         set: { value in
                             subscriptionService.updateSettings { $0.onDemandEnabled = value }
-                            Task { await vpnManager.updateOnDemand(enabled: value) }
+                            refreshOnDemand()
                         }
                     ))
+                    if subscriptionService.settings.onDemandEnabled {
+                        Toggle("  Auto-connect on Wi-Fi", isOn: Binding(
+                            get: { subscriptionService.settings.onDemandWiFi },
+                            set: { v in subscriptionService.updateSettings { $0.onDemandWiFi = v }; refreshOnDemand() }
+                        ))
+                        Toggle("  Auto-connect on Cellular", isOn: Binding(
+                            get: { subscriptionService.settings.onDemandCellular },
+                            set: { v in subscriptionService.updateSettings { $0.onDemandCellular = v }; refreshOnDemand() }
+                        ))
+                        TextField("Trusted Wi-Fi names (comma separated)", text: $trustedSSIDText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.subheadline)
+                            .onSubmit {
+                                let names = trustedSSIDText.split(separator: ",")
+                                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                                    .filter { !$0.isEmpty }
+                                subscriptionService.updateSettings { $0.trustedSSIDs = names }
+                                refreshOnDemand()
+                            }
+                    }
                 } header: {
                     Text("Routing & Tunnel")
                 } footer: {
@@ -202,6 +226,20 @@ struct SettingsView: View {
                 }
                 .listRowBackground(XenZTheme.card)
 
+                Section("Backup") {
+                    if let url = backupFileURL() {
+                        ShareLink(item: url) {
+                            Label("Export Backup (subscriptions + settings)", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    Button {
+                        showBackupImporter = true
+                    } label: {
+                        Label("Import Backup", systemImage: "square.and.arrow.down")
+                    }
+                }
+                .listRowBackground(XenZTheme.card)
+
                 Section("Diagnostics") {
                     Button {
                         showDiagnostics = true
@@ -232,6 +270,17 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showPaywall) {
                 PaywallView()
+            }
+            .fileImporter(isPresented: $showBackupImporter, allowedContentTypes: [.json]) { result in
+                guard case let .success(url) = result else { return }
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                if let data = try? Data(contentsOf: url) {
+                    subscriptionService.importBackup(data)
+                }
+            }
+            .onAppear {
+                trustedSSIDText = subscriptionService.settings.trustedSSIDs.joined(separator: ", ")
             }
             .sheet(isPresented: $showDiagnostics) {
                 DiagnosticsView()
@@ -266,6 +315,18 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
+    }
+
+    private func backupFileURL() -> URL? {
+        guard let data = subscriptionService.exportBackupData() else { return nil }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("XenZVPN-backup.json")
+        try? data.write(to: url, options: .atomic)
+        return url
+    }
+
+    private func refreshOnDemand() {
+        let current = subscriptionService.settings
+        Task { await vpnManager.updateOnDemand(enabled: current.onDemandEnabled, settings: current) }
     }
 
     private func remoteDNSPresetButton(_ label: String, value: String) -> some View {

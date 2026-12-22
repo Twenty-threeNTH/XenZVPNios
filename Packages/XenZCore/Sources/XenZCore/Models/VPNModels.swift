@@ -399,6 +399,9 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     public var directDNS: String
     public var autoUpdateOnLaunch: Bool
     public var onDemandEnabled: Bool
+    public var onDemandWiFi: Bool = true
+    public var onDemandCellular: Bool = true
+    public var trustedSSIDs: [String] = []
     public var logLevel: String
     public var customBypassDomains: [String]
     public var urlTestURL: String
@@ -472,6 +475,9 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         directDNS = try c.decodeIfPresent(String.self, forKey: .directDNS) ?? "local"
         autoUpdateOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateOnLaunch) ?? true
         onDemandEnabled = try c.decodeIfPresent(Bool.self, forKey: .onDemandEnabled) ?? false
+        onDemandWiFi = try c.decodeIfPresent(Bool.self, forKey: .onDemandWiFi) ?? true
+        onDemandCellular = try c.decodeIfPresent(Bool.self, forKey: .onDemandCellular) ?? true
+        trustedSSIDs = try c.decodeIfPresent([String].self, forKey: .trustedSSIDs) ?? []
         logLevel = try c.decodeIfPresent(String.self, forKey: .logLevel) ?? "info"
         customBypassDomains = try c.decodeIfPresent([String].self, forKey: .customBypassDomains) ?? []
         urlTestURL = try c.decodeIfPresent(String.self, forKey: .urlTestURL) ?? "https://www.gstatic.com/generate_204"

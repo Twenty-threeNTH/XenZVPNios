@@ -248,6 +248,7 @@ final class SubscriptionService: ObservableObject {
             subscriptions[idx].lastError = nil
             if let userInfo = headers.userInfo {
                 subscriptions[idx].userInfo = userInfo
+                UsageAlerts.check(subscriptions[idx])
             }
             if let interval = headers.updateIntervalHours {
                 subscriptions[idx].autoUpdateIntervalHours = interval
@@ -560,5 +561,36 @@ extension SubscriptionService {
         subscriptions[s].nodes.insert(copy, at: n + 1)
         save()
         showToast("Duplicated \"\(node.name)\"")
+    }
+
+    // MARK: - Backup
+
+    func exportBackupData() -> Data? {
+        let state = PersistedAppState(
+            subscriptions: subscriptions,
+            activeNodeID: activeNodeID,
+            activeSubscriptionID: activeSubscriptionID,
+            settings: settings
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try? encoder.encode(state)
+    }
+
+    func importBackup(_ data: Data) {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let state = try? decoder.decode(PersistedAppState.self, from: data) else {
+            showToast("Invalid backup file")
+            return
+        }
+        subscriptions = state.subscriptions
+        settings = state.settings
+        activeSubscriptionID = state.activeSubscriptionID
+        activeNodeID = state.activeNodeID
+        normalizeSelection()
+        save()
+        showToast("Backup restored (\(state.subscriptions.count) subscriptions)")
     }
 }
