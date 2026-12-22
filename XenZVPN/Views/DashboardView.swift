@@ -317,7 +317,12 @@ struct DashboardView: View {
                 quickToolButton(title: "Conns (\(commandClient.connections.filter(\.isActive).count))", icon: "network", color: Color.purple) {
                     showConnections = true
                 }
-                quickToolButton(title: "Restart", icon: "arrow.clockwise", color: XenZTheme.rose) {
+                quickToolButton(
+                    title: vpnManager.isBusy ? "Restarting…" : "Restart",
+                    icon: "arrow.clockwise",
+                    color: XenZTheme.rose,
+                    disabled: vpnManager.isBusy
+                ) {
                     Task {
                         await vpnManager.restartTunnel(
                             nodes: subscriptionService.activeNodesForConfig,
@@ -332,7 +337,13 @@ struct DashboardView: View {
         }
     }
 
-    private func quickToolButton(title: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
+    private func quickToolButton(
+        title: String,
+        icon: String,
+        color: Color,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
@@ -346,8 +357,10 @@ struct DashboardView: View {
             .padding(.vertical, 8)
             .background(XenZTheme.card, in: Capsule())
             .overlay(Capsule().stroke(color.opacity(0.35), lineWidth: 1))
+            .opacity(disabled ? 0.55 : 1.0)
         }
         .buttonStyle(.plain)
+        .disabled(disabled)
     }
 
     private func cycleRoutingMode() {
@@ -476,6 +489,14 @@ struct DashboardView: View {
                 return delay
             }
             return nil
+        }
+        if vpnManager.isConnected,
+           let node = subscriptionService.activeNode,
+           let tag = SingBoxConfigGenerator.outboundTagMap(for: subscriptionService.activeNodesForConfig)[node.id],
+           let live = commandClient.groupItemDelays[tag],
+           live > 0
+        {
+            return live
         }
         return subscriptionService.activeNode?.latencyMs
     }
@@ -857,9 +878,22 @@ private struct QuickNodePickerSheet: View {
                     }
                 }
 
+                let activeTagMap: [UUID: String] = vpnManager.isConnected
+                    ? SingBoxConfigGenerator.outboundTagMap(for: subscriptionService.activeNodesForConfig)
+                    : [:]
                 ForEach(subscriptionService.subscriptions) { sub in
                     Section(sub.name) {
                         ForEach(sub.nodes) { node in
+                            let liveMs: Int? = {
+                                if subscriptionService.activeSubscription?.id == sub.id,
+                                   let tag = activeTagMap[node.id],
+                                   let live = commandClient.groupItemDelays[tag],
+                                   live > 0
+                                {
+                                    return live
+                                }
+                                return node.latencyMs
+                            }()
                             Button {
                                 subscriptionService.selectNode(node)
                                 switchIfConnected(targetNode: node)
@@ -875,7 +909,7 @@ private struct QuickNodePickerSheet: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    if let ms = node.latencyMs, ms > 0 {
+                                    if let ms = liveMs, ms > 0 {
                                         Text("\(ms) ms")
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)

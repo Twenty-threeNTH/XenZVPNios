@@ -4,6 +4,7 @@ import XenZCore
 struct NodeEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var subscriptionService: SubscriptionService
+    @EnvironmentObject private var vpnManager: VPNConnectionManager
 
     let editingNode: VPNNode?
     let subscriptionID: UUID?
@@ -77,7 +78,14 @@ struct NodeEditorSheet: View {
         } else {
             pool = subscriptionService.activeNodesForConfig
         }
-        return pool.filter { $0.id != editingNode?.id }
+        return pool.filter { candidate in
+            guard let currentID = editingNode?.id else { return true }
+            return !SingBoxConfigGenerator.wouldCreateDetourCycle(
+                nodeID: currentID,
+                proposedDetourID: candidate.id,
+                in: pool
+            )
+        }
     }
 
     private var supportsTLS: Bool {
@@ -214,7 +222,7 @@ struct NodeEditorSheet: View {
             }
             if selectedProtocol == .trojan || selectedProtocol == .shadowsocks ||
                 selectedProtocol == .hysteria2 || selectedProtocol == .tuic ||
-                selectedProtocol == .anytls || selectedProtocol == .shadowtls ||
+                selectedProtocol == .anytls || (selectedProtocol == .shadowtls && shadowTLSVersion >= 2) ||
                 selectedProtocol == .socks || selectedProtocol == .http
             {
                 TextField(
@@ -397,11 +405,14 @@ struct NodeEditorSheet: View {
             : name.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let earlyDataInt = Int(wsEarlyData.trimmingCharacters(in: .whitespacesAndNewlines))
+        let cleanTransportPath = transportPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTransportHost = transportHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanGRPCService = grpcServiceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let transport: VPNTransportConfig? = (!supportsTransport || transportType == .tcp) ? nil : VPNTransportConfig(
             type: transportType,
-            path: transportType == .grpc ? nil : (transportPath.isEmpty ? "/" : transportPath),
-            host: transportHost.isEmpty ? nil : transportHost,
-            serviceName: transportType == .grpc ? grpcServiceName : nil,
+            path: transportType == .grpc ? nil : (cleanTransportPath.isEmpty ? "/" : cleanTransportPath),
+            host: cleanTransportHost.isEmpty ? nil : cleanTransportHost,
+            serviceName: transportType == .grpc ? cleanGRPCService : nil,
             maxEarlyData: (transportType == .ws && (earlyDataInt ?? 0) > 0) ? earlyDataInt : nil,
             earlyDataHeaderName: (transportType == .ws && (earlyDataInt ?? 0) > 0) ? "Sec-WebSocket-Protocol" : nil
         )
@@ -411,6 +422,11 @@ struct NodeEditorSheet: View {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
+        let cleanSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanFP = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRealityPub = realityPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRealitySid = realityShortId.trimmingCharacters(in: .whitespacesAndNewlines)
+
         let tls: VPNTLSConfig?
         if !supportsTLS {
             tls = nil
@@ -418,12 +434,12 @@ struct NodeEditorSheet: View {
             let finalALPN = (selectedProtocol == .tuic && alpnList.isEmpty) ? ["h3"] : alpnList
             tls = VPNTLSConfig(
                 enabled: true,
-                serverName: sni.isEmpty ? host : sni,
+                serverName: cleanSNI.isEmpty ? host : cleanSNI,
                 insecure: insecure,
                 alpn: finalALPN,
-                fingerprint: fingerprint.isEmpty ? nil : fingerprint,
-                realityPublicKey: (selectedProtocol == .vless && !realityPublicKey.isEmpty) ? realityPublicKey : nil,
-                realityShortId: (selectedProtocol == .vless && !realityShortId.isEmpty) ? realityShortId : nil
+                fingerprint: cleanFP.isEmpty ? nil : cleanFP,
+                realityPublicKey: (selectedProtocol == .vless && !cleanRealityPub.isEmpty) ? cleanRealityPub : nil,
+                realityShortId: (selectedProtocol == .vless && !cleanRealitySid.isEmpty) ? cleanRealitySid : nil
             )
         } else {
             tls = nil
@@ -432,6 +448,17 @@ struct NodeEditorSheet: View {
         let addrs = wgAddress.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         let cleanUUID = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMethod = method.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanObfsPassword = obfsPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHeartbeat = heartbeat.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanIdleCheck = idleCheckInterval.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanIdleTimeout = idleTimeout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keepPassword = selectedProtocol != .wireguard && !(selectedProtocol == .shadowtls && shadowTLSVersion == 1)
+
+        let endpointChanged: Bool = {
+            guard let existing = editingNode else { return false }
+            return existing.server != host || existing.port != port || existing.protocol != selectedProtocol
+        }()
 
         let node = VPNNode(
             id: editingNode?.id ?? UUID(),
@@ -440,39 +467,49 @@ struct NodeEditorSheet: View {
             server: host,
             port: port,
             uuid: (selectedProtocol == .vless || selectedProtocol == .vmess || selectedProtocol == .tuic) ? cleanUUID : nil,
-            flow: (selectedProtocol == .vless && !flow.isEmpty) ? flow.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            flow: (selectedProtocol == .vless && !flow.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? flow.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
             security: selectedProtocol == .vmess ? vmessSecurity : nil,
-            alterId: selectedProtocol == .vmess ? (Int(vmessAlterId) ?? 0) : nil,
-            password: selectedProtocol == .wireguard ? nil : (password.isEmpty ? nil : password),
-            method: selectedProtocol == .shadowsocks ? (method.isEmpty ? "aes-256-gcm" : method) : nil,
-            obfsType: (selectedProtocol == .hysteria2 && !obfsPassword.isEmpty) ? "salamander" : nil,
-            obfsPassword: (selectedProtocol == .hysteria2 && !obfsPassword.isEmpty) ? obfsPassword : nil,
-            upMbps: selectedProtocol == .hysteria2 ? Int(upMbps) : nil,
-            downMbps: selectedProtocol == .hysteria2 ? Int(downMbps) : nil,
+            alterId: selectedProtocol == .vmess ? (Int(vmessAlterId.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) : nil,
+            password: keepPassword ? (password.isEmpty ? nil : password) : nil,
+            method: selectedProtocol == .shadowsocks ? (cleanMethod.isEmpty ? "aes-256-gcm" : cleanMethod) : nil,
+            obfsType: (selectedProtocol == .hysteria2 && !cleanObfsPassword.isEmpty) ? "salamander" : nil,
+            obfsPassword: (selectedProtocol == .hysteria2 && !cleanObfsPassword.isEmpty) ? cleanObfsPassword : nil,
+            upMbps: selectedProtocol == .hysteria2 ? Int(upMbps.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
+            downMbps: selectedProtocol == .hysteria2 ? Int(downMbps.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
             privateKey: selectedProtocol == .wireguard ? wgPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
             publicKey: selectedProtocol == .wireguard ? wgPublicKey.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
-            preSharedKey: (selectedProtocol == .wireguard && !wgPSK.isEmpty) ? wgPSK.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            preSharedKey: (selectedProtocol == .wireguard && !wgPSK.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? wgPSK.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
             localAddresses: selectedProtocol == .wireguard ? (addrs.isEmpty ? ["10.0.0.2/32"] : addrs) : nil,
-            mtu: selectedProtocol == .wireguard ? (Int(wgMTU) ?? 1420) : nil,
+            mtu: selectedProtocol == .wireguard ? (Int(wgMTU.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1420) : nil,
             username: ((selectedProtocol == .socks || selectedProtocol == .http) && !cleanUser.isEmpty) ? cleanUser : nil,
             congestionControl: selectedProtocol == .tuic ? congestionControl : nil,
             udpRelayMode: selectedProtocol == .tuic ? udpRelayMode : nil,
             zeroRTTHandshake: selectedProtocol == .tuic ? zeroRTTHandshake : nil,
-            heartbeat: (selectedProtocol == .tuic && !heartbeat.isEmpty) ? heartbeat : nil,
-            idleSessionCheckInterval: (selectedProtocol == .anytls && !idleCheckInterval.isEmpty) ? idleCheckInterval : nil,
-            idleSessionTimeout: (selectedProtocol == .anytls && !idleTimeout.isEmpty) ? idleTimeout : nil,
-            minIdleSession: selectedProtocol == .anytls ? Int(minIdleSession) : nil,
+            heartbeat: (selectedProtocol == .tuic && !cleanHeartbeat.isEmpty) ? cleanHeartbeat : nil,
+            idleSessionCheckInterval: (selectedProtocol == .anytls && !cleanIdleCheck.isEmpty) ? cleanIdleCheck : nil,
+            idleSessionTimeout: (selectedProtocol == .anytls && !cleanIdleTimeout.isEmpty) ? cleanIdleTimeout : nil,
+            minIdleSession: selectedProtocol == .anytls ? Int(minIdleSession.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
             shadowTLSVersion: selectedProtocol == .shadowtls ? shadowTLSVersion : nil,
             detourNodeID: detourNodeID,
             transport: transport,
             tls: tls,
             subscriptionID: subscriptionID ?? editingNode?.subscriptionID,
-            latencyMs: editingNode?.latencyMs,
+            latencyMs: endpointChanged ? nil : editingNode?.latencyMs,
             originalURI: nil
         )
 
         if let existing = editingNode, let targetSubID = subscriptionID ?? existing.subscriptionID {
             subscriptionService.updateNode(node, in: targetSubID)
+            if vpnManager.isConnected && (subscriptionService.activeNodeID == node.id || subscriptionService.settings.autoSelectFastest) {
+                Task {
+                    await vpnManager.hotReload(
+                        nodes: subscriptionService.activeNodesForConfig,
+                        activeNodeID: subscriptionService.activeNodeID,
+                        activeSubscription: subscriptionService.activeSubscription,
+                        settings: subscriptionService.settings
+                    )
+                }
+            }
         } else {
             subscriptionService.addManualNode(node)
         }

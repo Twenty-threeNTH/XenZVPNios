@@ -1,4 +1,5 @@
 import Foundation
+import Libbox
 import XenZCore
 
 private final class SubscriptionSessionDelegate: NSObject, URLSessionTaskDelegate {
@@ -33,6 +34,7 @@ final class SubscriptionService: ObservableObject {
     @Published var isRefreshing = false
     @Published var isTestingLatency = false
     @Published var toastMessage: String?
+    @Published var pendingBackupImportData: Data?
 
     private let store = SharedContainerStore.shared
     private let session: URLSession
@@ -40,6 +42,7 @@ final class SubscriptionService: ObservableObject {
     private let persistenceQueue = DispatchQueue(label: "com.xenzvpn.ios.persistence", qos: .utility)
 
     init() {
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1"
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -49,7 +52,7 @@ final class SubscriptionService: ObservableObject {
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 35
         config.httpAdditionalHeaders = [
-            "User-Agent": "XenZVPN/1.2 (iOS; sing-box 1.14.10)",
+            "User-Agent": "XenZVPN/\(appVersion) (iOS; sing-box \(LibboxVersion()))",
         ]
         session = URLSession(configuration: config, delegate: sessionDelegate, delegateQueue: nil)
         load()

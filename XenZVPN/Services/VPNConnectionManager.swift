@@ -79,6 +79,17 @@ final class VPNConnectionManager: ObservableObject {
                 status = existing.connection.status
                 previousStatus = status
                 connectedDate = existing.connection.connectedDate
+                if status == .connected {
+                    let appState = store.loadAppState()
+                    let activeSub = appState.activeSubscriptionID.flatMap { id in
+                        appState.subscriptions.first(where: { $0.id == id })
+                    } ?? appState.subscriptions.first
+                    let activeNodes = (activeSub?.nodes.isEmpty == false)
+                        ? activeSub!.nodes
+                        : appState.subscriptions.flatMap(\.nodes)
+                    loadedSubscriptionID = activeSub?.id
+                    loadedNodeTagMap = SingBoxConfigGenerator.outboundTagMap(for: activeNodes)
+                }
             } else {
                 hasInstalledProfile = false
             }
@@ -305,14 +316,18 @@ final class VPNConnectionManager: ObservableObject {
     ) async {
         guard !isBusy else { return }
         if status == .connected {
+            isBusy = true
             stageText = "Restarting tunnel…"
+            defer {
+                isBusy = false
+                stageText = nil
+            }
             await hotReload(
                 nodes: nodes,
                 activeNodeID: activeNodeID,
                 activeSubscription: activeSubscription,
                 settings: settings
             )
-            stageText = nil
         } else {
             await connect(
                 nodes: nodes,
@@ -466,6 +481,9 @@ final class VPNConnectionManager: ObservableObject {
             updatedAt: Date()
         ))
         WidgetCenter.shared.reloadAllTimelines()
+        if #available(iOS 18.0, *) {
+            ControlCenter.shared.reloadAllControls()
+        }
     }
 
     func installOrRepairProfile(settings: VPNSettings) async -> Result<String, Error> {

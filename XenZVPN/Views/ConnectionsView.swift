@@ -21,13 +21,15 @@ private enum ConnectionSortMode: String, CaseIterable, Identifiable {
 struct ConnectionsView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var commandClient: TunnelCommandClient
+    @State private var searchText = ""
 
     var body: some View {
         NavigationStack {
-            ConnectionsContentView()
+            ConnectionsContentView(searchText: $searchText)
                 .background(XenZTheme.background)
                 .navigationTitle("Connections")
                 .navigationBarTitleDisplayMode(.inline)
+                .searchable(text: $searchText, prompt: "Filter host, outbound, or rule")
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("Close") { dismiss() }
@@ -50,9 +52,9 @@ struct ConnectionsContentView: View {
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
 
+    @Binding var searchText: String
     @State private var filter: ConnectionStateFilter = .active
     @State private var sortMode: ConnectionSortMode = .newest
-    @State private var searchText = ""
 
     private var displayedConnections: [ActiveConnectionItem] {
         let filtered = commandClient.connections.filter { item in
@@ -110,24 +112,6 @@ struct ConnectionsContentView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
-
-            HStack {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("Filter host, outbound, or rule", text: $searchText)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.subheadline)
-                if !searchText.isEmpty {
-                    Button { searchText = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .padding(8)
-            .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 10))
-            .padding(.horizontal, 16)
 
             let items = displayedConnections
             if items.isEmpty {

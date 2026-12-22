@@ -21,6 +21,9 @@ struct XenZVPNApp: App {
         setupOptions.logMaxLines = 1000
         setupOptions.crashReportSource = "app"
         setupOptions.debug = false
+        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7"
+        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1"
+        setupOptions.platformMetadata = DeviceHardwareInfo.platformMetadataJSON()
         if store.usesLoopbackIPC {
             setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
             setupOptions.commandServerSecret = store.loadOrCreateIPCSecret()
@@ -95,6 +98,22 @@ struct XenZVPNApp: App {
                 return
             default:
                 break
+            }
+        }
+        if url.isFileURL {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+            }
+            if let data = try? Data(contentsOf: url), data.count <= 20 * 1024 * 1024 {
+                let isBackupExt = url.pathExtension.lowercased() == "xenzbackup"
+                let dec = JSONDecoder()
+                dec.dateDecodingStrategy = .iso8601
+                let isBackupJSON = (try? dec.decode(EncryptedBackupEnvelope.self, from: data)) != nil
+                if isBackupExt || isBackupJSON {
+                    subscriptionService.pendingBackupImportData = data
+                    return
+                }
             }
         }
         await subscriptionService.handleDeepLink(url)

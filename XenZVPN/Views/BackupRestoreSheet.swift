@@ -101,6 +101,14 @@ struct BackupRestoreSheet: View {
             .background(XenZTheme.background)
             .navigationTitle("Backup & Sync")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                if let incoming = subscriptionService.pendingBackupImportData {
+                    pendingImportData = incoming
+                    subscriptionService.pendingBackupImportData = nil
+                    importPassword = ""
+                    showImportPasswordAlert = true
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }

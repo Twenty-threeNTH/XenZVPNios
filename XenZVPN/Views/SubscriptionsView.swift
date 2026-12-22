@@ -71,7 +71,16 @@ struct SubscriptionsView: View {
                                     commandClient: commandClient,
                                     vpnConnected: vpnManager.isConnected
                                 )
-                                subscriptionService.selectFastestNode()
+                                if let fastest = subscriptionService.selectFastestNode(), vpnManager.isConnected {
+                                    await vpnManager.switchNodeOrReload(
+                                        targetNode: fastest,
+                                        nodes: subscriptionService.activeNodesForConfig,
+                                        activeNodeID: subscriptionService.activeNodeID,
+                                        activeSubscription: subscriptionService.activeSubscription,
+                                        settings: subscriptionService.settings,
+                                        commandClient: commandClient
+                                    )
+                                }
                             }
                         } label: {
                             if subscriptionService.isTestingLatency {

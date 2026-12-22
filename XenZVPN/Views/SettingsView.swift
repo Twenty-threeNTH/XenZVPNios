@@ -89,6 +89,20 @@ struct SettingsView: View {
                     Toggle("Enable IPv6 Tunnel", isOn: binding(\.enableIPv6))
                     Toggle("Auto-Select Fastest (urltest)", isOn: binding(\.autoSelectFastest))
 
+                    Button {
+                        let rec = DeviceHardwareInfo.recommendedTuning()
+                        subscriptionService.updateSettings { s in
+                            s.tunStack = rec.tunStack
+                            s.tunMTU = rec.tunMTU
+                            s.urlTestIntervalSeconds = rec.urlTestIntervalSeconds
+                            s.liveActivityEnabled = rec.liveActivityEnabled
+                        }
+                        subscriptionService.showToast(rec.summary)
+                    } label: {
+                        Label("Optimize for This Device", systemImage: "cpu.fill")
+                            .foregroundStyle(XenZTheme.emerald)
+                    }
+
                     if vpnManager.isConnected {
                         Button {
                             Task {
@@ -191,8 +205,14 @@ struct SettingsView: View {
                 .listRowBackground(XenZTheme.card)
 
                 Section("Security, Privacy & Backup") {
-                    Toggle("App Lock (\(authManager.biometryDisplayName))", isOn: binding(\.appLockEnabled))
-                    Toggle("Protect Secrets & QR Codes", isOn: binding(\.lockSecretsOnly))
+                    Toggle("App Lock (\(authManager.biometryDisplayName))", isOn: protectedToggleBinding(
+                        \.appLockEnabled,
+                        reason: "Authenticate to change App Lock."
+                    ))
+                    Toggle("Protect Secrets & QR Codes", isOn: protectedToggleBinding(
+                        \.lockSecretsOnly,
+                        reason: "Authenticate to change secret protection."
+                    ))
                     Button {
                         showBackupSheet = true
                     } label: {
@@ -276,6 +296,29 @@ struct SettingsView: View {
             get: { subscriptionService.settings[keyPath: keyPath] },
             set: { newValue in
                 subscriptionService.updateSettings { $0[keyPath: keyPath] = newValue }
+            }
+        )
+    }
+
+    private func protectedToggleBinding(
+        _ keyPath: WritableKeyPath<VPNSettings, Bool>,
+        reason: String
+    ) -> Binding<Bool> {
+        Binding(
+            get: { subscriptionService.settings[keyPath: keyPath] },
+            set: { newValue in
+                if newValue && !authManager.canAuthenticateDevice {
+                    subscriptionService.showToast("Set up Face ID, Touch ID, or a device passcode first.")
+                    return
+                }
+                Task {
+                    let ok = await authManager.authenticate(reason: reason)
+                    if ok {
+                        subscriptionService.updateSettings { $0[keyPath: keyPath] = newValue }
+                    } else {
+                        subscriptionService.showToast("Authentication required to change this setting.")
+                    }
+                }
             }
         )
     }

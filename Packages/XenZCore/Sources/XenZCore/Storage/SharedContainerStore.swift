@@ -419,10 +419,21 @@ public final class SharedContainerStore: @unchecked Sendable {
 
     private static func discoverPacketTunnelBundleID(isExtension: Bool, fallbackMainID: String) -> (bundleID: String, isBundled: Bool) {
         if isExtension {
-            return (Bundle.main.bundleIdentifier ?? "\(fallbackMainID).tunnel", true)
+            let ext = Bundle.main.infoDictionary?["NSExtension"] as? [String: Any]
+            let pointID = ext?["NSExtensionPointIdentifier"] as? String
+            if pointID == "com.apple.networkextension.packet-tunnel",
+               let bundleID = Bundle.main.bundleIdentifier,
+               !bundleID.isEmpty
+            {
+                return (bundleID, true)
+            }
         }
 
-        if let plugInsURL = Bundle.main.builtInPlugInsURL,
+        let plugInsURL: URL? = isExtension
+            ? Bundle.main.bundleURL.deletingLastPathComponent()
+            : Bundle.main.builtInPlugInsURL
+
+        if let plugInsURL,
            let entries = try? FileManager.default.contentsOfDirectory(
                at: plugInsURL,
                includingPropertiesForKeys: nil,

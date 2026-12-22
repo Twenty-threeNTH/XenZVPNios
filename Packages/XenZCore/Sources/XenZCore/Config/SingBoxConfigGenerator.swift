@@ -110,7 +110,7 @@ public enum SingBoxConfigGenerator {
             "type": "urltest",
             "tag": "auto",
             "outbounds": allNodeTags,
-            "url": settings.urlTestURL.isEmpty ? "https://www.gstatic.com/generate_204" : settings.urlTestURL,
+            "url": validatedHTTPURL(settings.urlTestURL),
             "interval": "\(clampedInterval)s",
             "tolerance": clampedTolerance,
         ]
@@ -255,7 +255,13 @@ public enum SingBoxConfigGenerator {
 
         for rule in enabledCustomRules {
             let rawValue = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
-            let formattedValue = rule.matchType == .ipCIDR ? normalizeCIDR(rawValue) : rawValue
+            let formattedValue: String
+            if rule.matchType == .ipCIDR {
+                guard let validCIDR = validatedCIDR(rawValue) else { continue }
+                formattedValue = validCIDR
+            } else {
+                formattedValue = rawValue
+            }
             var entry: [String: Any] = [dnsOrRouteMatchKey(rule.matchType): [formattedValue]]
             switch rule.action {
             case .block:
@@ -365,6 +371,22 @@ public enum SingBoxConfigGenerator {
             cursor = nodesByID[currentID]?.detourNodeID
         }
         return targetTag
+    }
+
+    /// Returns true if pointing `nodeID` through `proposedDetourID` would form a self-loop or multi-hop cycle.
+    public static func wouldCreateDetourCycle(nodeID: UUID, proposedDetourID: UUID, in nodes: [VPNNode]) -> Bool {
+        if proposedDetourID == nodeID { return true }
+        let nodesByID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var visited: Set<UUID> = [nodeID]
+        var cursor: UUID? = proposedDetourID
+        while let currentID = cursor {
+            if visited.contains(currentID) {
+                return true
+            }
+            visited.insert(currentID)
+            cursor = nodesByID[currentID]?.detourNodeID
+        }
+        return false
     }
 
     /// Normalizes a raw sing-box JSON subscription payload so it includes a TUN inbound
@@ -511,7 +533,7 @@ public enum SingBoxConfigGenerator {
             if node.zeroRTTHandshake == true {
                 obj["zero_rtt_handshake"] = true
             }
-            if let heartbeat = node.heartbeat?.trimmingCharacters(in: .whitespacesAndNewlines), !heartbeat.isEmpty {
+            if let heartbeat = normalizeGoDuration(node.heartbeat) {
                 obj["heartbeat"] = heartbeat
             }
             var tlsConfig = node.tls ?? VPNTLSConfig(enabled: true, serverName: node.server, alpn: ["h3"])
@@ -526,10 +548,10 @@ public enum SingBoxConfigGenerator {
         case .anytls:
             obj["type"] = "anytls"
             obj["password"] = node.password ?? ""
-            if let checkInterval = node.idleSessionCheckInterval?.trimmingCharacters(in: .whitespacesAndNewlines), !checkInterval.isEmpty {
+            if let checkInterval = normalizeGoDuration(node.idleSessionCheckInterval) {
                 obj["idle_session_check_interval"] = checkInterval
             }
-            if let idleTimeout = node.idleSessionTimeout?.trimmingCharacters(in: .whitespacesAndNewlines), !idleTimeout.isEmpty {
+            if let idleTimeout = normalizeGoDuration(node.idleSessionTimeout) {
                 obj["idle_session_timeout"] = idleTimeout
             }
             if let minIdle = node.minIdleSession, minIdle > 0 {
@@ -624,6 +646,77 @@ public enum SingBoxConfigGenerator {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("/") else { return trimmed }
         return trimmed.contains(":") ? "\(trimmed)/128" : "\(trimmed)/32"
+    }
+
+    /// Validates an IPv4/IPv6 address or CIDR block using `inet_pton` and normalizes bare IPs to `/32` or `/128`.
+    public static func validatedCIDR(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("/") {
+            let parts = trimmed.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            let ipPart = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let prefixPart = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !ipPart.isEmpty,
+                  !prefixPart.isEmpty,
+                  prefixPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let prefix = Int(prefixPart)
+            else {
+                return nil
+            }
+            var ipv4 = in_addr()
+            if inet_pton(AF_INET, ipPart, &ipv4) == 1 {
+                return (0...32).contains(prefix) ? "\(ipPart)/\(prefix)" : nil
+            }
+            var ipv6 = in6_addr()
+            if inet_pton(AF_INET6, ipPart, &ipv6) == 1 {
+                return (0...128).contains(prefix) ? "\(ipPart)/\(prefix)" : nil
+            }
+            return nil
+        }
+
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, trimmed, &ipv4) == 1 {
+            return "\(trimmed)/32"
+        }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, trimmed, &ipv6) == 1 {
+            return "\(trimmed)/128"
+        }
+        return nil
+    }
+
+    /// Returns `raw` if it is a valid http/https URL with a non-empty host; otherwise returns `fallback`.
+    public static func validatedHTTPURL(_ raw: String, fallback: String = "https://www.gstatic.com/generate_204") -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty
+        else {
+            return fallback
+        }
+        return trimmed
+    }
+
+    private static let goDurationRegex = try? NSRegularExpression(pattern: "^(?:[0-9]+(?:\\.[0-9]+)?(?:ns|us|µs|ms|s|m|h))+$")
+
+    /// Validates Go duration syntax (e.g. `10s`, `1m30s`, `500ms`) and converts bare positive integers to seconds.
+    public static func normalizeGoDuration(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.allSatisfy({ $0.isASCII && $0.isNumber }), let seconds = Int(trimmed), seconds > 0 {
+            return "\(seconds)s"
+        }
+        guard let regex = goDurationRegex else { return nil }
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        guard regex.firstMatch(in: trimmed, options: [], range: range) != nil else {
+            return nil
+        }
+        return trimmed
     }
 
     private static func normalizeUTLSFingerprint(_ raw: String) -> String {

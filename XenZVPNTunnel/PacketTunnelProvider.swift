@@ -76,6 +76,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         setupOptions.oomKillerEnabled = true
         setupOptions.crashReportSource = "tunnel"
         setupOptions.debug = false
+        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7"
+        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1"
+        let tunnelMeta: [String: Any] = [
+            "source": "tunnel",
+            "ios": ProcessInfo.processInfo.operatingSystemVersionString,
+            "ram_mb": Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024)),
+            "cores": ProcessInfo.processInfo.activeProcessorCount,
+        ]
+        if let metaData = try? JSONSerialization.data(withJSONObject: tunnelMeta, options: [.sortedKeys]),
+           let metaJSON = String(data: metaData, encoding: .utf8)
+        {
+            setupOptions.platformMetadata = metaJSON
+        }
 
         let useLoopback = store.usesLoopbackIPC || ((protoConfig?["useLoopbackIPC"] as? Bool) == true)
         if useLoopback {

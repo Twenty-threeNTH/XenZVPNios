@@ -160,6 +160,21 @@ private struct AddRoutingRuleSheet: View {
     @State private var value = ""
     @State private var action: CustomRuleAction = .direct
 
+    private var normalizedValue: String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if matchType == .ipCIDR {
+            return SingBoxConfigGenerator.validatedCIDR(trimmed)
+        }
+        return trimmed
+    }
+
+    private var showsCIDRError: Bool {
+        matchType == .ipCIDR &&
+            !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            normalizedValue == nil
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -173,6 +188,11 @@ private struct AddRoutingRuleSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.subheadline.monospaced())
+                    if showsCIDRError {
+                        Text("Enter a valid IPv4/IPv6 address or CIDR range (e.g. 1.2.3.0/24 or 8.8.8.8).")
+                            .font(.caption)
+                            .foregroundStyle(XenZTheme.rose)
+                    }
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -196,15 +216,16 @@ private struct AddRoutingRuleSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Add") {
+                        guard let finalValue = normalizedValue else { return }
                         subscriptionService.addCustomRule(CustomRoutingRule(
                             matchType: matchType,
-                            value: value,
+                            value: finalValue,
                             action: action,
                             enabled: true
                         ))
                         dismiss()
                     }
-                    .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(normalizedValue == nil)
                 }
             }
         }

@@ -13,6 +13,7 @@ struct NetworkToolsView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     networkQualityCard
+                    stunTestCard
                     leakTestCard
                     reachabilityCard
                     quickSpeedCard
@@ -26,6 +27,7 @@ struct NetworkToolsView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") {
                         diagnostics.cancelNetworkQualityTest()
+                        diagnostics.cancelSTUNTest()
                         diagnostics.cancelQuickSpeedTest()
                         dismiss()
                     }
@@ -99,6 +101,69 @@ struct NetworkToolsView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
                 .background(diagnostics.isRunningNQ ? XenZTheme.amber : XenZTheme.cyan, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .padding(14)
+        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+    }
+
+    private var stunTestCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("STUN & NAT Type", systemImage: "network.badge.shield.half.filled")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Spacer()
+                Text("sing-box")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(XenZTheme.amber)
+            }
+
+            Text(diagnostics.stunPhaseLabel)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if diagnostics.stunExternalAddr != nil || diagnostics.stunNATMapping != nil || diagnostics.stunNATFiltering != nil {
+                VStack(spacing: 6) {
+                    infoRow("External UDP", diagnostics.stunExternalAddr ?? "-")
+                    infoRow("RTT Latency", diagnostics.stunLatencyMs > 0 ? "\(diagnostics.stunLatencyMs) ms" : "-")
+                    infoRow("NAT Mapping", diagnostics.stunNATMapping ?? (diagnostics.stunNATTypeSupported ? "-" : "Unsupported"))
+                    infoRow("NAT Filtering", diagnostics.stunNATFiltering ?? (diagnostics.stunNATTypeSupported ? "-" : "Unsupported"))
+                }
+            } else {
+                Text("Checks your external UDP address, STUN RTT, and RFC 5780 NAT mapping & filtering behavior (great for gaming, VoIP, and WireGuard/QUIC diagnostics).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let err = diagnostics.stunError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(XenZTheme.rose)
+            }
+
+            Button {
+                if diagnostics.isRunningSTUN {
+                    diagnostics.cancelSTUNTest()
+                } else {
+                    diagnostics.startSTUNTest(vpnConnected: vpnManager.isConnected, outboundTag: "proxy")
+                }
+            } label: {
+                HStack {
+                    if diagnostics.isRunningSTUN {
+                        ProgressView().tint(.black)
+                        Text("Stop STUN Test")
+                    } else {
+                        Image(systemName: "waveform.path.ecg")
+                        Text("Run STUN / NAT Test")
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.black)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(diagnostics.isRunningSTUN ? XenZTheme.rose : XenZTheme.amber, in: RoundedRectangle(cornerRadius: 12))
             }
         }
         .padding(14)

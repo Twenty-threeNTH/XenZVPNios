@@ -25,6 +25,7 @@ struct TunnelTelemetry: Equatable {
     var uplinkTotal: Int64 = 0
     var downlinkTotal: Int64 = 0
     var memoryBytes: Int64 = 0
+    var goroutines: Int32 = 0
     var connectionsIn: Int32 = 0
     var connectionsOut: Int32 = 0
     var uplinkHistory: [Double] = Array(repeating: 0, count: 30)
@@ -105,12 +106,14 @@ final class TunnelCommandClient: ObservableObject {
     @Published private(set) var groupItemDelays: [String: Int] = [:]
     @Published private(set) var isRunningURLTest = false
     @Published private(set) var connections: [ActiveConnectionItem] = []
+    @Published private(set) var isPowerSavingActive = false
 
     var uplinkBps: Int64 { telemetry.uplinkBps }
     var downlinkBps: Int64 { telemetry.downlinkBps }
     var uplinkTotal: Int64 { telemetry.uplinkTotal }
     var downlinkTotal: Int64 { telemetry.downlinkTotal }
     var memoryBytes: Int64 { telemetry.memoryBytes }
+    var goroutines: Int32 { telemetry.goroutines }
     var connectionsIn: Int32 { telemetry.connectionsIn }
     var connectionsOut: Int32 { telemetry.connectionsOut }
     var uplinkHistory: [Double] { telemetry.uplinkHistory }
@@ -125,7 +128,40 @@ final class TunnelCommandClient: ObservableObject {
     private let maxLogCount = 350
     private var connectionMap: [String: ActiveConnectionItem] = [:]
     private let maxConnections = 250
-    private var lastGroupUpdateSeq: UInt64 = 0
+    private var latestURLTestTime: Int64 = 0
+    private var lastURLTestUpdateSeq: UInt64 = 0
+    private var lastTelemetryPublishAt: Date = .distantPast
+    private var powerObservers: [NSObjectProtocol] = []
+
+    init() {
+        refreshPowerSavingState()
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            ProcessInfo.thermalStateDidChangeNotification,
+            Notification.Name.NSProcessInfoPowerStateDidChange,
+        ]
+        for name in names {
+            let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshPowerSavingState()
+                }
+            }
+            powerObservers.append(observer)
+        }
+    }
+
+    deinit {
+        for observer in powerObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func refreshPowerSavingState() {
+        let thermal = ProcessInfo.processInfo.thermalState
+        isPowerSavingActive = ProcessInfo.processInfo.isLowPowerModeEnabled ||
+            thermal == .serious ||
+            thermal == .critical
+    }
 
     func connect() {
         isPausedForBackground = false
@@ -222,6 +258,9 @@ final class TunnelCommandClient: ObservableObject {
             autoSelectedNodeTag = ""
             selectedGroupTag = ""
             groupItemDelays.removeAll()
+            latestURLTestTime = 0
+            lastURLTestUpdateSeq = 0
+            lastTelemetryPublishAt = .distantPast
             isRunningURLTest = false
         }
     }
@@ -271,7 +310,8 @@ final class TunnelCommandClient: ObservableObject {
         isRunningURLTest = true
         defer { isRunningURLTest = false }
 
-        let baselineSeq = lastGroupUpdateSeq
+        let baselineSeq = lastURLTestUpdateSeq
+        let baselineTime = latestURLTestTime
         let testSucceeded = await Task.detached(priority: .userInitiated) {
             guard let standalone = LibboxNewStandaloneCommandClient() else { return false }
             defer { try? standalone.disconnect() }
@@ -284,12 +324,12 @@ final class TunnelCommandClient: ObservableObject {
         }.value
 
         if testSucceeded {
-            // Wait briefly for the group stream to push updated delay measurements.
-            for _ in 0..<12 {
-                try? await Task.sleep(nanoseconds: 200 * NSEC_PER_MSEC)
-                if lastGroupUpdateSeq != baselineSeq {
+            // Wait up to 6s for the group stream to push updated delay measurements (including 0ms failures).
+            for _ in 0..<30 {
+                if latestURLTestTime > baselineTime || lastURLTestUpdateSeq != baselineSeq {
                     break
                 }
+                try? await Task.sleep(nanoseconds: 200 * NSEC_PER_MSEC)
             }
         }
         return groupItemDelays
@@ -373,14 +413,25 @@ final class TunnelCommandClient: ObservableObject {
         uplinkTotal: Int64,
         downlinkTotal: Int64,
         memory: Int64,
+        goroutines: Int32,
         connIn: Int32,
         connOut: Int32,
         trafficAvailable: Bool,
         token: UInt64
     ) {
         guard isCurrent(token: token) else { return }
+        let now = Date()
+        if isPowerSavingActive && lastTelemetryPublishAt != .distantPast && now.timeIntervalSince(lastTelemetryPublishAt) < 2.0 {
+            let connEdge = (telemetry.connectionsOut == 0) != (connOut == 0)
+            if !connEdge {
+                return
+            }
+        }
+        lastTelemetryPublishAt = now
+
         var snapshot = telemetry
         snapshot.memoryBytes = memory
+        snapshot.goroutines = goroutines
         snapshot.connectionsIn = connIn
         snapshot.connectionsOut = connOut
         if trafficAvailable {
@@ -412,7 +463,10 @@ final class TunnelCommandClient: ObservableObject {
     private func updateGroups(
         proxySelected: String,
         autoSelected: String,
-        delays: [String: Int],
+        hasAutoGroup: Bool,
+        autoDelays: [String: Int],
+        proxyDelays: [String: Int],
+        maxURLTestTime: Int64,
         token: UInt64
     ) {
         guard isCurrent(token: token) else { return }
@@ -422,14 +476,26 @@ final class TunnelCommandClient: ObservableObject {
         if !autoSelected.isEmpty {
             autoSelectedNodeTag = autoSelected
         }
-        if !delays.isEmpty {
+        if hasAutoGroup {
+            let delaysChanged = autoDelays != groupItemDelays
+            groupItemDelays = autoDelays
+            if maxURLTestTime > latestURLTestTime || delaysChanged {
+                if maxURLTestTime > latestURLTestTime {
+                    latestURLTestTime = maxURLTestTime
+                }
+                lastURLTestUpdateSeq &+= 1
+            }
+        } else if !proxyDelays.isEmpty {
             var merged = groupItemDelays
-            for (k, v) in delays {
+            for (k, v) in proxyDelays where v > 0 {
                 merged[k] = v
             }
             groupItemDelays = merged
+            if maxURLTestTime > latestURLTestTime {
+                latestURLTestTime = maxURLTestTime
+                lastURLTestUpdateSeq &+= 1
+            }
         }
-        lastGroupUpdateSeq &+= 1
     }
 
     private func applyConnectionEvents(reset: Bool, events: [ParsedConnectionEvent], token: UInt64) {
@@ -528,6 +594,7 @@ final class TunnelCommandClient: ObservableObject {
             let upTotal = message.uplinkTotal
             let downTotal = message.downlinkTotal
             let mem = message.memory
+            let goroutines = message.goroutines
             let cIn = message.connectionsIn
             let cOut = message.connectionsOut
             let avail = message.trafficAvailable
@@ -539,6 +606,7 @@ final class TunnelCommandClient: ObservableObject {
                     uplinkTotal: upTotal,
                     downlinkTotal: downTotal,
                     memory: mem,
+                    goroutines: goroutines,
                     connIn: cIn,
                     connOut: cOut,
                     trafficAvailable: avail,
@@ -551,31 +619,50 @@ final class TunnelCommandClient: ObservableObject {
             guard let groups else { return }
             var proxySelection = ""
             var autoSelection = ""
-            var delays: [String: Int] = [:]
+            var hasAutoGroup = false
+            var autoDelays: [String: Int] = [:]
+            var proxyDelays: [String: Int] = [:]
+            var maxURLTestTime: Int64 = 0
 
             while groups.hasNext() {
                 guard let group = groups.next() else { continue }
                 if group.tag == "proxy" {
                     proxySelection = group.selected
+                    if let items = group.getItems() {
+                        while items.hasNext() {
+                            guard let item = items.next() else { continue }
+                            if item.urlTestTime > maxURLTestTime {
+                                maxURLTestTime = item.urlTestTime
+                            }
+                            if item.urlTestDelay > 0 {
+                                proxyDelays[item.tag] = Int(item.urlTestDelay)
+                            }
+                        }
+                    }
                 } else if group.tag == "auto" {
+                    hasAutoGroup = true
                     autoSelection = group.selected
-                }
-                if (group.tag == "auto" || group.tag == "proxy"), let items = group.getItems() {
-                    while items.hasNext() {
-                        guard let item = items.next() else { continue }
-                        if item.urlTestDelay > 0 {
-                            delays[item.tag] = Int(item.urlTestDelay)
+                    if let items = group.getItems() {
+                        while items.hasNext() {
+                            guard let item = items.next() else { continue }
+                            if item.urlTestTime > maxURLTestTime {
+                                maxURLTestTime = item.urlTestTime
+                            }
+                            autoDelays[item.tag] = max(0, Int(item.urlTestDelay))
                         }
                     }
                 }
             }
 
-            guard !proxySelection.isEmpty || !autoSelection.isEmpty || !delays.isEmpty else { return }
+            guard !proxySelection.isEmpty || !autoSelection.isEmpty || hasAutoGroup || !proxyDelays.isEmpty else { return }
             Task { @MainActor [weak owner, token] in
                 owner?.updateGroups(
                     proxySelected: proxySelection,
                     autoSelected: autoSelection,
-                    delays: delays,
+                    hasAutoGroup: hasAutoGroup,
+                    autoDelays: autoDelays,
+                    proxyDelays: proxyDelays,
+                    maxURLTestTime: maxURLTestTime,
                     token: token
                 )
             }

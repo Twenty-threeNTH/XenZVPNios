@@ -14,6 +14,9 @@ final class BiometricAuthManager: ObservableObject {
     }
 
     var biometryDisplayName: String {
+        if #available(iOS 17.0, *), biometryType == .opticID {
+            return "Optic ID"
+        }
         switch biometryType {
         case .faceID: return "Face ID"
         case .touchID: return "Touch ID"
@@ -22,11 +25,20 @@ final class BiometricAuthManager: ObservableObject {
     }
 
     var biometryIcon: String {
+        if #available(iOS 17.0, *), biometryType == .opticID {
+            return "opticid"
+        }
         switch biometryType {
         case .faceID: return "faceid"
         case .touchID: return "touchid"
         default: return "lock.fill"
         }
+    }
+
+    var canAuthenticateDevice: Bool {
+        let context = LAContext()
+        var error: NSError?
+        return context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error)
     }
 
     func refreshBiometryType() {

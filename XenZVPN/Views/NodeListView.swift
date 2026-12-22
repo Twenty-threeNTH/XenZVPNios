@@ -45,7 +45,24 @@ struct NodeListView: View {
         return SubscriptionUserInfo.formatBytes(info.usedBytes)
     }
 
+    private var activeTagMap: [UUID: String] {
+        guard vpnManager.isConnected,
+              subscriptionService.activeSubscription?.id == subscriptionID
+        else {
+            return [:]
+        }
+        return SingBoxConfigGenerator.outboundTagMap(for: subscriptionService.activeNodesForConfig)
+    }
+
+    private func displayedLatency(for node: VPNNode, tagMap: [UUID: String]) -> Int? {
+        if let tag = tagMap[node.id], let live = commandClient.groupItemDelays[tag], live > 0 {
+            return live
+        }
+        return node.latencyMs
+    }
+
     var body: some View {
+        let tagMap = activeTagMap
         List {
             if let sub = subscription {
                 if let raw = sub.rawSingBoxConfig, !raw.isEmpty {
@@ -132,7 +149,7 @@ struct NodeListView: View {
                                         }
                                     }
                                     Spacer()
-                                    latencyBadge(node.latencyMs)
+                                    latencyBadge(displayedLatency(for: node, tagMap: tagMap))
                                     if subscriptionService.activeNodeID == node.id {
                                         Image(systemName: "checkmark.circle.fill")
                                             .foregroundStyle(XenZTheme.cyan)
@@ -203,7 +220,19 @@ struct NodeListView: View {
                                 commandClient: commandClient,
                                 vpnConnected: vpnManager.isConnected
                             )
-                            subscriptionService.selectFastestNode(in: subscriptionID)
+                            if let fastest = subscriptionService.selectFastestNode(in: subscriptionID),
+                               vpnManager.isConnected
+                            {
+                                await vpnManager.switchNodeOrReload(
+                                    targetNode: fastest,
+                                    nodes: subscriptionService.activeNodesForConfig,
+                                    activeNodeID: subscriptionService.activeNodeID,
+                                    activeSubscription: subscriptionService.activeSubscription,
+                                    settings: subscriptionService.settings,
+                                    commandClient: commandClient,
+                                    quotaSummary: quotaSummary
+                                )
+                            }
                         }
                     } label: {
                         if subscriptionService.isTestingLatency {

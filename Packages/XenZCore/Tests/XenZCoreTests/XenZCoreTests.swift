@@ -789,4 +789,92 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertEqual(loaded?.activeServerName, "SG Node")
         XCTAssertEqual(loaded?.quotaSummary, "10 GB / 100 GB")
     }
+
+    func testV131ValidationAndCycleGuards() throws {
+        // CIDR validation
+        XCTAssertEqual(SingBoxConfigGenerator.validatedCIDR("1.2.3.4"), "1.2.3.4/32")
+        XCTAssertEqual(SingBoxConfigGenerator.validatedCIDR("10.0.0.0/24"), "10.0.0.0/24")
+        XCTAssertEqual(SingBoxConfigGenerator.validatedCIDR("2001:db8::1"), "2001:db8::1/128")
+        XCTAssertEqual(SingBoxConfigGenerator.validatedCIDR("2001:db8::/32"), "2001:db8::/32")
+        XCTAssertNil(SingBoxConfigGenerator.validatedCIDR("not-an-ip"))
+        XCTAssertNil(SingBoxConfigGenerator.validatedCIDR("1.2.3.4/33"))
+        XCTAssertNil(SingBoxConfigGenerator.validatedCIDR("2001:db8::1/129"))
+        XCTAssertNil(SingBoxConfigGenerator.validatedCIDR(""))
+
+        // HTTP URL validation
+        XCTAssertEqual(
+            SingBoxConfigGenerator.validatedHTTPURL("https://cp.cloudflare.com/generate_204"),
+            "https://cp.cloudflare.com/generate_204"
+        )
+        XCTAssertEqual(
+            SingBoxConfigGenerator.validatedHTTPURL("not a url"),
+            "https://www.gstatic.com/generate_204"
+        )
+        XCTAssertEqual(
+            SingBoxConfigGenerator.validatedHTTPURL("ftp://example.com"),
+            "https://www.gstatic.com/generate_204"
+        )
+
+        // Go duration normalization
+        XCTAssertEqual(SingBoxConfigGenerator.normalizeGoDuration("30"), "30s")
+        XCTAssertEqual(SingBoxConfigGenerator.normalizeGoDuration("1m30s"), "1m30s")
+        XCTAssertNil(SingBoxConfigGenerator.normalizeGoDuration("bad"))
+
+        // Generated config skips malformed ipCIDR, falls back invalid urlTestURL, and normalizes durations
+        let tuicNode = VPNNode(
+            name: "TUIC",
+            protocol: .tuic,
+            server: "tuic.example.com",
+            port: 8443,
+            uuid: "11111111-2222-3333-4444-555555555555",
+            password: "pw",
+            heartbeat: "15"
+        )
+        let anytlsNode = VPNNode(
+            name: "AnyTLS",
+            protocol: .anytls,
+            server: "any.example.com",
+            port: 443,
+            password: "pw",
+            idleSessionCheckInterval: "invalid",
+            idleSessionTimeout: "30s"
+        )
+        var settings = VPNSettings()
+        settings.urlTestURL = "not a url"
+        settings.customRules = [
+            CustomRoutingRule(matchType: .ipCIDR, value: "bad-cidr", action: .block, enabled: true),
+            CustomRoutingRule(matchType: .ipCIDR, value: "198.51.100.1", action: .direct, enabled: true),
+        ]
+        let jsonStr = try SingBoxConfigGenerator.generate(nodes: [tuicNode, anytlsNode], activeNodeID: tuicNode.id, settings: settings)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any])
+
+        let outbounds = try XCTUnwrap(json["outbounds"] as? [[String: Any]])
+        let auto = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "auto" }))
+        XCTAssertEqual(auto["url"] as? String, "https://www.gstatic.com/generate_204")
+
+        let tuicOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "TUIC" }))
+        XCTAssertEqual(tuicOB["heartbeat"] as? String, "15s")
+
+        let anytlsOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "AnyTLS" }))
+        XCTAssertNil(anytlsOB["idle_session_check_interval"])
+        XCTAssertEqual(anytlsOB["idle_session_timeout"] as? String, "30s")
+
+        let route = try XCTUnwrap(json["route"] as? [String: Any])
+        let rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        XCTAssertFalse(jsonStr.contains("bad-cidr"))
+        XCTAssertTrue(rules.contains(where: { ($0["ip_cidr"] as? [String]) == ["198.51.100.1/32"] && $0["outbound"] as? String == "direct" }))
+
+        // Detour cycle guard
+        let a = UUID(), b = UUID(), c = UUID(), d = UUID()
+        let chainNodes = [
+            VPNNode(id: a, name: "A", protocol: .trojan, server: "a.example.com", port: 443, password: "p", detourNodeID: b),
+            VPNNode(id: b, name: "B", protocol: .trojan, server: "b.example.com", port: 443, password: "p", detourNodeID: c),
+            VPNNode(id: c, name: "C", protocol: .trojan, server: "c.example.com", port: 443, password: "p"),
+            VPNNode(id: d, name: "D", protocol: .trojan, server: "d.example.com", port: 443, password: "p"),
+        ]
+        XCTAssertTrue(SingBoxConfigGenerator.wouldCreateDetourCycle(nodeID: a, proposedDetourID: a, in: chainNodes))
+        XCTAssertTrue(SingBoxConfigGenerator.wouldCreateDetourCycle(nodeID: b, proposedDetourID: a, in: chainNodes))
+        XCTAssertTrue(SingBoxConfigGenerator.wouldCreateDetourCycle(nodeID: c, proposedDetourID: a, in: chainNodes))
+        XCTAssertFalse(SingBoxConfigGenerator.wouldCreateDetourCycle(nodeID: d, proposedDetourID: a, in: chainNodes))
+    }
 }

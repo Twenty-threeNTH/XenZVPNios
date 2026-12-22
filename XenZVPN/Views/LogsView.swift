@@ -32,7 +32,7 @@ struct LogsView: View {
                 .padding(.top, 8)
 
                 if selectedSection == 1 {
-                    ConnectionsContentView()
+                    ConnectionsContentView(searchText: $searchText)
                 } else {
                     logsContent
                 }

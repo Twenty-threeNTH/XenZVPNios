@@ -55,29 +55,40 @@ public enum VPNIntentController {
         return s == .connected || s == .connecting || s == .reasserting
     }
 
+    private static func buildFreshConfig(from state: PersistedAppState, store: SharedContainerStore) throws -> String {
+        let activeSub = state.activeSubscriptionID.flatMap { id in
+            state.subscriptions.first(where: { $0.id == id })
+        } ?? state.subscriptions.first
+        if let activeSub, activeSub.useRawConfig, let raw = activeSub.rawSingBoxConfig, !raw.isEmpty {
+            return try SingBoxConfigGenerator.normalizeRawSingBoxConfig(raw, settings: state.settings)
+        }
+        let nodes = (activeSub?.nodes.isEmpty == false) ? activeSub!.nodes : state.subscriptions.flatMap(\.nodes)
+        if !nodes.isEmpty {
+            return try SingBoxConfigGenerator.generate(
+                nodes: nodes,
+                activeNodeID: state.activeNodeID,
+                settings: state.settings
+            )
+        }
+        if let saved = store.loadActiveConfig(), !saved.isEmpty {
+            return saved
+        }
+        throw SingBoxConfigGenerator.GeneratorError.noNodes
+    }
+
+    private static func reloadSystemSurfaces() {
+        WidgetCenter.shared.reloadAllTimelines()
+        if #available(iOS 18.0, *) {
+            ControlCenter.shared.reloadAllControls()
+        }
+    }
+
     public static func connect() async throws {
         let store = SharedContainerStore.shared
         let manager = try await loadManager()
         let state = store.loadAppState()
-        let configJSON: String
-        if let saved = store.loadActiveConfig(), !saved.isEmpty {
-            configJSON = saved
-        } else {
-            let activeSub = state.activeSubscriptionID.flatMap { id in
-                state.subscriptions.first(where: { $0.id == id })
-            } ?? state.subscriptions.first
-            let nodes = (activeSub?.nodes.isEmpty == false) ? activeSub!.nodes : state.subscriptions.flatMap(\.nodes)
-            if let activeSub, activeSub.useRawConfig, let raw = activeSub.rawSingBoxConfig, !raw.isEmpty {
-                configJSON = try SingBoxConfigGenerator.normalizeRawSingBoxConfig(raw, settings: state.settings)
-            } else {
-                configJSON = try SingBoxConfigGenerator.generate(
-                    nodes: nodes,
-                    activeNodeID: state.activeNodeID,
-                    settings: state.settings
-                )
-            }
-            try? store.saveActiveConfig(configJSON)
-        }
+        let configJSON = try buildFreshConfig(from: state, store: store)
+        try? store.saveActiveConfig(configJSON)
 
         var options: [String: NSObject] = [
             "configContent": configJSON as NSString,
@@ -109,11 +120,13 @@ public enum VPNIntentController {
     public static func restart() async throws {
         let manager = try await loadManager()
         let store = SharedContainerStore.shared
+        let state = store.loadAppState()
         if manager.connection.status == .connected,
            let session = manager.connection as? NETunnelProviderSession,
-           let configJSON = store.loadActiveConfig(),
+           let configJSON = try? buildFreshConfig(from: state, store: store),
            let data = configJSON.data(using: .utf8)
         {
+            try? store.saveActiveConfig(configJSON)
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 do {
                     try session.sendProviderMessage(data) { _ in
@@ -150,25 +163,15 @@ public enum VPNIntentController {
 
         if let manager = try? await loadManager(),
            manager.connection.status == .connected,
-           let session = manager.connection as? NETunnelProviderSession
+           let session = manager.connection as? NETunnelProviderSession,
+           let configJSON = try? buildFreshConfig(from: state, store: store)
         {
-            let activeSub = state.activeSubscriptionID.flatMap { id in
-                state.subscriptions.first(where: { $0.id == id })
-            } ?? state.subscriptions.first
-            let nodes = (activeSub?.nodes.isEmpty == false) ? activeSub!.nodes : state.subscriptions.flatMap(\.nodes)
-            if !nodes.isEmpty {
-                let configJSON = try SingBoxConfigGenerator.generate(
-                    nodes: nodes,
-                    activeNodeID: state.activeNodeID,
-                    settings: state.settings
-                )
-                try? store.saveActiveConfig(configJSON)
-                if let data = configJSON.data(using: .utf8) {
-                    try? session.sendProviderMessage(data) { _ in }
-                }
+            try? store.saveActiveConfig(configJSON)
+            if let data = configJSON.data(using: .utf8) {
+                try? session.sendProviderMessage(data) { _ in }
             }
         }
-        WidgetCenter.shared.reloadAllTimelines()
+        reloadSystemSurfaces()
     }
 
     private static func persistStatus(isConnected: Bool, statusText: String) {
@@ -193,7 +196,7 @@ public enum VPNIntentController {
             quotaSummary: existing?.quotaSummary,
             updatedAt: Date()
         ))
-        WidgetCenter.shared.reloadAllTimelines()
+        reloadSystemSurfaces()
     }
 }
 

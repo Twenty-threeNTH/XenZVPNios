@@ -34,20 +34,26 @@ final class SubscriptionAlertService {
         for sub in subscriptions {
             guard let userInfo = sub.userInfo else { continue }
 
-            // Alert at >= 80% data usage
-            if let progress = userInfo.usageProgress, progress >= 0.80 {
-                let bucket = progress >= 0.95 ? "95" : "80"
-                let key = "alert.usage.\(sub.id.uuidString).\(userInfo.total).\(bucket)"
-                if !defaults.bool(forKey: key) {
-                    defaults.set(true, forKey: key)
-                    let percent = Int((progress * 100).rounded())
-                    let usedStr = SubscriptionUserInfo.formatBytes(userInfo.usedBytes)
-                    let totalStr = SubscriptionUserInfo.formatBytes(userInfo.total)
-                    await postNotification(
-                        id: key,
-                        title: "Data Quota Warning (\(percent)%)",
-                        body: "\(sub.name): \(usedStr) of \(totalStr) used."
-                    )
+            // Alert at >= 80% data usage; clear flags after quota resets below 70%.
+            if let progress = userInfo.usageProgress {
+                let key80 = "alert.usage.\(sub.id.uuidString).\(userInfo.total).80"
+                let key95 = "alert.usage.\(sub.id.uuidString).\(userInfo.total).95"
+                if progress < 0.70 {
+                    defaults.removeObject(forKey: key80)
+                    defaults.removeObject(forKey: key95)
+                } else if progress >= 0.80 {
+                    let key = progress >= 0.95 ? key95 : key80
+                    if !defaults.bool(forKey: key) {
+                        defaults.set(true, forKey: key)
+                        let percent = Int((progress * 100).rounded())
+                        let usedStr = SubscriptionUserInfo.formatBytes(userInfo.usedBytes)
+                        let totalStr = SubscriptionUserInfo.formatBytes(userInfo.total)
+                        await postNotification(
+                            id: key,
+                            title: "Data Quota Warning (\(percent)%)",
+                            body: "\(sub.name): \(usedStr) of \(totalStr) used."
+                        )
+                    }
                 }
             }
 

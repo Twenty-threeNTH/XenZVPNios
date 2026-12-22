@@ -10,6 +10,9 @@ struct RootTabView: View {
     @EnvironmentObject private var authManager: BiometricAuthManager
     @EnvironmentObject private var liveActivityManager: LiveActivityManager
 
+    @State private var hasAutoPromptedLock = false
+    @State private var showPendingBackupRestore = false
+
     private var currentServerName: String {
         if subscriptionService.settings.autoSelectFastest {
             if !commandClient.autoSelectedNodeTag.isEmpty {
@@ -112,14 +115,31 @@ struct RootTabView: View {
         .onChange(of: subscriptionService.settings.routingMode) { _ in syncWidget() }
         .onChange(of: subscriptionService.settings.autoSelectFastest) { _ in syncWidget() }
         .onChange(of: commandClient.autoSelectedNodeTag) { _ in syncWidget() }
+        .onChange(of: authManager.isLocked) { locked in
+            if locked {
+                hasAutoPromptedLock = false
+                if scenePhase == .active {
+                    promptUnlockIfNeeded()
+                }
+            } else if subscriptionService.pendingBackupImportData != nil {
+                showPendingBackupRestore = true
+            }
+        }
+        .onChange(of: subscriptionService.pendingBackupImportData) { incoming in
+            if incoming != nil && !authManager.isLocked {
+                showPendingBackupRestore = true
+            }
+        }
         .onChange(of: scenePhase) { newPhase in
             switch newPhase {
             case .background:
                 commandClient.pauseForBackground()
+                hasAutoPromptedLock = false
                 authManager.lockIfNeeded(appLockEnabled: subscriptionService.settings.appLockEnabled)
             case .active:
                 commandClient.resumeFromBackground(vpnConnected: vpnManager.isConnected)
                 syncWidget()
+                promptUnlockIfNeeded()
             default:
                 break
             }
@@ -137,6 +157,12 @@ struct RootTabView: View {
                 )
             }
             syncWidget()
+            if authManager.isLocked {
+                promptUnlockIfNeeded()
+            }
+        }
+        .sheet(isPresented: $showPendingBackupRestore) {
+            BackupRestoreSheet()
         }
         .overlay(alignment: .top) {
             if let toast = subscriptionService.toastMessage {
@@ -154,6 +180,12 @@ struct RootTabView: View {
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.8), value: subscriptionService.toastMessage)
         .animation(.easeInOut(duration: 0.2), value: authManager.isLocked)
+    }
+
+    private func promptUnlockIfNeeded() {
+        guard authManager.isLocked, !hasAutoPromptedLock else { return }
+        hasAutoPromptedLock = true
+        Task { await authManager.unlock() }
     }
 
     private var lockOverlay: some View {
