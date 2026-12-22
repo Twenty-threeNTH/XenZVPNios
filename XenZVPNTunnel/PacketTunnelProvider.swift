@@ -75,8 +75,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         setupOptions.oomKillerEnabled = true
         setupOptions.crashReportSource = "tunnel"
         setupOptions.debug = false
-        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "12"
-        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.3"
+        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "13"
+        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.4"
         let tunnelMeta: [String: Any] = [
             "source": "tunnel",
             "ios": ProcessInfo.processInfo.operatingSystemVersionString,
