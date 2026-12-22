@@ -83,7 +83,7 @@ final class ConnectionsMonitor: ObservableObject {
 
         func write(_ events: LibboxConnectionEvents?) {
             guard let events, let connections else { return }
-            connections.applyEvents(events)
+            connections.apply(events)
             connections.filterState(1) // active only
             connections.sortByDate()
             guard let iterator = connections.iterator() else { return }
