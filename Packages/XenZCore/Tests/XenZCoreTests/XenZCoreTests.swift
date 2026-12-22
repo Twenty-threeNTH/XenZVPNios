@@ -881,7 +881,7 @@ final class XenZCoreTests: XCTestCase {
     func testV140UnifiedSpeedTuningSchemaGuardsAndLegacyDecoding() throws {
         // 1. Defaults & legacy cross-branch decoding
         let defaults = VPNSettings()
-        XCTAssertEqual(defaults.tunMTU, 1400)
+        XCTAssertEqual(defaults.tunMTU, 1380)
         XCTAssertTrue(defaults.blockQUIC)
         XCTAssertFalse(defaults.enableFakeIP)
         XCTAssertFalse(defaults.enableTCPFastOpen)
@@ -893,7 +893,7 @@ final class XenZCoreTests: XCTestCase {
         let decodedLegacy = try JSONDecoder().decode(VPNSettings.self, from: legacyJSON)
         XCTAssertTrue(decodedLegacy.adBlockEnabled)
         XCTAssertEqual(decodedLegacy.trustedWiFiSSIDs, ["HomeWiFi", "Office"])
-        XCTAssertEqual(decodedLegacy.tunMTU, 1400)
+        XCTAssertEqual(decodedLegacy.tunMTU, 1380)
         XCTAssertTrue(decodedLegacy.blockQUIC)
 
         // 2. Full node matrix for TFO, multiplex, udp_fragment, VLESS flow guard
@@ -1161,7 +1161,7 @@ final class XenZCoreTests: XCTestCase {
 
     func testV142LowLatencyDNSRulesNATConnectTimeoutAndFormatBytes() throws {
         let defaults = VPNSettings()
-        XCTAssertEqual(defaults.urlTestURL, "http://cp.cloudflare.com/generate_204")
+        XCTAssertEqual(defaults.urlTestURL, "https://www.gstatic.com/generate_204")
 
         // 1. Default config (enableIPv6 = false, blockQUIC = true, tunStack = .mixed)
         let trojan = VPNNode(name: "Trojan", protocol: .trojan, server: "1.2.3.4", port: 443, password: "pw", tls: VPNTLSConfig(enabled: true, serverName: "example.com"))
@@ -1192,7 +1192,7 @@ final class XenZCoreTests: XCTestCase {
         let outbounds = try XCTUnwrap(defaultRoot["outbounds"] as? [[String: Any]])
         let autoOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "auto" }))
         XCTAssertEqual(autoOB["interrupt_exist_connections"] as? Bool, false)
-        XCTAssertEqual(autoOB["url"] as? String, "http://cp.cloudflare.com/generate_204")
+        XCTAssertEqual(autoOB["url"] as? String, "https://www.gstatic.com/generate_204")
         let trojanOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "Trojan" }))
         XCTAssertEqual(trojanOB["connect_timeout"] as? String, "5s")
         let directOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "direct" }))

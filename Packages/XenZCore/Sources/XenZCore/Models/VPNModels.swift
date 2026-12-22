@@ -685,7 +685,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         bypassLAN: Bool = true,
         enableIPv6: Bool = false,
         killSwitchEnabled: Bool = false,
-        tunMTU: Int = 1400,
+        tunMTU: Int = 1380,
         tunStack: TUNStack = .mixed,
         remoteDNS: String = "1.1.1.1",
         directDNS: String = "local",
@@ -693,7 +693,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         onDemandEnabled: Bool = false,
         logLevel: String = "info",
         customBypassDomains: [String] = [],
-        urlTestURL: String = "http://cp.cloudflare.com/generate_204",
+        urlTestURL: String = "https://www.gstatic.com/generate_204",
         urlTestIntervalSeconds: Int = 300,
         urlTestToleranceMs: Int = 50,
         autoFailoverEnabled: Bool = true,
@@ -755,7 +755,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         bypassLAN = try c.decodeIfPresent(Bool.self, forKey: .bypassLAN) ?? true
         enableIPv6 = try c.decodeIfPresent(Bool.self, forKey: .enableIPv6) ?? false
         killSwitchEnabled = try c.decodeIfPresent(Bool.self, forKey: .killSwitchEnabled) ?? false
-        tunMTU = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1400
+        tunMTU = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1380
         tunStack = try c.decodeIfPresent(TUNStack.self, forKey: .tunStack) ?? .mixed
         remoteDNS = try c.decodeIfPresent(String.self, forKey: .remoteDNS) ?? "1.1.1.1"
         directDNS = try c.decodeIfPresent(String.self, forKey: .directDNS) ?? "local"
@@ -763,7 +763,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         onDemandEnabled = try c.decodeIfPresent(Bool.self, forKey: .onDemandEnabled) ?? false
         logLevel = try c.decodeIfPresent(String.self, forKey: .logLevel) ?? "info"
         customBypassDomains = try c.decodeIfPresent([String].self, forKey: .customBypassDomains) ?? []
-        urlTestURL = try c.decodeIfPresent(String.self, forKey: .urlTestURL) ?? "http://cp.cloudflare.com/generate_204"
+        urlTestURL = try c.decodeIfPresent(String.self, forKey: .urlTestURL) ?? "https://www.gstatic.com/generate_204"
         urlTestIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .urlTestIntervalSeconds) ?? 300
         urlTestToleranceMs = try c.decodeIfPresent(Int.self, forKey: .urlTestToleranceMs) ?? 50
         autoFailoverEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoFailoverEnabled) ?? true

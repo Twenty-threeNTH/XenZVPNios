@@ -151,7 +151,7 @@ struct SettingsView: View {
                             s.urlTestURL = "https://www.gstatic.com/generate_204"
                         }
                         speedProfileButton("Balanced") { s in
-                            s.tunMTU = 1400
+                            s.tunMTU = 1380
                             s.tunStack = .mixed
                             s.blockQUIC = true
                             s.enableFakeIP = false
