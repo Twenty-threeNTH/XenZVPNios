@@ -61,9 +61,11 @@ enum LatencyTester {
                     break
                 }
             }
+            lock.unlock()
+            // Start outside the lock: NSLock is non-recursive, and a state callback
+            // delivered while we still held it would block a queue thread.
             connection.start(queue: queue)
             queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
-            lock.unlock()
         }
 
         func cancel() {
@@ -416,9 +418,11 @@ enum LatencyTester {
                     break
                 }
             }
+            lock.unlock()
+            // Start outside the lock: NSLock is non-recursive, and a state callback
+            // delivered while we still held it would block a queue thread.
             connection.start(queue: queue)
             queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
-            lock.unlock()
         }
 
         func cancel() {
