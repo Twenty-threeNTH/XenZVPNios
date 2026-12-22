@@ -22,14 +22,22 @@ struct SettingsView: View {
                                 .font(.title2)
                                 .foregroundStyle(storeKitManager.isPro ? XenZTheme.amber : XenZTheme.cyan)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(storeKitManager.isPro ? "XenZVPN Pro Active" : "XenZVPN Pro")
+                                Text(storeKitManager.isPro ? "XenZVPN Pro Unlocked" : "XenZVPN Pro")
                                     .font(.headline)
                                     .foregroundStyle(.white)
-                                Text(storeKitManager.isPro ? "Manage or restore your subscription" : "StoreKit 2 subscription scaffolding & plans")
+                                Text(storeKitManager.isPro ? "All Pro features enabled • Lifetime" : "StoreKit 2 subscription scaffolding & plans")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
+                            if storeKitManager.isPro {
+                                Text("PRO")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(XenZTheme.emerald, in: Capsule())
+                            }
                             Image(systemName: "chevron.right")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)

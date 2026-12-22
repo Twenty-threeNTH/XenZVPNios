@@ -6,8 +6,10 @@ struct DashboardView: View {
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var commandClient: TunnelCommandClient
+    @EnvironmentObject private var storeKitManager: StoreKitManager
 
     @State private var showNodePicker = false
+    @State private var showProSheet = false
     @State private var now = Date()
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -44,8 +46,31 @@ struct DashboardView: View {
             )
             .navigationTitle("XenZVPN")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if storeKitManager.isPro {
+                        Button {
+                            showProSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "crown.fill")
+                                    .font(.caption2.weight(.bold))
+                                Text("PRO")
+                                    .font(.caption2.weight(.bold))
+                            }
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(XenZTheme.amber, in: Capsule())
+                        }
+                    }
+                }
+            }
             .sheet(isPresented: $showNodePicker) {
                 QuickNodePickerSheet()
+            }
+            .sheet(isPresented: $showProSheet) {
+                PaywallView()
             }
             .onReceive(timer) { tick in
                 now = tick

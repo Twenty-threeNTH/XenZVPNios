@@ -8,14 +8,24 @@ final class StoreKitManager: ObservableObject {
         "com.xenzvpn.ios.pro.yearly",
     ]
 
+    static let proUnlockedByDefault = true
+
     @Published private(set) var products: [Product] = []
-    @Published private(set) var isPro = false
+    @Published private(set) var isPro = StoreKitManager.proUnlockedByDefault
     @Published private(set) var isLoading = false
     @Published var statusMessage: String?
+
+    var planDescription: String {
+        if Self.proUnlockedByDefault {
+            return "Lifetime Pro (Unlocked)"
+        }
+        return isPro ? "Active Subscription" : "Free"
+    }
 
     private var updatesTask: Task<Void, Never>?
 
     init() {
+        guard !Self.proUnlockedByDefault else { return }
         updatesTask = Task {
             await listenForTransactions()
         }
@@ -88,7 +98,7 @@ final class StoreKitManager: ObservableObject {
                 hasActive = true
             }
         }
-        isPro = hasActive
+        isPro = Self.proUnlockedByDefault || hasActive
     }
 
     private func listenForTransactions() async {
