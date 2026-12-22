@@ -179,7 +179,7 @@ public enum ClashYAMLParser {
                 publicKey: publicKey,
                 preSharedKey: nonEmpty(stringValue(dict["pre-shared-key"]) ?? stringValue(dict["preshared-key"])),
                 localAddresses: addresses.isEmpty ? ["10.0.0.2/32"] : addresses,
-                mtu: intValue(dict["mtu"]) ?? 1420,
+                mtu: intValue(dict["mtu"]) ?? 1380,
                 reserved: reserved,
                 allowedIPs: ["0.0.0.0/0", "::/0"],
                 subscriptionID: subscriptionID

@@ -114,6 +114,7 @@ public enum SingBoxConfigGenerator {
             "interval": "\(clampedInterval)s",
             "tolerance": clampedTolerance,
             "idle_timeout": "30m",
+            "interrupt_exist_connections": false,
         ]
 
         let selectorOutbound: [String: Any] = [
@@ -126,6 +127,8 @@ public enum SingBoxConfigGenerator {
         let directOutbound: [String: Any] = [
             "type": "direct",
             "tag": "direct",
+            "connect_timeout": "5s",
+            "udp_fragment": true,
         ]
 
         outbounds.append(urlTestOutbound)
@@ -225,6 +228,12 @@ public enum SingBoxConfigGenerator {
             let cleanValue = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
             dnsRules.append([dnsOrRouteMatchKey(rule.matchType): [cleanValue], "action": "reject"])
         }
+        if !settings.enableIPv6 {
+            dnsRules.append(["query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"])
+        }
+        if settings.blockQUIC || useFakeIP {
+            dnsRules.append(["query_type": ["HTTPS", "SVCB"], "action": "predefined", "rcode": "NOERROR"])
+        }
         if useFakeIP {
             dnsRules.append(["clash_mode": "global", "query_type": fakeIPQueryTypes, "server": "fakeip"])
         }
@@ -272,7 +281,7 @@ public enum SingBoxConfigGenerator {
             tunAddresses.append("fdfe:dcba:9876::1/126")
         }
 
-        let tunInbound: [String: Any] = [
+        var tunInbound: [String: Any] = [
             "type": "tun",
             "tag": "tun-in",
             "address": tunAddresses,
@@ -282,10 +291,13 @@ public enum SingBoxConfigGenerator {
             "stack": settings.tunStack.rawValue,
             "udp_timeout": "5m",
         ]
+        if settings.tunStack != .system {
+            tunInbound["endpoint_independent_nat"] = true
+        }
 
         // Build routing rules using sing-box v1.14 rule actions
         var routeRules: [[String: Any]] = [
-            ["action": "sniff", "timeout": "300ms"],
+            ["action": "sniff", "timeout": "150ms"],
             ["protocol": "dns", "action": "hijack-dns"],
             ["clash_mode": "direct", "outbound": "direct"],
         ]
@@ -459,7 +471,7 @@ public enum SingBoxConfigGenerator {
             if settings.enableIPv6 {
                 addresses.append("fdfe:dcba:9876::1/126")
             }
-            inbounds.insert([
+            var tunObj: [String: Any] = [
                 "type": "tun",
                 "tag": "tun-in",
                 "address": addresses,
@@ -468,7 +480,11 @@ public enum SingBoxConfigGenerator {
                 "strict_route": true,
                 "stack": settings.tunStack.rawValue,
                 "udp_timeout": "5m",
-            ], at: 0)
+            ]
+            if settings.tunStack != .system {
+                tunObj["endpoint_independent_nat"] = true
+            }
+            inbounds.insert(tunObj, at: 0)
             root["inbounds"] = inbounds
         }
 
@@ -665,6 +681,7 @@ public enum SingBoxConfigGenerator {
             break
         }
 
+        obj["connect_timeout"] = "5s"
         obj["udp_fragment"] = true
         let tfoSupported: Set<VPNProtocol> = [.vless, .vmess, .trojan, .shadowsocks, .shadowtls, .socks, .http]
         if settings.enableTCPFastOpen, detour == nil, tfoSupported.contains(node.protocol) {
@@ -710,7 +727,8 @@ public enum SingBoxConfigGenerator {
             "tag": tag,
             "address": addresses,
             "private_key": node.privateKey ?? "",
-            "mtu": node.mtu ?? 1420,
+            "mtu": node.mtu ?? 1380,
+            "connect_timeout": "5s",
             "udp_fragment": true,
             "peers": [peer],
         ]

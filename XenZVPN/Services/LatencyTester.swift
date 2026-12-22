@@ -104,9 +104,50 @@ enum LatencyTester {
         }
     }
 
-    static func measureTCP(host: String, port: Int, timeout: TimeInterval = 2.5) async -> Int? {
+    enum OfflineProbeKind {
+        case tcp
+        case quic
+        case silentUDP
+    }
+
+    static func offlineProbeKind(for node: VPNNode) -> OfflineProbeKind {
+        switch node.protocol {
+        case .wireguard:
+            return .silentUDP
+        case .hysteria2:
+            return (node.obfsType?.isEmpty == false) ? .silentUDP : .quic
+        case .tuic:
+            return .quic
+        default:
+            return .tcp
+        }
+    }
+
+    private static func ipLiteralFamily(_ value: String) -> NWProtocolIP.Version? {
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, value, &ipv4) == 1 { return .v4 }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, value, &ipv6) == 1 { return .v6 }
+        return nil
+    }
+
+    private static func resolveIPForProbe(_ host: String, ipv4Only: Bool, timeout: TimeInterval) async -> String? {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if ipLiteralFamily(trimmed) != nil {
+            return trimmed
+        }
+        if let embedded = SingBoxConfigGenerator.extractEmbeddedIP(from: trimmed) {
+            return embedded
+        }
+        let resolved = await resolveHost(trimmed, ipv4Only: ipv4Only, timeout: min(1.5, timeout))
+        return resolved.first
+    }
+
+    static func measureTCP(host: String, port: Int, ipv4Only: Bool = true, timeout: TimeInterval = 2.5) async -> Int? {
         guard (1...65535).contains(port),
-              let nwPort = NWEndpoint.Port(rawValue: UInt16(port))
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
+              let resolvedIP = await resolveIPForProbe(host, ipv4Only: ipv4Only, timeout: timeout)
         else {
             return nil
         }
@@ -115,8 +156,12 @@ enum LatencyTester {
         tcpOptions.noDelay = true
         tcpOptions.connectionTimeout = max(1, Int(ceil(timeout)))
         let parameters = NWParameters(tls: nil, tcp: tcpOptions)
-        let probeHost = SingBoxConfigGenerator.extractEmbeddedIP(from: host) ?? host
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(probeHost), port: nwPort)
+        if let family = ipLiteralFamily(resolvedIP),
+           let ipOptions = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options
+        {
+            ipOptions.version = family
+        }
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(resolvedIP), port: nwPort)
         let connection = NWConnection(to: endpoint, using: parameters)
         let box = TCPProbeBox(connection: connection)
 
@@ -268,17 +313,159 @@ enum LatencyTester {
         return addresses
     }
 
-    static func measureUDPProbe(host: String, port: Int, timeout: TimeInterval = 2.0) async -> Int? {
+    private final class QUICProbeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private let connection: NWConnection
+        private let packet: Data
+        private var startTime: CFAbsoluteTime?
+        private var continuation: CheckedContinuation<Int?, Never>?
+        private var timeoutWorkItem: DispatchWorkItem?
+        private var finished = false
+        private var cancelledBeforeAttach = false
+
+        init(connection: NWConnection, packet: Data) {
+            self.connection = connection
+            self.packet = packet
+        }
+
+        func attach(continuation: CheckedContinuation<Int?, Never>, timeout: TimeInterval, queue: DispatchQueue) {
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.finish(nil)
+            }
+            lock.lock()
+            if finished || cancelledBeforeAttach || Task.isCancelled {
+                finished = true
+                lock.unlock()
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+                continuation.resume(returning: nil)
+                return
+            }
+            self.continuation = continuation
+            timeoutWorkItem = workItem
+            connection.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    var shouldSend = false
+                    self.lock.lock()
+                    if !self.finished && self.startTime == nil {
+                        self.startTime = CFAbsoluteTimeGetCurrent()
+                        shouldSend = true
+                    }
+                    self.lock.unlock()
+                    guard shouldSend else { return }
+                    self.connection.receiveMessage { [weak self] content, _, _, error in
+                        guard let self else { return }
+                        if error != nil {
+                            self.finish(nil)
+                            return
+                        }
+                        guard let content, !content.isEmpty else {
+                            self.finish(nil)
+                            return
+                        }
+                        self.lock.lock()
+                        let started = self.startTime
+                        self.lock.unlock()
+                        let elapsed = started.map { max(1, Int((CFAbsoluteTimeGetCurrent() - $0) * 1000)) }
+                        self.finish(elapsed)
+                    }
+                    self.connection.send(content: self.packet, completion: .contentProcessed { [weak self] sendError in
+                        if sendError != nil {
+                            self?.finish(nil)
+                        }
+                    })
+                case .failed, .cancelled:
+                    self.finish(nil)
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
+            lock.unlock()
+        }
+
+        func cancel() {
+            let pendingContinuation: CheckedContinuation<Int?, Never>?
+            let pendingTimeout: DispatchWorkItem?
+
+            lock.lock()
+            cancelledBeforeAttach = true
+            if !finished, let existing = continuation {
+                finished = true
+                continuation = nil
+                pendingContinuation = existing
+                pendingTimeout = timeoutWorkItem
+                timeoutWorkItem = nil
+            } else {
+                pendingContinuation = nil
+                pendingTimeout = timeoutWorkItem
+                timeoutWorkItem = nil
+            }
+            lock.unlock()
+
+            pendingTimeout?.cancel()
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+            pendingContinuation?.resume(returning: nil)
+        }
+
+        private func finish(_ value: Int?) {
+            let pendingContinuation: CheckedContinuation<Int?, Never>?
+            let pendingTimeout: DispatchWorkItem?
+
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            pendingContinuation = continuation
+            continuation = nil
+            pendingTimeout = timeoutWorkItem
+            timeoutWorkItem = nil
+            lock.unlock()
+
+            pendingTimeout?.cancel()
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+            pendingContinuation?.resume(returning: value)
+        }
+    }
+
+    private static func makeQUICVersionNegotiationProbe() -> Data {
+        var packet = Data(count: 1200)
+        packet[0] = 0xC0 // RFC 9000 Long Header
+        packet[1] = 0x0A
+        packet[2] = 0x0A
+        packet[3] = 0x0A
+        packet[4] = 0x0A // Reserved/greased version triggers Version Negotiation reply
+        packet[5] = 0x08 // DCID length = 8
+        for i in 6..<14 { packet[i] = UInt8.random(in: 0...255) }
+        packet[14] = 0x08 // SCID length = 8
+        for i in 15..<23 { packet[i] = UInt8.random(in: 0...255) }
+        return packet
+    }
+
+    static func measureQUICProbe(host: String, port: Int, ipv4Only: Bool = true, timeout: TimeInterval = 2.0) async -> Int? {
         guard (1...65535).contains(port),
-              let nwPort = NWEndpoint.Port(rawValue: UInt16(port))
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
+              let resolvedIP = await resolveIPForProbe(host, ipv4Only: ipv4Only, timeout: timeout)
         else {
             return nil
         }
 
-        let probeHost = SingBoxConfigGenerator.extractEmbeddedIP(from: host) ?? host
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(probeHost), port: nwPort)
-        let connection = NWConnection(to: endpoint, using: .udp)
-        let box = TCPProbeBox(connection: connection)
+        let parameters = NWParameters.udp
+        if let family = ipLiteralFamily(resolvedIP),
+           let ipOptions = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options
+        {
+            ipOptions.version = family
+        }
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(resolvedIP), port: nwPort)
+        let connection = NWConnection(to: endpoint, using: parameters)
+        let box = QUICProbeBox(connection: connection, packet: makeQUICVersionNegotiationProbe())
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -289,26 +476,92 @@ enum LatencyTester {
         }
     }
 
-    private static func isUDPProtocol(_ proto: VPNProtocol) -> Bool {
-        proto == .wireguard || proto == .hysteria2 || proto == .tuic
-    }
+    /// Pre-resolves hostnames, skips silent UDP protocols (WG / obfs Hysteria2),
+    /// deduplicates by probe:ip:port, and fans out real RTT results to matching nodes.
+    static func measureAll(
+        nodes: [VPNNode],
+        ipv4Only: Bool = true,
+        maxConcurrency: Int = 6
+    ) async -> (latencies: [UUID: Int], probedIDs: Set<UUID>) {
+        var probedIDs = Set<UUID>()
+        var hostnamesToResolve: [String] = []
+        var hostnameSet = Set<String>()
 
-    /// Probes each unique transport:host:port endpoint once and fans out results to all matching nodes.
-    static func measureAll(nodes: [VPNNode], maxConcurrency: Int = 8) async -> [UUID: Int] {
-        var groups: [String: (host: String, port: Int, isUDP: Bool, nodeIDs: [UUID])] = [:]
         for node in nodes {
-            let udp = isUDPProtocol(node.protocol)
-            let key = "\(udp ? "udp" : "tcp"):\(node.server.lowercased()):\(node.port)"
-            if var existing = groups[key] {
-                existing.nodeIDs.append(node.id)
-                groups[key] = existing
+            let kind = offlineProbeKind(for: node)
+            guard kind != .silentUDP else { continue }
+            probedIDs.insert(node.id)
+            let trimmed = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = trimmed.lowercased()
+            guard !key.isEmpty,
+                  ipLiteralFamily(trimmed) == nil,
+                  SingBoxConfigGenerator.extractEmbeddedIP(from: key) == nil,
+                  hostnameSet.insert(key).inserted
+            else {
+                continue
+            }
+            hostnamesToResolve.append(key)
+        }
+
+        var resolvedHosts: [String: String] = [:]
+        if !hostnamesToResolve.isEmpty {
+            var dnsIterator = hostnamesToResolve.makeIterator()
+            let dnsConcurrency = min(8, hostnamesToResolve.count)
+            await withTaskGroup(of: (String, String?).self) { group in
+                for _ in 0..<dnsConcurrency {
+                    if let host = dnsIterator.next() {
+                        group.addTask {
+                            let ips = await resolveHost(host, ipv4Only: ipv4Only, timeout: 1.5)
+                            return (host, ips.first)
+                        }
+                    }
+                }
+                while let (host, ip) = await group.next() {
+                    if let ip {
+                        resolvedHosts[host] = ip
+                    }
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        break
+                    }
+                    if let nextHost = dnsIterator.next() {
+                        group.addTask {
+                            let ips = await resolveHost(nextHost, ipv4Only: ipv4Only, timeout: 1.5)
+                            return (nextHost, ips.first)
+                        }
+                    }
+                }
+            }
+        }
+
+        var groups: [String: (ip: String, port: Int, kind: OfflineProbeKind, nodeIDs: [UUID])] = [:]
+        for node in nodes {
+            let kind = offlineProbeKind(for: node)
+            guard kind != .silentUDP else { continue }
+            let trimmed = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = trimmed.lowercased()
+            let resolvedIP: String?
+            if ipLiteralFamily(trimmed) != nil {
+                resolvedIP = trimmed
+            } else if let embedded = SingBoxConfigGenerator.extractEmbeddedIP(from: key) {
+                resolvedIP = embedded
             } else {
-                groups[key] = (host: node.server, port: node.port, isUDP: udp, nodeIDs: [node.id])
+                resolvedIP = resolvedHosts[key]
+            }
+            guard let resolvedIP else { continue }
+
+            let kindPrefix = (kind == .quic) ? "quic" : "tcp"
+            let groupKey = "\(kindPrefix):\(resolvedIP):\(node.port)"
+            if var existing = groups[groupKey] {
+                existing.nodeIDs.append(node.id)
+                groups[groupKey] = existing
+            } else {
+                groups[groupKey] = (ip: resolvedIP, port: node.port, kind: kind, nodeIDs: [node.id])
             }
         }
 
         let uniqueTargets = Array(groups.values)
-        guard !uniqueTargets.isEmpty else { return [:] }
+        guard !uniqueTargets.isEmpty else { return ([:], probedIDs) }
 
         var results: [UUID: Int] = [:]
         var iterator = uniqueTargets.makeIterator()
@@ -317,9 +570,12 @@ enum LatencyTester {
             for _ in 0..<min(maxConcurrency, uniqueTargets.count) {
                 if let target = iterator.next() {
                     group.addTask {
-                        let ms = target.isUDP
-                            ? await measureUDPProbe(host: target.host, port: target.port)
-                            : await measureTCP(host: target.host, port: target.port)
+                        let ms: Int?
+                        if target.kind == .quic {
+                            ms = await measureQUICProbe(host: target.ip, port: target.port, ipv4Only: ipv4Only)
+                        } else {
+                            ms = await measureTCP(host: target.ip, port: target.port, ipv4Only: ipv4Only)
+                        }
                         return (target.nodeIDs, ms)
                     }
                 }
@@ -336,14 +592,17 @@ enum LatencyTester {
                 }
                 if let nextTarget = iterator.next() {
                     group.addTask {
-                        let ms = nextTarget.isUDP
-                            ? await measureUDPProbe(host: nextTarget.host, port: nextTarget.port)
-                            : await measureTCP(host: nextTarget.host, port: nextTarget.port)
+                        let ms: Int?
+                        if nextTarget.kind == .quic {
+                            ms = await measureQUICProbe(host: nextTarget.ip, port: nextTarget.port, ipv4Only: ipv4Only)
+                        } else {
+                            ms = await measureTCP(host: nextTarget.ip, port: nextTarget.port, ipv4Only: ipv4Only)
+                        }
                         return (nextTarget.nodeIDs, ms)
                     }
                 }
             }
         }
-        return results
+        return (results, probedIDs)
     }
 }

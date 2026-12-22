@@ -1,4 +1,4 @@
-# XenZVPN (`XenZVPN.ipa`) — v1.4.1
+# XenZVPN (`XenZVPN.ipa`) — v1.4.2
 
 Multi-protocol iOS VPN client (`iOS 16.0+`) with full subscription management, speed/protocol tuning, smart routing, real-time diagnostics, widgets/Live Activity, and Apple Silicon hardware optimization, powered by **`sing-box v1.14.10`** (`Libbox.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension.
 
@@ -91,7 +91,7 @@ swift test --package-path Packages/XenZCore
 ## Repository Layout
 
 ```text
-Config/Base.xcconfig                     # Bundle ID, App Group, version (1.4.1), deployment target
+Config/Base.xcconfig                     # Bundle ID, App Group, version (1.4.2), deployment target
 project.yml                              # XcodeGen project specification (App, Tunnel, Widget)
 Packages/XenZCore/                       # Shared Swift package (models, parsers, crypto, ad rules, sing-box v1.14 generator, tests)
 XenZVPN/                                 # Main SwiftUI iOS app, services, hardware engine, intents, views, StoreKit 2
@@ -100,6 +100,14 @@ XenZVPNWidget/                           # Home/Lock Screen Widgets, Live Activi
 Scripts/                                 # build_libbox.sh, package_ipa.sh, TrollStore entitlement templates
 .github/workflows/build-ipa.yml          # Automated macOS CI building XenZVPN.ipa
 ```
+
+---
+
+## v1.4.2 Low-Latency & Performance Fixes
+
+- **Lower latency & zero ping spikes**: Suppressed redundant `AAAA` (when IPv6 is off) and `HTTPS`/`SVCB` DNS queries with `predefined` `NOERROR`, lowered `sniff` timeout from `300ms` to `150ms`, added `connect_timeout: "5s"` across outbounds/direct/WireGuard, enabled `endpoint_independent_nat` on `mixed`/`gvisor` TUN stacks, set `interrupt_exist_connections: false` on `urltest`, defaulted `urlTestURL` to HTTP `http://cp.cloudflare.com/generate_204`, lowered omitted WireGuard MTU fallback to `1380` (and cellular recommended MTU to `1360`), and replaced the 45s multi-node failover `urltest` storm with an idle-aware single `HEAD` probe every 60s.
+- **Accurate RTT probes & expanded pre-resolve**: Fixed `LatencyTester.measureTCP` to resolve IP and lock IP family before starting the timer, replaced the fake connectionless UDP `.ready` probe with a real RFC 9000 QUIC Version Negotiation probe (skipping silent UDP protocols like WireGuard and obfs Hysteria2), expanded `preResolveNodes` up to 24 prioritized hostnames with bounded concurrency, fixed the `1.1.1.1 UDP` preset to emit `udp://1.1.1.1`, added `tcp://1.1.1.1` + URLTest presets, and replaced **Turbo** (`h2mux`) with **Low Latency** (no `h2mux` HoL blocking).
+- **Bug fixes & CPU/UI overhead**: Fixed `DashboardView` active connection badge (`activeConnectionCount`), cached `activeOutboundTagMap` in `SubscriptionService` (reused in `DashboardView` and `NodeListView`), replaced `ByteCountFormatter` allocations with a pure-Swift `formatBytes`, skipped empty `@MainActor` IPC wakeups and unchanged group publishes in `TunnelCommandClient`, debounced `SettingsView` text fields, added upload socket TLS warmup, and shortened IPv6 leak check timeout when IPv6 is disabled.
 
 ---
 

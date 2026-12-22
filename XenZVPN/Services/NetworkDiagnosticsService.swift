@@ -134,7 +134,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         defer { isRunningLeakTest = false }
 
         async let ipv4Fetch = fetchSimpleIP("https://api4.ipify.org?format=json")
-        async let ipv6Fetch = fetchSimpleIP("https://api6.ipify.org?format=json")
+        async let ipv6Fetch = fetchSimpleIP("https://api6.ipify.org?format=json", timeout: ipv6Enabled ? 5.0 : 2.5)
         async let geoFetch = fetchGeoASN()
         async let dnsFetch = fetchDNSResolver()
         async let localIPv6 = detectPathSupportsIPv6()
@@ -187,8 +187,11 @@ final class NetworkDiagnosticsService: ObservableObject {
     private func describeDNSProtocol(_ remoteDNS: String) -> String {
         let lower = remoteDNS.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower.hasPrefix("https://") || lower.hasPrefix("doh://") { return "DoH (HTTPS)" }
+        if lower.hasPrefix("h3://") { return "DoH3 (HTTP/3)" }
         if lower.hasPrefix("tls://") || lower.hasPrefix("dot://") { return "DoT (TLS)" }
         if lower.hasPrefix("quic://") || lower.hasPrefix("doq://") { return "DoQ (QUIC)" }
+        if lower.hasPrefix("tcp://") { return "DNS over TCP" }
+        if lower.hasPrefix("udp://") { return "DNS over UDP" }
         if lower == "local" { return "System DNS" }
         return "UDP / DoH Default"
     }
@@ -204,11 +207,11 @@ final class NetworkDiagnosticsService: ObservableObject {
         return URLSession(configuration: config)
     }
 
-    private func fetchSimpleIP(_ urlString: String) async -> String? {
+    private func fetchSimpleIP(_ urlString: String, timeout: TimeInterval = 5) async -> String? {
         guard let url = URL(string: urlString) else { return nil }
-        let session = makeEphemeralSession(timeout: 5)
+        let session = makeEphemeralSession(timeout: timeout)
         defer { session.finishTasksAndInvalidate() }
-        var request = URLRequest(url: url, timeoutInterval: 5)
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
@@ -898,6 +901,12 @@ final class NetworkDiagnosticsService: ObservableObject {
                 if let upURL = URL(string: "https://speed.cloudflare.com/__up") {
                     let upSession = self.makeEphemeralSession(timeout: 12)
                     defer { upSession.finishTasksAndInvalidate() }
+                    var warmReq = URLRequest(url: upURL, timeoutInterval: 5)
+                    warmReq.httpMethod = "HEAD"
+                    warmReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                    _ = try? await upSession.data(for: warmReq)
+                    if Task.isCancelled || self.quickSpeedToken != token { return }
+
                     let payload = Data(repeating: 0x58, count: 2 * 1024 * 1024)
                     var upReq = URLRequest(url: upURL, timeoutInterval: 10)
                     upReq.httpMethod = "POST"

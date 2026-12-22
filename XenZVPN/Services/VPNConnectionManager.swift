@@ -392,9 +392,19 @@ final class VPNConnectionManager: ObservableObject {
         stopFailoverMonitor()
         consecutiveFailures = 0
         failoverTask = Task { @MainActor [weak self] in
+            var lastDownlinkTotal: Int64 = commandClient.downlinkTotal
             while let self, !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 45 * NSEC_PER_SEC)
+                try? await Task.sleep(nanoseconds: 60 * NSEC_PER_SEC)
                 guard !Task.isCancelled, self.status == .connected else { break }
+
+                guard commandClient.isConnected else { continue }
+
+                let currentDownlink = commandClient.downlinkTotal
+                if currentDownlink > lastDownlinkTotal {
+                    lastDownlinkTotal = currentDownlink
+                    self.consecutiveFailures = 0
+                    continue
+                }
 
                 let settings = settingsProvider()
                 let nodes = nodesProvider()
@@ -411,6 +421,19 @@ final class VPNConnectionManager: ObservableObject {
                 let tagMap = self.loadedNodeTagMap.isEmpty ? SingBoxConfigGenerator.outboundTagMap(for: nodes) : self.loadedNodeTagMap
                 guard let activeTag = tagMap[activeID] else { continue }
 
+                let probeURL = SingBoxConfigGenerator.validatedHTTPURL(settings.urlTestURL)
+                let isHealthy = await Self.probeActiveTunnel(urlString: probeURL)
+                guard !Task.isCancelled, self.status == .connected else { break }
+
+                if isHealthy {
+                    lastDownlinkTotal = commandClient.downlinkTotal
+                    self.consecutiveFailures = 0
+                    continue
+                }
+
+                self.consecutiveFailures += 1
+                guard self.consecutiveFailures >= max(1, settings.failoverThreshold) else { continue }
+
                 let delays = await commandClient.runURLTest(groupTag: "auto")
                 guard !Task.isCancelled, self.status == .connected else { break }
 
@@ -418,12 +441,10 @@ final class VPNConnectionManager: ObservableObject {
                    activeDelay > 0,
                    activeDelay <= TunnelCommandClient.maxValidDelayMs
                 {
+                    lastDownlinkTotal = commandClient.downlinkTotal
                     self.consecutiveFailures = 0
                     continue
                 }
-
-                self.consecutiveFailures += 1
-                guard self.consecutiveFailures >= max(1, settings.failoverThreshold) else { continue }
 
                 let best = nodes.compactMap { candidate -> (VPNNode, String, Int)? in
                     guard candidate.id != activeID,
@@ -440,6 +461,7 @@ final class VPNConnectionManager: ObservableObject {
                 guard let (replacement, replacementTag, _) = best else { continue }
                 let switched = await commandClient.selectOutbound(groupTag: "proxy", outboundTag: replacementTag)
                 if switched {
+                    lastDownlinkTotal = commandClient.downlinkTotal
                     self.consecutiveFailures = 0
                     self.ipInfo = nil
                     onFailover(replacement.id, activeNode.name, replacement.name)
@@ -447,6 +469,28 @@ final class VPNConnectionManager: ObservableObject {
                 }
             }
         }
+    }
+
+    private static func probeActiveTunnel(urlString: String) async -> Bool {
+        guard let url = URL(string: urlString) else { return false }
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 5
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: url, timeoutInterval: 4)
+        request.httpMethod = "HEAD"
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        guard let (_, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse
+        else {
+            return false
+        }
+        return (200...399).contains(http.statusCode)
     }
 
     func stopFailoverMonitor() {
@@ -627,30 +671,38 @@ final class VPNConnectionManager: ObservableObject {
         activeNodeID: UUID?,
         settings: VPNSettings
     ) async -> [String: [String]] {
-        let roots: [VPNNode]
+        guard !nodes.isEmpty else { return [:] }
+
+        var priorityRoots: [VPNNode] = []
         if settings.autoSelectFastest {
-            roots = Array(nodes.prefix(5))
+            priorityRoots = Array(nodes.prefix(5))
         } else if let activeNodeID, let match = nodes.first(where: { $0.id == activeNodeID }) {
-            roots = [match]
+            priorityRoots = [match]
         } else if let first = nodes.first {
-            roots = [first]
-        } else {
-            return [:]
+            priorityRoots = [first]
         }
 
         let nodesByID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var targets: [VPNNode] = []
+        var orderedTargets: [VPNNode] = []
         var visited = Set<UUID>()
-        for root in roots {
+        func appendWithDetours(_ root: VPNNode) {
             var current: VPNNode? = root
             while let node = current, visited.insert(node.id).inserted {
-                targets.append(node)
+                orderedTargets.append(node)
                 current = node.detourNodeID.flatMap { nodesByID[$0] }
             }
         }
+        for root in priorityRoots {
+            appendWithDetours(root)
+        }
+        for node in nodes {
+            appendWithDetours(node)
+        }
 
+        let maxHosts = 24
         var uniqueHosts: [String] = []
-        for node in targets {
+        for node in orderedTargets {
+            if uniqueHosts.count >= maxHosts { break }
             let trimmed = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = trimmed.lowercased()
             guard !key.isEmpty,
@@ -669,17 +721,31 @@ final class VPNConnectionManager: ObservableObject {
         guard !uniqueHosts.isEmpty else { return [:] }
 
         let ipv4Only = !settings.enableIPv6
+        let maxConcurrency = 8
+        var iterator = uniqueHosts.makeIterator()
         return await withTaskGroup(of: (String, [String]).self) { group in
-            for host in uniqueHosts {
-                group.addTask {
-                    let addrs = await LatencyTester.resolveHost(host, ipv4Only: ipv4Only, timeout: 1.8)
-                    return (host, addrs)
+            for _ in 0..<min(maxConcurrency, uniqueHosts.count) {
+                if let host = iterator.next() {
+                    group.addTask {
+                        let addrs = await LatencyTester.resolveHost(host, ipv4Only: ipv4Only, timeout: 1.5)
+                        return (host, addrs)
+                    }
                 }
             }
             var map: [String: [String]] = [:]
-            for await (host, addrs) in group {
+            while let (host, addrs) = await group.next() {
                 if !addrs.isEmpty {
                     map[host] = addrs
+                }
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                if let nextHost = iterator.next() {
+                    group.addTask {
+                        let addrs = await LatencyTester.resolveHost(nextHost, ipv4Only: ipv4Only, timeout: 1.5)
+                        return (nextHost, addrs)
+                    }
                 }
             }
             return map

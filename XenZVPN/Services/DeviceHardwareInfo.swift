@@ -93,16 +93,16 @@ enum DeviceHardwareInfo {
         let thermal = ProcessInfo.processInfo.thermalState
         let constrainedHardware = ramBytes < (4 * 1024 * 1024 * 1024) || lowPower || thermal == .serious || thermal == .critical
 
+        let mtu = isCellular ? 1360 : 1400
         if constrainedHardware {
             return HardwareTuningRecommendation(
                 tunStack: .system,
-                tunMTU: 1400,
+                tunMTU: mtu,
                 urlTestIntervalSeconds: 600,
                 liveActivityEnabled: false,
-                summary: "Tuned for lower memory & power usage: System stack, MTU 1400, 10m urltest, Live Activity off."
+                summary: "Tuned for lower memory & power usage: System stack, MTU \(mtu)\(isCellular ? " (Cellular)" : ""), 10m urltest, Live Activity off."
             )
         }
-        let mtu = 1400
         return HardwareTuningRecommendation(
             tunStack: .mixed,
             tunMTU: mtu,

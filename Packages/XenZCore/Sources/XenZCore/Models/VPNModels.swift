@@ -327,10 +327,24 @@ public struct SubscriptionUserInfo: Codable, Hashable, Sendable {
     }
 
     public static func formatBytes(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .binary
-        formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
-        return formatter.string(fromByteCount: max(0, bytes))
+        let value = max(0, bytes)
+        if value < 1024 {
+            return "\(value) B"
+        }
+        let units = ["KB", "MB", "GB", "TB"]
+        var scaled = Double(value) / 1024.0
+        var unitIndex = 0
+        while scaled >= 1024.0 && unitIndex < units.count - 1 {
+            scaled /= 1024.0
+            unitIndex += 1
+        }
+        let unit = units[unitIndex]
+        if scaled >= 100.0 {
+            return String(format: "%.0f %@", scaled, unit)
+        } else if scaled >= 10.0 {
+            return String(format: "%.1f %@", scaled, unit)
+        }
+        return String(format: "%.2f %@", scaled, unit)
     }
 
     public static func formatRate(_ bytesPerSecond: Int64) -> String {
@@ -679,7 +693,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         onDemandEnabled: Bool = false,
         logLevel: String = "info",
         customBypassDomains: [String] = [],
-        urlTestURL: String = "https://www.gstatic.com/generate_204",
+        urlTestURL: String = "http://cp.cloudflare.com/generate_204",
         urlTestIntervalSeconds: Int = 300,
         urlTestToleranceMs: Int = 50,
         autoFailoverEnabled: Bool = true,
@@ -749,7 +763,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         onDemandEnabled = try c.decodeIfPresent(Bool.self, forKey: .onDemandEnabled) ?? false
         logLevel = try c.decodeIfPresent(String.self, forKey: .logLevel) ?? "info"
         customBypassDomains = try c.decodeIfPresent([String].self, forKey: .customBypassDomains) ?? []
-        urlTestURL = try c.decodeIfPresent(String.self, forKey: .urlTestURL) ?? "https://www.gstatic.com/generate_204"
+        urlTestURL = try c.decodeIfPresent(String.self, forKey: .urlTestURL) ?? "http://cp.cloudflare.com/generate_204"
         urlTestIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .urlTestIntervalSeconds) ?? 300
         urlTestToleranceMs = try c.decodeIfPresent(Int.self, forKey: .urlTestToleranceMs) ?? 50
         autoFailoverEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoFailoverEnabled) ?? true

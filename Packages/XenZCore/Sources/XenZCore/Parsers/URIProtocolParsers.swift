@@ -163,7 +163,7 @@ public enum URIProtocolParsers {
                 publicKey: pubKey,
                 preSharedKey: psk,
                 localAddresses: localAddrs,
-                mtu: mtu ?? 1420,
+                mtu: mtu ?? 1380,
                 reserved: reserved,
                 allowedIPs: (allowed?.isEmpty == false) ? allowed : ["0.0.0.0/0", "::/0"],
                 subscriptionID: subscriptionID,
@@ -512,7 +512,7 @@ public enum URIProtocolParsers {
         guard let publicKey = nonEmpty(params["publickey"]) else { return nil }
         let name = fragmentName ?? "WireGuard \(host)"
         let localAddrs = parseCSV(params["address"]).map { normalizeCIDR($0) }
-        let mtu = params["mtu"].flatMap(Int.init) ?? 1420
+        let mtu = params["mtu"].flatMap(Int.init) ?? 1380
         let reserved = parseReserved(params["reserved"])
 
         return VPNNode(

@@ -474,15 +474,17 @@ final class TunnelCommandClient: ObservableObject {
         token: UInt64
     ) {
         guard isCurrent(token: token) else { return }
-        if !proxySelected.isEmpty {
+        if !proxySelected.isEmpty && selectedGroupTag != proxySelected {
             selectedGroupTag = proxySelected
         }
-        if !autoSelected.isEmpty {
+        if !autoSelected.isEmpty && autoSelectedNodeTag != autoSelected {
             autoSelectedNodeTag = autoSelected
         }
         if hasAutoGroup {
             let delaysChanged = autoDelays != groupItemDelays
-            groupItemDelays = autoDelays
+            if delaysChanged {
+                groupItemDelays = autoDelays
+            }
             if maxURLTestTime > latestURLTestTime || delaysChanged {
                 if maxURLTestTime > latestURLTestTime {
                     latestURLTestTime = maxURLTestTime
@@ -494,7 +496,9 @@ final class TunnelCommandClient: ObservableObject {
             for (k, v) in proxyDelays where v > 0 {
                 merged[k] = v
             }
-            groupItemDelays = merged
+            if merged != groupItemDelays {
+                groupItemDelays = merged
+            }
             if maxURLTestTime > latestURLTestTime {
                 latestURLTestTime = maxURLTestTime
                 lastURLTestUpdateSeq &+= 1
@@ -623,6 +627,7 @@ final class TunnelCommandClient: ObservableObject {
                     items.append(TunnelLogItem(level: entry.level, message: cleaned))
                 }
             }
+            guard !items.isEmpty else { return }
             Task { @MainActor [weak owner, token] in
                 owner?.appendLogs(items, token: token)
             }
@@ -755,6 +760,7 @@ final class TunnelCommandClient: ObservableObject {
                 }
             }
 
+            guard isReset || !parsed.isEmpty else { return }
             Task { @MainActor [weak owner, token] in
                 owner?.applyConnectionEvents(reset: isReset, events: parsed, token: token)
             }

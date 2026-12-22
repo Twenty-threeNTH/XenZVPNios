@@ -51,7 +51,7 @@ struct NodeListView: View {
         else {
             return [:]
         }
-        return SingBoxConfigGenerator.outboundTagMap(for: subscriptionService.activeNodesForConfig)
+        return subscriptionService.activeOutboundTagMap
     }
 
     private func displayedLatency(for node: VPNNode, tagMap: [UUID: String]) -> Int? {

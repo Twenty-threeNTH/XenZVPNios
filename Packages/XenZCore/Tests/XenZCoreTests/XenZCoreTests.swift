@@ -977,7 +977,7 @@ final class XenZCoreTests: XCTestCase {
 
         let route = try XCTUnwrap(root["route"] as? [String: Any])
         let routeRules = try XCTUnwrap(route["rules"] as? [[String: Any]])
-        XCTAssertEqual(routeRules.first?["timeout"] as? String, "300ms")
+        XCTAssertEqual(routeRules.first?["timeout"] as? String, "150ms")
 
         let directIdx = try XCTUnwrap(routeRules.firstIndex(where: { $0["clash_mode"] as? String == "direct" }))
         let quicIdx = try XCTUnwrap(routeRules.firstIndex(where: { $0["protocol"] as? String == "quic" && $0["action"] as? String == "reject" }))
@@ -1157,5 +1157,90 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertEqual(exitNode.transport?.host, "up.example.com")
         XCTAssertEqual(exitNode.detourNodeID, entryNode.id)
         XCTAssertEqual(entryNode.reserved, [1, 2, 3])
+    }
+
+    func testV142LowLatencyDNSRulesNATConnectTimeoutAndFormatBytes() throws {
+        let defaults = VPNSettings()
+        XCTAssertEqual(defaults.urlTestURL, "http://cp.cloudflare.com/generate_204")
+
+        // 1. Default config (enableIPv6 = false, blockQUIC = true, tunStack = .mixed)
+        let trojan = VPNNode(name: "Trojan", protocol: .trojan, server: "1.2.3.4", port: 443, password: "pw", tls: VPNTLSConfig(enabled: true, serverName: "example.com"))
+        let wg = VPNNode(name: "WG", protocol: .wireguard, server: "1.2.3.5", port: 51820, privateKey: "priv", publicKey: "pub")
+        let defaultJSON = try SingBoxConfigGenerator.generate(nodes: [trojan, wg], activeNodeID: trojan.id, settings: defaults)
+        let defaultRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(defaultJSON.utf8)) as? [String: Any])
+
+        // DNS predefined NOERROR rules for AAAA and HTTPS/SVCB ordered between direct and global
+        let dns = try XCTUnwrap(defaultRoot["dns"] as? [String: Any])
+        let dnsRules = try XCTUnwrap(dns["rules"] as? [[String: Any]])
+        let directIdx = try XCTUnwrap(dnsRules.firstIndex(where: { $0["clash_mode"] as? String == "direct" }))
+        let aaaaIdx = try XCTUnwrap(dnsRules.firstIndex(where: { ($0["query_type"] as? [String]) == ["AAAA"] && $0["action"] as? String == "predefined" && $0["rcode"] as? String == "NOERROR" }))
+        let httpsIdx = try XCTUnwrap(dnsRules.firstIndex(where: { ($0["query_type"] as? [String]) == ["HTTPS", "SVCB"] && $0["action"] as? String == "predefined" && $0["rcode"] as? String == "NOERROR" }))
+        let globalIdx = try XCTUnwrap(dnsRules.firstIndex(where: { $0["clash_mode"] as? String == "global" }))
+        XCTAssertLessThan(directIdx, aaaaIdx)
+        XCTAssertLessThan(directIdx, httpsIdx)
+        XCTAssertLessThan(aaaaIdx, globalIdx)
+        XCTAssertLessThan(httpsIdx, globalIdx)
+
+        // TUN endpoint_independent_nat on mixed stack, sniff timeout 150ms
+        let inbounds = try XCTUnwrap(defaultRoot["inbounds"] as? [[String: Any]])
+        XCTAssertEqual(inbounds.first?["endpoint_independent_nat"] as? Bool, true)
+        let route = try XCTUnwrap(defaultRoot["route"] as? [String: Any])
+        let routeRules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        XCTAssertEqual(routeRules.first?["timeout"] as? String, "150ms")
+
+        // urltest interrupt_exist_connections false, outbound + direct connect_timeout 5s, WG mtu 1380 + connect_timeout 5s
+        let outbounds = try XCTUnwrap(defaultRoot["outbounds"] as? [[String: Any]])
+        let autoOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "auto" }))
+        XCTAssertEqual(autoOB["interrupt_exist_connections"] as? Bool, false)
+        XCTAssertEqual(autoOB["url"] as? String, "http://cp.cloudflare.com/generate_204")
+        let trojanOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "Trojan" }))
+        XCTAssertEqual(trojanOB["connect_timeout"] as? String, "5s")
+        let directOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "direct" }))
+        XCTAssertEqual(directOB["connect_timeout"] as? String, "5s")
+        XCTAssertEqual(directOB["udp_fragment"] as? Bool, true)
+        let endpoints = try XCTUnwrap(defaultRoot["endpoints"] as? [[String: Any]])
+        let wgEP = try XCTUnwrap(endpoints.first)
+        XCTAssertEqual(wgEP["mtu"] as? Int, 1380)
+        XCTAssertEqual(wgEP["connect_timeout"] as? String, "5s")
+
+        // 2. IPv6 enabled + blockQUIC disabled + FakeIP disabled omits AAAA and HTTPS/SVCB rules; system stack omits endpoint_independent_nat
+        var alt = VPNSettings()
+        alt.enableIPv6 = true
+        alt.blockQUIC = false
+        alt.enableFakeIP = false
+        alt.tunStack = .system
+        alt.remoteDNS = "udp://1.1.1.1"
+        let altJSON = try SingBoxConfigGenerator.generate(nodes: [trojan], activeNodeID: trojan.id, settings: alt)
+        let altRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(altJSON.utf8)) as? [String: Any])
+        let altDNS = try XCTUnwrap(altRoot["dns"] as? [String: Any])
+        let altDNSRules = try XCTUnwrap(altDNS["rules"] as? [[String: Any]])
+        XCTAssertFalse(altDNSRules.contains(where: { ($0["query_type"] as? [String]) == ["AAAA"] }))
+        XCTAssertFalse(altDNSRules.contains(where: { ($0["query_type"] as? [String]) == ["HTTPS", "SVCB"] }))
+        let altDNSServers = try XCTUnwrap(altDNS["servers"] as? [[String: Any]])
+        let altRemote = try XCTUnwrap(altDNSServers.first(where: { $0["tag"] as? String == "remote" }))
+        XCTAssertEqual(altRemote["type"] as? String, "udp")
+        XCTAssertEqual(altRemote["server"] as? String, "1.1.1.1")
+        let altInbounds = try XCTUnwrap(altRoot["inbounds"] as? [[String: Any]])
+        XCTAssertNil(altInbounds.first?["endpoint_independent_nat"])
+
+        // 3. gVisor stack includes endpoint_independent_nat: true
+        alt.tunStack = .gvisor
+        alt.remoteDNS = "tcp://1.1.1.1"
+        let gvisorJSON = try SingBoxConfigGenerator.generate(nodes: [trojan], activeNodeID: trojan.id, settings: alt)
+        let gvisorRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(gvisorJSON.utf8)) as? [String: Any])
+        let gvisorInbounds = try XCTUnwrap(gvisorRoot["inbounds"] as? [[String: Any]])
+        XCTAssertEqual(gvisorInbounds.first?["endpoint_independent_nat"] as? Bool, true)
+        let gvisorServers = try XCTUnwrap((gvisorRoot["dns"] as? [String: Any])?["servers"] as? [[String: Any]])
+        let gvisorRemote = try XCTUnwrap(gvisorServers.first(where: { $0["tag"] as? String == "remote" }))
+        XCTAssertEqual(gvisorRemote["type"] as? String, "tcp")
+
+        // 4. Pure-Swift formatBytes & formatRate
+        XCTAssertEqual(SubscriptionUserInfo.formatBytes(0), "0 B")
+        XCTAssertEqual(SubscriptionUserInfo.formatBytes(512), "512 B")
+        XCTAssertEqual(SubscriptionUserInfo.formatBytes(1024), "1.00 KB")
+        XCTAssertEqual(SubscriptionUserInfo.formatBytes(1536), "1.50 KB")
+        XCTAssertEqual(SubscriptionUserInfo.formatBytes(1_048_576), "1.00 MB")
+        XCTAssertEqual(SubscriptionUserInfo.formatBytes(1_073_741_824), "1.00 GB")
+        XCTAssertEqual(SubscriptionUserInfo.formatRate(1536), "1.50 KB/s")
     }
 }

@@ -314,7 +314,7 @@ struct DashboardView: View {
                 quickToolButton(title: subscriptionService.settings.routingMode.displayName, icon: "point.3.connected.trianglepath.dotted", color: XenZTheme.amber) {
                     cycleRoutingMode()
                 }
-                quickToolButton(title: "Conns (\(commandClient.connections.filter(\.isActive).count))", icon: "network", color: Color.purple) {
+                quickToolButton(title: "Conns (\(commandClient.activeConnectionCount))", icon: "network", color: Color.purple) {
                     showConnections = true
                 }
                 quickToolButton(
@@ -485,16 +485,21 @@ struct DashboardView: View {
     private var displayedLatencyMs: Int? {
         if subscriptionService.settings.autoSelectFastest {
             let tag = commandClient.autoSelectedNodeTag
-            if !tag.isEmpty, let delay = commandClient.groupItemDelays[tag], delay > 0 {
+            if !tag.isEmpty,
+               let delay = commandClient.groupItemDelays[tag],
+               delay > 0,
+               delay <= TunnelCommandClient.maxValidDelayMs
+            {
                 return delay
             }
             return nil
         }
         if vpnManager.isConnected,
            let node = subscriptionService.activeNode,
-           let tag = SingBoxConfigGenerator.outboundTagMap(for: subscriptionService.activeNodesForConfig)[node.id],
+           let tag = subscriptionService.activeOutboundTagMap[node.id],
            let live = commandClient.groupItemDelays[tag],
-           live > 0
+           live > 0,
+           live <= TunnelCommandClient.maxValidDelayMs
         {
             return live
         }
@@ -879,7 +884,7 @@ private struct QuickNodePickerSheet: View {
                 }
 
                 let activeTagMap: [UUID: String] = vpnManager.isConnected
-                    ? SingBoxConfigGenerator.outboundTagMap(for: subscriptionService.activeNodesForConfig)
+                    ? subscriptionService.activeOutboundTagMap
                     : [:]
                 ForEach(subscriptionService.subscriptions) { sub in
                     Section(sub.name) {

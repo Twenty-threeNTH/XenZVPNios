@@ -98,7 +98,7 @@ struct DiagnosticsView: View {
                     testActiveServer(node)
                 } label: {
                     HStack {
-                        Label("Test Active Server (DNS + TCP)", systemImage: "antenna.radiowaves.left.and.right")
+                        Label("Test Active Server (DNS + RTT)", systemImage: "antenna.radiowaves.left.and.right")
                             .foregroundStyle(XenZTheme.cyan)
                         Spacer()
                         if isTestingServer {
@@ -135,25 +135,37 @@ struct DiagnosticsView: View {
         serverCheckResult = nil
         serverCheckOK = nil
         let ipv4Only = !subscriptionService.settings.enableIPv6
-        let isUDP = node.protocol == .wireguard || node.protocol == .hysteria2 || node.protocol == .tuic
-        let protoLabel = isUDP ? "UDP" : "TCP"
+        let kind = LatencyTester.offlineProbeKind(for: node)
         Task {
             let ips = await LatencyTester.resolveHost(node.server, ipv4Only: ipv4Only, timeout: 3.0)
-            let target = ips.first ?? node.server
-            let latency: Int?
-            if isUDP {
-                latency = await LatencyTester.measureUDPProbe(host: target, port: node.port, timeout: 3.0)
-            } else {
-                latency = await LatencyTester.measureTCP(host: target, port: node.port, timeout: 3.0)
+            let dnsText = ips.isEmpty ? "DNS: failed" : "DNS: \(ips.joined(separator: ", "))"
+            guard let target = ips.first else {
+                serverCheckResult = "\(dnsText)\nUnreachable (DNS resolution failed)"
+                serverCheckOK = false
+                isTestingServer = false
+                return
             }
 
-            let dnsText = ips.isEmpty ? "DNS: failed" : "DNS: \(ips.joined(separator: ", "))"
-            if let latency {
-                serverCheckResult = "\(dnsText)\n\(protoLabel) \(target):\(node.port) -> \(latency) ms"
-                serverCheckOK = true
-            } else {
-                serverCheckResult = "\(dnsText)\n\(protoLabel) \(target):\(node.port) -> timeout/failed"
-                serverCheckOK = false
+            switch kind {
+            case .tcp:
+                if let latency = await LatencyTester.measureTCP(host: target, port: node.port, ipv4Only: ipv4Only, timeout: 3.0) {
+                    serverCheckResult = "\(dnsText)\nTCP \(target):\(node.port) -> \(latency) ms"
+                    serverCheckOK = true
+                } else {
+                    serverCheckResult = "\(dnsText)\nTCP \(target):\(node.port) -> timeout/failed"
+                    serverCheckOK = false
+                }
+            case .quic:
+                if let latency = await LatencyTester.measureQUICProbe(host: target, port: node.port, ipv4Only: ipv4Only, timeout: 3.0) {
+                    serverCheckResult = "\(dnsText)\nQUIC UDP \(target):\(node.port) -> \(latency) ms"
+                    serverCheckOK = true
+                } else {
+                    serverCheckResult = "\(dnsText)\nQUIC UDP \(target):\(node.port) -> timeout/failed"
+                    serverCheckOK = false
+                }
+            case .silentUDP:
+                serverCheckResult = "\(dnsText)\n\(node.protocol.displayName) uses silent UDP handshake — connect VPN to test real latency via URLTest"
+                serverCheckOK = !ips.isEmpty
             }
             isTestingServer = false
         }

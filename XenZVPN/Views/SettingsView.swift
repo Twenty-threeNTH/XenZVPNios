@@ -138,6 +138,16 @@ struct SettingsView: View {
 
                 Section {
                     HStack(spacing: 8) {
+                        speedProfileButton("Low Latency") { s in
+                            s.tunMTU = 1360
+                            s.tunStack = .mixed
+                            s.blockQUIC = true
+                            s.enableFakeIP = true
+                            s.enableTCPFastOpen = true
+                            s.enableMultiplex = false
+                            s.remoteDNS = "tcp://1.1.1.1"
+                            s.urlTestURL = "http://cp.cloudflare.com/generate_204"
+                        }
                         speedProfileButton("Balanced") { s in
                             s.tunMTU = 1400
                             s.tunStack = .mixed
@@ -145,14 +155,6 @@ struct SettingsView: View {
                             s.enableFakeIP = false
                             s.enableTCPFastOpen = false
                             s.enableMultiplex = false
-                        }
-                        speedProfileButton("Turbo") { s in
-                            s.tunMTU = 1400
-                            s.tunStack = .mixed
-                            s.blockQUIC = true
-                            s.enableFakeIP = true
-                            s.enableTCPFastOpen = true
-                            s.enableMultiplex = true
                         }
                         speedProfileButton("Compat") { s in
                             s.tunMTU = 1280
@@ -168,11 +170,11 @@ struct SettingsView: View {
                     Toggle("Block QUIC (Force Fast TCP)", isOn: binding(\.blockQUIC))
                     Toggle("FakeIP Instant DNS", isOn: binding(\.enableFakeIP))
                     Toggle("TCP Fast Open", isOn: binding(\.enableTCPFastOpen))
-                    Toggle("Multiplex (h2mux)", isOn: binding(\.enableMultiplex))
+                    Toggle("Multiplex (h2mux — sing-box only)", isOn: binding(\.enableMultiplex))
                 } header: {
                     Text("Speed & Protocol Tuning")
                 } footer: {
-                    Text("Balanced avoids outer VPN fragmentation (MTU 1400) and QUIC stalls. Turbo adds FakeIP, TFO, and h2mux (safely skipped on incompatible protocols). Use Compat on restrictive networks.")
+                    Text("Low Latency uses FakeIP (0ms DNS), MTU 1360, TFO, TCP DNS, and HTTP 204 urltest without h2mux HoL blocking. Balanced keeps MTU 1400 and Block QUIC. Use Compat on restrictive networks.")
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -187,15 +189,22 @@ struct SettingsView: View {
                         Text("10 min").tag(600)
                         Text("30 min").tag(1800)
                     }
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 6) {
                         Text("URLTest Probe URL")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        TextField("https://www.gstatic.com/generate_204", text: binding(\.urlTestURL))
+                        TextField("http://cp.cloudflare.com/generate_204", text: debouncedBinding(\.urlTestURL))
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
                             .font(.caption.monospaced())
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                urlTestPresetButton("Cloudflare HTTP", value: "http://cp.cloudflare.com/generate_204")
+                                urlTestPresetButton("Google HTTP", value: "http://www.gstatic.com/generate_204")
+                                urlTestPresetButton("Google HTTPS", value: "https://www.gstatic.com/generate_204")
+                            }
+                        }
                     }
                 }
                 .listRowBackground(XenZTheme.card)
@@ -204,7 +213,7 @@ struct SettingsView: View {
                     HStack {
                         Text("Remote DNS")
                         Spacer()
-                        TextField("1.1.1.1", text: binding(\.remoteDNS))
+                        TextField("1.1.1.1", text: debouncedBinding(\.remoteDNS))
                             .multilineTextAlignment(.trailing)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -215,16 +224,17 @@ struct SettingsView: View {
                             Text("Remote")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            remoteDNSPresetButton("1.1.1.1 TCP", value: "tcp://1.1.1.1")
                             remoteDNSPresetButton("1.1.1.1 DoH", value: "https://1.1.1.1/dns-query")
                             remoteDNSPresetButton("8.8.8.8 DoH", value: "https://8.8.8.8/dns-query")
                             remoteDNSPresetButton("Quad9 DoH", value: "https://9.9.9.9/dns-query")
-                            remoteDNSPresetButton("1.1.1.1 UDP", value: "1.1.1.1")
+                            remoteDNSPresetButton("1.1.1.1 UDP", value: "udp://1.1.1.1")
                         }
                     }
                     HStack {
                         Text("Direct DNS")
                         Spacer()
-                        TextField("local", text: binding(\.directDNS))
+                        TextField("local", text: debouncedBinding(\.directDNS))
                             .multilineTextAlignment(.trailing)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -325,6 +335,9 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(XenZTheme.background)
             .navigationTitle("Settings")
+            .onDisappear {
+                subscriptionService.save()
+            }
             .sheet(isPresented: $showPaywall) {
                 PaywallView()
             }
@@ -357,6 +370,17 @@ struct SettingsView: View {
             get: { subscriptionService.settings[keyPath: keyPath] },
             set: { newValue in
                 subscriptionService.updateSettings { $0[keyPath: keyPath] = newValue }
+            }
+        )
+    }
+
+    private func debouncedBinding<Value: Equatable>(_ keyPath: WritableKeyPath<VPNSettings, Value>) -> Binding<Value> {
+        Binding(
+            get: { subscriptionService.settings[keyPath: keyPath] },
+            set: { newValue in
+                if newValue != subscriptionService.settings[keyPath: keyPath] {
+                    subscriptionService.updateSettingsDebounced { $0[keyPath: keyPath] = newValue }
+                }
             }
         )
     }
@@ -408,6 +432,20 @@ struct SettingsView: View {
                 .background(XenZTheme.background, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(XenZTheme.cardBorder, lineWidth: 1))
         }
+        .buttonStyle(.plain)
+    }
+
+    private func urlTestPresetButton(_ label: String, value: String) -> some View {
+        let isSelected = subscriptionService.settings.urlTestURL == value
+        return Button(label) {
+            subscriptionService.updateSettings { $0.urlTestURL = value }
+        }
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(isSelected ? .black : .white)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(isSelected ? XenZTheme.cyan : XenZTheme.background, in: Capsule())
+        .overlay(Capsule().stroke(XenZTheme.cardBorder, lineWidth: isSelected ? 0 : 1))
         .buttonStyle(.plain)
     }
 

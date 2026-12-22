@@ -27,14 +27,19 @@ private final class SubscriptionSessionDelegate: NSObject, URLSessionTaskDelegat
 final class SubscriptionService: ObservableObject {
     private static let maxPayloadBytes = 10 * 1024 * 1024 // 10 MB hard safety cap
 
-    @Published var subscriptions: [SubscriptionProfile] = []
-    @Published var activeSubscriptionID: UUID?
+    @Published var subscriptions: [SubscriptionProfile] = [] {
+        didSet { recomputeActiveTagMap() }
+    }
+    @Published var activeSubscriptionID: UUID? {
+        didSet { recomputeActiveTagMap() }
+    }
     @Published var activeNodeID: UUID?
     @Published var settings: VPNSettings = VPNSettings()
     @Published var isRefreshing = false
     @Published var isTestingLatency = false
     @Published var toastMessage: String?
     @Published var pendingBackupImportData: Data?
+    private(set) var activeOutboundTagMap: [UUID: String] = [:]
 
     private let store = SharedContainerStore.shared
     private let session: URLSession
@@ -44,7 +49,7 @@ final class SubscriptionService: ObservableObject {
     private var debouncedSaveTask: Task<Void, Never>?
 
     init() {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.1"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.2"
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -81,6 +86,10 @@ final class SubscriptionService: ObservableObject {
             return sub.nodes
         }
         return allNodes
+    }
+
+    private func recomputeActiveTagMap() {
+        activeOutboundTagMap = SingBoxConfigGenerator.outboundTagMap(for: activeNodesForConfig)
     }
 
     func load() {
@@ -552,24 +561,26 @@ final class SubscriptionService: ObservableObject {
            !activeSub.useRawConfig,
            (subscriptionID == nil || subscriptionID == activeSub.id)
         {
-            let tagMap = SingBoxConfigGenerator.outboundTagMap(for: activeNodesForConfig)
+            let tagMap = activeOutboundTagMap
             let delays = await commandClient.runURLTest(groupTag: "auto")
             if !delays.isEmpty {
                 usedInTunnelURLTest = true
-                for sIdx in subscriptions.indices where subscriptions[sIdx].id == activeSub.id {
-                    for nIdx in subscriptions[sIdx].nodes.indices {
-                        let nodeID = subscriptions[sIdx].nodes[nIdx].id
+                var updated = subscriptions
+                for sIdx in updated.indices where updated[sIdx].id == activeSub.id {
+                    for nIdx in updated[sIdx].nodes.indices {
+                        let nodeID = updated[sIdx].nodes[nIdx].id
                         if let tag = tagMap[nodeID],
                            let ms = delays[tag],
                            ms > 0,
                            ms <= TunnelCommandClient.maxValidDelayMs
                         {
-                            subscriptions[sIdx].nodes[nIdx].latencyMs = ms
+                            updated[sIdx].nodes[nIdx].latencyMs = ms
                         } else {
-                            subscriptions[sIdx].nodes[nIdx].latencyMs = -1
+                            updated[sIdx].nodes[nIdx].latencyMs = -1
                         }
                     }
                 }
+                subscriptions = updated
                 save()
                 if subscriptionID == activeSub.id {
                     return
@@ -585,20 +596,18 @@ final class SubscriptionService: ObservableObject {
         }
         guard !probeNodes.isEmpty else { return }
 
-        let results = await LatencyTester.measureAll(nodes: probeNodes)
-        let probedIDs = Set(probeNodes.map(\.id))
-        for sIdx in subscriptions.indices {
-            if let subscriptionID, subscriptions[sIdx].id != subscriptionID { continue }
-            for nIdx in subscriptions[sIdx].nodes.indices {
-                let id = subscriptions[sIdx].nodes[nIdx].id
+        let (results, probedIDs) = await LatencyTester.measureAll(nodes: probeNodes, ipv4Only: !settings.enableIPv6)
+        guard !probedIDs.isEmpty else { return }
+        var updated = subscriptions
+        for sIdx in updated.indices {
+            if let subscriptionID, updated[sIdx].id != subscriptionID { continue }
+            for nIdx in updated[sIdx].nodes.indices {
+                let id = updated[sIdx].nodes[nIdx].id
                 guard probedIDs.contains(id) else { continue }
-                if let ms = results[id] {
-                    subscriptions[sIdx].nodes[nIdx].latencyMs = ms
-                } else {
-                    subscriptions[sIdx].nodes[nIdx].latencyMs = -1
-                }
+                updated[sIdx].nodes[nIdx].latencyMs = results[id] ?? -1
             }
         }
+        subscriptions = updated
         save()
     }
 
