@@ -39,6 +39,17 @@ final class TunnelCommandClient: ObservableObject {
     @Published private(set) var availableModes: [String] = ["rule", "global", "direct"]
     @Published private(set) var activeMode: String = "rule"
     @Published private(set) var selectedGroupTag: String = ""
+    /// In-tunnel URL-test delays (ms) keyed by outbound tag, from the `auto` group.
+    @Published private(set) var nodeDelays: [String: Int32] = [:]
+    @Published var failoverNotice: String?
+
+    private var monitorTask: Task<Void, Never>?
+    private var failCount = 0
+    static let delayFailure: Int32 = 65535
+
+    var failoverEnabled: Bool {
+        UserDefaults.standard.object(forKey: "autoFailover") as? Bool ?? true
+    }
 
     var uplinkBps: Int64 { telemetry.uplinkBps }
     var downlinkBps: Int64 { telemetry.downlinkBps }
@@ -177,6 +188,54 @@ final class TunnelCommandClient: ObservableObject {
         return true
     }
 
+    /// Triggers an in-tunnel URL test on the `auto` group; results arrive via the group stream.
+    func runURLTest() {
+        guard isConnected, let client else { return }
+        Task.detached {
+            try? client.urlTest("auto")
+        }
+    }
+
+    private func startMonitor() {
+        monitorTask?.cancel()
+        failCount = 0
+        monitorTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15 * NSEC_PER_SEC)
+            while !Task.isCancelled {
+                guard let self else { return }
+                if self.isConnected, self.failoverEnabled {
+                    self.runURLTest()
+                    try? await Task.sleep(nanoseconds: 8 * NSEC_PER_SEC)
+                    self.evaluateFailover()
+                }
+                try? await Task.sleep(nanoseconds: 40 * NSEC_PER_SEC)
+            }
+        }
+    }
+
+    private func evaluateFailover() {
+        let tag = selectedGroupTag
+        guard isConnected, !tag.isEmpty, tag != "auto" else { failCount = 0; return }
+        let current = nodeDelays[tag] ?? 0
+        let currentBad = current <= 0 || current >= Self.delayFailure
+        let hasGood = nodeDelays.values.contains { $0 > 0 && $0 < Self.delayFailure }
+        if currentBad && hasGood {
+            failCount += 1
+            if failCount >= 2 {
+                failCount = 0
+                selectOutbound(groupTag: "proxy", outboundTag: "auto")
+                failoverNotice = "Node unreachable. Switched to the fastest server."
+            }
+        } else {
+            failCount = 0
+        }
+    }
+
+    private func updateDelays(_ delays: [String: Int32], token: UInt64) {
+        guard isCurrent(token: token), !delays.isEmpty else { return }
+        nodeDelays = delays
+    }
+
     func selectOutbound(groupTag: String = "proxy", outboundTag: String) {
         Task.detached {
             guard let standalone = LibboxNewStandaloneCommandClient() else { return }
@@ -192,11 +251,15 @@ final class TunnelCommandClient: ObservableObject {
     private func handleConnected(token: UInt64) {
         guard isCurrent(token: token) else { return }
         isConnected = true
+        startMonitor()
     }
 
     private func handleDisconnected(token: UInt64) {
         guard isCurrent(token: token) else { return }
         isConnected = false
+        monitorTask?.cancel()
+        monitorTask = nil
+        nodeDelays = [:]
         var updated = telemetry
         updated.uplinkBps = 0
         updated.downlinkBps = 0
@@ -362,14 +425,25 @@ final class TunnelCommandClient: ObservableObject {
         func writeGroups(_ groups: LibboxOutboundGroupIteratorProtocol?) {
             guard let groups else { return }
             var proxySelection = ""
+            var delays: [String: Int32] = [:]
             while groups.hasNext() {
-                if let group = groups.next(), group.tag == "proxy" {
+                guard let group = groups.next() else { continue }
+                if group.tag == "proxy" {
                     proxySelection = group.selected
+                } else if group.tag == "auto", let items = group.getItems() {
+                    while items.hasNext() {
+                        if let item = items.next() {
+                            delays[item.tag] = item.urlTestDelay
+                        }
+                    }
                 }
             }
-            guard !proxySelection.isEmpty else { return }
+            let snapshot = delays
             Task { @MainActor [weak owner, token] in
-                owner?.updateSelectedProxy(proxySelection, token: token)
+                owner?.updateDelays(snapshot, token: token)
+                if !proxySelection.isEmpty {
+                    owner?.updateSelectedProxy(proxySelection, token: token)
+                }
             }
         }
 

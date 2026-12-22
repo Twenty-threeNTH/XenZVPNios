@@ -9,6 +9,7 @@ struct SettingsView: View {
 
     @State private var showPaywall = false
     @State private var showDiagnostics = false
+    @AppStorage("autoFailover") private var autoFailover = true
     @State private var bypassDomainsText = ""
 
     var body: some View {
@@ -81,6 +82,8 @@ struct SettingsView: View {
                     Toggle("Ad & Tracker Blocker", isOn: binding(\.blockAds))
                     NavigationLink("Routing Rules (Direct / Proxy / Block)") { RoutingRulesView() }
                     NavigationLink("VPN Speed Test") { SpeedTestView() }
+                    NavigationLink("Live Connections") { ConnectionsView() }
+                    Toggle("Auto-failover to fastest server", isOn: $autoFailover)
                 } header: {
                     Text("Speed & Features")
                 } footer: {

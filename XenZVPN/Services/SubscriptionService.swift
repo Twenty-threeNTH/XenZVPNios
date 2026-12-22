@@ -549,4 +549,16 @@ extension SubscriptionService {
             }
         }
     }
+
+    func duplicateNode(_ node: VPNNode, in subscriptionID: UUID) {
+        guard let s = subscriptions.firstIndex(where: { $0.id == subscriptionID }),
+              let n = subscriptions[s].nodes.firstIndex(where: { $0.id == node.id }) else { return }
+        var copy = node
+        copy.id = UUID()
+        copy.name = node.name + " Copy"
+        copy.latencyMs = nil
+        subscriptions[s].nodes.insert(copy, at: n + 1)
+        save()
+        showToast("Duplicated \"\(node.name)\"")
+    }
 }

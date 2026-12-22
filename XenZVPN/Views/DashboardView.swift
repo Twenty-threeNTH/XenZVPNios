@@ -50,6 +50,7 @@ struct DashboardView: View {
                         .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.amber.opacity(0.45), lineWidth: 1))
                     }
 
+                    quickToolsBar
                     routingModeCard
                     liveTelemetryCard
 
@@ -110,6 +111,12 @@ struct DashboardView: View {
             .sheet(isPresented: $showQuickSetup) {
                 QuickSetupSheet()
             }
+            .onChange(of: commandClient.failoverNotice) { notice in
+                if let notice {
+                    subscriptionService.showToast(notice)
+                    commandClient.failoverNotice = nil
+                }
+            }
             .onAppear {
                 updateAnimations(for: vpnManager.status)
             }
@@ -117,6 +124,35 @@ struct DashboardView: View {
                 updateAnimations(for: newStatus)
             }
         }
+    }
+
+    private var quickToolsBar: some View {
+        HStack(spacing: 10) {
+            NavigationLink { SpeedTestView() } label: { quickTool("Speed", "speedometer") }
+            NavigationLink { ConnectionsView() } label: { quickTool("Connections", "list.bullet.rectangle") }
+            NavigationLink { RoutingRulesView() } label: { quickTool("Rules", "arrow.triangle.branch") }
+            Button {
+                Task {
+                    await vpnManager.hotReload(
+                        nodes: subscriptionService.activeNodesForConfig,
+                        activeNodeID: subscriptionService.activeNodeID,
+                        activeSubscription: subscriptionService.activeSubscription,
+                        settings: subscriptionService.settings
+                    )
+                }
+            } label: { quickTool("Restart", "arrow.clockwise") }
+            .disabled(!vpnManager.isConnected)
+        }
+    }
+
+    private func quickTool(_ title: String, _ icon: String) -> some View {
+        VStack(spacing: 4) {
+            Image(systemName: icon).font(.title3).foregroundStyle(XenZTheme.cyan)
+            Text(title).font(.caption2.weight(.medium)).foregroundStyle(.white)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 10)
+        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 12))
     }
 
     private func updateAnimations(for status: NEVPNStatus) {

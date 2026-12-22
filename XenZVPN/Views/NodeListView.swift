@@ -10,6 +10,7 @@ struct NodeListView: View {
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var commandClient: TunnelCommandClient
     @State private var inspectedNode: VPNNode?
+    @State private var editingNode: VPNNode?
     @State private var searchText = ""
     @State private var selectedProtocol: VPNProtocol?
 
@@ -108,7 +109,7 @@ struct NodeListView: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    latencyBadge(node.latencyMs)
+                                    latencyBadge(liveDelay(for: node) ?? node.latencyMs)
                                     if subscriptionService.activeNodeID == node.id {
                                         Image(systemName: "checkmark.circle.fill")
                                             .foregroundStyle(XenZTheme.cyan)
@@ -129,6 +130,18 @@ struct NodeListView: View {
                                     Label("Details", systemImage: "info.circle")
                                 }
                                 .tint(XenZTheme.cyan)
+                                Button {
+                                    editingNode = node
+                                } label: {
+                                    Label("Edit", systemImage: "pencil")
+                                }
+                                .tint(XenZTheme.amber)
+                                Button {
+                                    subscriptionService.duplicateNode(node, in: subscriptionID)
+                                } label: {
+                                    Label("Duplicate", systemImage: "plus.square.on.square")
+                                }
+                                .tint(.indigo)
                             }
                         }
                     }
@@ -159,6 +172,11 @@ struct NodeListView: View {
                         }
                     }
                     Button {
+                        if commandClient.isConnected {
+                            commandClient.runURLTest()
+                            subscriptionService.showToast("Testing through the tunnel…")
+                            return
+                        }
                         Task {
                             await subscriptionService.testLatency(for: subscriptionID)
                             subscriptionService.selectFastestNode(in: subscriptionID)
@@ -172,6 +190,9 @@ struct NodeListView: View {
                     }
                 }
             }
+        }
+        .sheet(item: $editingNode) { node in
+            NodeEditSheet(node: node)
         }
         .sheet(item: $inspectedNode) { node in
             NodeDetailSheet(node: node)
@@ -192,6 +213,15 @@ struct NodeListView: View {
                 .overlay(Capsule().stroke(XenZTheme.cardBorder, lineWidth: isSelected ? 0 : 1))
         }
         .buttonStyle(.plain)
+    }
+
+    /// In-tunnel URL-test delay (ms) for a node while connected; -1 on failure.
+    private func liveDelay(for node: VPNNode) -> Int? {
+        guard commandClient.isConnected,
+              let tag = SingBoxConfigGenerator.outboundTags(for: subscriptionService.activeNodesForConfig)[node.id],
+              let delay = commandClient.nodeDelays[tag] else { return nil }
+        if delay >= TunnelCommandClient.delayFailure { return -1 }
+        return delay > 0 ? Int(delay) : nil
     }
 
     @ViewBuilder
