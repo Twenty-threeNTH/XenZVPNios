@@ -123,7 +123,7 @@ enum LatencyTester {
         }
     }
 
-    private static func ipLiteralFamily(_ value: String) -> NWProtocolIP.Version? {
+    private static func ipLiteralFamily(_ value: String) -> NWProtocolIP.Options.Version? {
         var ipv4 = in_addr()
         if inet_pton(AF_INET, value, &ipv4) == 1 { return .v4 }
         var ipv6 = in6_addr()
