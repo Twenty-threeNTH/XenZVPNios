@@ -353,6 +353,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     public var autoSelectFastest: Bool
     public var bypassLAN: Bool
     public var enableIPv6: Bool
+    public var killSwitchEnabled: Bool
     public var tunMTU: Int
     public var tunStack: TUNStack
     public var remoteDNS: String
@@ -368,6 +369,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         autoSelectFastest: Bool = false,
         bypassLAN: Bool = true,
         enableIPv6: Bool = false,
+        killSwitchEnabled: Bool = false,
         tunMTU: Int = 1500,
         tunStack: TUNStack = .mixed,
         remoteDNS: String = "1.1.1.1",
@@ -382,6 +384,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         self.autoSelectFastest = autoSelectFastest
         self.bypassLAN = bypassLAN
         self.enableIPv6 = enableIPv6
+        self.killSwitchEnabled = killSwitchEnabled
         self.tunMTU = tunMTU
         self.tunStack = tunStack
         self.remoteDNS = remoteDNS
@@ -391,6 +394,24 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         self.logLevel = logLevel
         self.customBypassDomains = customBypassDomains
         self.urlTestURL = urlTestURL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        routingMode = try c.decodeIfPresent(RoutingMode.self, forKey: .routingMode) ?? .rule
+        autoSelectFastest = try c.decodeIfPresent(Bool.self, forKey: .autoSelectFastest) ?? false
+        bypassLAN = try c.decodeIfPresent(Bool.self, forKey: .bypassLAN) ?? true
+        enableIPv6 = try c.decodeIfPresent(Bool.self, forKey: .enableIPv6) ?? false
+        killSwitchEnabled = try c.decodeIfPresent(Bool.self, forKey: .killSwitchEnabled) ?? false
+        tunMTU = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1500
+        tunStack = try c.decodeIfPresent(TUNStack.self, forKey: .tunStack) ?? .mixed
+        remoteDNS = try c.decodeIfPresent(String.self, forKey: .remoteDNS) ?? "1.1.1.1"
+        directDNS = try c.decodeIfPresent(String.self, forKey: .directDNS) ?? "local"
+        autoUpdateOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateOnLaunch) ?? true
+        onDemandEnabled = try c.decodeIfPresent(Bool.self, forKey: .onDemandEnabled) ?? false
+        logLevel = try c.decodeIfPresent(String.self, forKey: .logLevel) ?? "info"
+        customBypassDomains = try c.decodeIfPresent([String].self, forKey: .customBypassDomains) ?? []
+        urlTestURL = try c.decodeIfPresent(String.self, forKey: .urlTestURL) ?? "https://www.gstatic.com/generate_204"
     }
 }
 

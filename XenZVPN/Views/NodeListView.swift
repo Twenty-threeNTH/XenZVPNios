@@ -9,9 +9,25 @@ struct NodeListView: View {
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @State private var inspectedNode: VPNNode?
+    @State private var searchText = ""
+    @State private var selectedProtocol: VPNProtocol?
 
     private var subscription: SubscriptionProfile? {
         subscriptionService.subscriptions.first(where: { $0.id == subscriptionID })
+    }
+
+    private func filteredNodes(in sub: SubscriptionProfile) -> [VPNNode] {
+        sub.nodes.filter { node in
+            if let selectedProtocol, node.protocol != selectedProtocol {
+                return false
+            }
+            if searchText.isEmpty {
+                return true
+            }
+            return node.name.localizedCaseInsensitiveContains(searchText) ||
+                node.server.localizedCaseInsensitiveContains(searchText) ||
+                node.protocol.displayName.localizedCaseInsensitiveContains(searchText)
+        }
     }
 
     var body: some View {
@@ -35,61 +51,83 @@ struct NodeListView: View {
                     .listRowBackground(XenZTheme.card)
                 }
 
-                Section("Nodes (\(sub.nodes.count))") {
-                    ForEach(sub.nodes) { node in
-                        Button {
-                            subscriptionService.selectNode(node)
-                            if vpnManager.isConnected {
-                                Task {
-                                    await vpnManager.hotReload(
-                                        nodes: subscriptionService.activeNodesForConfig,
-                                        activeNodeID: subscriptionService.activeNodeID,
-                                        activeSubscription: subscriptionService.activeSubscription,
-                                        settings: subscriptionService.settings
-                                    )
-                                }
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            protocolFilterPill(title: "All", protocolValue: nil)
+                            ForEach(VPNProtocol.allCases) { proto in
+                                protocolFilterPill(title: proto.shortTag, protocolValue: proto)
                             }
-                        } label: {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Text(node.protocol.shortTag)
-                                            .font(.caption2.weight(.bold))
-                                            .foregroundStyle(.black)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(protocolColor(node.protocol), in: RoundedRectangle(cornerRadius: 5))
-                                        Text(node.name)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(1)
-                                    }
-                                    Text(node.endpointDescription)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                latencyBadge(node.latencyMs)
-                                if subscriptionService.activeNodeID == node.id {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(XenZTheme.cyan)
-                                }
-                            }
-                            .padding(.vertical, 2)
                         }
-                        .listRowBackground(XenZTheme.card)
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                subscriptionService.deleteNode(node.id, from: subscriptionID)
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
+                        .padding(.vertical, 2)
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                }
+                .listRowBackground(Color.clear)
+
+                let displayedNodes = filteredNodes(in: sub)
+                Section("Nodes (\(displayedNodes.count)/\(sub.nodes.count))") {
+                    if displayedNodes.isEmpty {
+                        Text("No matching nodes")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .listRowBackground(XenZTheme.card)
+                    } else {
+                        ForEach(displayedNodes) { node in
                             Button {
-                                inspectedNode = node
+                                subscriptionService.selectNode(node)
+                                if vpnManager.isConnected {
+                                    Task {
+                                        await vpnManager.hotReload(
+                                            nodes: subscriptionService.activeNodesForConfig,
+                                            activeNodeID: subscriptionService.activeNodeID,
+                                            activeSubscription: subscriptionService.activeSubscription,
+                                            settings: subscriptionService.settings
+                                        )
+                                    }
+                                }
                             } label: {
-                                Label("Details", systemImage: "info.circle")
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Text(node.protocol.shortTag)
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.black)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(protocolColor(node.protocol), in: RoundedRectangle(cornerRadius: 5))
+                                            Text(node.name)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(1)
+                                        }
+                                        Text(node.endpointDescription)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    latencyBadge(node.latencyMs)
+                                    if subscriptionService.activeNodeID == node.id {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(XenZTheme.cyan)
+                                    }
+                                }
+                                .padding(.vertical, 2)
                             }
-                            .tint(XenZTheme.cyan)
+                            .listRowBackground(XenZTheme.card)
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    subscriptionService.deleteNode(node.id, from: subscriptionID)
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                                Button {
+                                    inspectedNode = node
+                                } label: {
+                                    Label("Details", systemImage: "info.circle")
+                                }
+                                .tint(XenZTheme.cyan)
+                            }
                         }
                     }
                 }
@@ -99,9 +137,18 @@ struct NodeListView: View {
         .scrollContentBackground(.hidden)
         .background(XenZTheme.background)
         .navigationTitle(subscription?.name ?? "Nodes")
+        .searchable(text: $searchText, prompt: "Search nodes")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 12) {
+                    Button {
+                        subscriptionService.sortNodesByLatency(in: subscriptionID)
+                        subscriptionService.showToast("Sorted nodes by latency")
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                    }
+                    .accessibilityLabel("Sort by Latency")
+
                     if let sub = subscription, sub.isRemote {
                         Button {
                             Task { await subscriptionService.refreshSubscription(subscriptionID) }
@@ -127,6 +174,22 @@ struct NodeListView: View {
         .sheet(item: $inspectedNode) { node in
             NodeDetailSheet(node: node)
         }
+    }
+
+    private func protocolFilterPill(title: String, protocolValue: VPNProtocol?) -> some View {
+        let isSelected = selectedProtocol == protocolValue
+        return Button {
+            selectedProtocol = protocolValue
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isSelected ? .black : .white.opacity(0.88))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(isSelected ? XenZTheme.cyan : XenZTheme.card, in: Capsule())
+                .overlay(Capsule().stroke(XenZTheme.cardBorder, lineWidth: isSelected ? 0 : 1))
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
@@ -158,9 +221,13 @@ struct NodeListView: View {
 }
 
 private struct NodeDetailSheet: View {
+    private static let qrContext = CIContext()
+
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var subscriptionService: SubscriptionService
     let node: VPNNode
+
+    @State private var qrImage: UIImage?
 
     private var shareURI: String {
         SingBoxConfigGenerator.buildURI(for: node)
@@ -169,7 +236,7 @@ private struct NodeDetailSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                if let qrImage = makeQRCodeImage(from: shareURI) {
+                if let qrImage {
                     Section("Share QR Code") {
                         HStack {
                             Spacer()
@@ -225,6 +292,11 @@ private struct NodeDetailSheet: View {
             .background(XenZTheme.background)
             .navigationTitle("Node Details")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                if qrImage == nil {
+                    qrImage = Self.makeQRCodeImage(from: shareURI)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -242,7 +314,7 @@ private struct NodeDetailSheet: View {
         .listRowBackground(XenZTheme.card)
     }
 
-    private func makeQRCodeImage(from string: String) -> UIImage? {
+    private static func makeQRCodeImage(from string: String) -> UIImage? {
         guard let data = string.data(using: .utf8),
               let filter = CIFilter(name: "CIQRCodeGenerator")
         else {
@@ -252,8 +324,7 @@ private struct NodeDetailSheet: View {
         filter.setValue("M", forKey: "inputCorrectionLevel")
         guard let output = filter.outputImage else { return nil }
         let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let context = CIContext()
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        guard let cgImage = qrContext.createCGImage(scaled, from: scaled.extent) else { return nil }
         return UIImage(cgImage: cgImage)
     }
 }

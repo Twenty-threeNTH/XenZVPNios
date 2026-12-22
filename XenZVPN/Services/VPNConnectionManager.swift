@@ -144,12 +144,34 @@ final class VPNConnectionManager: ObservableObject {
             activeConfigJSON = configJSON
 
             stageText = "Configuring iOS VPN profile…"
-            let tunnelManager = try await ensureManagerWithRetry(configJSON: configJSON, settings: settings)
+            let sessionSecret: String?
+            if store.usesLoopbackIPC {
+                let freshSecret = SharedContainerStore.generateRandomSecret()
+                store.saveIPCSecret(freshSecret)
+                let setupOptions = LibboxSetupOptions()
+                setupOptions.basePath = store.baseDirectory.path
+                setupOptions.workingPath = store.workingDirectory.path
+                setupOptions.tempPath = store.tempDirectory.path
+                setupOptions.logMaxLines = 300
+                setupOptions.crashReportSource = "app"
+                setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
+                setupOptions.commandServerSecret = freshSecret
+                var setupErr: NSError?
+                LibboxSetup(setupOptions, &setupErr)
+                sessionSecret = freshSecret
+            } else {
+                sessionSecret = nil
+            }
+
+            let tunnelManager = try await ensureManagerWithRetry(configJSON: configJSON, ipcSecret: sessionSecret, settings: settings)
 
             stageText = "Starting tunnel…"
-            let options: [String: NSObject] = [
+            var options: [String: NSObject] = [
                 "configContent": configJSON as NSString,
             ]
+            if let sessionSecret {
+                options["ipcSecret"] = sessionSecret as NSString
+            }
             try tunnelManager.connection.startVPNTunnel(options: options)
             startWatchdog()
         } catch {
@@ -231,7 +253,8 @@ final class VPNConnectionManager: ObservableObject {
     func installOrRepairProfile(settings: VPNSettings) async -> Result<String, Error> {
         do {
             let savedConfig = activeConfigJSON.isEmpty ? (store.loadActiveConfig() ?? "") : activeConfigJSON
-            _ = try await ensureManagerWithRetry(configJSON: savedConfig, settings: settings)
+            let ipcSecret: String? = store.usesLoopbackIPC ? store.loadOrCreateIPCSecret() : nil
+            _ = try await ensureManagerWithRetry(configJSON: savedConfig, ipcSecret: ipcSecret, settings: settings)
             return .success("VPN profile installed for \(store.tunnelBundleIdentifier).")
         } catch {
             let message = describeError(error, context: "Profile install failed")
@@ -312,16 +335,24 @@ final class VPNConnectionManager: ObservableObject {
         })
     }
 
-    private func ensureManagerWithRetry(configJSON: String, settings: VPNSettings) async throws -> NETunnelProviderManager {
+    private func ensureManagerWithRetry(
+        configJSON: String,
+        ipcSecret: String?,
+        settings: VPNSettings
+    ) async throws -> NETunnelProviderManager {
         do {
-            return try await ensureManager(configJSON: configJSON, settings: settings)
+            return try await ensureManager(configJSON: configJSON, ipcSecret: ipcSecret, settings: settings)
         } catch let err as NEVPNError where err.code == .configurationStale {
             manager = nil
-            return try await ensureManager(configJSON: configJSON, settings: settings)
+            return try await ensureManager(configJSON: configJSON, ipcSecret: ipcSecret, settings: settings)
         }
     }
 
-    private func ensureManager(configJSON: String, settings: VPNSettings) async throws -> NETunnelProviderManager {
+    private func ensureManager(
+        configJSON: String,
+        ipcSecret: String?,
+        settings: VPNSettings
+    ) async throws -> NETunnelProviderManager {
         let isFreshInstall = (manager == nil)
         let target: NETunnelProviderManager
         if let existing = manager {
@@ -337,6 +368,7 @@ final class VPNConnectionManager: ObservableObject {
         proto.serverAddress = "XenZVPN"
         proto.disconnectOnSleep = false
         proto.excludeLocalNetworks = settings.bypassLAN
+        proto.includeAllNetworks = settings.killSwitchEnabled
         if #available(iOS 16.4, *) {
             proto.excludeAPNs = true
             proto.excludeCellularServices = true
@@ -350,6 +382,11 @@ final class VPNConnectionManager: ObservableObject {
             providerConfig["configContent"] = configJSON
         }
         providerConfig["useLoopbackIPC"] = store.usesLoopbackIPC
+        if let ipcSecret {
+            providerConfig["ipcSecret"] = ipcSecret
+        } else {
+            providerConfig.removeValue(forKey: "ipcSecret")
+        }
         proto.providerConfiguration = providerConfig
 
         target.protocolConfiguration = proto
@@ -480,9 +517,19 @@ final class VPNConnectionManager: ObservableObject {
 
     private func fetchGeoIP(from urlString: String) async -> ExternalIPInfo? {
         guard let url = URL(string: urlString) else { return nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.timeoutIntervalForRequest = 8
+        config.timeoutIntervalForResource = 10
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
         var request = URLRequest(url: url, timeoutInterval: 8)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]

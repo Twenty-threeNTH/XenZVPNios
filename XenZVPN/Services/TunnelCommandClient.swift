@@ -19,29 +19,47 @@ struct TunnelLogItem: Identifiable, Hashable {
     }
 }
 
+struct TunnelTelemetry: Equatable {
+    var uplinkBps: Int64 = 0
+    var downlinkBps: Int64 = 0
+    var uplinkTotal: Int64 = 0
+    var downlinkTotal: Int64 = 0
+    var memoryBytes: Int64 = 0
+    var connectionsIn: Int32 = 0
+    var connectionsOut: Int32 = 0
+    var uplinkHistory: [Double] = Array(repeating: 0, count: 30)
+    var downlinkHistory: [Double] = Array(repeating: 0, count: 30)
+}
+
 @MainActor
 final class TunnelCommandClient: ObservableObject {
     @Published private(set) var isConnected = false
-    @Published private(set) var uplinkBps: Int64 = 0
-    @Published private(set) var downlinkBps: Int64 = 0
-    @Published private(set) var uplinkTotal: Int64 = 0
-    @Published private(set) var downlinkTotal: Int64 = 0
-    @Published private(set) var memoryBytes: Int64 = 0
-    @Published private(set) var connectionsIn: Int32 = 0
-    @Published private(set) var connectionsOut: Int32 = 0
-    @Published private(set) var uplinkHistory: [Double] = Array(repeating: 0, count: 30)
-    @Published private(set) var downlinkHistory: [Double] = Array(repeating: 0, count: 30)
+    @Published private(set) var telemetry = TunnelTelemetry()
     @Published private(set) var logs: [TunnelLogItem] = []
     @Published private(set) var availableModes: [String] = ["rule", "global", "direct"]
     @Published private(set) var activeMode: String = "rule"
     @Published private(set) var selectedGroupTag: String = ""
 
+    var uplinkBps: Int64 { telemetry.uplinkBps }
+    var downlinkBps: Int64 { telemetry.downlinkBps }
+    var uplinkTotal: Int64 { telemetry.uplinkTotal }
+    var downlinkTotal: Int64 { telemetry.downlinkTotal }
+    var memoryBytes: Int64 { telemetry.memoryBytes }
+    var connectionsIn: Int32 { telemetry.connectionsIn }
+    var connectionsOut: Int32 { telemetry.connectionsOut }
+    var uplinkHistory: [Double] { telemetry.uplinkHistory }
+    var downlinkHistory: [Double] { telemetry.downlinkHistory }
+
     private var client: LibboxCommandClient?
     private var connectTask: Task<Void, Never>?
     private var connectionToken: UInt64 = 0
-    private let maxLogCount = 400
+    private var pendingLogs: [TunnelLogItem] = []
+    private var logFlushTask: Task<Void, Never>?
+    private var isPausedForBackground = false
+    private let maxLogCount = 350
 
     func connect() {
+        isPausedForBackground = false
         if isConnected || connectTask != nil { return }
         connectionToken &+= 1
         let token = connectionToken
@@ -95,17 +113,45 @@ final class TunnelCommandClient: ObservableObject {
     }
 
     func disconnect() {
+        isPausedForBackground = false
+        closeInternal()
+    }
+
+    func pauseForBackground() {
+        guard isConnected || connectTask != nil else { return }
+        isPausedForBackground = true
+        closeInternal()
+    }
+
+    func resumeFromBackground(vpnConnected: Bool) {
+        guard isPausedForBackground, vpnConnected else {
+            isPausedForBackground = false
+            return
+        }
+        isPausedForBackground = false
+        connect()
+    }
+
+    private func closeInternal() {
         connectionToken &+= 1
         connectTask?.cancel()
         connectTask = nil
+        logFlushTask?.cancel()
+        logFlushTask = nil
+        pendingLogs.removeAll()
         try? client?.disconnect()
         client = nil
         isConnected = false
-        uplinkBps = 0
-        downlinkBps = 0
+        var updated = telemetry
+        updated.uplinkBps = 0
+        updated.downlinkBps = 0
+        telemetry = updated
     }
 
     func clearLogs() {
+        logFlushTask?.cancel()
+        logFlushTask = nil
+        pendingLogs.removeAll()
         logs.removeAll()
         Task.detached {
             guard let standalone = LibboxNewStandaloneCommandClient() else { return }
@@ -143,20 +189,47 @@ final class TunnelCommandClient: ObservableObject {
     private func handleDisconnected(token: UInt64) {
         guard isCurrent(token: token) else { return }
         isConnected = false
-        uplinkBps = 0
-        downlinkBps = 0
+        var updated = telemetry
+        updated.uplinkBps = 0
+        updated.downlinkBps = 0
+        telemetry = updated
     }
 
     private func appendLogs(_ entries: [TunnelLogItem], token: UInt64) {
         guard isCurrent(token: token), !entries.isEmpty else { return }
-        logs.append(contentsOf: entries)
-        if logs.count > maxLogCount {
-            logs.removeFirst(logs.count - maxLogCount)
+        pendingLogs.append(contentsOf: entries)
+        if logs.isEmpty {
+            // Paint initial backlog immediately on connect
+            flushPendingLogs(token: token)
+            return
         }
+        guard logFlushTask == nil else { return }
+        logFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250 * NSEC_PER_MSEC)
+            self?.flushPendingLogs(token: token)
+        }
+    }
+
+    private func flushPendingLogs(token: UInt64) {
+        logFlushTask = nil
+        guard isCurrent(token: token), !pendingLogs.isEmpty else {
+            pendingLogs.removeAll()
+            return
+        }
+        var buffer = logs
+        buffer.append(contentsOf: pendingLogs)
+        pendingLogs.removeAll()
+        if buffer.count > maxLogCount {
+            buffer.removeFirst(buffer.count - maxLogCount)
+        }
+        logs = buffer
     }
 
     private func clearLogsLocal(token: UInt64) {
         guard isCurrent(token: token) else { return }
+        logFlushTask?.cancel()
+        logFlushTask = nil
+        pendingLogs.removeAll()
         logs.removeAll()
     }
 
@@ -172,24 +245,21 @@ final class TunnelCommandClient: ObservableObject {
         token: UInt64
     ) {
         guard isCurrent(token: token) else { return }
-        self.memoryBytes = memory
-        self.connectionsIn = connIn
-        self.connectionsOut = connOut
+        var snapshot = telemetry
+        snapshot.memoryBytes = memory
+        snapshot.connectionsIn = connIn
+        snapshot.connectionsOut = connOut
         if trafficAvailable {
-            self.uplinkBps = uplink
-            self.downlinkBps = downlink
-            self.uplinkTotal = uplinkTotal
-            self.downlinkTotal = downlinkTotal
-            var upHist = self.uplinkHistory
-            upHist.removeFirst()
-            upHist.append(Double(uplink))
-            self.uplinkHistory = upHist
-
-            var downHist = self.downlinkHistory
-            downHist.removeFirst()
-            downHist.append(Double(downlink))
-            self.downlinkHistory = downHist
+            snapshot.uplinkBps = uplink
+            snapshot.downlinkBps = downlink
+            snapshot.uplinkTotal = uplinkTotal
+            snapshot.downlinkTotal = downlinkTotal
+            snapshot.uplinkHistory.removeFirst()
+            snapshot.uplinkHistory.append(Double(uplink))
+            snapshot.downlinkHistory.removeFirst()
+            snapshot.downlinkHistory.append(Double(downlink))
         }
+        telemetry = snapshot
     }
 
     private func updateClashModes(list: [String], current: String, token: UInt64) {

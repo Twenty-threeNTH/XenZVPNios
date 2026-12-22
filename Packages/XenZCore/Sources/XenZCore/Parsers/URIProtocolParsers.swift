@@ -126,7 +126,8 @@ public enum URIProtocolParsers {
         flushPeer()
 
         guard let privateKey, !privateKey.isEmpty, !peers.isEmpty else { return [] }
-        let localAddrs = addresses.isEmpty ? ["10.0.0.2/32"] : addresses
+        let normalizedAddrs = addresses.map { normalizeCIDR($0) }
+        let localAddrs = normalizedAddrs.isEmpty ? ["10.0.0.2/32"] : normalizedAddrs
 
         var nodes: [VPNNode] = []
         for (index, peer) in peers.enumerated() {
@@ -165,7 +166,7 @@ public enum URIProtocolParsers {
     // MARK: - VLESS
 
     private static func parseVLESS(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
-        guard let components = URLComponents(string: uri),
+        guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let uuid = nonEmpty(components.user),
               let host = nonEmpty(components.host),
               let port = components.port, port > 0
@@ -174,7 +175,7 @@ public enum URIProtocolParsers {
         }
 
         let params = queryDictionary(components)
-        let name = decodedFragment(components.fragment) ?? "VLESS \(host)"
+        let name = fragmentName ?? "VLESS \(host)"
         let security = params["security"]?.lowercased() ?? "none"
         let tlsEnabled = security == "tls" || security == "reality"
         let tls = tlsEnabled ? VPNTLSConfig(
@@ -260,7 +261,7 @@ public enum URIProtocolParsers {
         }
 
         // Standard URI fallback: vmess://uuid@host:port?...#name
-        guard let components = URLComponents(string: uri),
+        guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let uuid = nonEmpty(components.user),
               let host = nonEmpty(components.host),
               let port = components.port, port > 0
@@ -269,7 +270,7 @@ public enum URIProtocolParsers {
         }
 
         let params = queryDictionary(components)
-        let name = decodedFragment(components.fragment) ?? "VMess \(host)"
+        let name = fragmentName ?? "VMess \(host)"
         let security = params["security"]?.lowercased() ?? ""
         let tlsEnabled = security == "tls" || parseBool(params["tls"])
         let tls = tlsEnabled ? VPNTLSConfig(
@@ -304,7 +305,7 @@ public enum URIProtocolParsers {
     // MARK: - Trojan
 
     private static func parseTrojan(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
-        guard let components = URLComponents(string: uri),
+        guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let password = nonEmpty(components.user?.removingPercentEncoding ?? components.user),
               let host = nonEmpty(components.host),
               let port = components.port, port > 0
@@ -313,7 +314,7 @@ public enum URIProtocolParsers {
         }
 
         let params = queryDictionary(components)
-        let name = decodedFragment(components.fragment) ?? "Trojan \(host)"
+        let name = fragmentName ?? "Trojan \(host)"
         let sec = params["security"]?.lowercased()
         let tlsEnabled = sec != "none"
         let tls = tlsEnabled ? VPNTLSConfig(
@@ -429,7 +430,7 @@ public enum URIProtocolParsers {
         let normalizedURI = uri.lowercased().hasPrefix("hy2://")
             ? "hysteria2://" + uri.dropFirst("hy2://".count)
             : uri
-        guard let components = URLComponents(string: normalizedURI),
+        guard let (components, fragmentName) = splitFragmentAndParseComponents(normalizedURI),
               let host = nonEmpty(components.host),
               let port = components.port ?? 443 as Int?, port > 0
         else {
@@ -448,7 +449,7 @@ public enum URIProtocolParsers {
         }
 
         let params = queryDictionary(components)
-        let name = decodedFragment(components.fragment) ?? "Hysteria2 \(host)"
+        let name = fragmentName ?? "Hysteria2 \(host)"
         let tls = VPNTLSConfig(
             enabled: true,
             serverName: nonEmpty(params["sni"]) ?? host,
@@ -478,7 +479,7 @@ public enum URIProtocolParsers {
     // MARK: - WireGuard URI
 
     private static func parseWireGuardURI(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
-        guard let components = URLComponents(string: uri),
+        guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let host = nonEmpty(components.host),
               let port = components.port, port > 0,
               let privateKey = nonEmpty(components.user?.removingPercentEncoding ?? components.user)
@@ -488,8 +489,8 @@ public enum URIProtocolParsers {
 
         let params = queryDictionary(components)
         guard let publicKey = nonEmpty(params["publickey"]) else { return nil }
-        let name = decodedFragment(components.fragment) ?? "WireGuard \(host)"
-        let localAddrs = parseCSV(params["address"])
+        let name = fragmentName ?? "WireGuard \(host)"
+        let localAddrs = parseCSV(params["address"]).map { normalizeCIDR($0) }
         let mtu = params["mtu"].flatMap(Int.init) ?? 1420
         let reserved = parseReserved(params["reserved"])
 
@@ -556,6 +557,31 @@ public enum URIProtocolParsers {
             result[item.name.lowercased()] = item.value ?? ""
         }
         return result
+    }
+
+    private static func splitFragmentAndParseComponents(_ uri: String) -> (URLComponents, String?)? {
+        let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        let basePart: String
+        let rawFragment: String?
+        if let hashIdx = trimmed.firstIndex(of: "#") {
+            basePart = String(trimmed[..<hashIdx])
+            let afterHash = trimmed[trimmed.index(after: hashIdx)...]
+            rawFragment = afterHash.isEmpty ? nil : String(afterHash)
+        } else {
+            basePart = trimmed
+            rawFragment = nil
+        }
+
+        let components = URLComponents(string: basePart)
+            ?? URLComponents(string: basePart.replacingOccurrences(of: " ", with: "%20"))
+        guard let components else { return nil }
+        return (components, decodedFragment(rawFragment))
+    }
+
+    private static func normalizeCIDR(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/") else { return trimmed }
+        return trimmed.contains(":") ? "\(trimmed)/128" : "\(trimmed)/32"
     }
 
     private static func decodedFragment(_ fragment: String?) -> String? {

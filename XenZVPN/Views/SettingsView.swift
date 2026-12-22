@@ -48,7 +48,7 @@ struct SettingsView: View {
                 }
                 .listRowBackground(XenZTheme.card)
 
-                Section("Routing & Tunnel") {
+                Section {
                     Picker("TUN Stack", selection: binding(\.tunStack)) {
                         ForEach(TUNStack.allCases) { stack in
                             Text(stack.displayName).tag(stack)
@@ -60,6 +60,7 @@ struct SettingsView: View {
                     Toggle("Bypass LAN & Private IPs", isOn: binding(\.bypassLAN))
                     Toggle("Enable IPv6 Tunnel", isOn: binding(\.enableIPv6))
                     Toggle("Auto-Select Fastest (urltest)", isOn: binding(\.autoSelectFastest))
+                    Toggle("Kill Switch (includeAllNetworks)", isOn: binding(\.killSwitchEnabled))
                     Toggle("Connect On Demand", isOn: Binding(
                         get: { subscriptionService.settings.onDemandEnabled },
                         set: { value in
@@ -67,6 +68,10 @@ struct SettingsView: View {
                             Task { await vpnManager.updateOnDemand(enabled: value) }
                         }
                     ))
+                } header: {
+                    Text("Routing & Tunnel")
+                } footer: {
+                    Text("Kill Switch blocks non-VPN traffic if the tunnel drops. Requires reconnecting to take effect.")
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -125,6 +130,13 @@ struct SettingsView: View {
                         Text("Warn").tag("warn")
                         Text("Error").tag("error")
                     }
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("Security & Privacy") {
+                    infoRow("At-Rest Encryption", "iOS Data Protection + No iCloud Backup")
+                    infoRow("Subscription Fetch", "TLS 1.2+ Ephemeral (No Downgrades)")
+                    infoRow("IPC Authentication", "Per-Session 256-bit Random Secret")
                 }
                 .listRowBackground(XenZTheme.card)
 

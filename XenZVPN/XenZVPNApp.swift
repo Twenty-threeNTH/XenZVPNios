@@ -21,7 +21,7 @@ struct XenZVPNApp: App {
         setupOptions.debug = false
         if store.usesLoopbackIPC {
             setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
-            setupOptions.commandServerSecret = SharedContainerStore.loopbackCommandSecret
+            setupOptions.commandServerSecret = store.loadOrCreateIPCSecret()
         }
         var setupError: NSError?
         LibboxSetup(setupOptions, &setupError)

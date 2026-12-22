@@ -320,4 +320,100 @@ final class XenZCoreTests: XCTestCase {
         store.clearLastTunnelError()
         XCTAssertNil(store.loadLastTunnelError())
     }
+
+    func testUnencodedFragmentURIParsing() {
+        let vless = "vless://11111111-2222-3333-4444-555555555555@sg.example.com:443?security=reality&pbk=abcDEF&type=tcp#🇸🇬 SG Fast | Node [1]"
+        let vNode = URIProtocolParsers.parseNode(from: vless)
+        XCTAssertNotNil(vNode)
+        XCTAssertEqual(vNode?.name, "🇸🇬 SG Fast | Node [1]")
+
+        let trojan = "trojan://pass@us.example.com:443?sni=us.example.com#🇺🇸 US Node | VIP"
+        let tNode = URIProtocolParsers.parseNode(from: trojan)
+        XCTAssertNotNil(tNode)
+        XCTAssertEqual(tNode?.name, "🇺🇸 US Node | VIP")
+
+        let hy2 = "hy2://pass@hk.example.com:8443?sni=hk.example.com#🇭🇰 HK Turbo [UDP]"
+        let hNode = URIProtocolParsers.parseNode(from: hy2)
+        XCTAssertNotNil(hNode)
+        XCTAssertEqual(hNode?.name, "🇭🇰 HK Turbo [UDP]")
+    }
+
+    func testRealityAutoUTLSAndWireGuardCIDRAndDNSStrategy() throws {
+        let nodes = [
+            VPNNode(
+                name: "RealityNoFP",
+                protocol: .vless,
+                server: "r.example.com",
+                port: 443,
+                uuid: "11111111-2222-3333-4444-555555555555",
+                tls: VPNTLSConfig(enabled: true, serverName: "www.apple.com", realityPublicKey: "pbk123")
+            ),
+            VPNNode(
+                name: "WGBare",
+                protocol: .wireguard,
+                server: "wg.example.com",
+                port: 51820,
+                privateKey: "priv",
+                publicKey: "pub",
+                localAddresses: ["10.0.0.2", "fd00::2"],
+                allowedIPs: ["0.0.0.0/0", "::/0"]
+            ),
+        ]
+
+        var settingsV4 = VPNSettings()
+        settingsV4.enableIPv6 = false
+        let jsonV4Str = try SingBoxConfigGenerator.generate(nodes: nodes, activeNodeID: nodes[0].id, settings: settingsV4)
+        XCTAssertFalse(jsonV4Str.contains("independent_cache"))
+        let jsonV4 = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonV4Str.utf8)) as? [String: Any])
+
+        let dnsV4 = try XCTUnwrap(jsonV4["dns"] as? [String: Any])
+        XCTAssertEqual(dnsV4["strategy"] as? String, "ipv4_only")
+
+        let experimental = try XCTUnwrap(jsonV4["experimental"] as? [String: Any])
+        let cacheFile = try XCTUnwrap(experimental["cache_file"] as? [String: Any])
+        XCTAssertEqual(cacheFile["store_dns"] as? Bool, true)
+
+        let outbounds = try XCTUnwrap(jsonV4["outbounds"] as? [[String: Any]])
+        let tls = try XCTUnwrap(outbounds[0]["tls"] as? [String: Any])
+        let utls = try XCTUnwrap(tls["utls"] as? [String: Any])
+        XCTAssertEqual(utls["enabled"] as? Bool, true)
+        XCTAssertEqual(utls["fingerprint"] as? String, "chrome")
+
+        let endpoints = try XCTUnwrap(jsonV4["endpoints"] as? [[String: Any]])
+        XCTAssertEqual(endpoints[0]["address"] as? [String], ["10.0.0.2/32", "fd00::2/128"])
+
+        var settingsV6 = VPNSettings()
+        settingsV6.enableIPv6 = true
+        let jsonV6Str = try SingBoxConfigGenerator.generate(nodes: nodes, activeNodeID: nodes[0].id, settings: settingsV6)
+        let jsonV6 = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonV6Str.utf8)) as? [String: Any])
+        let dnsV6 = try XCTUnwrap(jsonV6["dns"] as? [String: Any])
+        XCTAssertEqual(dnsV6["strategy"] as? String, "prefer_ipv4")
+
+        // Secret redaction check
+        let redacted = SingBoxConfigGenerator.redactSecrets(in: jsonV4Str)
+        XCTAssertFalse(redacted.contains("11111111-2222-3333-4444-555555555555"))
+        XCTAssertFalse(redacted.contains("pbk123"))
+        XCTAssertTrue(redacted.contains("••••••••"))
+    }
+
+    func testRandomIPCSecretAndBackwardCompatibleSettings() throws {
+        let s1 = SharedContainerStore.generateRandomSecret()
+        let s2 = SharedContainerStore.generateRandomSecret()
+        XCTAssertEqual(s1.count, 64)
+        XCTAssertNotEqual(s1, s2)
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("xenzcore-sec-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = SharedContainerStore(overrideBaseDirectory: tempDir)
+        let persisted1 = store.loadOrCreateIPCSecret()
+        let persisted2 = store.loadOrCreateIPCSecret()
+        XCTAssertEqual(persisted1, persisted2)
+        XCTAssertEqual(persisted1.count, 64)
+
+        // Old v1.1 settings JSON without killSwitchEnabled must decode cleanly
+        let legacyJSON = #"{"routingMode":"global","bypassLAN":true,"tunStack":"mixed","directDNS":"local"}"#
+        let decoded = try JSONDecoder().decode(VPNSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.routingMode, .global)
+        XCTAssertEqual(decoded.killSwitchEnabled, false)
+    }
 }

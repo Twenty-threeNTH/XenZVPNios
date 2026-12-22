@@ -9,6 +9,8 @@ import UserNotifications
 public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandServerHandlerProtocol {
     private static let logger = Logger(subsystem: "com.xenzvpn.ios.tunnel", category: "TunnelPlatformInterface")
     private unowned let tunnel: PacketTunnelProvider
+    private let stateLock = NSLock()
+    private let monitorQueue = DispatchQueue(label: "com.xenzvpn.ios.tunnel.nwmonitor", qos: .utility)
     private var networkSettings: NEPacketTunnelNetworkSettings?
     private var nwMonitor: NWPathMonitor?
     private var lastNetworkPath: String?
@@ -199,7 +201,9 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
             settings.proxySettings = proxySettings
         }
 
+        stateLock.lock()
         networkSettings = settings
+        stateLock.unlock()
         try await tunnel.setTunnelNetworkSettings(settings)
 
         if let tunFd = tunnel.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, tunFd >= 0 {
@@ -228,26 +232,40 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     public func startDefaultInterfaceMonitor(_ listener: LibboxInterfaceUpdateListenerProtocol?) throws {
         guard let listener else { return }
         let monitor = NWPathMonitor()
+        stateLock.lock()
         nwMonitor = monitor
+        stateLock.unlock()
+
         let semaphore = DispatchSemaphore(value: 0)
+        let signalLock = NSLock()
+        var hasSignaled = false
+
         monitor.pathUpdateHandler = { [weak self] path in
             self?.onUpdateDefaultInterface(listener, path)
-            semaphore.signal()
-            monitor.pathUpdateHandler = { [weak self] updatedPath in
-                self?.onUpdateDefaultInterface(listener, updatedPath)
+            signalLock.lock()
+            let shouldSignal = !hasSignaled
+            if shouldSignal {
+                hasSignaled = true
+            }
+            signalLock.unlock()
+            if shouldSignal {
+                semaphore.signal()
             }
         }
-        monitor.start(queue: DispatchQueue.global(qos: .utility))
-        semaphore.wait()
+        monitor.start(queue: monitorQueue)
+        _ = semaphore.wait(timeout: .now() + .seconds(3))
     }
 
     private func onUpdateDefaultInterface(_ listener: LibboxInterfaceUpdateListenerProtocol, _ path: Network.NWPath) {
         let description = describeNetworkPath(path)
         listener.updateNetworkPath(description)
+        stateLock.lock()
         if description == lastNetworkPath {
+            stateLock.unlock()
             return
         }
         lastNetworkPath = description
+        stateLock.unlock()
         guard path.status != .unsatisfied,
               let defaultInterface = path.availableInterfaces.first
         else {
@@ -282,18 +300,24 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     }
 
     public func closeDefaultInterfaceMonitor(_: LibboxInterfaceUpdateListenerProtocol?) throws {
-        nwMonitor?.cancel()
+        stateLock.lock()
+        let monitor = nwMonitor
         nwMonitor = nil
         lastNetworkPath = nil
+        stateLock.unlock()
+        monitor?.cancel()
     }
 
     public func getInterfaces() throws -> LibboxNetworkInterfaceIteratorProtocol {
-        guard let nwMonitor else {
+        stateLock.lock()
+        let monitor = nwMonitor
+        stateLock.unlock()
+        guard let monitor else {
             throw NSError(domain: "TunnelPlatformInterface", code: 4, userInfo: [
                 NSLocalizedDescriptionKey: "NWPathMonitor not started",
             ])
         }
-        let path = nwMonitor.currentPath
+        let path = monitor.currentPath
         if path.status == .unsatisfied {
             return NetworkInterfaceArrayIterator([])
         }
@@ -345,7 +369,10 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     }
 
     public func clearDNSCache() {
-        guard let networkSettings else { return }
+        stateLock.lock()
+        let currentSettings = networkSettings
+        stateLock.unlock()
+        guard let currentSettings else { return }
         runBlocking { [self] in
             tunnel.reasserting = true
             defer { tunnel.reasserting = false }
@@ -355,7 +382,7 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
                 }
             }
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                tunnel.setTunnelNetworkSettings(networkSettings) { _ in
+                tunnel.setTunnelNetworkSettings(currentSettings) { _ in
                     continuation.resume()
                 }
             }
@@ -412,7 +439,10 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
 
     public func getSystemProxyStatus() throws -> LibboxSystemProxyStatus {
         let status = LibboxSystemProxyStatus()
-        guard let proxySettings = networkSettings?.proxySettings, proxySettings.httpServer != nil else {
+        stateLock.lock()
+        let proxySettings = networkSettings?.proxySettings
+        stateLock.unlock()
+        guard let proxySettings, proxySettings.httpServer != nil else {
             return status
         }
         status.available = true
@@ -421,8 +451,11 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     }
 
     public func setSystemProxyEnabled(_ isEnabled: Bool) throws {
-        guard let networkSettings,
-              let proxySettings = networkSettings.proxySettings,
+        stateLock.lock()
+        let currentSettings = networkSettings
+        stateLock.unlock()
+        guard let currentSettings,
+              let proxySettings = currentSettings.proxySettings,
               proxySettings.httpServer != nil,
               proxySettings.httpEnabled != isEnabled
         else {
@@ -430,16 +463,20 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
         }
         proxySettings.httpEnabled = isEnabled
         proxySettings.httpsEnabled = isEnabled
-        networkSettings.proxySettings = proxySettings
+        currentSettings.proxySettings = proxySettings
         try runBlocking { [self] in
-            try await tunnel.setTunnelNetworkSettings(networkSettings)
+            try await tunnel.setTunnelNetworkSettings(currentSettings)
         }
     }
 
     public func triggerNativeCrash() throws {
+        #if DEBUG
         DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) {
             fatalError("Debug native crash triggered")
         }
+        #else
+        throw unsupported("triggerNativeCrash is disabled in Release builds")
+        #endif
     }
 
     public func writeDebugMessage(_ message: String?) {
@@ -500,10 +537,13 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     }
 
     func reset() {
+        stateLock.lock()
         networkSettings = nil
-        nwMonitor?.cancel()
+        let monitor = nwMonitor
         nwMonitor = nil
         lastNetworkPath = nil
+        stateLock.unlock()
+        monitor?.cancel()
     }
 
     private func unsupported(_ message: String) -> NSError {

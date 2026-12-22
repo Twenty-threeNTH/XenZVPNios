@@ -1,8 +1,31 @@
 import Foundation
 import XenZCore
 
+private final class SubscriptionSessionDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _: URLSession,
+        task _: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        // Block HTTPS -> HTTP downgrade redirects
+        if let fromScheme = response.url?.scheme?.lowercased(),
+           let toScheme = request.url?.scheme?.lowercased(),
+           fromScheme == "https",
+           toScheme == "http"
+        {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 @MainActor
 final class SubscriptionService: ObservableObject {
+    private static let maxPayloadBytes = 10 * 1024 * 1024 // 10 MB hard safety cap
+
     @Published var subscriptions: [SubscriptionProfile] = []
     @Published var activeSubscriptionID: UUID?
     @Published var activeNodeID: UUID?
@@ -13,15 +36,22 @@ final class SubscriptionService: ObservableObject {
 
     private let store = SharedContainerStore.shared
     private let session: URLSession
+    private let sessionDelegate = SubscriptionSessionDelegate()
+    private let persistenceQueue = DispatchQueue(label: "com.xenzvpn.ios.persistence", qos: .utility)
 
     init() {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 35
         config.httpAdditionalHeaders = [
-            "User-Agent": "XenZVPN/1.0 (iOS; sing-box 1.14.10)",
+            "User-Agent": "XenZVPN/1.2 (iOS; sing-box 1.14.10)",
         ]
-        session = URLSession(configuration: config)
+        session = URLSession(configuration: config, delegate: sessionDelegate, delegateQueue: nil)
         load()
     }
 
@@ -58,13 +88,16 @@ final class SubscriptionService: ObservableObject {
     }
 
     func save() {
-        let state = PersistedAppState(
+        let snapshot = PersistedAppState(
             subscriptions: subscriptions,
             activeNodeID: activeNodeID,
             activeSubscriptionID: activeSubscriptionID,
             settings: settings
         )
-        try? store.saveAppState(state)
+        let storeRef = store
+        persistenceQueue.async {
+            try? storeRef.saveAppState(snapshot)
+        }
     }
 
     func updateSettings(_ update: (inout VPNSettings) -> Void) {
@@ -91,7 +124,7 @@ final class SubscriptionService: ObservableObject {
 
     func addRemoteSubscription(urlString: String, customName: String?) async throws {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+        guard let url = validateSubscriptionURL(trimmed, allowLocalHost: true) else {
             throw NSError(domain: "SubscriptionService", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Please enter a valid http:// or https:// subscription URL.",
             ])
@@ -107,6 +140,11 @@ final class SubscriptionService: ObservableObject {
                 NSLocalizedDescriptionKey: "Subscription server returned HTTP \(code).",
             ])
         }
+        guard data.count <= Self.maxPayloadBytes else {
+            throw NSError(domain: "SubscriptionService", code: 413, userInfo: [
+                NSLocalizedDescriptionKey: "Subscription payload exceeds the 10 MB safety limit.",
+            ])
+        }
         guard let payload = String(data: data, encoding: .utf8), !payload.isEmpty else {
             throw NSError(domain: "SubscriptionService", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "Received an empty or non-UTF8 response from the subscription URL.",
@@ -119,7 +157,9 @@ final class SubscriptionService: ObservableObject {
             ?? headers.title
             ?? url.host
             ?? "Subscription"
-        let parsed = try SubscriptionParser.parse(rawPayload: payload, fallbackName: fallbackName, subscriptionID: subID)
+        let parsed = try await Task.detached(priority: .userInitiated) {
+            try SubscriptionParser.parse(rawPayload: payload, fallbackName: fallbackName, subscriptionID: subID)
+        }.value
 
         let profile = SubscriptionProfile(
             id: subID,
@@ -143,12 +183,13 @@ final class SubscriptionService: ObservableObject {
     }
 
     func refreshSubscription(_ profileID: UUID) async {
-        guard let idx = subscriptions.firstIndex(where: { $0.id == profileID }),
-              let urlString = subscriptions[idx].url,
-              let url = URL(string: urlString)
+        guard let initialIdx = subscriptions.firstIndex(where: { $0.id == profileID }),
+              let urlString = subscriptions[initialIdx].url,
+              let url = validateSubscriptionURL(urlString, allowLocalHost: true)
         else {
             return
         }
+        let fallbackName = subscriptions[initialIdx].name
 
         isRefreshing = true
         defer { isRefreshing = false }
@@ -161,6 +202,11 @@ final class SubscriptionService: ObservableObject {
                     NSLocalizedDescriptionKey: "HTTP \(code)",
                 ])
             }
+            guard data.count <= Self.maxPayloadBytes else {
+                throw NSError(domain: "SubscriptionService", code: 413, userInfo: [
+                    NSLocalizedDescriptionKey: "Payload exceeds 10 MB limit",
+                ])
+            }
             guard let payload = String(data: data, encoding: .utf8) else {
                 throw NSError(domain: "SubscriptionService", code: 2, userInfo: [
                     NSLocalizedDescriptionKey: "Invalid UTF-8 response",
@@ -168,17 +214,23 @@ final class SubscriptionService: ObservableObject {
             }
 
             let headers = SubscriptionHeaderParser.parse(headers: http.allHeaderFields)
-            let parsed = try SubscriptionParser.parse(
-                rawPayload: payload,
-                fallbackName: subscriptions[idx].name,
-                subscriptionID: profileID
-            )
+            let parsed = try await Task.detached(priority: .userInitiated) {
+                try SubscriptionParser.parse(
+                    rawPayload: payload,
+                    fallbackName: fallbackName,
+                    subscriptionID: profileID
+                )
+            }.value
 
-            // Preserve previous node latency where name+server+port match
+            // Re-resolve index after await so concurrent add/delete never causes stale index crashes
+            guard let idx = subscriptions.firstIndex(where: { $0.id == profileID }) else { return }
+
+            // Preserve previous latency safely even when duplicate server:port:name nodes exist
             let previousLatencies = Dictionary(
-                uniqueKeysWithValues: subscriptions[idx].nodes.compactMap { node in
+                subscriptions[idx].nodes.compactMap { node in
                     node.latencyMs.map { ("\(node.server):\(node.port):\(node.name)", $0) }
-                }
+                },
+                uniquingKeysWith: { first, _ in first }
             )
             let updatedNodes = parsed.nodes.map { node -> VPNNode in
                 var copy = node
@@ -216,21 +268,30 @@ final class SubscriptionService: ObservableObject {
             save()
             showToast("Updated \"\(subscriptions[idx].name)\" (\(updatedNodes.count) nodes)")
         } catch {
-            subscriptions[idx].lastError = error.localizedDescription
-            save()
+            if let idx = subscriptions.firstIndex(where: { $0.id == profileID }) {
+                subscriptions[idx].lastError = error.localizedDescription
+                save()
+            }
             showToast("Refresh failed: \(error.localizedDescription)")
         }
     }
 
     func refreshAllSubscriptions(onlyDue: Bool = false) async {
-        let targets = subscriptions.filter { $0.isRemote && (!onlyDue || $0.needsAutoUpdate) }
-        for target in targets {
-            await refreshSubscription(target.id)
+        let targetIDs = subscriptions
+            .filter { $0.isRemote && (!onlyDue || $0.needsAutoUpdate) }
+            .map(\.id)
+        for targetID in targetIDs {
+            await refreshSubscription(targetID)
         }
     }
 
     func importPayload(_ payload: String, name: String = "Imported Profile") throws {
         let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.utf8.count <= Self.maxPayloadBytes else {
+            throw NSError(domain: "SubscriptionService", code: 413, userInfo: [
+                NSLocalizedDescriptionKey: "Imported configuration exceeds the 10 MB safety limit.",
+            ])
+        }
         let subID = UUID()
         let parsed = try SubscriptionParser.parse(rawPayload: trimmed, fallbackName: name, subscriptionID: subID)
 
@@ -264,7 +325,17 @@ final class SubscriptionService: ObservableObject {
                 url.stopAccessingSecurityScopedResource()
             }
         }
+        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > Self.maxPayloadBytes {
+            throw NSError(domain: "SubscriptionService", code: 413, userInfo: [
+                NSLocalizedDescriptionKey: "Configuration file exceeds the 10 MB safety limit.",
+            ])
+        }
         let data = try Data(contentsOf: url)
+        guard data.count <= Self.maxPayloadBytes else {
+            throw NSError(domain: "SubscriptionService", code: 413, userInfo: [
+                NSLocalizedDescriptionKey: "Configuration file exceeds the 10 MB safety limit.",
+            ])
+        }
         guard let text = String(data: data, encoding: .utf8) else {
             throw NSError(domain: "SubscriptionService", code: 3, userInfo: [
                 NSLocalizedDescriptionKey: "Unable to read file as UTF-8 text.",
@@ -290,6 +361,17 @@ final class SubscriptionService: ObservableObject {
         subscriptions[idx].nodes.removeAll { $0.id == nodeID }
         if activeNodeID == nodeID {
             activeNodeID = subscriptions[idx].nodes.first?.id ?? allNodes.first?.id
+        }
+        save()
+    }
+
+    func sortNodesByLatency(in subscriptionID: UUID) {
+        guard let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) else { return }
+        subscriptions[idx].nodes.sort { lhs, rhs in
+            let lVal = (lhs.latencyMs ?? -1) > 0 ? (lhs.latencyMs ?? Int.max) : Int.max
+            let rVal = (rhs.latencyMs ?? -1) > 0 ? (rhs.latencyMs ?? Int.max) : Int.max
+            if lVal != rVal { return lVal < rVal }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
         save()
     }
@@ -353,6 +435,11 @@ final class SubscriptionService: ObservableObject {
         if scheme == "xenzvpn" || scheme == "sing-box" {
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
             if let subURL = comps?.queryItems?.first(where: { $0.name.lowercased() == "url" })?.value {
+                // Guard deep-link imports against SSRF to loopback / link-local hosts
+                guard validateSubscriptionURL(subURL, allowLocalHost: false) != nil else {
+                    showToast("Blocked unsafe subscription link")
+                    return
+                }
                 let name = comps?.queryItems?.first(where: { $0.name.lowercased() == "name" })?.value
                 do {
                     try await addRemoteSubscription(urlString: subURL, customName: name)
@@ -361,6 +448,26 @@ final class SubscriptionService: ObservableObject {
                 }
             }
         }
+    }
+
+    private func validateSubscriptionURL(_ raw: String, allowLocalHost: Bool) -> URL? {
+        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = url.host?.lowercased(),
+              !host.isEmpty
+        else {
+            return nil
+        }
+
+        if !allowLocalHost {
+            if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0"
+                || host.hasPrefix("169.254.") || host.hasPrefix("fe80:")
+            {
+                return nil
+            }
+        }
+        return url
     }
 
     private func appendManualNodes(_ nodes: [VPNNode], groupName: String) {

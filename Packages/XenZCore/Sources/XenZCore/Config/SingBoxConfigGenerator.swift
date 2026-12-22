@@ -95,6 +95,7 @@ public enum SingBoxConfigGenerator {
                 ["clash_mode": "global", "server": "remote"],
             ],
             "final": "remote",
+            "strategy": settings.enableIPv6 ? "prefer_ipv4" : "ipv4_only",
         ]
 
         // Build TUN inbound using sing-box v1.14 address array
@@ -155,6 +156,7 @@ public enum SingBoxConfigGenerator {
             "experimental": [
                 "cache_file": [
                     "enabled": true,
+                    "store_dns": true,
                 ],
                 "clash_api": [
                     "default_mode": settings.routingMode.rawValue,
@@ -292,11 +294,12 @@ public enum SingBoxConfigGenerator {
     }
 
     private static func buildWireGuardEndpoint(node: VPNNode, tag: String) -> [String: Any] {
+        let allowed = ((node.allowedIPs?.isEmpty == false) ? node.allowedIPs! : ["0.0.0.0/0", "::/0"]).map { normalizeCIDR($0) }
         var peer: [String: Any] = [
             "address": node.server,
             "port": node.port,
             "public_key": node.publicKey ?? "",
-            "allowed_ips": (node.allowedIPs?.isEmpty == false) ? node.allowedIPs! : ["0.0.0.0/0", "::/0"],
+            "allowed_ips": allowed,
         ]
         if let psk = node.preSharedKey, !psk.isEmpty {
             peer["pre_shared_key"] = psk
@@ -305,7 +308,7 @@ public enum SingBoxConfigGenerator {
             peer["reserved"] = reserved
         }
 
-        let addresses = (node.localAddresses?.isEmpty == false) ? node.localAddresses! : ["10.0.0.2/32"]
+        let addresses = ((node.localAddresses?.isEmpty == false) ? node.localAddresses! : ["10.0.0.2/32"]).map { normalizeCIDR($0) }
         return [
             "type": "wireguard",
             "tag": tag,
@@ -314,6 +317,12 @@ public enum SingBoxConfigGenerator {
             "mtu": node.mtu ?? 1420,
             "peers": [peer],
         ]
+    }
+
+    private static func normalizeCIDR(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/") else { return trimmed }
+        return trimmed.contains(":") ? "\(trimmed)/128" : "\(trimmed)/32"
     }
 
     private static func buildTLS(_ config: VPNTLSConfig?) -> [String: Any]? {
@@ -330,10 +339,17 @@ public enum SingBoxConfigGenerator {
         if !config.alpn.isEmpty {
             tls["alpn"] = config.alpn
         }
+        let hasReality = !(config.realityPublicKey?.isEmpty ?? true)
         if let fp = config.fingerprint, !fp.isEmpty {
             tls["utls"] = [
                 "enabled": true,
                 "fingerprint": fp,
+            ]
+        } else if hasReality {
+            // sing-box v1.14 requires uTLS to be enabled for Reality handshakes
+            tls["utls"] = [
+                "enabled": true,
+                "fingerprint": "chrome",
             ]
         }
         if let pbk = config.realityPublicKey, !pbk.isEmpty {
@@ -658,5 +674,49 @@ public enum SingBoxConfigGenerator {
         if let svc = transport.serviceName, !svc.isEmpty {
             items.append(URLQueryItem(name: "serviceName", value: svc))
         }
+    }
+
+    // MARK: - Secret Redaction
+
+    private static let sensitiveJSONKeys: Set<String> = [
+        "uuid",
+        "password",
+        "private_key",
+        "pre_shared_key",
+        "public_key",
+        "short_id",
+    ]
+
+    /// Replaces sensitive credential fields with bullet masks for safe UI preview or sharing.
+    public static func redactSecrets(in configJSON: String) -> String {
+        guard let data = configJSON.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data)
+        else {
+            return configJSON
+        }
+        let redacted = redactValue(object)
+        guard let outData = try? JSONSerialization.data(withJSONObject: redacted, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
+              let outString = String(data: outData, encoding: .utf8)
+        else {
+            return configJSON
+        }
+        return outString
+    }
+
+    private static func redactValue(_ value: Any) -> Any {
+        if let dict = value as? [String: Any] {
+            var copy: [String: Any] = [:]
+            for (k, v) in dict {
+                if sensitiveJSONKeys.contains(k.lowercased()), let str = v as? String, !str.isEmpty {
+                    copy[k] = "••••••••"
+                } else {
+                    copy[k] = redactValue(v)
+                }
+            }
+            return copy
+        } else if let arr = value as? [Any] {
+            return arr.map { redactValue($0) }
+        }
+        return value
     }
 }

@@ -72,15 +72,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         setupOptions.basePath = store.baseDirectory.path
         setupOptions.workingPath = store.workingDirectory.path
         setupOptions.tempPath = store.tempDirectory.path
-        setupOptions.logMaxLines = 1000
+        setupOptions.logMaxLines = 300
         setupOptions.oomKillerEnabled = true
         setupOptions.crashReportSource = "tunnel"
         setupOptions.debug = false
 
         let useLoopback = store.usesLoopbackIPC || ((protoConfig?["useLoopbackIPC"] as? Bool) == true)
         if useLoopback {
+            let ipcSecret = (options?["ipcSecret"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (protoConfig?["ipcSecret"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? store.loadOrCreateIPCSecret()
             setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
-            setupOptions.commandServerSecret = SharedContainerStore.loopbackCommandSecret
+            setupOptions.commandServerSecret = ipcSecret
         }
 
         var setupError: NSError?

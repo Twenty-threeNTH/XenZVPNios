@@ -3,6 +3,7 @@ import SwiftUI
 import XenZCore
 
 struct RootTabView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var commandClient: TunnelCommandClient
@@ -35,6 +36,16 @@ struct RootTabView: View {
                 commandClient.connect()
             } else if newStatus == .disconnected || newStatus == .invalid {
                 commandClient.disconnect()
+            }
+        }
+        .onChange(of: scenePhase) { newPhase in
+            switch newPhase {
+            case .background:
+                commandClient.pauseForBackground()
+            case .active:
+                commandClient.resumeFromBackground(vpnConnected: vpnManager.isConnected)
+            default:
+                break
             }
         }
         .onAppear {

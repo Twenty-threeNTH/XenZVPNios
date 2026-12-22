@@ -15,8 +15,6 @@ struct DashboardView: View {
     @State private var showQuickSetup = false
     @State private var pulseExpanded = false
     @State private var spinDegrees: Double = 0
-    @State private var now = Date()
-    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
         NavigationStack {
@@ -94,9 +92,6 @@ struct DashboardView: View {
             }
             .sheet(isPresented: $showQuickSetup) {
                 QuickSetupSheet()
-            }
-            .onReceive(timer) { tick in
-                now = tick
             }
             .onAppear {
                 updateAnimations(for: vpnManager.status)
@@ -216,9 +211,11 @@ struct DashboardView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(XenZTheme.amber)
             } else if vpnManager.isConnected, let connectedDate = vpnManager.connectedDate {
-                Text(formatDuration(since: connectedDate))
-                    .font(.system(.title3, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(.white)
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text(formatDuration(since: connectedDate, now: context.date))
+                        .font(.system(.title3, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.white)
+                }
             } else if subscriptionService.activeNodesForConfig.isEmpty {
                 Text("Tap above to import a subscription or add a server")
                     .font(.subheadline)
@@ -543,7 +540,7 @@ struct DashboardView: View {
         }
     }
 
-    private func formatDuration(since start: Date) -> String {
+    private func formatDuration(since start: Date, now: Date) -> String {
         let elapsed = max(0, Int(now.timeIntervalSince(start)))
         let h = elapsed / 3600
         let m = (elapsed % 3600) / 60

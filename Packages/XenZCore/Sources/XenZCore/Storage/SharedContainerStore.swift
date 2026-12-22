@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 public struct ProvisioningProfileInfo: Sendable {
     public let isPresent: Bool
@@ -33,7 +34,6 @@ public final class SharedContainerStore: @unchecked Sendable {
     public static let defaultBaseBundleIdentifier = "com.xenzvpn.ios"
     public static let defaultAppGroupIdentifier = "group.com.xenzvpn.ios"
     public static let loopbackCommandPort: Int32 = 18976
-    public static let loopbackCommandSecret = "xenzvpn-local-ipc"
 
     public static let shared = SharedContainerStore()
 
@@ -176,6 +176,10 @@ public final class SharedContainerStore: @unchecked Sendable {
         baseDirectory.appendingPathComponent("active_meta.json")
     }
 
+    public var ipcSecretURL: URL {
+        baseDirectory.appendingPathComponent("ipc_secret.key")
+    }
+
     public var lastTunnelErrorURL: URL {
         baseDirectory.appendingPathComponent("last_tunnel_error.txt")
     }
@@ -184,12 +188,47 @@ public final class SharedContainerStore: @unchecked Sendable {
         workingDirectory.appendingPathComponent("CrashReport-tunnel.log")
     }
 
+    public static func generateRandomSecret(byteCount: Int = 32) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
     public func ensureDirectories() {
         lock.lock()
         defer { lock.unlock() }
         for dir in [baseDirectory, workingDirectory, tempDirectory] {
             try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         }
+        excludeFromBackup(baseDirectory)
+    }
+
+    public func loadOrCreateIPCSecret() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        if let data = try? Data(contentsOf: ipcSecretURL),
+           let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           text.count >= 32
+        {
+            return text
+        }
+        let generated = Self.generateRandomSecret()
+        if let data = generated.data(using: .utf8) {
+            try? ensureDirectoryLocked(baseDirectory)
+            try? writeProtectedData(data, to: ipcSecretURL)
+        }
+        return generated
+    }
+
+    public func saveIPCSecret(_ secret: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = secret.data(using: .utf8) else { return }
+        try? ensureDirectoryLocked(baseDirectory)
+        try? writeProtectedData(data, to: ipcSecretURL)
     }
 
     public func loadAppState() -> PersistedAppState {
@@ -208,9 +247,9 @@ public final class SharedContainerStore: @unchecked Sendable {
         defer { lock.unlock() }
         try ensureDirectoryLocked(baseDirectory)
         let data = try encoder.encode(state)
-        try data.write(to: subscriptionsURL, options: .atomic)
+        try writeProtectedData(data, to: subscriptionsURL)
         let settingsData = try encoder.encode(state.settings)
-        try settingsData.write(to: settingsURL, options: .atomic)
+        try writeProtectedData(settingsData, to: settingsURL)
     }
 
     public func loadSettings() -> VPNSettings {
@@ -233,7 +272,7 @@ public final class SharedContainerStore: @unchecked Sendable {
         defer { lock.unlock() }
         try ensureDirectoryLocked(baseDirectory)
         let data = try encoder.encode(settings)
-        try data.write(to: settingsURL, options: .atomic)
+        try writeProtectedData(data, to: settingsURL)
     }
 
     public func saveActiveConfig(_ jsonContent: String) throws {
@@ -245,7 +284,7 @@ public final class SharedContainerStore: @unchecked Sendable {
                 NSLocalizedDescriptionKey: "Failed to encode active config as UTF-8.",
             ])
         }
-        try data.write(to: activeConfigURL, options: .atomic)
+        try writeProtectedData(data, to: activeConfigURL)
     }
 
     public func loadActiveConfig() -> String? {
@@ -268,7 +307,9 @@ public final class SharedContainerStore: @unchecked Sendable {
         defer { lock.unlock() }
         try? ensureDirectoryLocked(baseDirectory)
         let stamped = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)"
-        try? stamped.data(using: .utf8)?.write(to: lastTunnelErrorURL, options: .atomic)
+        if let data = stamped.data(using: .utf8) {
+            try? writeProtectedData(data, to: lastTunnelErrorURL)
+        }
     }
 
     public func loadLastTunnelError() -> String? {
@@ -300,9 +341,26 @@ public final class SharedContainerStore: @unchecked Sendable {
         return text.isEmpty ? nil : text
     }
 
+    private func writeProtectedData(_ data: Data, to url: URL) throws {
+        #if os(iOS)
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to: url, options: [.atomic])
+        #endif
+        try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private func excludeFromBackup(_ url: URL) {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
+    }
+
     private func ensureDirectoryLocked(_ dir: URL) throws {
         if !fileManager.fileExists(atPath: dir.path) {
             try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+            excludeFromBackup(dir)
         }
     }
 

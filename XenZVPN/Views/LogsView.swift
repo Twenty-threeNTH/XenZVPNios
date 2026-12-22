@@ -10,6 +10,7 @@ struct LogsView: View {
     @State private var searchText = ""
     @State private var minLevelFilter: Int32 = 6
     @State private var showConfigPreview = false
+    @State private var autoScroll = true
 
     private var filteredLogs: [TunnelLogItem] {
         commandClient.logs.filter { entry in
@@ -66,11 +67,10 @@ struct LogsView: View {
                             }
                             .padding(.vertical, 8)
                         }
-                        .onChange(of: filteredLogs.count) { _ in
-                            if let last = filteredLogs.last {
-                                withAnimation {
-                                    proxy.scrollTo(last.id, anchor: .bottom)
-                                }
+                        .onChange(of: filteredLogs.last?.id) { lastID in
+                            guard autoScroll, let lastID else { return }
+                            withAnimation {
+                                proxy.scrollTo(lastID, anchor: .bottom)
                             }
                         }
                     }
@@ -89,6 +89,14 @@ struct LogsView: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     HStack(spacing: 14) {
+                        Button {
+                            autoScroll.toggle()
+                        } label: {
+                            Image(systemName: autoScroll ? "arrow.down.to.line" : "pause.circle")
+                                .foregroundStyle(autoScroll ? XenZTheme.cyan : .secondary)
+                        }
+                        .accessibilityLabel(autoScroll ? "Pause Auto-Scroll" : "Resume Auto-Scroll")
+
                         Button {
                             let dump = filteredLogs.map { "[\($0.levelLabel)] \($0.message)" }.joined(separator: "\n")
                             UIPasteboard.general.string = dump
@@ -127,7 +135,9 @@ private struct ConfigPreviewSheet: View {
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
 
-    private var configText: String {
+    @State private var showSecrets = false
+
+    private var rawConfigText: String {
         vpnManager.previewConfig(
             nodes: subscriptionService.activeNodesForConfig,
             activeNodeID: subscriptionService.activeNodeID,
@@ -136,10 +146,14 @@ private struct ConfigPreviewSheet: View {
         )
     }
 
+    private var displayedConfigText: String {
+        showSecrets ? rawConfigText : SingBoxConfigGenerator.redactSecrets(in: rawConfigText)
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                Text(configText)
+                Text(displayedConfigText)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(XenZTheme.cyan.opacity(0.95))
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -154,11 +168,20 @@ private struct ConfigPreviewSheet: View {
                     Button("Close") { dismiss() }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        UIPasteboard.general.string = configText
-                        subscriptionService.showToast("Config JSON copied")
-                    } label: {
-                        Image(systemName: "doc.on.doc")
+                    HStack(spacing: 14) {
+                        Button {
+                            showSecrets.toggle()
+                        } label: {
+                            Image(systemName: showSecrets ? "eye.slash" : "eye")
+                        }
+                        .accessibilityLabel(showSecrets ? "Hide Secrets" : "Reveal Secrets")
+
+                        Button {
+                            UIPasteboard.general.string = displayedConfigText
+                            subscriptionService.showToast(showSecrets ? "Config JSON copied" : "Redacted config JSON copied")
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                        }
                     }
                 }
             }
