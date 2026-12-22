@@ -716,6 +716,7 @@ private struct SparklineView: View {
 }
 
 private struct QuickNodePickerSheet: View {
+    @EnvironmentObject private var commandClient: TunnelCommandClient
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
@@ -798,6 +799,11 @@ private struct QuickNodePickerSheet: View {
     }
 
     private func reloadIfConnected() {
+        if vpnManager.isConnected,
+           !subscriptionService.settings.autoSelectFastest,
+           commandClient.switchNodeInPlace(nodes: subscriptionService.activeNodesForConfig, nodeID: subscriptionService.activeNodeID) {
+            return
+        }
         if vpnManager.isConnected {
             Task {
                 await vpnManager.hotReload(

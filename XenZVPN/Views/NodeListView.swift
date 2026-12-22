@@ -8,6 +8,7 @@ struct NodeListView: View {
 
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
+    @EnvironmentObject private var commandClient: TunnelCommandClient
     @State private var inspectedNode: VPNNode?
     @State private var searchText = ""
     @State private var selectedProtocol: VPNProtocol?
@@ -76,7 +77,8 @@ struct NodeListView: View {
                         ForEach(displayedNodes) { node in
                             Button {
                                 subscriptionService.selectNode(node)
-                                if vpnManager.isConnected {
+                                if vpnManager.isConnected,
+                                   !commandClient.switchNodeInPlace(nodes: subscriptionService.activeNodesForConfig, nodeID: node.id) {
                                     Task {
                                         await vpnManager.hotReload(
                                             nodes: subscriptionService.activeNodesForConfig,

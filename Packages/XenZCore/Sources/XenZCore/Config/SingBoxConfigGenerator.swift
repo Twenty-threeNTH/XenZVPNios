@@ -26,6 +26,16 @@ public enum SingBoxConfigGenerator {
 
     private static let ansiRegex = try? NSRegularExpression(pattern: "(?:\\x1B\\[[0-9;]*[A-Za-z]|\\[[0-9;]+m)")
 
+    /// Deterministic outbound tag per node (same algorithm as `generate`).
+    public static func outboundTags(for nodes: [VPNNode]) -> [UUID: String] {
+        var used: Set<String> = reservedTags
+        var map: [UUID: String] = [:]
+        for node in nodes {
+            map[node.id] = makeUniqueTag(from: node.name, fallback: node.protocol.shortTag, used: &used)
+        }
+        return map
+    }
+
     public static func generate(
         nodes: [VPNNode],
         activeNodeID: UUID?,
@@ -75,7 +85,7 @@ public enum SingBoxConfigGenerator {
             if node.protocol == .wireguard {
                 endpoints.append(buildWireGuardEndpoint(node: node, tag: tag, domainResolver: domainResolver))
             } else {
-                outbounds.append(buildOutbound(node: node, tag: tag, domainResolver: domainResolver))
+                outbounds.append(buildOutbound(node: node, tag: tag, domainResolver: domainResolver, settings: settings))
             }
         }
 
@@ -98,6 +108,7 @@ public enum SingBoxConfigGenerator {
             "url": settings.urlTestURL.isEmpty ? "https://www.gstatic.com/generate_204" : settings.urlTestURL,
             "interval": "5m",
             "tolerance": 50,
+            "idle_timeout": "30m",
         ]
 
         let selectorOutbound: [String: Any] = [
@@ -128,14 +139,43 @@ public enum SingBoxConfigGenerator {
             ])
         }
 
+        let customBlock = ruleMatchers(settings.blockRules)
+        let customDirect = ruleMatchers(settings.directRules)
+        let customProxy = ruleMatchers(settings.proxyRules)
+        let bypassDomainsList = settings.customBypassDomains
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let adDomains = settings.blockAds ? AdBlockRules.domainSuffixes : []
+        let blockDomains = adDomains + customBlock.domains
+        let directDomains = bypassDomainsList + customDirect.domains
+        let useFakeIP = settings.enableFakeIP && endpoints.isEmpty
+
+        var dnsRules: [[String: Any]] = [
+            ["clash_mode": "direct", "server": "local"],
+            ["clash_mode": "global", "server": "remote"],
+        ]
+        if !blockDomains.isEmpty {
+            dnsRules.append(["domain_suffix": blockDomains, "action": "reject"])
+        }
+        if !directDomains.isEmpty {
+            dnsRules.append(["domain_suffix": directDomains, "server": "local"])
+        }
+        if useFakeIP {
+            dnsServers.append(["tag": "fakeip", "type": "fakeip", "inet4_range": "198.18.0.0/15"] as [String: Any])
+            dnsRules.append(["query_type": ["A"], "server": "fakeip"])
+            if settings.enableIPv6 {
+                dnsServers[dnsServers.count - 1]["inet6_range"] = "fc00::/18"
+                dnsRules[dnsRules.count - 1]["query_type"] = ["A", "AAAA"]
+            }
+        }
+
         let dnsConfig: [String: Any] = [
             "servers": dnsServers,
-            "rules": [
-                ["clash_mode": "direct", "server": "local"],
-                ["clash_mode": "global", "server": "remote"],
-            ],
+            "rules": dnsRules,
             "final": "remote",
             "strategy": settings.enableIPv6 ? "prefer_ipv4" : "ipv4_only",
+            "cache_capacity": 4096,
+            "optimistic": ["enabled": true],
         ]
 
         // Build TUN inbound using sing-box v1.14 address array
@@ -152,25 +192,41 @@ public enum SingBoxConfigGenerator {
             "auto_route": true,
             "strict_route": true,
             "stack": settings.tunStack.rawValue,
+            "udp_timeout": "5m",
         ]
 
         // Build routing rules using sing-box v1.14 rule actions
         var routeRules: [[String: Any]] = [
-            ["action": "sniff"],
+            ["action": "sniff", "timeout": "300ms"],
             ["protocol": "dns", "action": "hijack-dns"],
-            ["clash_mode": "direct", "outbound": "direct"],
-            ["clash_mode": "global", "outbound": "proxy"],
         ]
+        if settings.blockQUIC {
+            routeRules.append(["protocol": "quic", "action": "reject"])
+        }
+        if !blockDomains.isEmpty {
+            routeRules.append(["domain_suffix": blockDomains, "action": "reject"])
+        }
+        if !customBlock.cidrs.isEmpty {
+            routeRules.append(["ip_cidr": customBlock.cidrs, "action": "reject"])
+        }
+        routeRules.append(["clash_mode": "direct", "outbound": "direct"])
+        routeRules.append(["clash_mode": "global", "outbound": "proxy"])
 
         if settings.bypassLAN {
             routeRules.append(["ip_is_private": true, "outbound": "direct"])
         }
 
-        let bypassDomains = settings.customBypassDomains
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        if !bypassDomains.isEmpty {
-            routeRules.append(["domain_suffix": bypassDomains, "outbound": "direct"])
+        if !directDomains.isEmpty {
+            routeRules.append(["domain_suffix": directDomains, "outbound": "direct"])
+        }
+        if !customDirect.cidrs.isEmpty {
+            routeRules.append(["ip_cidr": customDirect.cidrs, "outbound": "direct"])
+        }
+        if !customProxy.domains.isEmpty {
+            routeRules.append(["domain_suffix": customProxy.domains, "outbound": "proxy"])
+        }
+        if !customProxy.cidrs.isEmpty {
+            routeRules.append(["ip_cidr": customProxy.cidrs, "outbound": "proxy"])
         }
 
         let routeConfig: [String: Any] = [
@@ -197,6 +253,7 @@ public enum SingBoxConfigGenerator {
                 "cache_file": [
                     "enabled": true,
                     "store_dns": true,
+                    "store_fakeip": useFakeIP,
                 ],
                 "clash_api": [
                     "default_mode": settings.routingMode.rawValue,
@@ -253,7 +310,7 @@ public enum SingBoxConfigGenerator {
 
     // MARK: - Protocol Builders
 
-    private static func buildOutbound(node: VPNNode, tag: String, domainResolver: String? = nil) -> [String: Any] {
+    private static func buildOutbound(node: VPNNode, tag: String, domainResolver: String? = nil, settings: VPNSettings = VPNSettings()) -> [String: Any] {
         var obj: [String: Any] = [
             "tag": tag,
             "server": node.server,
@@ -277,11 +334,18 @@ public enum SingBoxConfigGenerator {
         case .vless:
             obj["type"] = "vless"
             obj["uuid"] = node.uuid ?? ""
-            if let flow = node.flow, !flow.isEmpty {
+            let rawTransport = node.transport == nil || node.transport?.type == .tcp
+            let flowActive: Bool
+            if let flow = node.flow, !flow.isEmpty, node.tls?.enabled == true, rawTransport {
                 obj["flow"] = flow
+                flowActive = true
+            } else {
+                flowActive = false
             }
             if let encoding = node.packetEncoding, !encoding.isEmpty {
                 obj["packet_encoding"] = encoding
+            } else if !flowActive {
+                obj["packet_encoding"] = "xudp"
             }
             if let tls = buildTLS(node.tls) {
                 obj["tls"] = tls
@@ -343,6 +407,17 @@ public enum SingBoxConfigGenerator {
             break
         }
 
+        obj["udp_fragment"] = true
+        let tcpBased: Set<VPNProtocol> = [.vless, .vmess, .trojan, .shadowsocks]
+        if settings.enableTCPFastOpen, tcpBased.contains(node.protocol) {
+            obj["tcp_fast_open"] = true
+        }
+        if settings.enableMultiplex, tcpBased.contains(node.protocol), !(obj["flow"] is String) {
+            obj["multiplex"] = [
+                "enabled": true, "protocol": "h2mux", "max_connections": 4,
+                "min_streams": 4, "padding": false,
+            ] as [String: Any]
+        }
         return obj
     }
 
@@ -368,12 +443,30 @@ public enum SingBoxConfigGenerator {
             "address": addresses,
             "private_key": node.privateKey ?? "",
             "mtu": node.mtu ?? 1420,
+            "udp_fragment": true,
             "peers": [peer],
         ]
         if let domainResolver, !domainResolver.isEmpty {
             endpoint["domain_resolver"] = domainResolver
         }
         return endpoint
+    }
+
+    /// Splits user rule entries into domain suffixes and IP CIDRs.
+    static func ruleMatchers(_ entries: [String]) -> (domains: [String], cidrs: [String]) {
+        var domains: [String] = []
+        var cidrs: [String] = []
+        for raw in entries {
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { continue }
+            let ipPart = t.split(separator: "/", maxSplits: 1).first.map(String.init) ?? t
+            if isIPAddress(ipPart) {
+                cidrs.append(normalizeCIDR(t))
+            } else {
+                domains.append(t.lowercased())
+            }
+        }
+        return (domains, cidrs)
     }
 
     private static func normalizeCIDR(_ raw: String) -> String {
@@ -807,7 +900,10 @@ public enum SingBoxConfigGenerator {
         if let host = transport.host, !host.isEmpty {
             items.append(URLQueryItem(name: "host", value: host))
         }
-        if let path = transport.path, !path.isEmpty {
+        if var path = transport.path, !path.isEmpty {
+            if transport.type == .ws, let ed = transport.maxEarlyData, ed > 0, !path.contains("ed=") {
+                path += (path.contains("?") ? "&" : "?") + "ed=\(ed)"
+            }
             items.append(URLQueryItem(name: "path", value: path))
         }
         if let svc = transport.serviceName, !svc.isEmpty {

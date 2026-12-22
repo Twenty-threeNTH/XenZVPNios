@@ -34,6 +34,7 @@ final class SubscriptionService: ObservableObject {
     @Published var isTestingLatency = false
     @Published var toastMessage: String?
 
+    private var toastTask: Task<Void, Never>?
     private let store = SharedContainerStore.shared
     private let session: URLSession
     private let sessionDelegate = SubscriptionSessionDelegate()
@@ -49,7 +50,7 @@ final class SubscriptionService: ObservableObject {
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 35
         config.httpAdditionalHeaders = [
-            "User-Agent": "XenZVPN/1.2 (iOS; sing-box 1.14.10)",
+            "User-Agent": "XenZVPN/\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3") (iOS; sing-box 1.14.10)",
         ]
         session = URLSession(configuration: config, delegate: sessionDelegate, delegateQueue: nil)
         load()
@@ -109,6 +110,8 @@ final class SubscriptionService: ObservableObject {
         activeNodeID = node.id
         if let subID = node.subscriptionID {
             activeSubscriptionID = subID
+        } else if let owner = subscriptions.first(where: { $0.nodes.contains(where: { $0.id == node.id }) }) {
+            activeSubscriptionID = owner.id
         }
         settings.autoSelectFastest = false
         save()
@@ -520,11 +523,11 @@ final class SubscriptionService: ObservableObject {
 
     func showToast(_ message: String) {
         toastMessage = message
-        Task {
+        toastTask?.cancel()
+        toastTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            if toastMessage == message {
-                toastMessage = nil
-            }
+            guard !Task.isCancelled else { return }
+            self?.toastMessage = nil
         }
     }
 }
@@ -532,5 +535,18 @@ final class SubscriptionService: ObservableObject {
 private extension String {
     var nonEmpty: String? {
         isEmpty ? nil : self
+    }
+}
+
+extension SubscriptionService {
+    func updateNode(_ node: VPNNode) {
+        for s in subscriptions.indices {
+            if let n = subscriptions[s].nodes.firstIndex(where: { $0.id == node.id }) {
+                subscriptions[s].nodes[n] = node
+                save()
+                showToast("Saved \"\(node.name)\"")
+                return
+            }
+        }
     }
 }

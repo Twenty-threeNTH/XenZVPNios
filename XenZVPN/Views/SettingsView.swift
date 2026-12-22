@@ -48,6 +48,46 @@ struct SettingsView: View {
                 }
                 .listRowBackground(XenZTheme.card)
 
+                if vpnManager.isConnected {
+                    Section {
+                        Button {
+                            Task {
+                                await vpnManager.hotReload(
+                                    nodes: subscriptionService.activeNodesForConfig,
+                                    activeNodeID: subscriptionService.activeNodeID,
+                                    activeSubscription: subscriptionService.activeSubscription,
+                                    settings: subscriptionService.settings
+                                )
+                                subscriptionService.showToast("Settings applied")
+                            }
+                        } label: {
+                            Label("Apply Changes to Active Tunnel", systemImage: "arrow.triangle.2.circlepath")
+                                .foregroundStyle(XenZTheme.amber)
+                        }
+                    } footer: {
+                        Text("Tunnel, DNS and speed changes take effect after applying. Kill Switch needs a manual reconnect.")
+                    }
+                    .listRowBackground(XenZTheme.card)
+                }
+
+                Section {
+                    profileButton("Balanced (Recommended)") { $0.tunMTU = 1400; $0.tunStack = .mixed; $0.blockQUIC = true; $0.enableFakeIP = false; $0.enableTCPFastOpen = false; $0.enableMultiplex = false }
+                    profileButton("Turbo (Max Speed)") { $0.tunMTU = 1400; $0.tunStack = .system; $0.blockQUIC = true; $0.enableFakeIP = true; $0.enableTCPFastOpen = true; $0.enableMultiplex = false }
+                    profileButton("Compatibility (Strict ISP)") { $0.tunMTU = 1280; $0.tunStack = .gvisor; $0.blockQUIC = true; $0.enableFakeIP = false; $0.enableTCPFastOpen = false; $0.enableMultiplex = false }
+                    Toggle("Block QUIC (faster over TCP proxies)", isOn: binding(\.blockQUIC))
+                    Toggle("FakeIP (instant DNS)", isOn: binding(\.enableFakeIP))
+                    Toggle("TCP Fast Open", isOn: binding(\.enableTCPFastOpen))
+                    Toggle("Multiplex (h2mux)", isOn: binding(\.enableMultiplex))
+                    Toggle("Ad & Tracker Blocker", isOn: binding(\.blockAds))
+                    NavigationLink("Routing Rules (Direct / Proxy / Block)") { RoutingRulesView() }
+                    NavigationLink("VPN Speed Test") { SpeedTestView() }
+                } header: {
+                    Text("Speed & Features")
+                } footer: {
+                    Text("FakeIP is skipped automatically for WireGuard nodes. Multiplex is skipped for Vision flows.")
+                }
+                .listRowBackground(XenZTheme.card)
+
                 Section {
                     Picker("TUN Stack", selection: binding(\.tunStack)) {
                         ForEach(TUNStack.allCases) { stack in
@@ -193,6 +233,15 @@ struct SettingsView: View {
                 subscriptionService.updateSettings { $0[keyPath: keyPath] = newValue }
             }
         )
+    }
+
+    private func profileButton(_ title: String, _ apply: @escaping (inout VPNSettings) -> Void) -> some View {
+        Button {
+            subscriptionService.updateSettings(apply)
+            subscriptionService.showToast("Profile applied: \(title)")
+        } label: {
+            Label(title, systemImage: "speedometer").foregroundStyle(XenZTheme.cyan)
+        }
     }
 
     private func infoRow(_ title: String, _ value: String) -> some View {

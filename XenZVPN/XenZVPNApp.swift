@@ -16,7 +16,7 @@ struct XenZVPNApp: App {
         setupOptions.basePath = store.baseDirectory.path
         setupOptions.workingPath = store.workingDirectory.path
         setupOptions.tempPath = store.tempDirectory.path
-        setupOptions.logMaxLines = 1000
+        setupOptions.logMaxLines = 300
         setupOptions.crashReportSource = "app"
         setupOptions.debug = false
         if store.usesLoopbackIPC {

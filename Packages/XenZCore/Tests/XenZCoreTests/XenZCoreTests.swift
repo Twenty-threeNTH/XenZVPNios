@@ -527,4 +527,32 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertNil(decoded.maxEarlyData)
         XCTAssertNil(decoded.earlyDataHeaderName)
     }
+
+    func testV130SpeedDefaultsAndFeatures() throws {
+        let node = VPNNode(name: "WS", protocol: .vless, server: "1.2.3.4", port: 443,
+            uuid: "11111111-2222-3333-4444-555555555555", flow: "xtls-rprx-vision",
+            transport: VPNTransportConfig(type: .ws, path: "/"),
+            tls: VPNTLSConfig(enabled: true, serverName: "a.com"))
+        var st = VPNSettings()
+        XCTAssertEqual(st.tunMTU, 1400)
+        st.blockAds = true
+        st.enableFakeIP = true
+        st.enableMultiplex = true
+        st.directRules = ["example.org", "10.1.0.0/16"]
+        let out = try SingBoxConfigGenerator.generate(nodes: [node], activeNodeID: node.id, settings: st)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any])
+        let ob = try XCTUnwrap((json["outbounds"] as? [[String: Any]])?.first)
+        XCTAssertNil(ob["flow"])
+        XCTAssertEqual(ob["packet_encoding"] as? String, "xudp")
+        XCTAssertEqual(ob["udp_fragment"] as? Bool, true)
+        XCTAssertNotNil(ob["multiplex"])
+        let dns = try XCTUnwrap(json["dns"] as? [String: Any])
+        XCTAssertEqual(dns["cache_capacity"] as? Int, 4096)
+        XCTAssertTrue(out.contains("fakeip"))
+        XCTAssertTrue(out.contains("\"quic\""))
+        XCTAssertTrue(out.contains("10.1.0.0/16"))
+        XCTAssertEqual(SingBoxConfigGenerator.outboundTags(for: [node])[node.id], "WS")
+        let old = try JSONDecoder().decode(VPNSettings.self, from: Data("{}".utf8))
+        XCTAssertTrue(old.blockQUIC)
+    }
 }

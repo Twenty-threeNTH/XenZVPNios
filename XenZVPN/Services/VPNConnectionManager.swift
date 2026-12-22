@@ -210,15 +210,18 @@ final class VPNConnectionManager: ObservableObject {
             return
         }
         do {
+            let preResolved = await preResolveNodes(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
             let configJSON = try generateConfig(
                 nodes: nodes,
                 activeNodeID: activeNodeID,
                 activeSubscription: activeSubscription,
-                settings: settings
+                settings: settings,
+                preResolvedHosts: preResolved
             )
             try await validateConfigAsync(configJSON)
             try? store.saveActiveConfig(configJSON)
             activeConfigJSON = configJSON
+            ipInfo = nil
 
             guard let data = configJSON.data(using: .utf8) else { return }
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in

@@ -169,6 +169,14 @@ final class TunnelCommandClient: ObservableObject {
         }
     }
 
+    /// Returns true when the switch was applied in place (no tunnel restart).
+    func switchNodeInPlace(nodes: [VPNNode], nodeID: UUID?) -> Bool {
+        guard isConnected, let nodeID,
+              let tag = SingBoxConfigGenerator.outboundTags(for: nodes)[nodeID] else { return false }
+        selectOutbound(groupTag: "proxy", outboundTag: tag)
+        return true
+    }
+
     func selectOutbound(groupTag: String = "proxy", outboundTag: String) {
         Task.detached {
             guard let standalone = LibboxNewStandaloneCommandClient() else { return }

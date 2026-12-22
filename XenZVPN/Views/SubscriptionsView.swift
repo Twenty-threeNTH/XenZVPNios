@@ -499,7 +499,7 @@ private struct ManualNodeEditorSheet: View {
     // Credentials
     @State private var uuid = ""
     @State private var password = ""
-    @State private var flow = "xtls-rprx-vision"
+    @State private var flow = ""
     @State private var method = "aes-256-gcm"
     @State private var obfsPassword = ""
 
@@ -695,7 +695,7 @@ private struct ManualNodeEditorSheet: View {
         } else if tlsEnabled || selectedProtocol == .trojan || selectedProtocol == .hysteria2 {
             tls = VPNTLSConfig(
                 enabled: true,
-                serverName: sni.isEmpty ? host : sni,
+                serverName: !sni.isEmpty ? sni : (!transportHost.isEmpty ? transportHost : host),
                 insecure: insecure,
                 fingerprint: fingerprint.isEmpty ? nil : fingerprint,
                 realityPublicKey: realityPublicKey.isEmpty ? nil : realityPublicKey,
@@ -705,6 +705,15 @@ private struct ManualNodeEditorSheet: View {
             tls = nil
         }
 
+        switch selectedProtocol {
+        case .vless, .vmess:
+            if uuid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { errorMessage = "Enter the UUID."; return }
+        case .trojan, .shadowsocks, .hysteria2:
+            if password.isEmpty { errorMessage = "Enter the password."; return }
+        case .wireguard:
+            if wgPrivateKey.isEmpty || wgPublicKey.isEmpty { errorMessage = "Enter the private key and peer public key."; return }
+        }
+
         let addrs = wgAddress.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         let node = VPNNode(
             name: displayName,
@@ -712,7 +721,7 @@ private struct ManualNodeEditorSheet: View {
             server: host,
             port: port,
             uuid: (selectedProtocol == .vless || selectedProtocol == .vmess) ? uuid.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
-            flow: (selectedProtocol == .vless && !flow.isEmpty) ? flow.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            flow: (selectedProtocol == .vless && !flow.isEmpty && tls != nil && transportType == .tcp) ? flow.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
             security: selectedProtocol == .vmess ? "auto" : nil,
             alterId: selectedProtocol == .vmess ? 0 : nil,
             password: (selectedProtocol == .trojan || selectedProtocol == .shadowsocks || selectedProtocol == .hysteria2) ? password : nil,

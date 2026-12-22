@@ -402,6 +402,14 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     public var logLevel: String
     public var customBypassDomains: [String]
     public var urlTestURL: String
+    public var blockQUIC: Bool
+    public var enableFakeIP: Bool
+    public var enableTCPFastOpen: Bool
+    public var enableMultiplex: Bool
+    public var blockAds: Bool
+    public var directRules: [String]
+    public var proxyRules: [String]
+    public var blockRules: [String]
 
     public init(
         routingMode: RoutingMode = .rule,
@@ -409,7 +417,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         bypassLAN: Bool = true,
         enableIPv6: Bool = false,
         killSwitchEnabled: Bool = false,
-        tunMTU: Int = 1500,
+        tunMTU: Int = 1400,
         tunStack: TUNStack = .mixed,
         remoteDNS: String = "1.1.1.1",
         directDNS: String = "local",
@@ -417,7 +425,15 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         onDemandEnabled: Bool = false,
         logLevel: String = "info",
         customBypassDomains: [String] = [],
-        urlTestURL: String = "https://www.gstatic.com/generate_204"
+        urlTestURL: String = "https://www.gstatic.com/generate_204",
+        blockQUIC: Bool = true,
+        enableFakeIP: Bool = false,
+        enableTCPFastOpen: Bool = false,
+        enableMultiplex: Bool = false,
+        blockAds: Bool = false,
+        directRules: [String] = [],
+        proxyRules: [String] = [],
+        blockRules: [String] = []
     ) {
         self.routingMode = routingMode
         self.autoSelectFastest = autoSelectFastest
@@ -433,6 +449,14 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         self.logLevel = logLevel
         self.customBypassDomains = customBypassDomains
         self.urlTestURL = urlTestURL
+        self.blockQUIC = blockQUIC
+        self.enableFakeIP = enableFakeIP
+        self.enableTCPFastOpen = enableTCPFastOpen
+        self.enableMultiplex = enableMultiplex
+        self.blockAds = blockAds
+        self.directRules = directRules
+        self.proxyRules = proxyRules
+        self.blockRules = blockRules
     }
 
     public init(from decoder: Decoder) throws {
@@ -442,7 +466,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         bypassLAN = try c.decodeIfPresent(Bool.self, forKey: .bypassLAN) ?? true
         enableIPv6 = try c.decodeIfPresent(Bool.self, forKey: .enableIPv6) ?? false
         killSwitchEnabled = try c.decodeIfPresent(Bool.self, forKey: .killSwitchEnabled) ?? false
-        tunMTU = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1500
+        tunMTU = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1400
         tunStack = try c.decodeIfPresent(TUNStack.self, forKey: .tunStack) ?? .mixed
         remoteDNS = try c.decodeIfPresent(String.self, forKey: .remoteDNS) ?? "1.1.1.1"
         directDNS = try c.decodeIfPresent(String.self, forKey: .directDNS) ?? "local"
@@ -451,6 +475,14 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         logLevel = try c.decodeIfPresent(String.self, forKey: .logLevel) ?? "info"
         customBypassDomains = try c.decodeIfPresent([String].self, forKey: .customBypassDomains) ?? []
         urlTestURL = try c.decodeIfPresent(String.self, forKey: .urlTestURL) ?? "https://www.gstatic.com/generate_204"
+        blockQUIC = try c.decodeIfPresent(Bool.self, forKey: .blockQUIC) ?? true
+        enableFakeIP = try c.decodeIfPresent(Bool.self, forKey: .enableFakeIP) ?? false
+        enableTCPFastOpen = try c.decodeIfPresent(Bool.self, forKey: .enableTCPFastOpen) ?? false
+        enableMultiplex = try c.decodeIfPresent(Bool.self, forKey: .enableMultiplex) ?? false
+        blockAds = try c.decodeIfPresent(Bool.self, forKey: .blockAds) ?? false
+        directRules = try c.decodeIfPresent([String].self, forKey: .directRules) ?? []
+        proxyRules = try c.decodeIfPresent([String].self, forKey: .proxyRules) ?? []
+        blockRules = try c.decodeIfPresent([String].self, forKey: .blockRules) ?? []
     }
 }
 
