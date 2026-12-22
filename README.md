@@ -25,6 +25,10 @@ Real multi-protocol iOS VPN client (`iOS 16.0+`) with full VPN configuration sub
   - Live upload/download throughput sparkline, session totals, active connections, and extension memory usage via `LibboxCommandClient`.
   - Live **Rule / Global / Direct** routing mode switching without disconnecting.
   - Filterable live `sing-box` log console and active JSON config preview.
+- **Speed & Features (v1.3.0)**:
+  - Speed Profiles (Balanced / Turbo / Compatibility), MTU 1400 default, cached + optimistic DNS, optional FakeIP, TCP Fast Open and multiplexing.
+  - QUIC blocking, built-in ad blocker, custom direct / proxy / block routing rules.
+  - Seamless node switching without restarting the tunnel, plus an in-app speed test (ping, download, upload).
 - **StoreKit 2 Scaffolding**:
   - Ready-to-test **XenZVPN Pro** paywall backed by `XenZVPN/Resources/Products.storekit` (`com.xenzvpn.ios.pro.monthly` and `com.xenzvpn.ios.pro.yearly` placeholder IDs). All core VPN features remain unlocked so you can test immediately.
 
