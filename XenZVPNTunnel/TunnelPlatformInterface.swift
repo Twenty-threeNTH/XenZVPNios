@@ -245,7 +245,7 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
         semaphore.wait()
     }
 
-    private func onUpdateDefaultInterface(_ listener: LibboxInterfaceUpdateListenerProtocol, _ path: NWPath) {
+    private func onUpdateDefaultInterface(_ listener: LibboxInterfaceUpdateListenerProtocol, _ path: Network.NWPath) {
         let description = describeNetworkPath(path)
         listener.updateNetworkPath(description)
         if description == lastNetworkPath {
@@ -266,7 +266,7 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
         )
     }
 
-    private func describeNetworkPath(_ path: NWPath) -> String {
+    private func describeNetworkPath(_ path: Network.NWPath) -> String {
         var parts: [String] = []
         switch path.status {
         case .satisfied: parts.append("satisfied")
