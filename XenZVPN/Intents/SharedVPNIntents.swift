@@ -1,0 +1,272 @@
+import AppIntents
+import Foundation
+import NetworkExtension
+import WidgetKit
+import XenZCore
+
+public enum RoutingModeAppEnum: String, AppEnum {
+    case rule
+    case global
+    case direct
+
+    public static var typeDisplayRepresentation: TypeDisplayRepresentation {
+        "Routing Mode"
+    }
+
+    public static var caseDisplayRepresentations: [RoutingModeAppEnum: DisplayRepresentation] {
+        [
+            .rule: "Rule",
+            .global: "Global",
+            .direct: "Direct",
+        ]
+    }
+
+    public var routingMode: RoutingMode {
+        switch self {
+        case .rule: return .rule
+        case .global: return .global
+        case .direct: return .direct
+        }
+    }
+}
+
+public enum VPNIntentController {
+    private static func loadManager() async throws -> NETunnelProviderManager {
+        let store = SharedContainerStore.shared
+        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        if let exact = managers.first(where: {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == store.tunnelBundleIdentifier
+        }) {
+            return exact
+        }
+        if let byName = managers.first(where: { $0.localizedDescription == "XenZVPN" }) {
+            return byName
+        }
+        throw NSError(domain: "XenZVPNIntents", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "Open XenZVPN once to install the VPN profile first.",
+        ])
+    }
+
+    public static func currentConnectedState() async -> Bool {
+        guard let manager = try? await loadManager() else {
+            return SharedContainerStore.shared.loadWidgetStatus()?.isConnected ?? false
+        }
+        let s = manager.connection.status
+        return s == .connected || s == .connecting || s == .reasserting
+    }
+
+    public static func connect() async throws {
+        let store = SharedContainerStore.shared
+        let manager = try await loadManager()
+        let state = store.loadAppState()
+        let configJSON: String
+        if let saved = store.loadActiveConfig(), !saved.isEmpty {
+            configJSON = saved
+        } else {
+            let activeSub = state.activeSubscriptionID.flatMap { id in
+                state.subscriptions.first(where: { $0.id == id })
+            } ?? state.subscriptions.first
+            let nodes = (activeSub?.nodes.isEmpty == false) ? activeSub!.nodes : state.subscriptions.flatMap(\.nodes)
+            if let activeSub, activeSub.useRawConfig, let raw = activeSub.rawSingBoxConfig, !raw.isEmpty {
+                configJSON = try SingBoxConfigGenerator.normalizeRawSingBoxConfig(raw, settings: state.settings)
+            } else {
+                configJSON = try SingBoxConfigGenerator.generate(
+                    nodes: nodes,
+                    activeNodeID: state.activeNodeID,
+                    settings: state.settings
+                )
+            }
+            try? store.saveActiveConfig(configJSON)
+        }
+
+        var options: [String: NSObject] = [
+            "configContent": configJSON as NSString,
+        ]
+        if store.usesLoopbackIPC {
+            options["ipcSecret"] = store.loadOrCreateIPCSecret() as NSString
+        }
+        try manager.connection.startVPNTunnel(options: options)
+        persistStatus(isConnected: true, statusText: "Connecting…")
+    }
+
+    public static func disconnect() async throws {
+        let manager = try await loadManager()
+        manager.connection.stopVPNTunnel()
+        persistStatus(isConnected: false, statusText: "Disconnected")
+    }
+
+    public static func toggle() async throws -> Bool {
+        let connected = await currentConnectedState()
+        if connected {
+            try await disconnect()
+            return false
+        } else {
+            try await connect()
+            return true
+        }
+    }
+
+    public static func restart() async throws {
+        let manager = try await loadManager()
+        let store = SharedContainerStore.shared
+        if manager.connection.status == .connected,
+           let session = manager.connection as? NETunnelProviderSession,
+           let configJSON = store.loadActiveConfig(),
+           let data = configJSON.data(using: .utf8)
+        {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                do {
+                    try session.sendProviderMessage(data) { _ in
+                        continuation.resume()
+                    }
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+            persistStatus(isConnected: true, statusText: "Connected")
+            return
+        }
+        manager.connection.stopVPNTunnel()
+        try? await Task.sleep(nanoseconds: 600 * NSEC_PER_MSEC)
+        try await connect()
+    }
+
+    public static func setRoutingMode(_ mode: RoutingMode) async throws {
+        let store = SharedContainerStore.shared
+        var state = store.loadAppState()
+        state.settings.routingMode = mode
+        try? store.saveAppState(state)
+
+        let existing = store.loadWidgetStatus() ?? WidgetVPNStatus()
+        store.saveWidgetStatus(WidgetVPNStatus(
+            isConnected: existing.isConnected,
+            statusText: existing.statusText,
+            activeServerName: existing.activeServerName,
+            activeProtocol: existing.activeProtocol,
+            routingMode: mode,
+            quotaSummary: existing.quotaSummary,
+            updatedAt: Date()
+        ))
+
+        if let manager = try? await loadManager(),
+           manager.connection.status == .connected,
+           let session = manager.connection as? NETunnelProviderSession
+        {
+            let activeSub = state.activeSubscriptionID.flatMap { id in
+                state.subscriptions.first(where: { $0.id == id })
+            } ?? state.subscriptions.first
+            let nodes = (activeSub?.nodes.isEmpty == false) ? activeSub!.nodes : state.subscriptions.flatMap(\.nodes)
+            if !nodes.isEmpty {
+                let configJSON = try SingBoxConfigGenerator.generate(
+                    nodes: nodes,
+                    activeNodeID: state.activeNodeID,
+                    settings: state.settings
+                )
+                try? store.saveActiveConfig(configJSON)
+                if let data = configJSON.data(using: .utf8) {
+                    try? session.sendProviderMessage(data) { _ in }
+                }
+            }
+        }
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    private static func persistStatus(isConnected: Bool, statusText: String) {
+        let store = SharedContainerStore.shared
+        let existing = store.loadWidgetStatus()
+        let state = store.loadAppState()
+        let activeNode = state.activeNodeID.flatMap { id in
+            state.subscriptions.flatMap(\.nodes).first(where: { $0.id == id })
+        }
+        let serverName = state.settings.autoSelectFastest
+            ? "Auto (Fastest)"
+            : (activeNode?.name ?? existing?.activeServerName ?? "XenZVPN")
+        let protocolTag = state.settings.autoSelectFastest
+            ? "AUTO"
+            : (activeNode?.protocol.shortTag ?? existing?.activeProtocol ?? "")
+        store.saveWidgetStatus(WidgetVPNStatus(
+            isConnected: isConnected,
+            statusText: statusText,
+            activeServerName: serverName,
+            activeProtocol: protocolTag,
+            routingMode: state.settings.routingMode,
+            quotaSummary: existing?.quotaSummary,
+            updatedAt: Date()
+        ))
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+}
+
+public struct ToggleVPNIntent: AppIntent {
+    public static var title: LocalizedStringResource = "Toggle XenZVPN"
+    public static var description = IntentDescription("Connects or disconnects XenZVPN.")
+    public static let openAppWhenRun: Bool = false
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult {
+        _ = try await VPNIntentController.toggle()
+        return .result()
+    }
+}
+
+public struct ConnectVPNIntent: AppIntent {
+    public static var title: LocalizedStringResource = "Connect XenZVPN"
+    public static var description = IntentDescription("Starts the XenZVPN tunnel.")
+    public static let openAppWhenRun: Bool = false
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult {
+        try await VPNIntentController.connect()
+        return .result()
+    }
+}
+
+public struct DisconnectVPNIntent: AppIntent {
+    public static var title: LocalizedStringResource = "Disconnect XenZVPN"
+    public static var description = IntentDescription("Stops the XenZVPN tunnel.")
+    public static let openAppWhenRun: Bool = false
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult {
+        try await VPNIntentController.disconnect()
+        return .result()
+    }
+}
+
+public struct RestartVPNIntent: AppIntent {
+    public static var title: LocalizedStringResource = "Restart XenZVPN"
+    public static var description = IntentDescription("Reloads or reconnects the XenZVPN tunnel.")
+    public static let openAppWhenRun: Bool = false
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult {
+        try await VPNIntentController.restart()
+        return .result()
+    }
+}
+
+public struct SetRoutingModeIntent: AppIntent {
+    public static var title: LocalizedStringResource = "Set XenZVPN Routing Mode"
+    public static var description = IntentDescription("Switches XenZVPN between Rule, Global, and Direct routing modes.")
+    public static let openAppWhenRun: Bool = false
+
+    @Parameter(title: "Routing Mode")
+    public var mode: RoutingModeAppEnum
+
+    public init() {
+        self.mode = .rule
+    }
+
+    public init(mode: RoutingModeAppEnum) {
+        self.mode = mode
+    }
+
+    public func perform() async throws -> some IntentResult {
+        try await VPNIntentController.setRoutingMode(mode.routingMode)
+        return .result()
+    }
+}

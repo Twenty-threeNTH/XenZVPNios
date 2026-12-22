@@ -188,6 +188,10 @@ public final class SharedContainerStore: @unchecked Sendable {
         workingDirectory.appendingPathComponent("CrashReport-tunnel.log")
     }
 
+    public var widgetStatusURL: URL {
+        baseDirectory.appendingPathComponent("widget_status.json")
+    }
+
     public static func generateRandomSecret(byteCount: Int = 32) -> String {
         var bytes = [UInt8](repeating: 0, count: byteCount)
         let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
@@ -339,6 +343,25 @@ public final class SharedContainerStore: @unchecked Sendable {
         let slice = data.count > maxBytes ? data.suffix(maxBytes) : data[...]
         let text = String(decoding: slice, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
+    }
+
+    public func saveWidgetStatus(_ status: WidgetVPNStatus) {
+        lock.lock()
+        defer { lock.unlock() }
+        try? ensureDirectoryLocked(baseDirectory)
+        guard let data = try? encoder.encode(status) else { return }
+        try? writeProtectedData(data, to: widgetStatusURL)
+    }
+
+    public func loadWidgetStatus() -> WidgetVPNStatus? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try? Data(contentsOf: widgetStatusURL),
+              let status = try? decoder.decode(WidgetVPNStatus.self, from: data)
+        else {
+            return nil
+        }
+        return status
     }
 
     private func writeProtectedData(_ data: Data, to url: URL) throws {

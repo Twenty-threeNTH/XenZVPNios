@@ -113,6 +113,40 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         writeMessage("(XenZVPN) Tunnel started with sing-box \(LibboxVersion()) [IPC: \(useLoopback ? "TCP" : "Unix")]")
+        persistWidgetStatus(isConnected: true, statusText: "Connected")
+    }
+
+    private func persistWidgetStatus(isConnected: Bool, statusText: String) {
+        let existing = store.loadWidgetStatus()
+        let state = store.loadAppState()
+        let activeNode = state.activeNodeID.flatMap { id in
+            state.subscriptions.flatMap(\.nodes).first(where: { $0.id == id })
+        }
+        let activeSub = state.activeSubscriptionID.flatMap { id in
+            state.subscriptions.first(where: { $0.id == id })
+        } ?? state.subscriptions.first
+        let quotaSummary: String? = {
+            guard let info = activeSub?.userInfo else { return existing?.quotaSummary }
+            if info.total > 0 {
+                return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
+            }
+            return SubscriptionUserInfo.formatBytes(info.usedBytes)
+        }()
+        let serverName = state.settings.autoSelectFastest
+            ? "Auto (Fastest)"
+            : (activeNode?.name ?? existing?.activeServerName ?? "XenZVPN")
+        let protocolTag = state.settings.autoSelectFastest
+            ? "AUTO"
+            : (activeNode?.protocol.shortTag ?? existing?.activeProtocol ?? "")
+        store.saveWidgetStatus(WidgetVPNStatus(
+            isConnected: isConnected,
+            statusText: statusText,
+            activeServerName: serverName,
+            activeProtocol: protocolTag,
+            routingMode: state.settings.routingMode,
+            quotaSummary: quotaSummary,
+            updatedAt: Date()
+        ))
     }
 
     private func startServiceLocked(configContent: String) throws {
@@ -166,6 +200,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 server.close()
                 commandServer = nil
             }
+            persistWidgetStatus(isConnected: false, statusText: "Disconnected")
             completionHandler()
         }
     }

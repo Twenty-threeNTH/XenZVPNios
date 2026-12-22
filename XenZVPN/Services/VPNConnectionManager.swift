@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import Libbox
 import NetworkExtension
+import WidgetKit
 import XenZCore
 
 struct ExternalIPInfo: Sendable {
@@ -29,6 +30,10 @@ final class VPNConnectionManager: ObservableObject {
     private var previousStatus: NEVPNStatus = .disconnected
     private var userInitiatedStop = false
     private var watchdogTask: Task<Void, Never>?
+    private var failoverTask: Task<Void, Never>?
+    private var consecutiveFailures = 0
+    private var loadedSubscriptionID: UUID?
+    private var loadedNodeTagMap: [UUID: String] = [:]
 
     init() {
         Task {
@@ -38,6 +43,7 @@ final class VPNConnectionManager: ObservableObject {
 
     deinit {
         watchdogTask?.cancel()
+        failoverTask?.cancel()
         if let statusObserver {
             NotificationCenter.default.removeObserver(statusObserver)
         }
@@ -152,6 +158,8 @@ final class VPNConnectionManager: ObservableObject {
             try await validateConfigAsync(configJSON)
             try? store.saveActiveConfig(configJSON)
             activeConfigJSON = configJSON
+            loadedSubscriptionID = activeSubscription?.id
+            loadedNodeTagMap = SingBoxConfigGenerator.outboundTagMap(for: nodes)
 
             stageText = "Configuring iOS VPN profile…"
             let sessionSecret: String?
@@ -194,6 +202,7 @@ final class VPNConnectionManager: ObservableObject {
         userInitiatedStop = true
         watchdogTask?.cancel()
         watchdogTask = nil
+        stopFailoverMonitor()
         lastError = nil
         stageText = nil
         ipInfo = nil
@@ -210,15 +219,19 @@ final class VPNConnectionManager: ObservableObject {
             return
         }
         do {
+            let preResolvedHosts = await preResolveNodes(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
             let configJSON = try generateConfig(
                 nodes: nodes,
                 activeNodeID: activeNodeID,
                 activeSubscription: activeSubscription,
-                settings: settings
+                settings: settings,
+                preResolvedHosts: preResolvedHosts
             )
             try await validateConfigAsync(configJSON)
             try? store.saveActiveConfig(configJSON)
             activeConfigJSON = configJSON
+            loadedSubscriptionID = activeSubscription?.id
+            loadedNodeTagMap = SingBoxConfigGenerator.outboundTagMap(for: nodes)
 
             guard let data = configJSON.data(using: .utf8) else { return }
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -241,23 +254,218 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
-    func updateOnDemand(enabled: Bool) async {
+    /// Switches outbound in-place via Libbox without dropping active connections when possible;
+    /// falls back to hotReload when changing subscriptions or using raw sing-box JSON.
+    func switchNodeOrReload(
+        targetNode: VPNNode?,
+        nodes: [VPNNode],
+        activeNodeID: UUID?,
+        activeSubscription: SubscriptionProfile?,
+        settings: VPNSettings,
+        commandClient: TunnelCommandClient,
+        quotaSummary: String? = nil
+    ) async {
+        guard status == .connected else { return }
+        if activeSubscription?.useRawConfig != true,
+           loadedSubscriptionID == activeSubscription?.id
+        {
+            let tagMap = loadedNodeTagMap.isEmpty ? SingBoxConfigGenerator.outboundTagMap(for: nodes) : loadedNodeTagMap
+            let desiredTag: String? = settings.autoSelectFastest
+                ? "auto"
+                : targetNode.flatMap { tagMap[$0.id] }
+            if let desiredTag {
+                let switched = await commandClient.selectOutbound(groupTag: "proxy", outboundTag: desiredTag)
+                if switched {
+                    consecutiveFailures = 0
+                    let name = settings.autoSelectFastest ? "Auto (Fastest)" : (targetNode?.name ?? "XenZVPN")
+                    let proto = settings.autoSelectFastest ? "AUTO" : (targetNode?.protocol.shortTag ?? "")
+                    syncWidgetStatus(
+                        activeServerName: name,
+                        activeProtocol: proto,
+                        routingMode: settings.routingMode,
+                        quotaSummary: quotaSummary
+                    )
+                    return
+                }
+            }
+        }
+        await hotReload(
+            nodes: nodes,
+            activeNodeID: activeNodeID,
+            activeSubscription: activeSubscription,
+            settings: settings
+        )
+    }
+
+    func restartTunnel(
+        nodes: [VPNNode],
+        activeNodeID: UUID?,
+        activeSubscription: SubscriptionProfile?,
+        settings: VPNSettings
+    ) async {
+        guard !isBusy else { return }
+        if status == .connected {
+            stageText = "Restarting tunnel…"
+            await hotReload(
+                nodes: nodes,
+                activeNodeID: activeNodeID,
+                activeSubscription: activeSubscription,
+                settings: settings
+            )
+            stageText = nil
+        } else {
+            await connect(
+                nodes: nodes,
+                activeNodeID: activeNodeID,
+                activeSubscription: activeSubscription,
+                settings: settings
+            )
+        }
+    }
+
+    func startFailoverMonitor(
+        commandClient: TunnelCommandClient,
+        nodesProvider: @escaping () -> [VPNNode],
+        activeNodeIDProvider: @escaping () -> UUID?,
+        settingsProvider: @escaping () -> VPNSettings,
+        onFailover: @escaping (UUID, String, String) -> Void
+    ) {
+        stopFailoverMonitor()
+        consecutiveFailures = 0
+        failoverTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 45 * NSEC_PER_SEC)
+                guard !Task.isCancelled, self.status == .connected else { break }
+
+                let settings = settingsProvider()
+                let nodes = nodesProvider()
+                guard settings.autoFailoverEnabled,
+                      !settings.autoSelectFastest,
+                      nodes.count >= 2,
+                      let activeID = activeNodeIDProvider(),
+                      let activeNode = nodes.first(where: { $0.id == activeID })
+                else {
+                    self.consecutiveFailures = 0
+                    continue
+                }
+
+                let tagMap = self.loadedNodeTagMap.isEmpty ? SingBoxConfigGenerator.outboundTagMap(for: nodes) : self.loadedNodeTagMap
+                guard let activeTag = tagMap[activeID] else { continue }
+
+                let delays = await commandClient.runURLTest(groupTag: "auto")
+                guard !Task.isCancelled, self.status == .connected else { break }
+
+                if let activeDelay = delays[activeTag], activeDelay > 0 {
+                    self.consecutiveFailures = 0
+                    continue
+                }
+
+                self.consecutiveFailures += 1
+                guard self.consecutiveFailures >= max(1, settings.failoverThreshold) else { continue }
+
+                let best = nodes.compactMap { candidate -> (VPNNode, String, Int)? in
+                    guard candidate.id != activeID,
+                          let tag = tagMap[candidate.id],
+                          let ms = delays[tag],
+                          ms > 0
+                    else {
+                        return nil
+                    }
+                    return (candidate, tag, ms)
+                }.min(by: { $0.2 < $1.2 })
+
+                guard let (replacement, replacementTag, _) = best else { continue }
+                let switched = await commandClient.selectOutbound(groupTag: "proxy", outboundTag: replacementTag)
+                if switched {
+                    self.consecutiveFailures = 0
+                    onFailover(replacement.id, activeNode.name, replacement.name)
+                    await SubscriptionAlertService.shared.notifyFailover(from: activeNode.name, to: replacement.name)
+                }
+            }
+        }
+    }
+
+    func stopFailoverMonitor() {
+        failoverTask?.cancel()
+        failoverTask = nil
+        consecutiveFailures = 0
+    }
+
+    func buildOnDemandRules(settings: VPNSettings) -> [NEOnDemandRule]? {
+        guard settings.onDemandEnabled else { return nil }
+        let probeURL = settings.captivePortalBypassEnabled ? URL(string: "http://captive.apple.com") : nil
+        let ssids = settings.trustedWiFiSSIDs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        switch settings.onDemandPolicy {
+        case .always:
+            let connect = NEOnDemandRuleConnect()
+            connect.interfaceTypeMatch = .any
+            connect.probeURL = probeURL
+            return [connect]
+
+        case .untrustedWiFi:
+            var rules: [NEOnDemandRule] = []
+            if !ssids.isEmpty {
+                let trustDisconnect = NEOnDemandRuleDisconnect()
+                trustDisconnect.interfaceTypeMatch = .wiFi
+                trustDisconnect.ssidMatch = ssids
+                rules.append(trustDisconnect)
+            }
+            let connect = NEOnDemandRuleConnect()
+            connect.interfaceTypeMatch = .any
+            connect.probeURL = probeURL
+            rules.append(connect)
+            return rules
+
+        case .wifiOnly:
+            let disconnectCellular = NEOnDemandRuleDisconnect()
+            disconnectCellular.interfaceTypeMatch = .cellular
+            let connectWiFi = NEOnDemandRuleConnect()
+            connectWiFi.interfaceTypeMatch = .wiFi
+            connectWiFi.probeURL = probeURL
+            return [disconnectCellular, connectWiFi]
+
+        case .cellularOnly:
+            let disconnectWiFi = NEOnDemandRuleDisconnect()
+            disconnectWiFi.interfaceTypeMatch = .wiFi
+            let connectCellular = NEOnDemandRuleConnect()
+            connectCellular.interfaceTypeMatch = .cellular
+            connectCellular.probeURL = probeURL
+            return [disconnectWiFi, connectCellular]
+        }
+    }
+
+    func updateOnDemand(settings: VPNSettings) async {
         guard let manager else { return }
         do {
             try await manager.loadFromPreferences()
-            manager.isOnDemandEnabled = enabled
-            if enabled {
-                let rule = NEOnDemandRuleConnect()
-                rule.interfaceTypeMatch = .any
-                rule.probeURL = URL(string: "http://captive.apple.com")
-                manager.onDemandRules = [rule]
-            } else {
-                manager.onDemandRules = nil
-            }
+            manager.isOnDemandEnabled = settings.onDemandEnabled
+            manager.onDemandRules = buildOnDemandRules(settings: settings)
             try await manager.saveToPreferences()
         } catch {
             lastError = describeError(error, context: "Failed to update On-Demand setting")
         }
+    }
+
+    func syncWidgetStatus(
+        activeServerName: String,
+        activeProtocol: String,
+        routingMode: RoutingMode,
+        quotaSummary: String? = nil
+    ) {
+        let existing = store.loadWidgetStatus()
+        store.saveWidgetStatus(WidgetVPNStatus(
+            isConnected: status == .connected,
+            statusText: statusText,
+            activeServerName: activeServerName,
+            activeProtocol: activeProtocol,
+            routingMode: routingMode,
+            quotaSummary: quotaSummary ?? existing?.quotaSummary,
+            updatedAt: Date()
+        ))
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     func installOrRepairProfile(settings: VPNSettings) async -> Result<String, Error> {
@@ -456,14 +664,7 @@ final class VPNConnectionManager: ObservableObject {
         target.localizedDescription = "XenZVPN"
         target.isEnabled = true
         target.isOnDemandEnabled = settings.onDemandEnabled
-        if settings.onDemandEnabled {
-            let rule = NEOnDemandRuleConnect()
-            rule.interfaceTypeMatch = .any
-            rule.probeURL = URL(string: "http://captive.apple.com")
-            target.onDemandRules = [rule]
-        } else {
-            target.onDemandRules = nil
-        }
+        target.onDemandRules = buildOnDemandRules(settings: settings)
 
         try await target.saveToPreferences()
         if isFreshInstall {
@@ -508,6 +709,7 @@ final class VPNConnectionManager: ObservableObject {
                 } else if newStatus == .disconnected || newStatus == .invalid {
                     self.watchdogTask?.cancel()
                     self.watchdogTask = nil
+                    self.stopFailoverMonitor()
                     if !self.userInitiatedStop,
                        (oldStatus == .connecting || oldStatus == .reasserting || oldStatus == .connected)
                     {

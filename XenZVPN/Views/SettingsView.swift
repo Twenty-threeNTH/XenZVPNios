@@ -1,3 +1,4 @@
+import AppIntents
 import Libbox
 import SwiftUI
 import XenZCore
@@ -6,10 +7,11 @@ struct SettingsView: View {
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var storeKitManager: StoreKitManager
+    @EnvironmentObject private var authManager: BiometricAuthManager
 
     @State private var showPaywall = false
     @State private var showDiagnostics = false
-    @State private var bypassDomainsText = ""
+    @State private var showBackupSheet = false
 
     var body: some View {
         NavigationStack {
@@ -49,6 +51,32 @@ struct SettingsView: View {
                 .listRowBackground(XenZTheme.card)
 
                 Section {
+                    NavigationLink {
+                        RoutingRulesView()
+                    } label: {
+                        HStack {
+                            Label("Smart Routing & Rules", systemImage: "line.3.horizontal.decrease.circle")
+                                .foregroundStyle(.white)
+                            Spacer()
+                            Text(routingBadgeText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    NavigationLink {
+                        OnDemandSettingsView()
+                    } label: {
+                        HStack {
+                            Label("Kill Switch & On-Demand", systemImage: "shield.lefthalf.filled")
+                                .foregroundStyle(.white)
+                            Spacer()
+                            Text(onDemandBadgeText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     Picker("TUN Stack", selection: binding(\.tunStack)) {
                         ForEach(TUNStack.allCases) { stack in
                             Text(stack.displayName).tag(stack)
@@ -60,18 +88,51 @@ struct SettingsView: View {
                     Toggle("Bypass LAN & Private IPs", isOn: binding(\.bypassLAN))
                     Toggle("Enable IPv6 Tunnel", isOn: binding(\.enableIPv6))
                     Toggle("Auto-Select Fastest (urltest)", isOn: binding(\.autoSelectFastest))
-                    Toggle("Kill Switch (includeAllNetworks)", isOn: binding(\.killSwitchEnabled))
-                    Toggle("Connect On Demand", isOn: Binding(
-                        get: { subscriptionService.settings.onDemandEnabled },
-                        set: { value in
-                            subscriptionService.updateSettings { $0.onDemandEnabled = value }
-                            Task { await vpnManager.updateOnDemand(enabled: value) }
+
+                    if vpnManager.isConnected {
+                        Button {
+                            Task {
+                                await vpnManager.hotReload(
+                                    nodes: subscriptionService.activeNodesForConfig,
+                                    activeNodeID: subscriptionService.activeNodeID,
+                                    activeSubscription: subscriptionService.activeSubscription,
+                                    settings: subscriptionService.settings
+                                )
+                                subscriptionService.showToast("Settings applied to tunnel")
+                            }
+                        } label: {
+                            Label("Apply Settings to Active Tunnel", systemImage: "arrow.triangle.2.circlepath")
+                                .foregroundStyle(XenZTheme.cyan)
                         }
-                    ))
+                    }
                 } header: {
                     Text("Routing & Tunnel")
                 } footer: {
-                    Text("Kill Switch blocks non-VPN traffic if the tunnel drops. Requires reconnecting to take effect.")
+                    Text("Kill Switch blocks non-VPN traffic if the tunnel drops. Reconnect or apply settings for tunnel changes to take effect.")
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("Auto-Failover & URL Test") {
+                    Toggle("Auto-Failover on Failures", isOn: binding(\.autoFailoverEnabled))
+                    Stepper("Failure Threshold: \(subscriptionService.settings.failoverThreshold)", value: binding(\.failoverThreshold), in: 1...10)
+                    Stepper("URLTest Tolerance: \(subscriptionService.settings.urlTestToleranceMs) ms", value: binding(\.urlTestToleranceMs), in: 10...500, step: 10)
+                    Picker("Test Interval", selection: binding(\.urlTestIntervalSeconds)) {
+                        Text("1 min").tag(60)
+                        Text("3 min").tag(180)
+                        Text("5 min").tag(300)
+                        Text("10 min").tag(600)
+                        Text("30 min").tag(1800)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("URLTest Probe URL")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("https://www.gstatic.com/generate_204", text: binding(\.urlTestURL))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .font(.caption.monospaced())
+                    }
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -115,23 +176,10 @@ struct SettingsView: View {
                 }
                 .listRowBackground(XenZTheme.card)
 
-                Section("Custom Bypass Domains") {
-                    TextField("example.com, internal.local", text: $bypassDomainsText)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.subheadline.monospaced())
-                        .onChange(of: bypassDomainsText) { newValue in
-                            let domains = newValue
-                                .split(separator: ",")
-                                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                                .filter { !$0.isEmpty }
-                            subscriptionService.updateSettings { $0.customBypassDomains = domains }
-                        }
-                }
-                .listRowBackground(XenZTheme.card)
-
-                Section("Subscriptions & Logging") {
+                Section("Subscriptions, Alerts & Live Activity") {
                     Toggle("Auto-Update on Launch", isOn: binding(\.autoUpdateOnLaunch))
+                    Toggle("Usage (80%) & Expiry (3d) Alerts", isOn: binding(\.usageAlertsEnabled))
+                    Toggle("Live Activity / Dynamic Island", isOn: binding(\.liveActivityEnabled))
                     Picker("Log Level", selection: binding(\.logLevel)) {
                         Text("Trace").tag("trace")
                         Text("Debug").tag("debug")
@@ -142,10 +190,32 @@ struct SettingsView: View {
                 }
                 .listRowBackground(XenZTheme.card)
 
-                Section("Security & Privacy") {
+                Section("Security, Privacy & Backup") {
+                    Toggle("App Lock (\(authManager.biometryDisplayName))", isOn: binding(\.appLockEnabled))
+                    Toggle("Protect Secrets & QR Codes", isOn: binding(\.lockSecretsOnly))
+                    Button {
+                        showBackupSheet = true
+                    } label: {
+                        HStack {
+                            Label("Encrypted Backup & iCloud Sync", systemImage: "externaldrive.badge.icloud")
+                                .foregroundStyle(XenZTheme.cyan)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     infoRow("At-Rest Encryption", "iOS Data Protection + No iCloud Backup")
                     infoRow("Subscription Fetch", "TLS 1.2+ Ephemeral (No Downgrades)")
                     infoRow("IPC Authentication", "Per-Session 256-bit Random Secret")
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("Shortcuts & Widgets") {
+                    ShortcutsLink()
+                    Text("Add XenZVPN widgets to your Home Screen, Lock Screen, or iOS 18 Control Center for one-tap VPN control.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -174,16 +244,31 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(XenZTheme.background)
             .navigationTitle("Settings")
-            .onAppear {
-                bypassDomainsText = subscriptionService.settings.customBypassDomains.joined(separator: ", ")
-            }
             .sheet(isPresented: $showPaywall) {
                 PaywallView()
             }
             .sheet(isPresented: $showDiagnostics) {
                 DiagnosticsView()
             }
+            .sheet(isPresented: $showBackupSheet) {
+                BackupRestoreSheet()
+            }
         }
+    }
+
+    private var routingBadgeText: String {
+        var tags: [String] = []
+        if subscriptionService.settings.adBlockEnabled { tags.append("AdBlock") }
+        if subscriptionService.settings.regionalBypass != .none { tags.append(subscriptionService.settings.regionalBypass.rawValue.uppercased()) }
+        if !subscriptionService.settings.customRules.isEmpty { tags.append("\(subscriptionService.settings.customRules.count) rules") }
+        return tags.isEmpty ? "Default" : tags.joined(separator: " • ")
+    }
+
+    private var onDemandBadgeText: String {
+        if subscriptionService.settings.onDemandEnabled {
+            return subscriptionService.settings.onDemandPolicy.displayName
+        }
+        return subscriptionService.settings.killSwitchEnabled ? "Kill Switch" : "Off"
     }
 
     private func binding<Value>(_ keyPath: WritableKeyPath<VPNSettings, Value>) -> Binding<Value> {

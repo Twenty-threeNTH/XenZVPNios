@@ -1,0 +1,92 @@
+import Foundation
+import UserNotifications
+import XenZCore
+
+@MainActor
+final class SubscriptionAlertService {
+    static let shared = SubscriptionAlertService()
+
+    private let defaults = UserDefaults.standard
+    private let center = UNUserNotificationCenter.current()
+
+    private init() {}
+
+    func requestPermissionIfNeeded() async -> Bool {
+        let settings = await center.notificationSettings()
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            return true
+        case .notDetermined:
+            return (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+        default:
+            return false
+        }
+    }
+
+    func evaluateAlerts(subscriptions: [SubscriptionProfile], enabled: Bool) async {
+        guard enabled, !subscriptions.isEmpty else { return }
+        let authorized = await requestPermissionIfNeeded()
+        guard authorized else { return }
+
+        let dayFormatter = ISO8601DateFormatter()
+        dayFormatter.formatOptions = [.withFullDate]
+
+        for sub in subscriptions {
+            guard let userInfo = sub.userInfo else { continue }
+
+            // Alert at >= 80% data usage
+            if let progress = userInfo.usageProgress, progress >= 0.80 {
+                let bucket = progress >= 0.95 ? "95" : "80"
+                let key = "alert.usage.\(sub.id.uuidString).\(userInfo.total).\(bucket)"
+                if !defaults.bool(forKey: key) {
+                    defaults.set(true, forKey: key)
+                    let percent = Int((progress * 100).rounded())
+                    let usedStr = SubscriptionUserInfo.formatBytes(userInfo.usedBytes)
+                    let totalStr = SubscriptionUserInfo.formatBytes(userInfo.total)
+                    await postNotification(
+                        id: key,
+                        title: "Data Quota Warning (\(percent)%)",
+                        body: "\(sub.name): \(usedStr) of \(totalStr) used."
+                    )
+                }
+            }
+
+            // Alert at <= 3 days remaining or expired
+            if let expire = userInfo.expire, let days = userInfo.daysRemaining, days <= 3 {
+                let expireKey = dayFormatter.string(from: expire)
+                let state = userInfo.isExpired ? "expired" : "3d"
+                let key = "alert.expiry.\(sub.id.uuidString).\(expireKey).\(state)"
+                if !defaults.bool(forKey: key) {
+                    defaults.set(true, forKey: key)
+                    let body = userInfo.isExpired
+                        ? "\(sub.name) has expired. Renew your plan to keep connecting."
+                        : "\(sub.name) expires in \(days) day\(days == 1 ? "" : "s")."
+                    await postNotification(
+                        id: key,
+                        title: userInfo.isExpired ? "Subscription Expired" : "Subscription Expiring Soon",
+                        body: body
+                    )
+                }
+            }
+        }
+    }
+
+    func notifyFailover(from oldNode: String, to newNode: String) async {
+        let authorized = await requestPermissionIfNeeded()
+        guard authorized else { return }
+        await postNotification(
+            id: "failover.\(Int(Date().timeIntervalSince1970))",
+            title: "Auto-Failover Activated",
+            body: "Switched from \(oldNode) to \(newNode) after connection checks failed."
+        )
+    }
+
+    private func postNotification(id: String, title: String, body: String) async {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        try? await center.add(request)
+    }
+}

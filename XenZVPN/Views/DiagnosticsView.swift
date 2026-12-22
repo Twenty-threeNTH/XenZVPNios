@@ -15,6 +15,7 @@ struct DiagnosticsView: View {
     @State private var isTestingServer = false
     @State private var serverCheckResult: String?
     @State private var serverCheckOK: Bool?
+    @State private var showNetworkTools = false
 
     private let store = SharedContainerStore.shared
     private var profile: ProvisioningProfileInfo { store.provisioningProfile }
@@ -50,6 +51,9 @@ struct DiagnosticsView: View {
             }
             .onAppear {
                 crashLogTail = store.loadCrashReportTail()
+            }
+            .sheet(isPresented: $showNetworkTools) {
+                NetworkToolsView()
             }
             .confirmationDialog("Remove VPN Profile?", isPresented: $showRemoveConfirm, titleVisibility: .visible) {
                 Button("Remove Profile", role: .destructive) {
@@ -108,6 +112,13 @@ struct DiagnosticsView: View {
                 Text("No active server selected. Import a subscription or add a server first.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Button {
+                showNetworkTools = true
+            } label: {
+                Label("Network Quality (RPM) & Leak Test", systemImage: "gauge.with.dots.needle.67percent")
+                    .foregroundStyle(XenZTheme.emerald)
             }
         }
         .listRowBackground(XenZTheme.card)

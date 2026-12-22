@@ -7,6 +7,11 @@ public enum VPNProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
     case shadowsocks
     case hysteria2
     case wireguard
+    case tuic
+    case anytls
+    case socks
+    case http
+    case shadowtls
 
     public var id: String { rawValue }
 
@@ -18,6 +23,11 @@ public enum VPNProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
         case .shadowsocks: return "Shadowsocks"
         case .hysteria2: return "Hysteria2"
         case .wireguard: return "WireGuard"
+        case .tuic: return "TUIC"
+        case .anytls: return "AnyTLS"
+        case .socks: return "SOCKS5"
+        case .http: return "HTTP"
+        case .shadowtls: return "ShadowTLS"
         }
     }
 
@@ -29,6 +39,11 @@ public enum VPNProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
         case .shadowsocks: return "SS"
         case .hysteria2: return "HY2"
         case .wireguard: return "WG"
+        case .tuic: return "TUIC"
+        case .anytls: return "ANYTLS"
+        case .socks: return "SOCKS"
+        case .http: return "HTTP"
+        case .shadowtls: return "STLS"
         }
     }
 }
@@ -128,6 +143,20 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
     public var reserved: [Int]?
     public var allowedIPs: [String]?
 
+    // SOCKS5 / HTTP / TUIC / AnyTLS / ShadowTLS
+    public var username: String?
+    public var congestionControl: String?
+    public var udpRelayMode: String?
+    public var zeroRTTHandshake: Bool?
+    public var heartbeat: String?
+    public var idleSessionCheckInterval: String?
+    public var idleSessionTimeout: String?
+    public var minIdleSession: Int?
+    public var shadowTLSVersion: Int?
+
+    // Proxy Chaining / Multi-Hop
+    public var detourNodeID: UUID?
+
     // Common transport / TLS
     public var transport: VPNTransportConfig?
     public var tls: VPNTLSConfig?
@@ -161,6 +190,16 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         mtu: Int? = nil,
         reserved: [Int]? = nil,
         allowedIPs: [String]? = nil,
+        username: String? = nil,
+        congestionControl: String? = nil,
+        udpRelayMode: String? = nil,
+        zeroRTTHandshake: Bool? = nil,
+        heartbeat: String? = nil,
+        idleSessionCheckInterval: String? = nil,
+        idleSessionTimeout: String? = nil,
+        minIdleSession: Int? = nil,
+        shadowTLSVersion: Int? = nil,
+        detourNodeID: UUID? = nil,
         transport: VPNTransportConfig? = nil,
         tls: VPNTLSConfig? = nil,
         subscriptionID: UUID? = nil,
@@ -190,6 +229,16 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         self.mtu = mtu
         self.reserved = reserved
         self.allowedIPs = allowedIPs
+        self.username = username
+        self.congestionControl = congestionControl
+        self.udpRelayMode = udpRelayMode
+        self.zeroRTTHandshake = zeroRTTHandshake
+        self.heartbeat = heartbeat
+        self.idleSessionCheckInterval = idleSessionCheckInterval
+        self.idleSessionTimeout = idleSessionTimeout
+        self.minIdleSession = minIdleSession
+        self.shadowTLSVersion = shadowTLSVersion
+        self.detourNodeID = detourNodeID
         self.transport = transport
         self.tls = tls
         self.subscriptionID = subscriptionID
@@ -387,6 +436,196 @@ public enum TUNStack: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum RegionalBypassCountry: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none
+    case kh
+    case cn
+    case vn
+    case th
+    case sg
+    case jp
+    case kr
+    case id
+    case us
+    case ru
+    case ir
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .none: return "Off"
+        case .kh: return "Cambodia"
+        case .cn: return "China"
+        case .vn: return "Vietnam"
+        case .th: return "Thailand"
+        case .sg: return "Singapore"
+        case .jp: return "Japan"
+        case .kr: return "South Korea"
+        case .id: return "Indonesia"
+        case .us: return "United States"
+        case .ru: return "Russia"
+        case .ir: return "Iran"
+        }
+    }
+
+    public var flag: String {
+        switch self {
+        case .none: return ""
+        case .kh: return "🇰🇭"
+        case .cn: return "🇨🇳"
+        case .vn: return "🇻🇳"
+        case .th: return "🇹🇭"
+        case .sg: return "🇸🇬"
+        case .jp: return "🇯🇵"
+        case .kr: return "🇰🇷"
+        case .id: return "🇮🇩"
+        case .us: return "🇺🇸"
+        case .ru: return "🇷🇺"
+        case .ir: return "🇮🇷"
+        }
+    }
+
+    public var label: String {
+        flag.isEmpty ? displayName : "\(flag) \(displayName)"
+    }
+
+    public var geoIPRuleSetURL: String? {
+        guard self != .none else { return nil }
+        return "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-\(rawValue).srs"
+    }
+
+    public var geoSiteRuleSetURL: String? {
+        guard self == .cn else { return nil }
+        return "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"
+    }
+
+    public var countryTLDSuffix: String? {
+        guard self != .none else { return nil }
+        return ".\(rawValue)"
+    }
+}
+
+public enum CustomRuleMatchType: String, Codable, CaseIterable, Identifiable, Sendable {
+    case domain
+    case domainSuffix
+    case domainKeyword
+    case ipCIDR
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .domain: return "Exact Domain"
+        case .domainSuffix: return "Domain Suffix"
+        case .domainKeyword: return "Keyword"
+        case .ipCIDR: return "IP / CIDR"
+        }
+    }
+
+    public var placeholder: String {
+        switch self {
+        case .domain: return "example.com"
+        case .domainSuffix: return ".example.com"
+        case .domainKeyword: return "analytics"
+        case .ipCIDR: return "1.2.3.0/24"
+        }
+    }
+}
+
+public enum CustomRuleAction: String, Codable, CaseIterable, Identifiable, Sendable {
+    case proxy
+    case direct
+    case block
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .proxy: return "Proxy"
+        case .direct: return "Direct"
+        case .block: return "Block"
+        }
+    }
+}
+
+public struct CustomRoutingRule: Codable, Identifiable, Hashable, Sendable {
+    public var id: UUID
+    public var matchType: CustomRuleMatchType
+    public var value: String
+    public var action: CustomRuleAction
+    public var enabled: Bool
+
+    public init(
+        id: UUID = UUID(),
+        matchType: CustomRuleMatchType = .domainSuffix,
+        value: String,
+        action: CustomRuleAction = .direct,
+        enabled: Bool = true
+    ) {
+        self.id = id
+        self.matchType = matchType
+        self.value = value
+        self.action = action
+        self.enabled = enabled
+    }
+}
+
+public enum OnDemandPolicy: String, Codable, CaseIterable, Identifiable, Sendable {
+    case always
+    case untrustedWiFi
+    case wifiOnly
+    case cellularOnly
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .always: return "Always On"
+        case .untrustedWiFi: return "Untrusted Wi-Fi & Cellular"
+        case .wifiOnly: return "Wi-Fi Only"
+        case .cellularOnly: return "Cellular Only"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .always: return "Connect automatically on Wi-Fi and cellular"
+        case .untrustedWiFi: return "Disconnect on trusted Wi-Fi networks"
+        case .wifiOnly: return "Connect on Wi-Fi, disconnect on cellular"
+        case .cellularOnly: return "Connect on cellular, disconnect on Wi-Fi"
+        }
+    }
+}
+
+public struct WidgetVPNStatus: Codable, Equatable, Sendable {
+    public var isConnected: Bool
+    public var statusText: String
+    public var activeServerName: String
+    public var activeProtocol: String
+    public var routingMode: RoutingMode
+    public var quotaSummary: String?
+    public var updatedAt: Date
+
+    public init(
+        isConnected: Bool = false,
+        statusText: String = "Disconnected",
+        activeServerName: String = "Not Selected",
+        activeProtocol: String = "",
+        routingMode: RoutingMode = .rule,
+        quotaSummary: String? = nil,
+        updatedAt: Date = Date()
+    ) {
+        self.isConnected = isConnected
+        self.statusText = statusText
+        self.activeServerName = activeServerName
+        self.activeProtocol = activeProtocol
+        self.routingMode = routingMode
+        self.quotaSummary = quotaSummary
+        self.updatedAt = updatedAt
+    }
+}
+
 public struct VPNSettings: Codable, Hashable, Sendable {
     public var routingMode: RoutingMode
     public var autoSelectFastest: Bool
@@ -402,6 +641,21 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     public var logLevel: String
     public var customBypassDomains: [String]
     public var urlTestURL: String
+    public var urlTestIntervalSeconds: Int
+    public var urlTestToleranceMs: Int
+    public var autoFailoverEnabled: Bool
+    public var failoverThreshold: Int
+    public var usageAlertsEnabled: Bool
+    public var liveActivityEnabled: Bool
+    public var adBlockEnabled: Bool
+    public var blockQUIC: Bool
+    public var regionalBypass: RegionalBypassCountry
+    public var customRules: [CustomRoutingRule]
+    public var onDemandPolicy: OnDemandPolicy
+    public var trustedWiFiSSIDs: [String]
+    public var captivePortalBypassEnabled: Bool
+    public var appLockEnabled: Bool
+    public var lockSecretsOnly: Bool
 
     public init(
         routingMode: RoutingMode = .rule,
@@ -417,7 +671,22 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         onDemandEnabled: Bool = false,
         logLevel: String = "info",
         customBypassDomains: [String] = [],
-        urlTestURL: String = "https://www.gstatic.com/generate_204"
+        urlTestURL: String = "https://www.gstatic.com/generate_204",
+        urlTestIntervalSeconds: Int = 300,
+        urlTestToleranceMs: Int = 50,
+        autoFailoverEnabled: Bool = true,
+        failoverThreshold: Int = 3,
+        usageAlertsEnabled: Bool = true,
+        liveActivityEnabled: Bool = true,
+        adBlockEnabled: Bool = false,
+        blockQUIC: Bool = false,
+        regionalBypass: RegionalBypassCountry = .none,
+        customRules: [CustomRoutingRule] = [],
+        onDemandPolicy: OnDemandPolicy = .always,
+        trustedWiFiSSIDs: [String] = [],
+        captivePortalBypassEnabled: Bool = true,
+        appLockEnabled: Bool = false,
+        lockSecretsOnly: Bool = false
     ) {
         self.routingMode = routingMode
         self.autoSelectFastest = autoSelectFastest
@@ -433,6 +702,21 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         self.logLevel = logLevel
         self.customBypassDomains = customBypassDomains
         self.urlTestURL = urlTestURL
+        self.urlTestIntervalSeconds = urlTestIntervalSeconds
+        self.urlTestToleranceMs = urlTestToleranceMs
+        self.autoFailoverEnabled = autoFailoverEnabled
+        self.failoverThreshold = failoverThreshold
+        self.usageAlertsEnabled = usageAlertsEnabled
+        self.liveActivityEnabled = liveActivityEnabled
+        self.adBlockEnabled = adBlockEnabled
+        self.blockQUIC = blockQUIC
+        self.regionalBypass = regionalBypass
+        self.customRules = customRules
+        self.onDemandPolicy = onDemandPolicy
+        self.trustedWiFiSSIDs = trustedWiFiSSIDs
+        self.captivePortalBypassEnabled = captivePortalBypassEnabled
+        self.appLockEnabled = appLockEnabled
+        self.lockSecretsOnly = lockSecretsOnly
     }
 
     public init(from decoder: Decoder) throws {
@@ -451,6 +735,21 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         logLevel = try c.decodeIfPresent(String.self, forKey: .logLevel) ?? "info"
         customBypassDomains = try c.decodeIfPresent([String].self, forKey: .customBypassDomains) ?? []
         urlTestURL = try c.decodeIfPresent(String.self, forKey: .urlTestURL) ?? "https://www.gstatic.com/generate_204"
+        urlTestIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .urlTestIntervalSeconds) ?? 300
+        urlTestToleranceMs = try c.decodeIfPresent(Int.self, forKey: .urlTestToleranceMs) ?? 50
+        autoFailoverEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoFailoverEnabled) ?? true
+        failoverThreshold = try c.decodeIfPresent(Int.self, forKey: .failoverThreshold) ?? 3
+        usageAlertsEnabled = try c.decodeIfPresent(Bool.self, forKey: .usageAlertsEnabled) ?? true
+        liveActivityEnabled = try c.decodeIfPresent(Bool.self, forKey: .liveActivityEnabled) ?? true
+        adBlockEnabled = try c.decodeIfPresent(Bool.self, forKey: .adBlockEnabled) ?? false
+        blockQUIC = try c.decodeIfPresent(Bool.self, forKey: .blockQUIC) ?? false
+        regionalBypass = try c.decodeIfPresent(RegionalBypassCountry.self, forKey: .regionalBypass) ?? .none
+        customRules = try c.decodeIfPresent([CustomRoutingRule].self, forKey: .customRules) ?? []
+        onDemandPolicy = try c.decodeIfPresent(OnDemandPolicy.self, forKey: .onDemandPolicy) ?? .always
+        trustedWiFiSSIDs = try c.decodeIfPresent([String].self, forKey: .trustedWiFiSSIDs) ?? []
+        captivePortalBypassEnabled = try c.decodeIfPresent(Bool.self, forKey: .captivePortalBypassEnabled) ?? true
+        appLockEnabled = try c.decodeIfPresent(Bool.self, forKey: .appLockEnabled) ?? false
+        lockSecretsOnly = try c.decodeIfPresent(Bool.self, forKey: .lockSecretsOnly) ?? false
     }
 }
 

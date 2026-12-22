@@ -75,6 +75,16 @@ public enum SubscriptionParser {
 
     private static func extractSingBoxNodes(from json: [String: Any], subscriptionID: UUID?) -> [VPNNode] {
         var nodes: [VPNNode] = []
+        var pendingDetours: [(nodeIndex: Int, detourTag: String)] = []
+        var idByTag: [String: UUID] = [:]
+
+        func appendNode(_ node: VPNNode, detourTag: String?) {
+            idByTag[node.name] = node.id
+            if let detourTag, !detourTag.isEmpty {
+                pendingDetours.append((nodes.count, detourTag))
+            }
+            nodes.append(node)
+        }
 
         if let outbounds = json["outbounds"] as? [[String: Any]] {
             for outbound in outbounds {
@@ -85,12 +95,13 @@ public enum SubscriptionParser {
                     continue
                 }
                 let tag = (outbound["tag"] as? String) ?? "\(type.uppercased()) \(server)"
+                let detourTag = outbound["detour"] as? String
                 let tls = parseSingBoxTLS(outbound["tls"] as? [String: Any])
                 let transport = parseSingBoxTransport(outbound["transport"] as? [String: Any])
 
                 switch type {
                 case "vless":
-                    nodes.append(VPNNode(
+                    appendNode(VPNNode(
                         name: tag,
                         protocol: .vless,
                         server: server,
@@ -101,9 +112,9 @@ public enum SubscriptionParser {
                         transport: transport,
                         tls: tls,
                         subscriptionID: subscriptionID
-                    ))
+                    ), detourTag: detourTag)
                 case "vmess":
-                    nodes.append(VPNNode(
+                    appendNode(VPNNode(
                         name: tag,
                         protocol: .vmess,
                         server: server,
@@ -114,9 +125,9 @@ public enum SubscriptionParser {
                         transport: transport,
                         tls: tls,
                         subscriptionID: subscriptionID
-                    ))
+                    ), detourTag: detourTag)
                 case "trojan":
-                    nodes.append(VPNNode(
+                    appendNode(VPNNode(
                         name: tag,
                         protocol: .trojan,
                         server: server,
@@ -125,9 +136,9 @@ public enum SubscriptionParser {
                         transport: transport,
                         tls: tls,
                         subscriptionID: subscriptionID
-                    ))
+                    ), detourTag: detourTag)
                 case "shadowsocks":
-                    nodes.append(VPNNode(
+                    appendNode(VPNNode(
                         name: tag,
                         protocol: .shadowsocks,
                         server: server,
@@ -135,10 +146,10 @@ public enum SubscriptionParser {
                         password: outbound["password"] as? String,
                         method: outbound["method"] as? String,
                         subscriptionID: subscriptionID
-                    ))
+                    ), detourTag: detourTag)
                 case "hysteria2":
                     let obfs = outbound["obfs"] as? [String: Any]
-                    nodes.append(VPNNode(
+                    appendNode(VPNNode(
                         name: tag,
                         protocol: .hysteria2,
                         server: server,
@@ -150,7 +161,67 @@ public enum SubscriptionParser {
                         downMbps: outbound["down_mbps"] as? Int,
                         tls: tls,
                         subscriptionID: subscriptionID
-                    ))
+                    ), detourTag: detourTag)
+                case "tuic":
+                    appendNode(VPNNode(
+                        name: tag,
+                        protocol: .tuic,
+                        server: server,
+                        port: port,
+                        uuid: outbound["uuid"] as? String,
+                        password: outbound["password"] as? String,
+                        congestionControl: outbound["congestion_control"] as? String ?? "bbr",
+                        udpRelayMode: outbound["udp_relay_mode"] as? String ?? "native",
+                        zeroRTTHandshake: outbound["zero_rtt_handshake"] as? Bool,
+                        heartbeat: outbound["heartbeat"] as? String,
+                        tls: tls,
+                        subscriptionID: subscriptionID
+                    ), detourTag: detourTag)
+                case "anytls":
+                    appendNode(VPNNode(
+                        name: tag,
+                        protocol: .anytls,
+                        server: server,
+                        port: port,
+                        password: outbound["password"] as? String,
+                        idleSessionCheckInterval: outbound["idle_session_check_interval"] as? String,
+                        idleSessionTimeout: outbound["idle_session_timeout"] as? String,
+                        minIdleSession: outbound["min_idle_session"] as? Int,
+                        tls: tls,
+                        subscriptionID: subscriptionID
+                    ), detourTag: detourTag)
+                case "shadowtls":
+                    appendNode(VPNNode(
+                        name: tag,
+                        protocol: .shadowtls,
+                        server: server,
+                        port: port,
+                        password: outbound["password"] as? String,
+                        shadowTLSVersion: outbound["version"] as? Int ?? 3,
+                        tls: tls,
+                        subscriptionID: subscriptionID
+                    ), detourTag: detourTag)
+                case "socks":
+                    appendNode(VPNNode(
+                        name: tag,
+                        protocol: .socks,
+                        server: server,
+                        port: port,
+                        password: outbound["password"] as? String,
+                        username: outbound["username"] as? String,
+                        subscriptionID: subscriptionID
+                    ), detourTag: detourTag)
+                case "http":
+                    appendNode(VPNNode(
+                        name: tag,
+                        protocol: .http,
+                        server: server,
+                        port: port,
+                        password: outbound["password"] as? String,
+                        username: outbound["username"] as? String,
+                        tls: tls,
+                        subscriptionID: subscriptionID
+                    ), detourTag: detourTag)
                 default:
                     break
                 }
@@ -169,7 +240,8 @@ public enum SubscriptionParser {
                     continue
                 }
                 let tag = (endpoint["tag"] as? String) ?? "WG \(server)"
-                nodes.append(VPNNode(
+                let detourTag = endpoint["detour"] as? String
+                appendNode(VPNNode(
                     name: tag,
                     protocol: .wireguard,
                     server: server,
@@ -182,7 +254,14 @@ public enum SubscriptionParser {
                     reserved: peer["reserved"] as? [Int],
                     allowedIPs: peer["allowed_ips"] as? [String],
                     subscriptionID: subscriptionID
-                ))
+                ), detourTag: detourTag)
+            }
+        }
+
+        // Second pass: resolve detour tag references to node UUIDs
+        for entry in pendingDetours {
+            if let targetID = idByTag[entry.detourTag], targetID != nodes[entry.nodeIndex].id {
+                nodes[entry.nodeIndex].detourNodeID = targetID
             }
         }
 

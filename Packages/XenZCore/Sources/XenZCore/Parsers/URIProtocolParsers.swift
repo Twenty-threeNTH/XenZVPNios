@@ -52,6 +52,16 @@ public enum URIProtocolParsers {
             return parseHysteria2(trimmed, subscriptionID: subscriptionID)
         } else if lower.hasPrefix("wg://") || lower.hasPrefix("wireguard://") {
             return parseWireGuardURI(trimmed, subscriptionID: subscriptionID)
+        } else if lower.hasPrefix("tuic://") {
+            return parseTUIC(trimmed, subscriptionID: subscriptionID)
+        } else if lower.hasPrefix("anytls://") {
+            return parseAnyTLS(trimmed, subscriptionID: subscriptionID)
+        } else if lower.hasPrefix("shadowtls://") {
+            return parseShadowTLS(trimmed, subscriptionID: subscriptionID)
+        } else if lower.hasPrefix("socks://") || lower.hasPrefix("socks5://") {
+            return parseSocks(trimmed, subscriptionID: subscriptionID)
+        } else if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return parseHTTPProxy(trimmed, subscriptionID: subscriptionID)
         }
         return nil
     }
@@ -514,6 +524,197 @@ public enum URIProtocolParsers {
             mtu: mtu,
             reserved: reserved,
             allowedIPs: ["0.0.0.0/0", "::/0"],
+            subscriptionID: subscriptionID,
+            originalURI: uri
+        )
+    }
+
+    // MARK: - TUIC v5
+
+    private static func parseTUIC(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
+              let host = nonEmpty(components.host),
+              let port = components.port ?? 443 as Int?, port > 0,
+              let uuid = nonEmpty(components.user?.removingPercentEncoding ?? components.user)
+        else {
+            return nil
+        }
+
+        let password = components.password.map { $0.removingPercentEncoding ?? $0 } ?? ""
+        let params = queryDictionary(components)
+        let name = fragmentName ?? "TUIC \(host)"
+        let alpn = parseCSV(params["alpn"])
+        let tls = VPNTLSConfig(
+            enabled: true,
+            serverName: nonEmpty(params["sni"]) ?? host,
+            insecure: parseBool(params["allow_insecure"] ?? params["allowinsecure"] ?? params["insecure"]),
+            alpn: alpn.isEmpty ? ["h3"] : alpn
+        )
+
+        return VPNNode(
+            name: name,
+            protocol: .tuic,
+            server: cleanIPv6Host(host),
+            port: port,
+            uuid: uuid,
+            password: password,
+            congestionControl: nonEmpty(params["congestion_control"] ?? params["congestion-control"]) ?? "bbr",
+            udpRelayMode: nonEmpty(params["udp_relay_mode"] ?? params["udp-relay-mode"]) ?? "native",
+            zeroRTTHandshake: parseBool(params["zero_rtt_handshake"] ?? params["reduce_rtt"]),
+            heartbeat: nonEmpty(params["heartbeat"]),
+            tls: tls,
+            subscriptionID: subscriptionID,
+            originalURI: uri
+        )
+    }
+
+    // MARK: - AnyTLS
+
+    private static func parseAnyTLS(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
+              let host = nonEmpty(components.host),
+              let port = components.port ?? 443 as Int?, port > 0,
+              let password = nonEmpty(components.user?.removingPercentEncoding ?? components.user)
+        else {
+            return nil
+        }
+
+        let params = queryDictionary(components)
+        let name = fragmentName ?? "AnyTLS \(host)"
+        let tls = VPNTLSConfig(
+            enabled: true,
+            serverName: nonEmpty(params["sni"]) ?? host,
+            insecure: parseBool(params["insecure"] ?? params["allowinsecure"]),
+            alpn: parseCSV(params["alpn"]),
+            fingerprint: nonEmpty(params["fp"])
+        )
+
+        return VPNNode(
+            name: name,
+            protocol: .anytls,
+            server: cleanIPv6Host(host),
+            port: port,
+            password: password,
+            idleSessionCheckInterval: nonEmpty(params["idle_session_check_interval"]),
+            idleSessionTimeout: nonEmpty(params["idle_session_timeout"]),
+            minIdleSession: params["min_idle_session"].flatMap(Int.init),
+            tls: tls,
+            subscriptionID: subscriptionID,
+            originalURI: uri
+        )
+    }
+
+    // MARK: - ShadowTLS
+
+    private static func parseShadowTLS(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
+              let host = nonEmpty(components.host),
+              let port = components.port ?? 443 as Int?, port > 0
+        else {
+            return nil
+        }
+
+        let params = queryDictionary(components)
+        let rawVersion = params["version"].flatMap(Int.init) ?? 3
+        let version = max(1, min(3, rawVersion))
+        let password = nonEmpty(components.user?.removingPercentEncoding ?? components.user) ?? nonEmpty(params["password"])
+        let tls = VPNTLSConfig(
+            enabled: true,
+            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? host,
+            insecure: parseBool(params["insecure"] ?? params["allowinsecure"]),
+            alpn: parseCSV(params["alpn"]),
+            fingerprint: nonEmpty(params["fp"])
+        )
+
+        return VPNNode(
+            name: fragmentName ?? "ShadowTLS \(host)",
+            protocol: .shadowtls,
+            server: cleanIPv6Host(host),
+            port: port,
+            password: password,
+            shadowTLSVersion: version,
+            tls: tls,
+            subscriptionID: subscriptionID,
+            originalURI: uri
+        )
+    }
+
+    // MARK: - SOCKS5
+
+    private static func parseSocks(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        let normalizedURI: String
+        if uri.lowercased().hasPrefix("socks5://") {
+            normalizedURI = uri
+        } else if uri.lowercased().hasPrefix("socks://") {
+            normalizedURI = "socks5://" + uri.dropFirst("socks://".count)
+        } else {
+            normalizedURI = uri
+        }
+        guard let (components, fragmentName) = splitFragmentAndParseComponents(normalizedURI),
+              let host = nonEmpty(components.host),
+              let port = components.port, port > 0
+        else {
+            return nil
+        }
+
+        var username: String?
+        var password: String?
+        if let rawUser = nonEmpty(components.user?.removingPercentEncoding ?? components.user) {
+            if let rawPass = components.password {
+                username = rawUser
+                password = rawPass.removingPercentEncoding ?? rawPass
+            } else if let decoded = Base64Helper.decodeString(rawUser), decoded.contains(":") {
+                let parts = decoded.split(separator: ":", maxSplits: 1)
+                username = nonEmpty(String(parts[0]))
+                password = parts.count > 1 ? String(parts[1]) : nil
+            } else {
+                username = rawUser
+            }
+        }
+
+        return VPNNode(
+            name: fragmentName ?? "SOCKS5 \(host)",
+            protocol: .socks,
+            server: cleanIPv6Host(host),
+            port: port,
+            password: password,
+            username: username,
+            subscriptionID: subscriptionID,
+            originalURI: uri
+        )
+    }
+
+    // MARK: - HTTP / HTTPS Proxy
+
+    private static func parseHTTPProxy(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
+              let host = nonEmpty(components.host)
+        else {
+            return nil
+        }
+        // Require explicit credentials or #fragment so bare subscription URLs are never misparsed as HTTP proxies.
+        let hasUser = nonEmpty(components.user) != nil
+        let hasFragment = fragmentName != nil
+        guard hasUser || hasFragment else {
+            return nil
+        }
+        let isTLS = components.scheme?.lowercased() == "https"
+        guard let port = components.port ?? (isTLS ? 443 : 80) as Int?, port > 0 else {
+            return nil
+        }
+
+        let username = nonEmpty(components.user?.removingPercentEncoding ?? components.user)
+        let password = components.password.map { $0.removingPercentEncoding ?? $0 }
+        let tls = isTLS ? VPNTLSConfig(enabled: true, serverName: host) : nil
+
+        return VPNNode(
+            name: fragmentName ?? "HTTP \(host)",
+            protocol: .http,
+            server: cleanIPv6Host(host),
+            port: port,
+            password: password,
+            username: username,
+            tls: tls,
             subscriptionID: subscriptionID,
             originalURI: uri
         )

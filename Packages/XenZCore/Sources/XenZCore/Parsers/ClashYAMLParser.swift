@@ -164,6 +164,101 @@ public enum ClashYAMLParser {
                 subscriptionID: subscriptionID
             )
 
+        case "tuic":
+            guard let uuid = nonEmpty(stringValue(dict["uuid"])) else { return nil }
+            let alpnList = stringArray(dict["alpn"])
+            let tls = VPNTLSConfig(
+                enabled: true,
+                serverName: nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(stringValue(dict["servername"])) ?? server,
+                insecure: boolValue(dict["skip-cert-verify"]),
+                alpn: alpnList.isEmpty ? ["h3"] : alpnList
+            )
+            return VPNNode(
+                name: name,
+                protocol: .tuic,
+                server: server,
+                port: port,
+                uuid: uuid,
+                password: stringValue(dict["password"]) ?? "",
+                congestionControl: nonEmpty(stringValue(dict["congestion-controller"]) ?? stringValue(dict["congestion-control"])) ?? "bbr",
+                udpRelayMode: nonEmpty(stringValue(dict["udp-relay-mode"])) ?? "native",
+                zeroRTTHandshake: boolValue(dict["reduce-rtt"]),
+                heartbeat: nonEmpty(stringValue(dict["heartbeat-interval"]) ?? stringValue(dict["heartbeat"])),
+                tls: tls,
+                subscriptionID: subscriptionID
+            )
+
+        case "anytls":
+            guard let password = stringValue(dict["password"]) else { return nil }
+            let tls = VPNTLSConfig(
+                enabled: true,
+                serverName: nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(stringValue(dict["servername"])) ?? server,
+                insecure: boolValue(dict["skip-cert-verify"]),
+                alpn: stringArray(dict["alpn"]),
+                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"]))
+            )
+            return VPNNode(
+                name: name,
+                protocol: .anytls,
+                server: server,
+                port: port,
+                password: password,
+                idleSessionCheckInterval: nonEmpty(stringValue(dict["idle-session-check-interval"])),
+                idleSessionTimeout: nonEmpty(stringValue(dict["idle-session-timeout"])),
+                minIdleSession: intValue(dict["min-idle-session"]),
+                tls: tls,
+                subscriptionID: subscriptionID
+            )
+
+        case "shadowtls":
+            let version = intValue(dict["version"]) ?? 3
+            let tls = VPNTLSConfig(
+                enabled: true,
+                serverName: nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(stringValue(dict["servername"])) ?? server,
+                insecure: boolValue(dict["skip-cert-verify"]),
+                alpn: stringArray(dict["alpn"]),
+                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"]))
+            )
+            return VPNNode(
+                name: name,
+                protocol: .shadowtls,
+                server: server,
+                port: port,
+                password: stringValue(dict["password"]),
+                shadowTLSVersion: max(1, min(3, version)),
+                tls: tls,
+                subscriptionID: subscriptionID
+            )
+
+        case "socks5", "socks":
+            return VPNNode(
+                name: name,
+                protocol: .socks,
+                server: server,
+                port: port,
+                password: nonEmpty(stringValue(dict["password"])),
+                username: nonEmpty(stringValue(dict["username"])),
+                subscriptionID: subscriptionID
+            )
+
+        case "http":
+            let tlsEnabled = boolValue(dict["tls"])
+            let tls = tlsEnabled ? VPNTLSConfig(
+                enabled: true,
+                serverName: nonEmpty(stringValue(dict["sni"])) ?? server,
+                insecure: boolValue(dict["skip-cert-verify"])
+            ) : nil
+            return VPNNode(
+                name: name,
+                protocol: .http,
+                server: server,
+                port: port,
+                password: nonEmpty(stringValue(dict["password"])),
+                username: nonEmpty(stringValue(dict["username"])),
+                tls: tls,
+                subscriptionID: subscriptionID
+            )
+
         default:
             return nil
         }

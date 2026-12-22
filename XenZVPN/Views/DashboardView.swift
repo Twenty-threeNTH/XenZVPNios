@@ -13,6 +13,9 @@ struct DashboardView: View {
     @State private var showProSheet = false
     @State private var showDiagnostics = false
     @State private var showQuickSetup = false
+    @State private var showConnections = false
+    @State private var showNetworkTools = false
+    @State private var showRoutingRules = false
     @State private var pulseExpanded = false
     @State private var spinDegrees: Double = 0
 
@@ -27,6 +30,8 @@ struct DashboardView: View {
                     if let error = vpnManager.lastError {
                         errorBanner(error)
                     }
+
+                    quickToolsBar
 
                     if vpnManager.isConnected {
                         ipVerifyCard
@@ -109,6 +114,22 @@ struct DashboardView: View {
             }
             .sheet(isPresented: $showQuickSetup) {
                 QuickSetupSheet()
+            }
+            .sheet(isPresented: $showConnections) {
+                ConnectionsView()
+            }
+            .sheet(isPresented: $showNetworkTools) {
+                NetworkToolsView()
+            }
+            .sheet(isPresented: $showRoutingRules) {
+                NavigationStack {
+                    RoutingRulesView()
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Close") { showRoutingRules = false }
+                            }
+                        }
+                }
             }
             .onAppear {
                 updateAnimations(for: vpnManager.status)
@@ -281,6 +302,65 @@ struct DashboardView: View {
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.rose.opacity(0.45), lineWidth: 1))
     }
 
+    private var quickToolsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                quickToolButton(title: "Quality", icon: "gauge.with.dots.needle.67percent", color: XenZTheme.cyan) {
+                    showNetworkTools = true
+                }
+                quickToolButton(title: "Rules", icon: "line.3.horizontal.decrease.circle", color: XenZTheme.emerald) {
+                    showRoutingRules = true
+                }
+                quickToolButton(title: subscriptionService.settings.routingMode.displayName, icon: "point.3.connected.trianglepath.dotted", color: XenZTheme.amber) {
+                    cycleRoutingMode()
+                }
+                quickToolButton(title: "Conns (\(commandClient.connections.filter(\.isActive).count))", icon: "network", color: Color.purple) {
+                    showConnections = true
+                }
+                quickToolButton(title: "Restart", icon: "arrow.clockwise", color: XenZTheme.rose) {
+                    Task {
+                        await vpnManager.restartTunnel(
+                            nodes: subscriptionService.activeNodesForConfig,
+                            activeNodeID: subscriptionService.activeNodeID,
+                            activeSubscription: subscriptionService.activeSubscription,
+                            settings: subscriptionService.settings
+                        )
+                    }
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
+    private func quickToolButton(title: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(color)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(XenZTheme.card, in: Capsule())
+            .overlay(Capsule().stroke(color.opacity(0.35), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func cycleRoutingMode() {
+        let modes = RoutingMode.allCases
+        let currentIdx = modes.firstIndex(of: subscriptionService.settings.routingMode) ?? 0
+        let next = modes[(currentIdx + 1) % modes.count]
+        subscriptionService.updateSettings { $0.routingMode = next }
+        if vpnManager.isConnected {
+            commandClient.setClashMode(next)
+        }
+        subscriptionService.showToast("Mode: \(next.displayName)")
+    }
+
     private var ipVerifyCard: some View {
         HStack(spacing: 12) {
             Image(systemName: "network.badge.shield.half.filled")
@@ -300,13 +380,23 @@ struct DashboardView: View {
                     Text("Tunnel Active")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
-                    Text("Verify your public exit IP through the VPN")
+                    Text("Verify exit IP or run DNS leak & RPM test")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
 
             Spacer()
+
+            Button {
+                showNetworkTools = true
+            } label: {
+                Image(systemName: "gauge.with.dots.needle.67percent")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(XenZTheme.cyan)
+                    .padding(7)
+                    .background(XenZTheme.cyan.opacity(0.15), in: Circle())
+            }
 
             Button {
                 Task { await vpnManager.checkExternalIP() }
@@ -359,7 +449,7 @@ struct DashboardView: View {
 
                 Spacer()
 
-                if let ms = subscriptionService.activeNode?.latencyMs, ms > 0, !subscriptionService.settings.autoSelectFastest {
+                if let ms = displayedLatencyMs, ms > 0 {
                     Text("\(ms) ms")
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(latencyColor(ms))
@@ -377,6 +467,17 @@ struct DashboardView: View {
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
         }
         .buttonStyle(.plain)
+    }
+
+    private var displayedLatencyMs: Int? {
+        if subscriptionService.settings.autoSelectFastest {
+            let tag = commandClient.autoSelectedNodeTag
+            if !tag.isEmpty, let delay = commandClient.groupItemDelays[tag], delay > 0 {
+                return delay
+            }
+            return nil
+        }
+        return subscriptionService.activeNode?.latencyMs
     }
 
     private var routingModeCard: some View {
@@ -437,7 +538,13 @@ struct DashboardView: View {
                 .frame(height: 54)
 
             HStack {
-                Label("\(commandClient.connectionsOut) conns", systemImage: "point.3.connected.trianglepath.dotted")
+                Button {
+                    showConnections = true
+                } label: {
+                    Label("\(commandClient.connectionsOut) conns", systemImage: "point.3.connected.trianglepath.dotted")
+                        .foregroundStyle(XenZTheme.cyan)
+                }
+                .buttonStyle(.plain)
                 Spacer()
                 Label(
                     commandClient.memoryBytes > 0 ? SubscriptionUserInfo.formatBytes(commandClient.memoryBytes) : "Idle",
@@ -516,6 +623,9 @@ struct DashboardView: View {
 
     private var activeServerTitle: String {
         if subscriptionService.settings.autoSelectFastest {
+            if !commandClient.autoSelectedNodeTag.isEmpty && vpnManager.isConnected {
+                return "Auto → \(commandClient.autoSelectedNodeTag)"
+            }
             return "Auto (Fastest Server)"
         }
         return subscriptionService.activeNode?.name ?? "Add or Select Server"
@@ -719,6 +829,7 @@ private struct QuickNodePickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
+    @EnvironmentObject private var commandClient: TunnelCommandClient
 
     var body: some View {
         NavigationStack {
@@ -726,12 +837,17 @@ private struct QuickNodePickerSheet: View {
                 Section {
                     Button {
                         subscriptionService.updateSettings { $0.autoSelectFastest = true }
-                        reloadIfConnected()
+                        switchIfConnected(targetNode: nil)
                         dismiss()
                     } label: {
                         HStack {
-                            Label("Auto (Fastest Server)", systemImage: "bolt.fill")
-                                .foregroundStyle(.white)
+                            Label(
+                                commandClient.autoSelectedNodeTag.isEmpty
+                                    ? "Auto (Fastest Server)"
+                                    : "Auto → \(commandClient.autoSelectedNodeTag)",
+                                systemImage: "bolt.fill"
+                            )
+                            .foregroundStyle(.white)
                             Spacer()
                             if subscriptionService.settings.autoSelectFastest {
                                 Image(systemName: "checkmark")
@@ -746,7 +862,7 @@ private struct QuickNodePickerSheet: View {
                         ForEach(sub.nodes) { node in
                             Button {
                                 subscriptionService.selectNode(node)
-                                reloadIfConnected()
+                                switchIfConnected(targetNode: node)
                                 dismiss()
                             } label: {
                                 HStack {
@@ -784,7 +900,12 @@ private struct QuickNodePickerSheet: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
-                        Task { await subscriptionService.testLatency() }
+                        Task {
+                            await subscriptionService.testLatency(
+                                commandClient: commandClient,
+                                vpnConnected: vpnManager.isConnected
+                            )
+                        }
                     } label: {
                         if subscriptionService.isTestingLatency {
                             ProgressView()
@@ -797,16 +918,25 @@ private struct QuickNodePickerSheet: View {
         }
     }
 
-    private func reloadIfConnected() {
-        if vpnManager.isConnected {
-            Task {
-                await vpnManager.hotReload(
-                    nodes: subscriptionService.activeNodesForConfig,
-                    activeNodeID: subscriptionService.activeNodeID,
-                    activeSubscription: subscriptionService.activeSubscription,
-                    settings: subscriptionService.settings
-                )
+    private func switchIfConnected(targetNode: VPNNode?) {
+        guard vpnManager.isConnected else { return }
+        let quota: String? = {
+            guard let info = subscriptionService.activeSubscription?.userInfo else { return nil }
+            if info.total > 0 {
+                return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
             }
+            return SubscriptionUserInfo.formatBytes(info.usedBytes)
+        }()
+        Task {
+            await vpnManager.switchNodeOrReload(
+                targetNode: targetNode,
+                nodes: subscriptionService.activeNodesForConfig,
+                activeNodeID: subscriptionService.activeNodeID,
+                activeSubscription: subscriptionService.activeSubscription,
+                settings: subscriptionService.settings,
+                commandClient: commandClient,
+                quotaSummary: quota
+            )
         }
     }
 }

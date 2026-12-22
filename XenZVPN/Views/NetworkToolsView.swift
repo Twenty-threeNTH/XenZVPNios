@@ -1,0 +1,310 @@
+import SwiftUI
+import XenZCore
+
+struct NetworkToolsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var vpnManager: VPNConnectionManager
+    @EnvironmentObject private var subscriptionService: SubscriptionService
+
+    @StateObject private var diagnostics = NetworkDiagnosticsService()
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    networkQualityCard
+                    leakTestCard
+                    reachabilityCard
+                    quickSpeedCard
+                }
+                .padding(16)
+            }
+            .background(XenZTheme.background)
+            .navigationTitle("Network Quality & Leaks")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") {
+                        diagnostics.cancelNetworkQualityTest()
+                        diagnostics.cancelQuickSpeedTest()
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+
+    private var networkQualityCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Responsiveness Test (RPM)", systemImage: "gauge.with.dots.needle.67percent")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Spacer()
+                Text("sing-box")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(XenZTheme.cyan)
+            }
+
+            Text(diagnostics.nqPhaseLabel)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 12) {
+                metricBox("Download", String(format: "%.1f Mbps", diagnostics.nqDownloadMbps), sub: "\(diagnostics.nqDownloadRPM) RPM", color: XenZTheme.cyan)
+                metricBox("Upload", String(format: "%.1f Mbps", diagnostics.nqUploadMbps), sub: "\(diagnostics.nqUploadRPM) RPM", color: XenZTheme.emerald)
+            }
+
+            HStack(spacing: 12) {
+                metricBox("Idle Latency", diagnostics.nqIdleLatencyMs > 0 ? "\(diagnostics.nqIdleLatencyMs) ms" : "-", sub: "Baseline RTT", color: XenZTheme.amber)
+                metricBox(
+                    "Accuracy",
+                    diagnostics.nqPhase >= 1 ? NetworkDiagnosticsService.accuracyLabel(diagnostics.nqDownloadAccuracy) : "-",
+                    sub: "Up: \(NetworkDiagnosticsService.accuracyLabel(diagnostics.nqUploadAccuracy))",
+                    color: .white
+                )
+            }
+
+            HStack(spacing: 16) {
+                Toggle("Serial", isOn: $diagnostics.nqSerial)
+                    .font(.caption)
+                Toggle("HTTP/3", isOn: $diagnostics.nqHTTP3)
+                    .font(.caption)
+            }
+
+            if let err = diagnostics.nqError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(XenZTheme.rose)
+            }
+
+            Button {
+                if diagnostics.isRunningNQ {
+                    diagnostics.cancelNetworkQualityTest()
+                } else {
+                    diagnostics.startNetworkQualityTest(vpnConnected: vpnManager.isConnected, outboundTag: "proxy")
+                }
+            } label: {
+                HStack {
+                    if diagnostics.isRunningNQ {
+                        ProgressView().tint(.black)
+                        Text("Stop Test")
+                    } else {
+                        Image(systemName: "play.fill")
+                        Text("Start Network Quality Test")
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.black)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(diagnostics.isRunningNQ ? XenZTheme.amber : XenZTheme.cyan, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .padding(14)
+        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+    }
+
+    private var leakTestCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("DNS, IP & ASN Leak Test", systemImage: "shield.lefthalf.filled.badge.checkmark")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Spacer()
+                if let result = diagnostics.leakResult {
+                    Text(result.verdict.title)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(verdictColor(result.verdict), in: Capsule())
+                }
+            }
+
+            if let result = diagnostics.leakResult {
+                Text(result.explanation)
+                    .font(.caption)
+                    .foregroundStyle(verdictColor(result.verdict))
+
+                VStack(spacing: 6) {
+                    infoRow("Exit IPv4", result.ipv4 ?? "Not detected")
+                    infoRow("Exit IPv6", result.ipv6 ?? (result.localIPv6Active ? "None (local IPv6 active)" : "None"))
+                    infoRow("Country", result.country ?? "-")
+                    infoRow("ASN", result.asn ?? "-")
+                    infoRow("ISP", result.isp ?? "-")
+                    infoRow("DNS Resolver", result.dnsIP ?? "Timed out")
+                    infoRow("DNS Region", result.dnsGeo ?? "-")
+                    infoRow("DNS Protocol", result.dnsProtocol)
+                }
+            } else {
+                Text("Verifies public IPv4/IPv6 exit, ASN, ISP, and encrypted DNS resolver egress (DoH/DoT/DoQ).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Button {
+                Task {
+                    await diagnostics.runLeakTest(
+                        vpnConnected: vpnManager.isConnected,
+                        remoteDNS: subscriptionService.settings.remoteDNS,
+                        ipv6Enabled: subscriptionService.settings.enableIPv6
+                    )
+                }
+            } label: {
+                HStack {
+                    if diagnostics.isRunningLeakTest {
+                        ProgressView().tint(.black)
+                        Text("Running Leak Check…")
+                    } else {
+                        Image(systemName: "magnifyingglass")
+                        Text("Run Leak Test")
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.black)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(XenZTheme.emerald, in: RoundedRectangle(cornerRadius: 12))
+            }
+            .disabled(diagnostics.isRunningLeakTest)
+        }
+        .padding(14)
+        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+    }
+
+    private var reachabilityCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Service Reachability", systemImage: "globe")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Spacer()
+                Button {
+                    Task { await diagnostics.runReachabilityChecks() }
+                } label: {
+                    if diagnostics.isCheckingReachability {
+                        ProgressView()
+                    } else {
+                        Text("Check")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(XenZTheme.cyan)
+                    }
+                }
+            }
+
+            if diagnostics.reachabilityResults.isEmpty {
+                Text("Probe Cloudflare, Google, GitHub, YouTube, and OpenAI through the current route.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(diagnostics.reachabilityResults) { item in
+                    HStack {
+                        Image(systemName: item.isReachable ? "checkmark.circle.fill" : "xmark.circle.fill")
+                            .foregroundStyle(item.isReachable ? XenZTheme.emerald : XenZTheme.rose)
+                        Text(item.name)
+                            .font(.subheadline)
+                            .foregroundStyle(.white)
+                        Spacer()
+                        if let ms = item.latencyMs {
+                            Text("\(ms) ms")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        if let code = item.statusCode {
+                            Text("HTTP \(code)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+    }
+
+    private var quickSpeedCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Quick Throughput Test (Cloudflare)", systemImage: "speedometer")
+                .font(.headline)
+                .foregroundStyle(.white)
+
+            HStack(spacing: 12) {
+                metricBox("Download", String(format: "%.1f Mbps", diagnostics.quickDownloadMbps), sub: String(format: "Peak %.1f", diagnostics.quickPeakMbps), color: XenZTheme.cyan)
+                metricBox("Upload", String(format: "%.1f Mbps", diagnostics.quickUploadMbps), sub: diagnostics.quickTTFBMs.map { "TTFB \($0) ms" } ?? "TTFB -", color: XenZTheme.emerald)
+            }
+
+            if diagnostics.isRunningQuickSpeed {
+                ProgressView(value: diagnostics.quickProgress)
+                    .tint(XenZTheme.cyan)
+            }
+
+            if let err = diagnostics.quickError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(XenZTheme.rose)
+            }
+
+            Button {
+                if diagnostics.isRunningQuickSpeed {
+                    diagnostics.cancelQuickSpeedTest()
+                } else {
+                    diagnostics.startQuickSpeedTest()
+                }
+            } label: {
+                Text(diagnostics.isRunningQuickSpeed ? "Cancel" : "Run Quick Speed Test")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(XenZTheme.background, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.cyan.opacity(0.6), lineWidth: 1))
+            }
+        }
+        .padding(14)
+        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+    }
+
+    private func metricBox(_ title: String, _ value: String, sub: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(.subheadline, design: .monospaced).weight(.bold))
+                .foregroundStyle(color)
+            Text(sub)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(XenZTheme.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(.caption.monospaced())
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func verdictColor(_ verdict: LeakVerdict) -> Color {
+        switch verdict {
+        case .safe: return XenZTheme.emerald
+        case .warning: return XenZTheme.amber
+        case .leak: return XenZTheme.rose
+        }
+    }
+}
