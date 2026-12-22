@@ -1,0 +1,167 @@
+import SwiftUI
+import UIKit
+import XenZCore
+
+struct LogsView: View {
+    @EnvironmentObject private var commandClient: TunnelCommandClient
+    @EnvironmentObject private var subscriptionService: SubscriptionService
+    @EnvironmentObject private var vpnManager: VPNConnectionManager
+
+    @State private var searchText = ""
+    @State private var minLevelFilter: Int32 = 6
+    @State private var showConfigPreview = false
+
+    private var filteredLogs: [TunnelLogItem] {
+        commandClient.logs.filter { entry in
+            entry.level <= minLevelFilter &&
+                (searchText.isEmpty || entry.message.localizedCaseInsensitiveContains(searchText))
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("Log Level", selection: $minLevelFilter) {
+                    Text("All").tag(Int32(6))
+                    Text("Debug").tag(Int32(5))
+                    Text("Info").tag(Int32(4))
+                    Text("Warn").tag(Int32(3))
+                    Text("Error").tag(Int32(2))
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+
+                if filteredLogs.isEmpty {
+                    Spacer()
+                    VStack(spacing: 8) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 36))
+                            .foregroundStyle(.secondary)
+                        Text(commandClient.isConnected ? "No matching log entries" : "Connect VPN to stream live sing-box logs")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 6) {
+                                ForEach(filteredLogs) { item in
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Text(item.levelLabel)
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(levelColor(item.level))
+                                            .frame(width: 34, alignment: .leading)
+                                        Text(item.message)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.white.opacity(0.9))
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .textSelection(.enabled)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 4)
+                                    .id(item.id)
+                                }
+                            }
+                            .padding(.vertical, 8)
+                        }
+                        .onChange(of: filteredLogs.count) { _ in
+                            if let last = filteredLogs.last {
+                                withAnimation {
+                                    proxy.scrollTo(last.id, anchor: .bottom)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .background(XenZTheme.background)
+            .navigationTitle("Logs")
+            .searchable(text: $searchText, prompt: "Filter logs")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        showConfigPreview = true
+                    } label: {
+                        Label("Config", systemImage: "curlybraces")
+                    }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    HStack(spacing: 14) {
+                        Button {
+                            let dump = filteredLogs.map { "[\($0.levelLabel)] \($0.message)" }.joined(separator: "\n")
+                            UIPasteboard.general.string = dump
+                            subscriptionService.showToast("Logs copied to clipboard")
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                        }
+                        .disabled(filteredLogs.isEmpty)
+
+                        Button(role: .destructive) {
+                            commandClient.clearLogs()
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showConfigPreview) {
+                ConfigPreviewSheet()
+            }
+        }
+    }
+
+    private func levelColor(_ level: Int32) -> Color {
+        switch level {
+        case 0, 1, 2: return XenZTheme.rose
+        case 3: return XenZTheme.amber
+        case 4: return XenZTheme.cyan
+        default: return .secondary
+        }
+    }
+}
+
+private struct ConfigPreviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var subscriptionService: SubscriptionService
+    @EnvironmentObject private var vpnManager: VPNConnectionManager
+
+    private var configText: String {
+        vpnManager.previewConfig(
+            nodes: subscriptionService.activeNodesForConfig,
+            activeNodeID: subscriptionService.activeNodeID,
+            activeSubscription: subscriptionService.activeSubscription,
+            settings: subscriptionService.settings
+        )
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(configText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(XenZTheme.cyan.opacity(0.95))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                    .textSelection(.enabled)
+            }
+            .background(XenZTheme.background)
+            .navigationTitle("Active Config JSON")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        UIPasteboard.general.string = configText
+                        subscriptionService.showToast("Config JSON copied")
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,236 @@
+import XCTest
+@testable import XenZCore
+
+final class XenZCoreTests: XCTestCase {
+    func testParseVLESSRealityURI() {
+        let uri = "vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.apple.com&fp=chrome&pbk=abcDEF123456&sid=a1b2c3&type=tcp#Singapore%20Reality"
+        let node = URIProtocolParsers.parseNode(from: uri)
+        XCTAssertNotNil(node)
+        XCTAssertEqual(node?.protocol, .vless)
+        XCTAssertEqual(node?.name, "Singapore Reality")
+        XCTAssertEqual(node?.server, "example.com")
+        XCTAssertEqual(node?.port, 443)
+        XCTAssertEqual(node?.uuid, "11111111-2222-3333-4444-555555555555")
+        XCTAssertEqual(node?.flow, "xtls-rprx-vision")
+        XCTAssertEqual(node?.tls?.enabled, true)
+        XCTAssertEqual(node?.tls?.serverName, "www.apple.com")
+        XCTAssertEqual(node?.tls?.fingerprint, "chrome")
+        XCTAssertEqual(node?.tls?.realityPublicKey, "abcDEF123456")
+        XCTAssertEqual(node?.tls?.realityShortId, "a1b2c3")
+    }
+
+    func testParseVLESSWebSocketAndGRPC() {
+        let ws = "vless://11111111-2222-3333-4444-555555555555@cdn.example.com:443?security=tls&sni=cdn.example.com&type=ws&host=ws.example.com&path=%2Ftunnel#WS%20Node"
+        let wsNode = URIProtocolParsers.parseNode(from: ws)
+        XCTAssertEqual(wsNode?.transport?.type, .ws)
+        XCTAssertEqual(wsNode?.transport?.path, "/tunnel")
+        XCTAssertEqual(wsNode?.transport?.host, "ws.example.com")
+
+        let grpc = "vless://11111111-2222-3333-4444-555555555555@grpc.example.com:8443?security=tls&type=grpc&serviceName=xenz-grpc#gRPC%20Node"
+        let grpcNode = URIProtocolParsers.parseNode(from: grpc)
+        XCTAssertEqual(grpcNode?.transport?.type, .grpc)
+        XCTAssertEqual(grpcNode?.transport?.serviceName, "xenz-grpc")
+    }
+
+    func testParseVMessBase64JSON() throws {
+        let json: [String: Any] = [
+            "v": "2",
+            "ps": "Tokyo VMess",
+            "add": "jp.example.com",
+            "port": "443",
+            "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "aid": "0",
+            "scy": "auto",
+            "net": "ws",
+            "host": "jp.example.com",
+            "path": "/vmess",
+            "tls": "tls",
+            "sni": "jp.example.com",
+        ]
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let uri = "vmess://" + data.base64EncodedString()
+        let node = URIProtocolParsers.parseNode(from: uri)
+        XCTAssertNotNil(node)
+        XCTAssertEqual(node?.protocol, .vmess)
+        XCTAssertEqual(node?.name, "Tokyo VMess")
+        XCTAssertEqual(node?.server, "jp.example.com")
+        XCTAssertEqual(node?.port, 443)
+        XCTAssertEqual(node?.transport?.type, .ws)
+        XCTAssertEqual(node?.tls?.enabled, true)
+    }
+
+    func testParseTrojanURI() {
+        let uri = "trojan://secretpass@tr.example.com:443?security=tls&sni=tr.example.com&alpn=h2,http/1.1&allowInsecure=1#US%20Trojan"
+        let node = URIProtocolParsers.parseNode(from: uri)
+        XCTAssertNotNil(node)
+        XCTAssertEqual(node?.protocol, .trojan)
+        XCTAssertEqual(node?.password, "secretpass")
+        XCTAssertEqual(node?.tls?.insecure, true)
+        XCTAssertEqual(node?.tls?.alpn, ["h2", "http/1.1"])
+    }
+
+    func testParseShadowsocksSIP002AndLegacy() {
+        let userInfo = Data("aes-256-gcm:my-secret".utf8).base64EncodedString()
+        let sip002 = "ss://\(userInfo)@ss1.example.com:8388#SS%20SIP002"
+        let node1 = URIProtocolParsers.parseNode(from: sip002)
+        XCTAssertEqual(node1?.protocol, .shadowsocks)
+        XCTAssertEqual(node1?.method, "aes-256-gcm")
+        XCTAssertEqual(node1?.password, "my-secret")
+        XCTAssertEqual(node1?.port, 8388)
+        XCTAssertEqual(node1?.name, "SS SIP002")
+
+        let legacyPayload = Data("chacha20-ietf-poly1305:legacy-pass@ss2.example.com:9000".utf8).base64EncodedString()
+        let node2 = URIProtocolParsers.parseNode(from: "ss://\(legacyPayload)#Legacy")
+        XCTAssertEqual(node2?.protocol, .shadowsocks)
+        XCTAssertEqual(node2?.method, "chacha20-ietf-poly1305")
+        XCTAssertEqual(node2?.password, "legacy-pass")
+        XCTAssertEqual(node2?.server, "ss2.example.com")
+        XCTAssertEqual(node2?.port, 9000)
+    }
+
+    func testParseHysteria2URI() {
+        let uri = "hy2://hy2pass@hy.example.com:8443?sni=hy.example.com&obfs=salamander&obfs-password=obfspass&upmbps=100&downmbps=300&insecure=1#HK%20HY2"
+        let node = URIProtocolParsers.parseNode(from: uri)
+        XCTAssertNotNil(node)
+        XCTAssertEqual(node?.protocol, .hysteria2)
+        XCTAssertEqual(node?.obfsType, "salamander")
+        XCTAssertEqual(node?.obfsPassword, "obfspass")
+        XCTAssertEqual(node?.upMbps, 100)
+        XCTAssertEqual(node?.downMbps, 300)
+        XCTAssertEqual(node?.tls?.insecure, true)
+    }
+
+    func testParseWireGuardConfAndURI() {
+        let conf = """
+        [Interface]
+        PrivateKey = cHJpdmF0ZS1rZXktdGVzdC0wMDAwMDAwMDAwMDAwMDA=
+        Address = 10.7.0.2/32, fd00::2/128
+        MTU = 1380
+
+        [Peer]
+        PublicKey = cHVibGljLWtleS10ZXN0LTAwMDAwMDAwMDAwMDAwMDAw=
+        PresharedKey = cHNrLWtleS10ZXN0LTAwMDAwMDAwMDAwMDAwMDAwMDA=
+        Endpoint = wg.example.com:51820
+        AllowedIPs = 0.0.0.0/0, ::/0
+        """
+        let wgNodes = URIProtocolParsers.parseWireGuardConf(conf, fallbackName: "Home WG")
+        XCTAssertEqual(wgNodes.count, 1)
+        XCTAssertEqual(wgNodes[0].protocol, .wireguard)
+        XCTAssertEqual(wgNodes[0].mtu, 1380)
+        XCTAssertEqual(wgNodes[0].server, "wg.example.com")
+        XCTAssertEqual(wgNodes[0].port, 51820)
+        XCTAssertEqual(wgNodes[0].localAddresses, ["10.7.0.2/32", "fd00::2/128"])
+    }
+
+    func testParseBase64SubscriptionList() throws {
+        let list = [
+            "trojan://pass1@a.example.com:443?sni=a.example.com#NodeA",
+            "ss://\(Data("aes-128-gcm:pass2".utf8).base64EncodedString())@b.example.com:8388#NodeB",
+        ].joined(separator: "\n")
+        let encoded = Data(list.utf8).base64EncodedString()
+        let result = try SubscriptionParser.parse(rawPayload: encoded)
+        XCTAssertEqual(result.format, .uriList)
+        XCTAssertEqual(result.nodes.count, 2)
+    }
+
+    func testParseClashYAMLSubscription() throws {
+        let yaml = """
+        proxies:
+          - name: "SG VLESS"
+            type: vless
+            server: sg.example.com
+            port: 443
+            uuid: 11111111-2222-3333-4444-555555555555
+            tls: true
+            servername: www.cloudflare.com
+            flow: xtls-rprx-vision
+            client-fingerprint: chrome
+          - name: "JP HY2"
+            type: hysteria2
+            server: jp.example.com
+            port: 443
+            password: secret
+            sni: jp.example.com
+            obfs: salamander
+            obfs-password: obfs
+          - name: "EU WG"
+            type: wireguard
+            server: eu.example.com
+            port: 51820
+            ip: 10.0.0.2
+            private-key: priv
+            public-key: pub
+        """
+        let result = try SubscriptionParser.parse(rawPayload: yaml)
+        XCTAssertEqual(result.format, .clashYAML)
+        XCTAssertEqual(result.nodes.count, 3)
+        XCTAssertEqual(result.nodes[0].protocol, .vless)
+        XCTAssertEqual(result.nodes[1].protocol, .hysteria2)
+        XCTAssertEqual(result.nodes[2].protocol, .wireguard)
+    }
+
+    func testSubscriptionHeaderParser() {
+        let titleBase64 = "base64:" + Data("XenZVPN VIP".utf8).base64EncodedString()
+        let meta = SubscriptionHeaderParser.parse(headers: [
+            "Subscription-Userinfo": "upload=1048576; download=2097152; total=10737418240; expire=1893456000",
+            "profile-title": titleBase64,
+            "profile-update-interval": "12",
+            "profile-web-page-url": "https://xenzvpn.example.com",
+        ])
+        XCTAssertEqual(meta.title, "XenZVPN VIP")
+        XCTAssertEqual(meta.updateIntervalHours, 12)
+        XCTAssertEqual(meta.userInfo?.upload, 1_048_576)
+        XCTAssertEqual(meta.userInfo?.download, 2_097_152)
+        XCTAssertEqual(meta.userInfo?.total, 10_737_418_240)
+        XCTAssertNotNil(meta.userInfo?.expire)
+        XCTAssertEqual(meta.webPageURL, "https://xenzvpn.example.com")
+    }
+
+    func testSingBoxConfigGeneratorV14Schema() throws {
+        let nodes = [
+            VPNNode(
+                name: "Node1",
+                protocol: .vless,
+                server: "v.example.com",
+                port: 443,
+                uuid: "11111111-2222-3333-4444-555555555555",
+                flow: "xtls-rprx-vision",
+                tls: VPNTLSConfig(enabled: true, serverName: "www.apple.com", fingerprint: "chrome", realityPublicKey: "pbk123", realityShortId: "ab12")
+            ),
+            VPNNode(
+                name: "WG1",
+                protocol: .wireguard,
+                server: "wg.example.com",
+                port: 51820,
+                privateKey: "cHJpdmF0ZS1rZXktdGVzdC0wMDAwMDAwMDAwMDAwMDA=",
+                publicKey: "cHVibGljLWtleS10ZXN0LTAwMDAwMDAwMDAwMDAwMDAw=",
+                localAddresses: ["10.0.0.2/32"],
+                mtu: 1420
+            ),
+        ]
+
+        for mode in RoutingMode.allCases {
+            var settings = VPNSettings()
+            settings.routingMode = mode
+            let configString = try SingBoxConfigGenerator.generate(nodes: nodes, activeNodeID: nodes[0].id, settings: settings)
+            let data = try XCTUnwrap(configString.data(using: .utf8))
+            let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+            // Ensure no removed <= 1.12 fields
+            XCTAssertFalse(configString.contains("\"inet4_address\""))
+            XCTAssertFalse(configString.contains("\"fakeip\""))
+            XCTAssertFalse(configString.contains("\"dns-out\""))
+
+            let endpoints = try XCTUnwrap(json["endpoints"] as? [[String: Any]])
+            XCTAssertEqual(endpoints.count, 1)
+            XCTAssertEqual(endpoints[0]["type"] as? String, "wireguard")
+
+            let route = try XCTUnwrap(json["route"] as? [String: Any])
+            XCTAssertEqual(route["default_domain_resolver"] as? String, "local")
+
+            let experimental = try XCTUnwrap(json["experimental"] as? [String: Any])
+            let clashAPI = try XCTUnwrap(experimental["clash_api"] as? [String: Any])
+            XCTAssertEqual(clashAPI["default_mode"] as? String, mode.rawValue)
+        }
+    }
+}

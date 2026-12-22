@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "${REPO_ROOT}"
+
+CONFIGURATION="${CONFIGURATION:-Release}"
+BUNDLE_ID="${BUNDLE_ID:-}"
+BUILD_DIR="${REPO_ROOT}/build"
+DIST_DIR="${REPO_ROOT}/dist"
+ARCHIVE_PATH="${BUILD_DIR}/XenZVPN.xcarchive"
+PAYLOAD_DIR="${BUILD_DIR}/Payload"
+IPA_PATH="${DIST_DIR}/XenZVPN.ipa"
+
+if [[ -n "${BUNDLE_ID}" ]]; then
+  echo "==> Overriding BASE_BUNDLE_IDENTIFIER to ${BUNDLE_ID}"
+  sed -i '' "s|^BASE_BUNDLE_IDENTIFIER = .*|BASE_BUNDLE_IDENTIFIER = ${BUNDLE_ID}|" Config/Base.xcconfig
+fi
+
+RESOLVED_BUNDLE_ID="$(grep '^BASE_BUNDLE_IDENTIFIER' Config/Base.xcconfig | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
+echo "==> Using BASE_BUNDLE_IDENTIFIER=${RESOLVED_BUNDLE_ID}"
+
+if [[ ! -d "Frameworks/Libbox.xcframework" ]]; then
+  echo "ERROR: Frameworks/Libbox.xcframework is missing. Run Scripts/build_libbox.sh first." >&2
+  exit 1
+fi
+
+echo "==> Generating Xcode project via XcodeGen"
+xcodegen generate
+
+rm -rf "${BUILD_DIR}" "${DIST_DIR}"
+mkdir -p "${BUILD_DIR}" "${DIST_DIR}" "${PAYLOAD_DIR}"
+
+echo "==> Archiving XenZVPN (${CONFIGURATION}, unsigned generic/platform=iOS)"
+xcodebuild archive \
+  -project XenZVPN.xcodeproj \
+  -scheme XenZVPN \
+  -configuration "${CONFIGURATION}" \
+  -destination "generic/platform=iOS" \
+  -archivePath "${ARCHIVE_PATH}" \
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  CODE_SIGN_IDENTITY="" \
+  CODE_SIGNING_STYLE=Manual
+
+APP_SRC="${ARCHIVE_PATH}/Products/Applications/XenZVPN.app"
+APP_DST="${PAYLOAD_DIR}/XenZVPN.app"
+if [[ ! -d "${APP_SRC}" ]]; then
+  echo "ERROR: Archived app not found at ${APP_SRC}" >&2
+  exit 1
+fi
+
+cp -R "${APP_SRC}" "${APP_DST}"
+
+EXT_BIN="${APP_DST}/PlugIns/XenZVPNTunnel.appex/XenZVPNTunnel"
+APP_BIN="${APP_DST}/XenZVPN"
+if [[ ! -f "${EXT_BIN}" ]]; then
+  echo "ERROR: Extension binary not found at ${EXT_BIN}" >&2
+  exit 1
+fi
+
+# Resolve entitlements templates for ldid (TrollStore / pseudo-signed IPA)
+RESOLVED_APP_ENT="${BUILD_DIR}/app.entitlements"
+RESOLVED_EXT_ENT="${BUILD_DIR}/tunnel.entitlements"
+sed "s|__BASE_BUNDLE_IDENTIFIER__|${RESOLVED_BUNDLE_ID}|g" Scripts/entitlements-trollstore-app.plist > "${RESOLVED_APP_ENT}"
+sed "s|__BASE_BUNDLE_IDENTIFIER__|${RESOLVED_BUNDLE_ID}|g" Scripts/entitlements-trollstore-tunnel.plist > "${RESOLVED_EXT_ENT}"
+
+echo "==> Embedding TrollStore entitlements with ldid"
+ldid -S"${RESOLVED_EXT_ENT}" "${EXT_BIN}"
+ldid -S"${RESOLVED_APP_ENT}" "${APP_BIN}"
+
+echo "==> Packaging ${IPA_PATH}"
+(
+  cd "${BUILD_DIR}"
+  zip -qry "${IPA_PATH}" Payload
+)
+
+shasum -a 256 "${IPA_PATH}" > "${IPA_PATH}.sha256"
+
+echo "==> Verifying XenZVPN.ipa contents and entitlements"
+unzip -l "${IPA_PATH}" | grep -E "XenZVPN\.app/XenZVPN$|XenZVPNTunnel\.appex/XenZVPNTunnel$"
+
+APP_ENT_DUMP="$(ldid -e "${APP_BIN}")"
+EXT_ENT_DUMP="$(ldid -e "${EXT_BIN}")"
+echo "--- App Entitlements ---"
+echo "${APP_ENT_DUMP}"
+echo "--- Extension Entitlements ---"
+echo "${EXT_ENT_DUMP}"
+
+echo "${APP_ENT_DUMP}" | grep -q "packet-tunnel-provider"
+echo "${APP_ENT_DUMP}" | grep -q "group.${RESOLVED_BUNDLE_ID}"
+echo "${EXT_ENT_DUMP}" | grep -q "packet-tunnel-provider"
+echo "${EXT_ENT_DUMP}" | grep -q "group.${RESOLVED_BUNDLE_ID}"
+
+echo "==> SUCCESS: Created ${IPA_PATH}"
+cat "${IPA_PATH}.sha256"

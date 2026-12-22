@@ -1,0 +1,29 @@
+# Generated Xcode project
+*.xcodeproj
+*.xcworkspace
+
+# Built binaries & frameworks
+Frameworks/Libbox.xcframework
+dist/
+build/
+.build/
+DerivedData/
+*.ipa
+*.xcarchive
+*.dSYM.zip
+*.dSYM
+
+# Swift Package Manager
+.swiftpm/
+Package.resolved
+
+# macOS / Xcode user state
+.DS_Store
+xcuserdata/
+*.xccheckout
+*.moved-aside
+*.xcuserstate
+
+# Temporary
+tmp/
+*.tmp

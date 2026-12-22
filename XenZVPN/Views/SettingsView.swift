@@ -1,0 +1,153 @@
+import Libbox
+import SwiftUI
+import XenZCore
+
+struct SettingsView: View {
+    @EnvironmentObject private var subscriptionService: SubscriptionService
+    @EnvironmentObject private var vpnManager: VPNConnectionManager
+    @EnvironmentObject private var storeKitManager: StoreKitManager
+
+    @State private var showPaywall = false
+    @State private var bypassDomainsText = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Button {
+                        showPaywall = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: storeKitManager.isPro ? "crown.fill" : "sparkles")
+                                .font(.title2)
+                                .foregroundStyle(storeKitManager.isPro ? XenZTheme.amber : XenZTheme.cyan)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(storeKitManager.isPro ? "XenZVPN Pro Active" : "XenZVPN Pro")
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
+                                Text(storeKitManager.isPro ? "Manage or restore your subscription" : "StoreKit 2 subscription scaffolding & plans")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("Routing & Tunnel") {
+                    Picker("TUN Stack", selection: binding(\.tunStack)) {
+                        ForEach(TUNStack.allCases) { stack in
+                            Text(stack.displayName).tag(stack)
+                        }
+                    }
+
+                    Stepper("TUN MTU: \(subscriptionService.settings.tunMTU)", value: binding(\.tunMTU), in: 1280...9000, step: 10)
+
+                    Toggle("Bypass LAN & Private IPs", isOn: binding(\.bypassLAN))
+                    Toggle("Enable IPv6 Tunnel", isOn: binding(\.enableIPv6))
+                    Toggle("Auto-Select Fastest (urltest)", isOn: binding(\.autoSelectFastest))
+                    Toggle("Connect On Demand", isOn: Binding(
+                        get: { subscriptionService.settings.onDemandEnabled },
+                        set: { value in
+                            subscriptionService.updateSettings { $0.onDemandEnabled = value }
+                            Task { await vpnManager.updateOnDemand(enabled: value) }
+                        }
+                    ))
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("DNS") {
+                    HStack {
+                        Text("Remote DNS")
+                        Spacer()
+                        TextField("1.1.1.1", text: binding(\.remoteDNS))
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.subheadline.monospaced())
+                    }
+                    HStack {
+                        Text("Direct DNS")
+                        Spacer()
+                        TextField("1.1.1.1", text: binding(\.directDNS))
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.subheadline.monospaced())
+                    }
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("Custom Bypass Domains") {
+                    TextField("example.com, internal.local", text: $bypassDomainsText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.subheadline.monospaced())
+                        .onChange(of: bypassDomainsText) { newValue in
+                            let domains = newValue
+                                .split(separator: ",")
+                                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                .filter { !$0.isEmpty }
+                            subscriptionService.updateSettings { $0.customBypassDomains = domains }
+                        }
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("Subscriptions & Logging") {
+                    Toggle("Auto-Update on Launch", isOn: binding(\.autoUpdateOnLaunch))
+                    Picker("Log Level", selection: binding(\.logLevel)) {
+                        Text("Trace").tag("trace")
+                        Text("Debug").tag("debug")
+                        Text("Info").tag("info")
+                        Text("Warn").tag("warn")
+                        Text("Error").tag("error")
+                    }
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("Diagnostics") {
+                    infoRow("Core Engine", "sing-box \(LibboxVersion())")
+                    infoRow("Bundle ID", SharedContainerStore.shared.baseBundleIdentifier)
+                    infoRow("Tunnel ID", SharedContainerStore.shared.tunnelBundleIdentifier)
+                    infoRow("App Group", SharedContainerStore.shared.appGroupIdentifier)
+                    infoRow("Container", SharedContainerStore.shared.isUsingAppGroup ? "Shared App Group" : "Fallback Sandbox")
+                }
+                .listRowBackground(XenZTheme.card)
+            }
+            .scrollContentBackground(.hidden)
+            .background(XenZTheme.background)
+            .navigationTitle("Settings")
+            .onAppear {
+                bypassDomainsText = subscriptionService.settings.customBypassDomains.joined(separator: ", ")
+            }
+            .sheet(isPresented: $showPaywall) {
+                PaywallView()
+            }
+        }
+    }
+
+    private func binding<Value>(_ keyPath: WritableKeyPath<VPNSettings, Value>) -> Binding<Value> {
+        Binding(
+            get: { subscriptionService.settings[keyPath: keyPath] },
+            set: { newValue in
+                subscriptionService.updateSettings { $0[keyPath: keyPath] = newValue }
+            }
+        )
+    }
+
+    private func infoRow(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(value)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+}

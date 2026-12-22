@@ -1,0 +1,647 @@
+import Foundation
+
+public enum Base64Helper {
+    public static func decodeData(_ input: String) -> Data? {
+        let stripped = input
+            .components(separatedBy: .whitespacesAndNewlines)
+            .joined()
+        guard !stripped.isEmpty else { return nil }
+
+        // Handle URL-safe Base64 variants and missing padding
+        var normalized = stripped
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+
+        let remainder = normalized.count % 4
+        if remainder != 0 {
+            normalized.append(String(repeating: "=", count: 4 - remainder))
+        }
+        return Data(base64Encoded: normalized, options: [.ignoreUnknownCharacters])
+    }
+
+    public static func decodeString(_ input: String) -> String? {
+        guard let data = decodeData(input) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    public static func looksLikeBase64Payload(_ input: String) -> Bool {
+        let cleaned = input.components(separatedBy: .whitespacesAndNewlines).joined()
+        guard cleaned.count >= 16, !cleaned.contains("://") else { return false }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-")
+        guard cleaned.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
+        guard let decoded = decodeString(cleaned) else { return false }
+        return decoded.contains("://")
+    }
+}
+
+public enum URIProtocolParsers {
+    public static func parseNode(from rawURI: String, subscriptionID: UUID? = nil) -> VPNNode? {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("vless://") {
+            return parseVLESS(trimmed, subscriptionID: subscriptionID)
+        } else if lower.hasPrefix("vmess://") {
+            return parseVMess(trimmed, subscriptionID: subscriptionID)
+        } else if lower.hasPrefix("trojan://") {
+            return parseTrojan(trimmed, subscriptionID: subscriptionID)
+        } else if lower.hasPrefix("ss://") {
+            return parseShadowsocks(trimmed, subscriptionID: subscriptionID)
+        } else if lower.hasPrefix("hy2://") || lower.hasPrefix("hysteria2://") {
+            return parseHysteria2(trimmed, subscriptionID: subscriptionID)
+        } else if lower.hasPrefix("wg://") || lower.hasPrefix("wireguard://") {
+            return parseWireGuardURI(trimmed, subscriptionID: subscriptionID)
+        }
+        return nil
+    }
+
+    public static func parseWireGuardConf(_ text: String, fallbackName: String = "WireGuard", subscriptionID: UUID? = nil) -> [VPNNode] {
+        var privateKey: String?
+        var addresses: [String] = []
+        var mtu: Int?
+        var peers: [[String: String]] = []
+
+        enum Section {
+            case none
+            case interface
+            case peer
+        }
+        var section: Section = .none
+        var currentPeer: [String: String] = [:]
+
+        func flushPeer() {
+            if !currentPeer.isEmpty {
+                peers.append(currentPeer)
+                currentPeer = [:]
+            }
+        }
+
+        for rawLine in text.components(separatedBy: .newlines) {
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let hashIdx = line.firstIndex(of: "#") {
+                line = String(line[..<hashIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let semiIdx = line.firstIndex(of: ";") {
+                line = String(line[..<semiIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard !line.isEmpty else { continue }
+
+            let lower = line.lowercased()
+            if lower == "[interface]" {
+                flushPeer()
+                section = .interface
+                continue
+            } else if lower == "[peer]" {
+                flushPeer()
+                section = .peer
+                continue
+            }
+
+            let parts = line.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let key = parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let val = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+
+            switch section {
+            case .interface:
+                switch key {
+                case "privatekey":
+                    privateKey = val
+                case "address":
+                    addresses.append(contentsOf: val.split(separator: ",").map {
+                        $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }.filter { !$0.isEmpty })
+                case "mtu":
+                    mtu = Int(val)
+                default:
+                    break
+                }
+            case .peer:
+                currentPeer[key] = val
+            case .none:
+                break
+            }
+        }
+        flushPeer()
+
+        guard let privateKey, !privateKey.isEmpty, !peers.isEmpty else { return [] }
+        let localAddrs = addresses.isEmpty ? ["10.0.0.2/32"] : addresses
+
+        var nodes: [VPNNode] = []
+        for (index, peer) in peers.enumerated() {
+            guard let pubKey = peer["publickey"], !pubKey.isEmpty,
+                  let endpoint = peer["endpoint"],
+                  let (host, port) = splitHostPort(endpoint)
+            else {
+                continue
+            }
+            let psk = nonEmpty(peer["presharedkey"])
+            let allowed = peer["allowedips"]?.split(separator: ",").map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty }
+            let reserved = parseReserved(peer["reserved"])
+            let name = peers.count == 1 ? fallbackName : "\(fallbackName) #\(index + 1)"
+
+            nodes.append(VPNNode(
+                name: name,
+                protocol: .wireguard,
+                server: host,
+                port: port,
+                privateKey: privateKey,
+                publicKey: pubKey,
+                preSharedKey: psk,
+                localAddresses: localAddrs,
+                mtu: mtu ?? 1420,
+                reserved: reserved,
+                allowedIPs: (allowed?.isEmpty == false) ? allowed : ["0.0.0.0/0", "::/0"],
+                subscriptionID: subscriptionID,
+                originalURI: text
+            ))
+        }
+        return nodes
+    }
+
+    // MARK: - VLESS
+
+    private static func parseVLESS(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        guard let components = URLComponents(string: uri),
+              let uuid = nonEmpty(components.user),
+              let host = nonEmpty(components.host),
+              let port = components.port, port > 0
+        else {
+            return nil
+        }
+
+        let params = queryDictionary(components)
+        let name = decodedFragment(components.fragment) ?? "VLESS \(host)"
+        let security = params["security"]?.lowercased() ?? "none"
+        let tlsEnabled = security == "tls" || security == "reality"
+        let tls = tlsEnabled ? VPNTLSConfig(
+            enabled: true,
+            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? host,
+            insecure: parseBool(params["allowinsecure"] ?? params["insecure"]),
+            alpn: parseCSV(params["alpn"]),
+            fingerprint: nonEmpty(params["fp"]),
+            realityPublicKey: nonEmpty(params["pbk"]),
+            realityShortId: nonEmpty(params["sid"])
+        ) : nil
+
+        let transport = parseTransport(
+            typeString: params["type"] ?? "tcp",
+            path: params["path"],
+            host: params["host"],
+            serviceName: params["servicename"]
+        )
+
+        return VPNNode(
+            name: name,
+            protocol: .vless,
+            server: cleanIPv6Host(host),
+            port: port,
+            uuid: uuid,
+            flow: nonEmpty(params["flow"]),
+            packetEncoding: nonEmpty(params["packetencoding"]),
+            transport: transport,
+            tls: tls,
+            subscriptionID: subscriptionID,
+            originalURI: uri
+        )
+    }
+
+    // MARK: - VMess (V2RayN JSON + URI fallback)
+
+    private static func parseVMess(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        let body = String(uri.dropFirst("vmess://".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Check V2RayN Base64 JSON format first
+        let payloadWithoutFragment = body.split(separator: "#", maxSplits: 1).first.map(String.init) ?? body
+        if let jsonData = Base64Helper.decodeData(payloadWithoutFragment),
+           let dict = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any],
+           let host = nonEmpty(stringValue(dict["add"])),
+           let port = intValue(dict["port"]), port > 0,
+           let uuid = nonEmpty(stringValue(dict["id"]))
+        {
+            let name = nonEmpty(stringValue(dict["ps"])) ?? "VMess \(host)"
+            let alterId = intValue(dict["aid"]) ?? 0
+            let security = nonEmpty(stringValue(dict["scy"])) ?? "auto"
+            let tlsFlag = stringValue(dict["tls"])?.lowercased() ?? ""
+            let tlsEnabled = tlsFlag == "tls" || tlsFlag == "1" || tlsFlag == "true"
+            let sni = nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(stringValue(dict["host"])) ?? host
+            let tls = tlsEnabled ? VPNTLSConfig(
+                enabled: true,
+                serverName: sni,
+                insecure: parseBool(stringValue(dict["allowInsecure"]) ?? stringValue(dict["insecure"])),
+                alpn: parseCSV(stringValue(dict["alpn"])),
+                fingerprint: nonEmpty(stringValue(dict["fp"]))
+            ) : nil
+
+            let net = stringValue(dict["net"]) ?? "tcp"
+            let transport = parseTransport(
+                typeString: net,
+                path: stringValue(dict["path"]),
+                host: stringValue(dict["host"]),
+                serviceName: stringValue(dict["path"])
+            )
+
+            return VPNNode(
+                name: name,
+                protocol: .vmess,
+                server: cleanIPv6Host(host),
+                port: port,
+                uuid: uuid,
+                security: security,
+                alterId: alterId,
+                transport: transport,
+                tls: tls,
+                subscriptionID: subscriptionID,
+                originalURI: uri
+            )
+        }
+
+        // Standard URI fallback: vmess://uuid@host:port?...#name
+        guard let components = URLComponents(string: uri),
+              let uuid = nonEmpty(components.user),
+              let host = nonEmpty(components.host),
+              let port = components.port, port > 0
+        else {
+            return nil
+        }
+
+        let params = queryDictionary(components)
+        let name = decodedFragment(components.fragment) ?? "VMess \(host)"
+        let security = params["security"]?.lowercased() ?? ""
+        let tlsEnabled = security == "tls" || parseBool(params["tls"])
+        let tls = tlsEnabled ? VPNTLSConfig(
+            enabled: true,
+            serverName: nonEmpty(params["sni"]) ?? host,
+            insecure: parseBool(params["allowinsecure"] ?? params["insecure"]),
+            alpn: parseCSV(params["alpn"]),
+            fingerprint: nonEmpty(params["fp"])
+        ) : nil
+        let transport = parseTransport(
+            typeString: params["type"] ?? params["net"] ?? "tcp",
+            path: params["path"],
+            host: params["host"],
+            serviceName: params["servicename"]
+        )
+
+        return VPNNode(
+            name: name,
+            protocol: .vmess,
+            server: cleanIPv6Host(host),
+            port: port,
+            uuid: uuid,
+            security: nonEmpty(params["encryption"]) ?? "auto",
+            alterId: Int(params["aid"] ?? "0") ?? 0,
+            transport: transport,
+            tls: tls,
+            subscriptionID: subscriptionID,
+            originalURI: uri
+        )
+    }
+
+    // MARK: - Trojan
+
+    private static func parseTrojan(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        guard let components = URLComponents(string: uri),
+              let password = nonEmpty(components.user?.removingPercentEncoding ?? components.user),
+              let host = nonEmpty(components.host),
+              let port = components.port, port > 0
+        else {
+            return nil
+        }
+
+        let params = queryDictionary(components)
+        let name = decodedFragment(components.fragment) ?? "Trojan \(host)"
+        let sec = params["security"]?.lowercased()
+        let tlsEnabled = sec != "none"
+        let tls = tlsEnabled ? VPNTLSConfig(
+            enabled: true,
+            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? host,
+            insecure: parseBool(params["allowinsecure"] ?? params["insecure"]),
+            alpn: parseCSV(params["alpn"]),
+            fingerprint: nonEmpty(params["fp"]),
+            realityPublicKey: nonEmpty(params["pbk"]),
+            realityShortId: nonEmpty(params["sid"])
+        ) : nil
+
+        let transport = parseTransport(
+            typeString: params["type"] ?? "tcp",
+            path: params["path"],
+            host: params["host"],
+            serviceName: params["servicename"]
+        )
+
+        return VPNNode(
+            name: name,
+            protocol: .trojan,
+            server: cleanIPv6Host(host),
+            port: port,
+            password: password,
+            transport: transport,
+            tls: tls,
+            subscriptionID: subscriptionID,
+            originalURI: uri
+        )
+    }
+
+    // MARK: - Shadowsocks (SIP002 & Legacy)
+
+    private static func parseShadowsocks(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        var rest = String(uri.dropFirst("ss://".count))
+        var fragmentName: String?
+        if let hashIdx = rest.firstIndex(of: "#") {
+            fragmentName = decodedFragment(String(rest[rest.index(after: hashIdx)...]))
+            rest = String(rest[..<hashIdx])
+        }
+
+        // Strip query params (e.g. ?plugin=...) if present
+        if let qIdx = rest.firstIndex(of: "?") {
+            rest = String(rest[..<qIdx])
+        }
+
+        var method: String?
+        var password: String?
+        var host: String?
+        var port: Int?
+
+        if let atIdx = rest.lastIndex(of: "@") {
+            // SIP002: base64(method:password)@host:port or plaintext method:password@host:port
+            let userInfoRaw = String(rest[..<atIdx])
+            let serverPart = String(rest[rest.index(after: atIdx)...])
+            guard let (h, p) = splitHostPort(serverPart) else { return nil }
+            host = h
+            port = p
+
+            let decodedUser = userInfoRaw.removingPercentEncoding ?? userInfoRaw
+            let credentials: String
+            if let b64 = Base64Helper.decodeString(decodedUser), b64.contains(":") {
+                credentials = b64
+            } else {
+                credentials = decodedUser
+            }
+            let pair = credentials.split(separator: ":", maxSplits: 1)
+            guard pair.count == 2 else { return nil }
+            method = String(pair[0])
+            password = String(pair[1])
+        } else {
+            // Legacy: ss://base64(method:password@host:port)
+            guard let decoded = Base64Helper.decodeString(rest),
+                  let atIdx = decoded.lastIndex(of: "@")
+            else {
+                return nil
+            }
+            let credentials = String(decoded[..<atIdx])
+            let serverPart = String(decoded[decoded.index(after: atIdx)...])
+            guard let (h, p) = splitHostPort(serverPart) else { return nil }
+            let pair = credentials.split(separator: ":", maxSplits: 1)
+            guard pair.count == 2 else { return nil }
+            method = String(pair[0])
+            password = String(pair[1])
+            host = h
+            port = p
+        }
+
+        guard let finalHost = nonEmpty(host),
+              let finalPort = port, finalPort > 0,
+              let finalMethod = nonEmpty(method),
+              let finalPassword = password
+        else {
+            return nil
+        }
+
+        return VPNNode(
+            name: fragmentName ?? "SS \(finalHost)",
+            protocol: .shadowsocks,
+            server: cleanIPv6Host(finalHost),
+            port: finalPort,
+            password: finalPassword,
+            method: finalMethod,
+            subscriptionID: subscriptionID,
+            originalURI: uri
+        )
+    }
+
+    // MARK: - Hysteria2
+
+    private static func parseHysteria2(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        let normalizedURI = uri.lowercased().hasPrefix("hy2://")
+            ? "hysteria2://" + uri.dropFirst("hy2://".count)
+            : uri
+        guard let components = URLComponents(string: normalizedURI),
+              let host = nonEmpty(components.host),
+              let port = components.port ?? 443 as Int?, port > 0
+        else {
+            return nil
+        }
+
+        let password: String
+        if let user = components.user, !user.isEmpty {
+            if let pass = components.password, !pass.isEmpty {
+                password = "\(user.removingPercentEncoding ?? user):\(pass.removingPercentEncoding ?? pass)"
+            } else {
+                password = user.removingPercentEncoding ?? user
+            }
+        } else {
+            password = ""
+        }
+
+        let params = queryDictionary(components)
+        let name = decodedFragment(components.fragment) ?? "Hysteria2 \(host)"
+        let tls = VPNTLSConfig(
+            enabled: true,
+            serverName: nonEmpty(params["sni"]) ?? host,
+            insecure: parseBool(params["insecure"] ?? params["allowinsecure"]),
+            alpn: parseCSV(params["alpn"])
+        )
+
+        let obfsType = nonEmpty(params["obfs"])?.lowercased()
+        let obfsPassword = nonEmpty(params["obfs-password"] ?? params["obfs_password"])
+
+        return VPNNode(
+            name: name,
+            protocol: .hysteria2,
+            server: cleanIPv6Host(host),
+            port: port,
+            password: password,
+            obfsType: obfsType == "none" ? nil : obfsType,
+            obfsPassword: obfsPassword,
+            upMbps: parseMbps(params["upmbps"] ?? params["up"]),
+            downMbps: parseMbps(params["downmbps"] ?? params["down"]),
+            tls: tls,
+            subscriptionID: subscriptionID,
+            originalURI: uri
+        )
+    }
+
+    // MARK: - WireGuard URI
+
+    private static func parseWireGuardURI(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        guard let components = URLComponents(string: uri),
+              let host = nonEmpty(components.host),
+              let port = components.port, port > 0,
+              let privateKey = nonEmpty(components.user?.removingPercentEncoding ?? components.user)
+        else {
+            return nil
+        }
+
+        let params = queryDictionary(components)
+        guard let publicKey = nonEmpty(params["publickey"]) else { return nil }
+        let name = decodedFragment(components.fragment) ?? "WireGuard \(host)"
+        let localAddrs = parseCSV(params["address"])
+        let mtu = params["mtu"].flatMap(Int.init) ?? 1420
+        let reserved = parseReserved(params["reserved"])
+
+        return VPNNode(
+            name: name,
+            protocol: .wireguard,
+            server: cleanIPv6Host(host),
+            port: port,
+            privateKey: privateKey,
+            publicKey: publicKey,
+            preSharedKey: nonEmpty(params["presharedkey"]),
+            localAddresses: localAddrs.isEmpty ? ["10.0.0.2/32"] : localAddrs,
+            mtu: mtu,
+            reserved: reserved,
+            allowedIPs: ["0.0.0.0/0", "::/0"],
+            subscriptionID: subscriptionID,
+            originalURI: uri
+        )
+    }
+
+    // MARK: - Shared Helpers
+
+    private static func parseTransport(
+        typeString: String,
+        path: String?,
+        host: String?,
+        serviceName: String?
+    ) -> VPNTransportConfig? {
+        let lower = typeString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "", "tcp", "raw", "none":
+            return nil
+        case "ws", "websocket":
+            return VPNTransportConfig(
+                type: .ws,
+                path: nonEmpty(path?.removingPercentEncoding ?? path) ?? "/",
+                host: nonEmpty(host)
+            )
+        case "grpc":
+            return VPNTransportConfig(
+                type: .grpc,
+                serviceName: nonEmpty(serviceName) ?? nonEmpty(path) ?? ""
+            )
+        case "http", "h2":
+            return VPNTransportConfig(
+                type: .http,
+                path: nonEmpty(path?.removingPercentEncoding ?? path) ?? "/",
+                host: nonEmpty(host)
+            )
+        case "httpupgrade":
+            return VPNTransportConfig(
+                type: .httpupgrade,
+                path: nonEmpty(path?.removingPercentEncoding ?? path) ?? "/",
+                host: nonEmpty(host)
+            )
+        default:
+            return nil
+        }
+    }
+
+    private static func queryDictionary(_ components: URLComponents) -> [String: String] {
+        var result: [String: String] = [:]
+        for item in components.queryItems ?? [] {
+            result[item.name.lowercased()] = item.value ?? ""
+        }
+        return result
+    }
+
+    private static func decodedFragment(_ fragment: String?) -> String? {
+        guard let fragment = nonEmpty(fragment) else { return nil }
+        let replaced = fragment.replacingOccurrences(of: "+", with: " ")
+        return nonEmpty(replaced.removingPercentEncoding ?? replaced)
+    }
+
+    private static func splitHostPort(_ value: String) -> (String, Int)? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("[") {
+            guard let closeIdx = trimmed.firstIndex(of: "]") else { return nil }
+            let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
+            let afterBracket = trimmed[trimmed.index(after: closeIdx)...]
+            guard afterBracket.hasPrefix(":"),
+                  let port = Int(afterBracket.dropFirst()), port > 0
+            else {
+                return nil
+            }
+            return (host, port)
+        }
+        guard let colonIdx = trimmed.lastIndex(of: ":") else { return nil }
+        let host = String(trimmed[..<colonIdx])
+        guard !host.isEmpty,
+              let port = Int(trimmed[trimmed.index(after: colonIdx)...]), port > 0
+        else {
+            return nil
+        }
+        return (host, port)
+    }
+
+    private static func cleanIPv6Host(_ host: String) -> String {
+        host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    }
+
+    private static func parseCSV(_ value: String?) -> [String] {
+        guard let value = nonEmpty(value) else { return [] }
+        return value
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func parseBool(_ value: String?) -> Bool {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return value == "1" || value == "true" || value == "yes"
+    }
+
+    private static func parseMbps(_ value: String?) -> Int? {
+        guard let raw = nonEmpty(value)?.lowercased() else { return nil }
+        let digits = raw.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+        return Int(digits)
+    }
+
+    private static func parseReserved(_ value: String?) -> [Int]? {
+        guard let value = nonEmpty(value) else { return nil }
+        let ints = value
+            .split(separator: ",")
+            .compactMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .filter { (0...255).contains($0) }
+        return ints.count == 3 ? ints : nil
+    }
+
+    private static func stringValue(_ value: Any?) -> String? {
+        switch value {
+        case let s as String: return s
+        case let n as NSNumber: return n.stringValue
+        default: return nil
+        }
+    }
+
+    private static func intValue(_ value: Any?) -> Int? {
+        switch value {
+        case let i as Int: return i
+        case let n as NSNumber: return n.intValue
+        case let s as String: return Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        default: return nil
+        }
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+}

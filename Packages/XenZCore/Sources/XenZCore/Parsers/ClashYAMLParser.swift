@@ -1,0 +1,250 @@
+import Foundation
+import Yams
+
+public enum ClashYAMLParser {
+    public static func parse(yamlString: String, subscriptionID: UUID? = nil) -> [VPNNode] {
+        guard let root = try? Yams.load(yaml: yamlString) as? [String: Any],
+              let proxies = root["proxies"] as? [[String: Any]]
+        else {
+            return []
+        }
+
+        return proxies.compactMap { proxy in
+            parseProxy(proxy, subscriptionID: subscriptionID)
+        }
+    }
+
+    private static func parseProxy(_ dict: [String: Any], subscriptionID: UUID?) -> VPNNode? {
+        guard let type = stringValue(dict["type"])?.lowercased(),
+              let name = nonEmpty(stringValue(dict["name"])),
+              let server = nonEmpty(stringValue(dict["server"])),
+              let port = intValue(dict["port"]), port > 0
+        else {
+            return nil
+        }
+
+        switch type {
+        case "vless":
+            guard let uuid = nonEmpty(stringValue(dict["uuid"])) else { return nil }
+            let tlsEnabled = boolValue(dict["tls"])
+            let realityOpts = dict["reality-opts"] as? [String: Any]
+            let tls = tlsEnabled ? VPNTLSConfig(
+                enabled: true,
+                serverName: nonEmpty(stringValue(dict["servername"])) ?? server,
+                insecure: boolValue(dict["skip-cert-verify"]),
+                alpn: stringArray(dict["alpn"]),
+                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"])),
+                realityPublicKey: nonEmpty(stringValue(realityOpts?["public-key"])),
+                realityShortId: nonEmpty(stringValue(realityOpts?["short-id"]))
+            ) : nil
+            return VPNNode(
+                name: name,
+                protocol: .vless,
+                server: server,
+                port: port,
+                uuid: uuid,
+                flow: nonEmpty(stringValue(dict["flow"])),
+                packetEncoding: nonEmpty(stringValue(dict["packet-encoding"])),
+                transport: parseClashTransport(dict),
+                tls: tls,
+                subscriptionID: subscriptionID
+            )
+
+        case "vmess":
+            guard let uuid = nonEmpty(stringValue(dict["uuid"])) else { return nil }
+            let tlsEnabled = boolValue(dict["tls"])
+            let tls = tlsEnabled ? VPNTLSConfig(
+                enabled: true,
+                serverName: nonEmpty(stringValue(dict["servername"])) ?? server,
+                insecure: boolValue(dict["skip-cert-verify"]),
+                alpn: stringArray(dict["alpn"]),
+                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"]))
+            ) : nil
+            return VPNNode(
+                name: name,
+                protocol: .vmess,
+                server: server,
+                port: port,
+                uuid: uuid,
+                security: nonEmpty(stringValue(dict["cipher"])) ?? "auto",
+                alterId: intValue(dict["alterId"]) ?? 0,
+                transport: parseClashTransport(dict),
+                tls: tls,
+                subscriptionID: subscriptionID
+            )
+
+        case "trojan":
+            guard let password = nonEmpty(stringValue(dict["password"])) else { return nil }
+            let tls = VPNTLSConfig(
+                enabled: true,
+                serverName: nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(stringValue(dict["servername"])) ?? server,
+                insecure: boolValue(dict["skip-cert-verify"]),
+                alpn: stringArray(dict["alpn"]),
+                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"]))
+            )
+            return VPNNode(
+                name: name,
+                protocol: .trojan,
+                server: server,
+                port: port,
+                password: password,
+                transport: parseClashTransport(dict),
+                tls: tls,
+                subscriptionID: subscriptionID
+            )
+
+        case "ss", "shadowsocks":
+            guard let cipher = nonEmpty(stringValue(dict["cipher"])),
+                  let password = stringValue(dict["password"])
+            else {
+                return nil
+            }
+            return VPNNode(
+                name: name,
+                protocol: .shadowsocks,
+                server: server,
+                port: port,
+                password: password,
+                method: cipher,
+                subscriptionID: subscriptionID
+            )
+
+        case "hysteria2", "hy2":
+            guard let password = stringValue(dict["password"]) else { return nil }
+            let tls = VPNTLSConfig(
+                enabled: true,
+                serverName: nonEmpty(stringValue(dict["sni"])) ?? server,
+                insecure: boolValue(dict["skip-cert-verify"]),
+                alpn: stringArray(dict["alpn"])
+            )
+            return VPNNode(
+                name: name,
+                protocol: .hysteria2,
+                server: server,
+                port: port,
+                password: password,
+                obfsType: nonEmpty(stringValue(dict["obfs"])),
+                obfsPassword: nonEmpty(stringValue(dict["obfs-password"])),
+                upMbps: parseMbps(dict["up"]),
+                downMbps: parseMbps(dict["down"]),
+                tls: tls,
+                subscriptionID: subscriptionID
+            )
+
+        case "wireguard", "wg":
+            guard let privateKey = nonEmpty(stringValue(dict["private-key"])),
+                  let publicKey = nonEmpty(stringValue(dict["public-key"]))
+            else {
+                return nil
+            }
+            var addresses: [String] = []
+            if let ip = nonEmpty(stringValue(dict["ip"])) {
+                addresses.append(ip.contains("/") ? ip : "\(ip)/32")
+            }
+            if let ipv6 = nonEmpty(stringValue(dict["ipv6"])) {
+                addresses.append(ipv6.contains("/") ? ipv6 : "\(ipv6)/128")
+            }
+            let reserved = (dict["reserved"] as? [Any])?.compactMap { intValue($0) }
+
+            return VPNNode(
+                name: name,
+                protocol: .wireguard,
+                server: server,
+                port: port,
+                privateKey: privateKey,
+                publicKey: publicKey,
+                preSharedKey: nonEmpty(stringValue(dict["pre-shared-key"]) ?? stringValue(dict["preshared-key"])),
+                localAddresses: addresses.isEmpty ? ["10.0.0.2/32"] : addresses,
+                mtu: intValue(dict["mtu"]) ?? 1420,
+                reserved: (reserved?.count == 3) ? reserved : nil,
+                allowedIPs: ["0.0.0.0/0", "::/0"],
+                subscriptionID: subscriptionID
+            )
+
+        default:
+            return nil
+        }
+    }
+
+    private static func parseClashTransport(_ dict: [String: Any]) -> VPNTransportConfig? {
+        guard let network = stringValue(dict["network"])?.lowercased() else { return nil }
+        switch network {
+        case "ws":
+            let opts = dict["ws-opts"] as? [String: Any]
+            let headers = opts?["headers"] as? [String: Any]
+            var strHeaders: [String: String] = [:]
+            headers?.forEach { strHeaders[$0.key] = String(describing: $0.value) }
+            let host = strHeaders["Host"] ?? strHeaders["host"]
+            return VPNTransportConfig(
+                type: .ws,
+                path: nonEmpty(stringValue(opts?["path"])) ?? "/",
+                host: nonEmpty(host),
+                headers: strHeaders.isEmpty ? nil : strHeaders
+            )
+        case "grpc":
+            let opts = dict["grpc-opts"] as? [String: Any]
+            return VPNTransportConfig(
+                type: .grpc,
+                serviceName: nonEmpty(stringValue(opts?["grpc-service-name"])) ?? ""
+            )
+        case "h2", "http":
+            let opts = dict["h2-opts"] as? [String: Any] ?? dict["http-opts"] as? [String: Any]
+            let pathVal = (opts?["path"] as? [String])?.first ?? stringValue(opts?["path"])
+            let hostVal = (opts?["host"] as? [String])?.first ?? stringValue(opts?["host"])
+            return VPNTransportConfig(
+                type: .http,
+                path: nonEmpty(pathVal) ?? "/",
+                host: nonEmpty(hostVal)
+            )
+        default:
+            return nil
+        }
+    }
+
+    private static func stringValue(_ value: Any?) -> String? {
+        switch value {
+        case let s as String: return s
+        case let n as NSNumber: return n.stringValue
+        default: return nil
+        }
+    }
+
+    private static func intValue(_ value: Any?) -> Int? {
+        switch value {
+        case let i as Int: return i
+        case let n as NSNumber: return n.intValue
+        case let s as String: return Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        default: return nil
+        }
+    }
+
+    private static func boolValue(_ value: Any?) -> Bool {
+        switch value {
+        case let b as Bool: return b
+        case let n as NSNumber: return n.boolValue
+        case let s as String:
+            let l = s.lowercased()
+            return l == "true" || l == "1" || l == "yes"
+        default: return false
+        }
+    }
+
+    private static func stringArray(_ value: Any?) -> [String] {
+        guard let arr = value as? [Any] else { return [] }
+        return arr.compactMap { nonEmpty(stringValue($0)) }
+    }
+
+    private static func parseMbps(_ value: Any?) -> Int? {
+        if let i = intValue(value) { return i }
+        guard let s = stringValue(value) else { return nil }
+        let digits = s.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+        return Int(digits)
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+}

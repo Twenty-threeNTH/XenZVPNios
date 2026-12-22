@@ -1,0 +1,518 @@
+import Foundation
+import Libbox
+import Network
+import NetworkExtension
+import os.log
+import UIKit
+import UserNotifications
+
+public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandServerHandlerProtocol {
+    private static let logger = Logger(subsystem: "com.xenzvpn.ios.tunnel", category: "TunnelPlatformInterface")
+    private unowned let tunnel: PacketTunnelProvider
+    private var networkSettings: NEPacketTunnelNetworkSettings?
+    private var nwMonitor: NWPathMonitor?
+    private var lastNetworkPath: String?
+
+    init(_ tunnel: PacketTunnelProvider) {
+        self.tunnel = tunnel
+    }
+
+    // MARK: - TUN Setup
+
+    public func openTun(_ options: LibboxTunOptionsProtocol?, ret0_: UnsafeMutablePointer<Int32>?) throws {
+        try runBlocking { [self] in
+            try await openTunAsync(options, ret0_)
+        }
+    }
+
+    private func openTunAsync(_ options: LibboxTunOptionsProtocol?, _ ret0_: UnsafeMutablePointer<Int32>?) async throws {
+        guard let options else {
+            throw NSError(domain: "TunnelPlatformInterface", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Nil LibboxTunOptions",
+            ])
+        }
+        guard let ret0_ else {
+            throw NSError(domain: "TunnelPlatformInterface", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Nil return file descriptor pointer",
+            ])
+        }
+
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+        let mtu = options.getMTU()
+        if mtu > 0 {
+            settings.mtu = NSNumber(value: mtu)
+        }
+
+        var ipv4Addresses: [String] = []
+        var ipv4Masks: [String] = []
+        var ipv4Prefixes: [LibboxRoutePrefix] = []
+        if let iter = options.getInet4Address() {
+            while iter.hasNext() {
+                if let prefix = iter.next() {
+                    ipv4Addresses.append(prefix.address())
+                    ipv4Masks.append(prefix.mask())
+                    ipv4Prefixes.append(prefix)
+                }
+            }
+        }
+
+        var ipv6Addresses: [String] = []
+        var ipv6PrefixLengths: [NSNumber] = []
+        if let iter = options.getInet6Address() {
+            while iter.hasNext() {
+                if let prefix = iter.next() {
+                    ipv6Addresses.append(prefix.address())
+                    ipv6PrefixLengths.append(NSNumber(value: prefix.prefix()))
+                }
+            }
+        }
+
+        if options.getAutoRoute() {
+            var dnsSettings: NEDNSSettings?
+            if options.getDNSMode()?.value != LibboxDNSModeDisabled {
+                let dnsIter = try options.getDNSServerAddress()
+                var dnsServers: [String] = []
+                while dnsIter.hasNext() {
+                    dnsServers.append(dnsIter.next())
+                }
+                if !dnsServers.isEmpty {
+                    dnsSettings = NEDNSSettings(servers: dnsServers)
+                }
+            }
+
+            if !ipv4Addresses.isEmpty {
+                let ipv4Settings = NEIPv4Settings(addresses: ipv4Addresses, subnetMasks: ipv4Masks)
+                var ipv4Routes: [NEIPv4Route] = []
+                var ipv4ExcludeRoutes: [NEIPv4Route] = []
+
+                if let routeIter = options.getInet4RouteAddress(), routeIter.hasNext() {
+                    while routeIter.hasNext() {
+                        if let prefix = routeIter.next() {
+                            ipv4Routes.append(NEIPv4Route(destinationAddress: prefix.address(), subnetMask: prefix.mask()))
+                        }
+                    }
+                } else {
+                    ipv4Routes.append(NEIPv4Route.default())
+                }
+
+                if let excludeIter = options.getInet4RouteExcludeAddress() {
+                    while excludeIter.hasNext() {
+                        if let prefix = excludeIter.next() {
+                            ipv4ExcludeRoutes.append(NEIPv4Route(destinationAddress: prefix.address(), subnetMask: prefix.mask()))
+                        }
+                    }
+                }
+
+                ipv4Settings.includedRoutes = ipv4Routes
+                ipv4Settings.excludedRoutes = ipv4ExcludeRoutes
+                settings.ipv4Settings = ipv4Settings
+
+                let hasDefaultRoute = ipv4Routes.contains {
+                    $0.destinationAddress == "0.0.0.0" && $0.destinationSubnetMask == "0.0.0.0"
+                }
+                if !hasDefaultRoute {
+                    dnsSettings?.matchDomains = [""]
+                    dnsSettings?.matchDomainsNoSearch = true
+                }
+            }
+
+            if !ipv6Addresses.isEmpty {
+                let ipv6Settings = NEIPv6Settings(addresses: ipv6Addresses, networkPrefixLengths: ipv6PrefixLengths)
+                var ipv6Routes: [NEIPv6Route] = []
+                var ipv6ExcludeRoutes: [NEIPv6Route] = []
+
+                if let routeIter = options.getInet6RouteAddress(), routeIter.hasNext() {
+                    while routeIter.hasNext() {
+                        if let prefix = routeIter.next() {
+                            ipv6Routes.append(NEIPv6Route(destinationAddress: prefix.address(), networkPrefixLength: NSNumber(value: prefix.prefix())))
+                        }
+                    }
+                } else {
+                    ipv6Routes.append(NEIPv6Route.default())
+                }
+
+                if let excludeIter = options.getInet6RouteExcludeAddress() {
+                    while excludeIter.hasNext() {
+                        if let prefix = excludeIter.next() {
+                            ipv6ExcludeRoutes.append(NEIPv6Route(destinationAddress: prefix.address(), networkPrefixLength: NSNumber(value: prefix.prefix())))
+                        }
+                    }
+                }
+
+                ipv6Settings.includedRoutes = ipv6Routes
+                ipv6Settings.excludedRoutes = ipv6ExcludeRoutes
+                settings.ipv6Settings = ipv6Settings
+            }
+
+            settings.dnsSettings = dnsSettings
+        } else {
+            if !ipv4Addresses.isEmpty {
+                let ipv4Settings = NEIPv4Settings(addresses: ipv4Addresses, subnetMasks: ipv4Masks)
+                var ipv4Routes: [NEIPv4Route] = []
+                for ipv4Prefix in ipv4Prefixes where ipv4Prefix.prefix() < 32 {
+                    var address = in_addr()
+                    var mask = in_addr()
+                    if inet_pton(AF_INET, ipv4Prefix.address(), &address) == 1,
+                       inet_pton(AF_INET, ipv4Prefix.mask(), &mask) == 1
+                    {
+                        var masked = in_addr(s_addr: address.s_addr & mask.s_addr)
+                        withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(INET_ADDRSTRLEN)) { buf in
+                            if let base = buf.baseAddress,
+                               inet_ntop(AF_INET, &masked, base, socklen_t(INET_ADDRSTRLEN)) != nil
+                            {
+                                ipv4Routes.append(NEIPv4Route(destinationAddress: String(cString: base), subnetMask: ipv4Prefix.mask()))
+                            }
+                        }
+                    }
+                }
+                ipv4Settings.includedRoutes = ipv4Routes
+                settings.ipv4Settings = ipv4Settings
+            }
+            if !ipv6Addresses.isEmpty {
+                settings.ipv6Settings = NEIPv6Settings(addresses: ipv6Addresses, networkPrefixLengths: ipv6PrefixLengths)
+            }
+        }
+
+        if options.isHTTPProxyEnabled() {
+            let proxySettings = NEProxySettings()
+            let server = NEProxyServer(address: options.getHTTPProxyServer(), port: Int(options.getHTTPProxyServerPort()))
+            proxySettings.httpServer = server
+            proxySettings.httpsServer = server
+            proxySettings.httpEnabled = true
+            proxySettings.httpsEnabled = true
+
+            var bypass: [String] = []
+            if let iter = options.getHTTPProxyBypassDomain() {
+                while iter.hasNext() {
+                    bypass.append(iter.next())
+                }
+            }
+            if !bypass.isEmpty {
+                proxySettings.exceptionList = bypass
+            }
+
+            var match: [String] = []
+            if let iter = options.getHTTPProxyMatchDomain() {
+                while iter.hasNext() {
+                    match.append(iter.next())
+                }
+            }
+            if !match.isEmpty {
+                proxySettings.matchDomains = match
+            }
+            settings.proxySettings = proxySettings
+        }
+
+        networkSettings = settings
+        try await tunnel.setTunnelNetworkSettings(settings)
+
+        if let tunFd = tunnel.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, tunFd >= 0 {
+            ret0_.pointee = tunFd
+            return
+        }
+
+        let fdFromLoop = LibboxGetTunnelFileDescriptor()
+        if fdFromLoop != -1 {
+            ret0_.pointee = fdFromLoop
+        } else {
+            throw NSError(domain: "TunnelPlatformInterface", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "Missing TUN file descriptor",
+            ])
+        }
+    }
+
+    // MARK: - Interface Monitoring
+
+    public func usePlatformAutoDetectControl() -> Bool {
+        false
+    }
+
+    public func autoDetectControl(_: Int32) throws {}
+
+    public func startDefaultInterfaceMonitor(_ listener: LibboxInterfaceUpdateListenerProtocol?) throws {
+        guard let listener else { return }
+        let monitor = NWPathMonitor()
+        nwMonitor = monitor
+        let semaphore = DispatchSemaphore(value: 0)
+        monitor.pathUpdateHandler = { [weak self] path in
+            self?.onUpdateDefaultInterface(listener, path)
+            semaphore.signal()
+            monitor.pathUpdateHandler = { [weak self] updatedPath in
+                self?.onUpdateDefaultInterface(listener, updatedPath)
+            }
+        }
+        monitor.start(queue: DispatchQueue.global(qos: .utility))
+        semaphore.wait()
+    }
+
+    private func onUpdateDefaultInterface(_ listener: LibboxInterfaceUpdateListenerProtocol, _ path: NWPath) {
+        let description = describeNetworkPath(path)
+        listener.updateNetworkPath(description)
+        if description == lastNetworkPath {
+            return
+        }
+        lastNetworkPath = description
+        guard path.status != .unsatisfied,
+              let defaultInterface = path.availableInterfaces.first
+        else {
+            listener.updateDefaultInterface("", interfaceIndex: -1, isExpensive: false, isConstrained: false)
+            return
+        }
+        listener.updateDefaultInterface(
+            defaultInterface.name,
+            interfaceIndex: Int32(defaultInterface.index),
+            isExpensive: path.isExpensive,
+            isConstrained: path.isConstrained
+        )
+    }
+
+    private func describeNetworkPath(_ path: NWPath) -> String {
+        var parts: [String] = []
+        switch path.status {
+        case .satisfied: parts.append("satisfied")
+        case .unsatisfied: parts.append("unsatisfied(\(path.unsatisfiedReason))")
+        case .requiresConnection: parts.append("requiresConnection")
+        @unknown default: parts.append("unknown")
+        }
+        if !path.availableInterfaces.isEmpty {
+            parts.append("interfaces=" + path.availableInterfaces.map { "\($0.name)#\($0.index)/\($0.type)" }.joined(separator: ","))
+        }
+        if path.supportsIPv4 { parts.append("ipv4") }
+        if path.supportsIPv6 { parts.append("ipv6") }
+        if path.supportsDNS { parts.append("dns") }
+        if path.isExpensive { parts.append("expensive") }
+        if path.isConstrained { parts.append("constrained") }
+        return parts.joined(separator: " ")
+    }
+
+    public func closeDefaultInterfaceMonitor(_: LibboxInterfaceUpdateListenerProtocol?) throws {
+        nwMonitor?.cancel()
+        nwMonitor = nil
+        lastNetworkPath = nil
+    }
+
+    public func getInterfaces() throws -> LibboxNetworkInterfaceIteratorProtocol {
+        guard let nwMonitor else {
+            throw NSError(domain: "TunnelPlatformInterface", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "NWPathMonitor not started",
+            ])
+        }
+        let path = nwMonitor.currentPath
+        if path.status == .unsatisfied {
+            return NetworkInterfaceArrayIterator([])
+        }
+        let items: [LibboxNetworkInterface] = path.availableInterfaces.map { iface in
+            let entry = LibboxNetworkInterface()
+            entry.name = iface.name
+            entry.index = Int32(iface.index)
+            switch iface.type {
+            case .wifi: entry.type = LibboxInterfaceTypeWIFI
+            case .cellular: entry.type = LibboxInterfaceTypeCellular
+            case .wiredEthernet: entry.type = LibboxInterfaceTypeEthernet
+            default: entry.type = LibboxInterfaceTypeOther
+            }
+            return entry
+        }
+        return NetworkInterfaceArrayIterator(items)
+    }
+
+    private final class NetworkInterfaceArrayIterator: NSObject, LibboxNetworkInterfaceIteratorProtocol {
+        private var iterator: IndexingIterator<[LibboxNetworkInterface]>
+        private var nextValue: LibboxNetworkInterface?
+
+        init(_ items: [LibboxNetworkInterface]) {
+            iterator = items.makeIterator()
+        }
+
+        func hasNext() -> Bool {
+            nextValue = iterator.next()
+            return nextValue != nil
+        }
+
+        func next() -> LibboxNetworkInterface? {
+            nextValue
+        }
+    }
+
+    // MARK: - Platform Info & DNS
+
+    public func underNetworkExtension() -> Bool {
+        true
+    }
+
+    public func underAppStore() -> Bool {
+        false
+    }
+
+    public func includeAllNetworks() -> Bool {
+        tunnel.protocolConfiguration.includeAllNetworks
+    }
+
+    public func clearDNSCache() {
+        guard let networkSettings else { return }
+        runBlocking { [self] in
+            tunnel.reasserting = true
+            defer { tunnel.reasserting = false }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                tunnel.setTunnelNetworkSettings(nil) { _ in
+                    continuation.resume()
+                }
+            }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                tunnel.setTunnelNetworkSettings(networkSettings) { _ in
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    public func readWIFIState() -> LibboxWIFIState? {
+        let network = runBlocking {
+            await NEHotspotNetwork.fetchCurrent()
+        }
+        guard let network else { return nil }
+        return LibboxWIFIState(network.ssid, wifiBSSID: network.bssid)
+    }
+
+    public func localDNSTransport() -> (any LibboxLocalDNSTransportProtocol)? {
+        nil
+    }
+
+    // MARK: - Notifications
+
+    public func send(_ notification: LibboxNotification?) throws {
+        guard let notification else { return }
+        let center = UNUserNotificationCenter.current()
+        let content = UNMutableNotificationContent()
+        content.title = notification.title
+        content.subtitle = notification.subtitle
+        content.body = notification.body
+        content.interruptionLevel = .active
+        let request = UNNotificationRequest(identifier: notification.identifier, content: content, trigger: nil)
+        try runBlocking {
+            try await center.requestAuthorization(options: [.alert])
+            try await center.add(request)
+        }
+    }
+
+    public func cancelNotification(_ identifier: String?, typeID _: Int32) throws {
+        guard let identifier else { return }
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+        center.removeDeliveredNotifications(withIdentifiers: [identifier])
+    }
+
+    // MARK: - Command Server Handler
+
+    public func serviceStop() throws {
+        tunnel.stopService()
+    }
+
+    public func serviceReload() throws {
+        try runBlocking { [self] in
+            try await tunnel.reloadService()
+        }
+    }
+
+    public func getSystemProxyStatus() throws -> LibboxSystemProxyStatus {
+        let status = LibboxSystemProxyStatus()
+        guard let proxySettings = networkSettings?.proxySettings, proxySettings.httpServer != nil else {
+            return status
+        }
+        status.available = true
+        status.enabled = proxySettings.httpEnabled
+        return status
+    }
+
+    public func setSystemProxyEnabled(_ isEnabled: Bool) throws {
+        guard let networkSettings,
+              let proxySettings = networkSettings.proxySettings,
+              proxySettings.httpServer != nil,
+              proxySettings.httpEnabled != isEnabled
+        else {
+            return
+        }
+        proxySettings.httpEnabled = isEnabled
+        proxySettings.httpsEnabled = isEnabled
+        networkSettings.proxySettings = proxySettings
+        try runBlocking { [self] in
+            try await tunnel.setTunnelNetworkSettings(networkSettings)
+        }
+    }
+
+    public func triggerNativeCrash() throws {
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) {
+            fatalError("Debug native crash triggered")
+        }
+    }
+
+    public func writeDebugMessage(_ message: String?) {
+        guard let message else { return }
+        Self.logger.debug("\(message, privacy: .public)")
+    }
+
+    public func connectSSHAgent(_: UnsafeMutablePointer<Int32>?) throws {
+        throw unsupported("SSH agent forwarding is not supported on iOS")
+    }
+
+    // MARK: - Optional / Desktop / Jailbreak Stubs (Not Used on iOS)
+
+    public func findConnectionOwner(_: Int32, sourceAddress _: String?, sourcePort _: Int32, destinationAddress _: String?, destinationPort _: Int32) throws -> LibboxConnectionOwner {
+        throw unsupported("findConnectionOwner is not supported on iOS")
+    }
+
+    public func startNeighborMonitor(_: LibboxNeighborUpdateListenerProtocol?) throws {}
+    public func closeNeighborMonitor(_: LibboxNeighborUpdateListenerProtocol?) throws {}
+    public func registerMyInterface(_: String?) {}
+
+    public func usePlatformShell() -> Bool {
+        false
+    }
+
+    public func checkPlatformShell() throws {
+        throw unsupported("SSH server is not supported on iOS")
+    }
+
+    public func openShellSession(_: LibboxPlatformUser?, command _: String?, environ _: (any LibboxStringIteratorProtocol)?, term _: String?, rows _: Int32, cols _: Int32) throws -> any LibboxShellSessionProtocol {
+        throw unsupported("SSH server is not supported on iOS")
+    }
+
+    public func lookupUser(_: String?) throws -> LibboxPlatformUser {
+        throw unsupported("SSH server is not supported on iOS")
+    }
+
+    public func lookupSFTPServer(_ error: NSErrorPointer) -> String {
+        error?.pointee = unsupported("lookupSFTPServer is not supported on iOS")
+        return ""
+    }
+
+    public func readSystemSSHHostKey(_ error: NSErrorPointer) -> String {
+        error?.pointee = unsupported("readSystemSSHHostKey is not supported on iOS")
+        return ""
+    }
+
+    public func tailscaleHostname() -> String {
+        UIDevice.current.name
+    }
+
+    public func usePlatformBridge() -> Bool {
+        false
+    }
+
+    public func createBridge(_: LibboxBridgeOptions?) throws -> any LibboxBridgeSessionProtocol {
+        throw unsupported("Platform bridge is not supported on iOS")
+    }
+
+    func reset() {
+        networkSettings = nil
+        nwMonitor?.cancel()
+        nwMonitor = nil
+        lastNetworkPath = nil
+    }
+
+    private func unsupported(_ message: String) -> NSError {
+        NSError(domain: "TunnelPlatformInterface", code: -1, userInfo: [
+            NSLocalizedDescriptionKey: message,
+        ])
+    }
+}
