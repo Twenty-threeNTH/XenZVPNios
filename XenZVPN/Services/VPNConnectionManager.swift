@@ -396,9 +396,10 @@ final class VPNConnectionManager: ObservableObject {
         consecutiveFailures = 0
         failoverTask = Task { @MainActor [weak self] in
             var lastDownlinkTotal: Int64 = commandClient.downlinkTotal
-            while let self, !Task.isCancelled {
+            while !Task.isCancelled {
+                // Sleep without holding a strong reference so the weak capture is meaningful.
                 try? await Task.sleep(nanoseconds: 60 * NSEC_PER_SEC)
-                guard !Task.isCancelled, self.status == .connected else { break }
+                guard let self, !Task.isCancelled, self.status == .connected else { break }
 
                 guard commandClient.isConnected else { continue }
 
@@ -449,19 +450,16 @@ final class VPNConnectionManager: ObservableObject {
                     continue
                 }
 
-                let best = nodes.compactMap { candidate -> (VPNNode, String, Int)? in
-                    guard candidate.id != activeID,
-                          let tag = tagMap[candidate.id],
-                          let ms = delays[tag],
-                          ms > 0,
-                          ms <= TunnelCommandClient.maxValidDelayMs
-                    else {
-                        return nil
-                    }
-                    return (candidate, tag, ms)
-                }.min(by: { $0.2 < $1.2 })
-
-                guard let (replacement, replacementTag, _) = best else { continue }
+                guard let pick = FailoverPolicy.bestReplacement(
+                    candidateIDs: nodes.map(\.id),
+                    activeID: activeID,
+                    tagMap: tagMap,
+                    delays: delays,
+                    maxValidDelayMs: TunnelCommandClient.maxValidDelayMs
+                ),
+                    let replacement = nodes.first(where: { $0.id == pick.id })
+                else { continue }
+                let replacementTag = pick.tag
                 let switched = await commandClient.selectOutbound(groupTag: "proxy", outboundTag: replacementTag)
                 if switched {
                     lastDownlinkTotal = commandClient.downlinkTotal

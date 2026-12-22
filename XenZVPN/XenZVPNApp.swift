@@ -21,8 +21,8 @@ struct XenZVPNApp: App {
         setupOptions.logMaxLines = 1000
         setupOptions.crashReportSource = "app"
         setupOptions.debug = false
-        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "12"
-        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.3"
+        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "13"
+        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.4"
         setupOptions.platformMetadata = DeviceHardwareInfo.platformMetadataJSON()
         if store.usesLoopbackIPC {
             setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
