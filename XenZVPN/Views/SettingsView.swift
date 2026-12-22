@@ -132,7 +132,17 @@ struct SettingsView: View {
                         Spacer()
                         remoteDNSPresetButton("1.1.1.1 DoH", value: "https://1.1.1.1/dns-query")
                         remoteDNSPresetButton("8.8.8.8 DoH", value: "https://8.8.8.8/dns-query")
+                        remoteDNSPresetButton("Quad9 DoH", value: "https://9.9.9.9/dns-query")
                         remoteDNSPresetButton("1.1.1.1 UDP", value: "1.1.1.1")
+                    }
+                    Button(role: .destructive) {
+                        let dir = SharedContainerStore.shared.workingDirectory
+                        for n in ["cache.db", "cache.db-wal", "cache.db-shm"] {
+                            try? FileManager.default.removeItem(at: dir.appendingPathComponent(n))
+                        }
+                        subscriptionService.showToast("DNS cache cleared. Reconnect to apply.")
+                    } label: {
+                        Label("Flush DNS Cache", systemImage: "trash")
                     }
                     HStack {
                         Text("Direct DNS")
