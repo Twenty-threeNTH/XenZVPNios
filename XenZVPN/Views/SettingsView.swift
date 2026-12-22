@@ -195,7 +195,7 @@ struct SettingsView: View {
                         Text("URLTest Probe URL")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        TextField("http://cp.cloudflare.com/generate_204", text: debouncedBinding(\.urlTestURL))
+                        TextField("https://www.gstatic.com/generate_204", text: debouncedBinding(\.urlTestURL))
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
@@ -215,7 +215,7 @@ struct SettingsView: View {
                     HStack {
                         Text("Remote DNS")
                         Spacer()
-                        TextField("1.1.1.1", text: debouncedBinding(\.remoteDNS))
+                        TextField("tcp://8.8.8.8", text: debouncedBinding(\.remoteDNS))
                             .multilineTextAlignment(.trailing)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
