@@ -95,11 +95,43 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
             super.viewDidLoad()
             view.backgroundColor = .black
 
+            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            case .authorized:
+                configureCameraSession()
+            case .notDetermined:
+                AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                    DispatchQueue.main.async {
+                        if granted {
+                            self?.configureCameraSession()
+                        } else {
+                            self?.onError?("Camera permission denied. Enable Camera access for XenZVPN in Settings.")
+                        }
+                    }
+                }
+            case .denied, .restricted:
+                onError?("Camera access is restricted or denied. Enable it in iOS Settings to scan QR codes.")
+            @unknown default:
+                onError?("Camera permission unavailable.")
+            }
+        }
+
+        private func configureCameraSession() {
             guard let device = AVCaptureDevice.default(for: .video) else {
                 onError?("Camera unavailable on this device.")
                 return
             }
             do {
+                if (device.isFocusModeSupported(.continuousAutoFocus) || device.isExposureModeSupported(.continuousAutoExposure)),
+                   (try? device.lockForConfiguration()) != nil
+                {
+                    defer { device.unlockForConfiguration() }
+                    if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    }
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                }
                 let input = try AVCaptureDeviceInput(device: device)
                 if session.canAddInput(input) {
                     session.addInput(input)
@@ -153,6 +185,8 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
                 return
             }
             hasDeliveredResult = true
+            let haptic = UINotificationFeedbackGenerator()
+            haptic.notificationOccurred(.success)
             session.stopRunning()
             onScan?(value)
         }

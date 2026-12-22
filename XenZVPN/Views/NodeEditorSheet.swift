@@ -1,0 +1,518 @@
+import SwiftUI
+import XenZCore
+
+struct NodeEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var subscriptionService: SubscriptionService
+    @EnvironmentObject private var vpnManager: VPNConnectionManager
+
+    let editingNode: VPNNode?
+    let subscriptionID: UUID?
+
+    @State private var name = ""
+    @State private var selectedProtocol: VPNProtocol = .vless
+    @State private var server = ""
+    @State private var portText = "443"
+
+    // Credentials
+    @State private var uuid = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var flow = "xtls-rprx-vision"
+    @State private var vmessSecurity = "auto"
+    @State private var vmessAlterId = "0"
+    @State private var method = "aes-256-gcm"
+    @State private var obfsPassword = ""
+    @State private var upMbps = ""
+    @State private var downMbps = ""
+
+    // TUIC / AnyTLS / ShadowTLS
+    @State private var congestionControl = "bbr"
+    @State private var udpRelayMode = "native"
+    @State private var zeroRTTHandshake = false
+    @State private var heartbeat = ""
+    @State private var idleCheckInterval = ""
+    @State private var idleTimeout = ""
+    @State private var minIdleSession = ""
+    @State private var shadowTLSVersion = 3
+
+    // TLS / Reality
+    @State private var tlsEnabled = true
+    @State private var sni = ""
+    @State private var insecure = false
+    @State private var alpnText = ""
+    @State private var fingerprint = "chrome"
+    @State private var realityPublicKey = ""
+    @State private var realityShortId = ""
+
+    // Transport
+    @State private var transportType: VPNTransportType = .tcp
+    @State private var transportPath = "/"
+    @State private var transportHost = ""
+    @State private var grpcServiceName = ""
+    @State private var wsEarlyData = ""
+
+    // WireGuard
+    @State private var wgPrivateKey = ""
+    @State private var wgPublicKey = ""
+    @State private var wgPSK = ""
+    @State private var wgAddress = "10.0.0.2/32"
+    @State private var wgMTU = "1420"
+
+    // Proxy Chaining (Detour)
+    @State private var detourNodeID: UUID?
+
+    @State private var errorMessage: String?
+
+    init(editingNode: VPNNode? = nil, subscriptionID: UUID? = nil) {
+        self.editingNode = editingNode
+        self.subscriptionID = subscriptionID
+    }
+
+    private var candidateDetourNodes: [VPNNode] {
+        let pool: [VPNNode]
+        if let subID = subscriptionID ?? editingNode?.subscriptionID,
+           let sub = subscriptionService.subscriptions.first(where: { $0.id == subID })
+        {
+            pool = sub.nodes
+        } else {
+            pool = subscriptionService.activeNodesForConfig
+        }
+        return pool.filter { candidate in
+            guard let currentID = editingNode?.id else { return true }
+            return !SingBoxConfigGenerator.wouldCreateDetourCycle(
+                nodeID: currentID,
+                proposedDetourID: candidate.id,
+                in: pool
+            )
+        }
+    }
+
+    private var supportsTLS: Bool {
+        selectedProtocol != .shadowsocks && selectedProtocol != .wireguard && selectedProtocol != .socks
+    }
+
+    private var requiresTLS: Bool {
+        selectedProtocol == .trojan || selectedProtocol == .hysteria2 || selectedProtocol == .tuic ||
+            selectedProtocol == .anytls || selectedProtocol == .shadowtls
+    }
+
+    private var supportsTransport: Bool {
+        selectedProtocol == .vless || selectedProtocol == .vmess || selectedProtocol == .trojan
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Server") {
+                    TextField("Name (e.g. Singapore 01)", text: $name)
+                    Picker("Protocol", selection: $selectedProtocol) {
+                        ForEach(VPNProtocol.allCases) { proto in
+                            Text(proto.displayName).tag(proto)
+                        }
+                    }
+                    TextField("Server Host / IP", text: $server)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("Port", text: $portText)
+                        .keyboardType(.numberPad)
+                }
+                .listRowBackground(XenZTheme.card)
+
+                if selectedProtocol == .wireguard {
+                    Section("WireGuard Keys") {
+                        TextField("Private Key", text: $wgPrivateKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Peer Public Key", text: $wgPublicKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Pre-Shared Key (optional)", text: $wgPSK)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Local Address (10.0.0.2/32)", text: $wgAddress)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("MTU (1420)", text: $wgMTU)
+                            .keyboardType(.numberPad)
+                    }
+                    .listRowBackground(XenZTheme.card)
+                } else {
+                    authSection
+
+                    if supportsTLS {
+                        tlsSection
+                    }
+
+                    if supportsTransport {
+                        transportSection
+                    }
+                }
+
+                if !candidateDetourNodes.isEmpty {
+                    Section {
+                        Picker("Entry Hop (Detour)", selection: $detourNodeID) {
+                            Text("None (Direct)").tag(UUID?.none)
+                            ForEach(candidateDetourNodes) { candidate in
+                                Text("\(candidate.name) (\(candidate.protocol.shortTag))")
+                                    .tag(Optional(candidate.id))
+                            }
+                        }
+                    } header: {
+                        Text("Proxy Chaining")
+                    } footer: {
+                        Text("Route this node through another entry node for multi-hop connections (e.g. entry relay → exit server).")
+                    }
+                    .listRowBackground(XenZTheme.card)
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(XenZTheme.rose)
+                    }
+                    .listRowBackground(XenZTheme.card)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(XenZTheme.background)
+            .navigationTitle(editingNode == nil ? "New Server" : "Edit Server")
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                populateIfEditing()
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { saveNode() }
+                }
+            }
+        }
+    }
+
+    private var authSection: some View {
+        Section("Authentication & Options") {
+            if selectedProtocol == .vless || selectedProtocol == .vmess || selectedProtocol == .tuic {
+                TextField("UUID", text: $uuid)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.subheadline.monospaced())
+            }
+            if selectedProtocol == .socks || selectedProtocol == .http {
+                TextField("Username (optional)", text: $username)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+            if selectedProtocol == .vless {
+                TextField("Flow (optional, e.g. xtls-rprx-vision)", text: $flow)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+            if selectedProtocol == .vmess {
+                Picker("Cipher", selection: $vmessSecurity) {
+                    ForEach(["auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero"], id: \.self) { cipher in
+                        Text(cipher).tag(cipher)
+                    }
+                }
+                TextField("Alter ID (0)", text: $vmessAlterId)
+                    .keyboardType(.numberPad)
+            }
+            if selectedProtocol == .trojan || selectedProtocol == .shadowsocks ||
+                selectedProtocol == .hysteria2 || selectedProtocol == .tuic ||
+                selectedProtocol == .anytls || (selectedProtocol == .shadowtls && shadowTLSVersion >= 2) ||
+                selectedProtocol == .socks || selectedProtocol == .http
+            {
+                TextField(
+                    (selectedProtocol == .socks || selectedProtocol == .http || selectedProtocol == .shadowtls)
+                        ? "Password (optional)"
+                        : "Password",
+                    text: $password
+                )
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            }
+            if selectedProtocol == .shadowsocks {
+                TextField("Cipher Method (aes-256-gcm)", text: $method)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+            if selectedProtocol == .hysteria2 {
+                TextField("Salamander Obfs Password (optional)", text: $obfsPassword)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("Upload Bandwidth Mbps (optional)", text: $upMbps)
+                    .keyboardType(.numberPad)
+                TextField("Download Bandwidth Mbps (optional)", text: $downMbps)
+                    .keyboardType(.numberPad)
+            }
+            if selectedProtocol == .tuic {
+                Picker("Congestion Control", selection: $congestionControl) {
+                    Text("BBR").tag("bbr")
+                    Text("Cubic").tag("cubic")
+                    Text("New Reno").tag("new_reno")
+                }
+                Picker("UDP Relay Mode", selection: $udpRelayMode) {
+                    Text("Native").tag("native")
+                    Text("QUIC").tag("quic")
+                }
+                Toggle("0-RTT Handshake", isOn: $zeroRTTHandshake)
+                TextField("Heartbeat (optional, e.g. 10s)", text: $heartbeat)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+            if selectedProtocol == .anytls {
+                TextField("Idle Check Interval (optional, e.g. 30s)", text: $idleCheckInterval)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("Idle Session Timeout (optional, e.g. 30s)", text: $idleTimeout)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("Min Idle Sessions (optional)", text: $minIdleSession)
+                    .keyboardType(.numberPad)
+            }
+            if selectedProtocol == .shadowtls {
+                Picker("ShadowTLS Version", selection: $shadowTLSVersion) {
+                    Text("v1").tag(1)
+                    Text("v2").tag(2)
+                    Text("v3").tag(3)
+                }
+            }
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var tlsSection: some View {
+        Section("TLS / Reality") {
+            if !requiresTLS {
+                Toggle("Enable TLS", isOn: $tlsEnabled)
+            }
+            if tlsEnabled || requiresTLS {
+                TextField("SNI (defaults to server)", text: $sni)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("ALPN (comma-separated, e.g. h2,http/1.1)", text: $alpnText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Toggle("Allow Insecure Certificate", isOn: $insecure)
+                if selectedProtocol == .vless || selectedProtocol == .anytls || selectedProtocol == .shadowtls || selectedProtocol == .trojan {
+                    TextField("uTLS Fingerprint (chrome)", text: $fingerprint)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                if selectedProtocol == .vless {
+                    TextField("Reality Public Key (optional)", text: $realityPublicKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("Reality Short ID (optional)", text: $realityShortId)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+            }
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var transportSection: some View {
+        Section("Transport") {
+            Picker("Type", selection: $transportType) {
+                ForEach(VPNTransportType.allCases, id: \.self) { t in
+                    Text(t.rawValue.uppercased()).tag(t)
+                }
+            }
+            if transportType == .ws || transportType == .http || transportType == .httpupgrade {
+                TextField("Path (/)", text: $transportPath)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("Host Header (optional)", text: $transportHost)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if transportType == .ws {
+                    TextField("Max Early Data bytes (optional, e.g. 2048)", text: $wsEarlyData)
+                        .keyboardType(.numberPad)
+                }
+            } else if transportType == .grpc {
+                TextField("gRPC Service Name", text: $grpcServiceName)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private func populateIfEditing() {
+        guard let node = editingNode else { return }
+        name = node.name
+        selectedProtocol = node.protocol
+        server = node.server
+        portText = String(node.port)
+        uuid = node.uuid ?? ""
+        username = node.username ?? ""
+        password = node.password ?? ""
+        flow = node.flow ?? ""
+        vmessSecurity = node.security ?? "auto"
+        vmessAlterId = String(node.alterId ?? 0)
+        method = node.method ?? "aes-256-gcm"
+        obfsPassword = node.obfsPassword ?? ""
+        upMbps = node.upMbps.map(String.init) ?? ""
+        downMbps = node.downMbps.map(String.init) ?? ""
+        congestionControl = node.congestionControl ?? "bbr"
+        udpRelayMode = node.udpRelayMode ?? "native"
+        zeroRTTHandshake = node.zeroRTTHandshake ?? false
+        heartbeat = node.heartbeat ?? ""
+        idleCheckInterval = node.idleSessionCheckInterval ?? ""
+        idleTimeout = node.idleSessionTimeout ?? ""
+        minIdleSession = node.minIdleSession.map(String.init) ?? ""
+        shadowTLSVersion = node.shadowTLSVersion ?? 3
+
+        tlsEnabled = node.tls?.enabled ?? requiresTLS
+        sni = node.tls?.serverName ?? ""
+        insecure = node.tls?.insecure ?? false
+        alpnText = node.tls?.alpn.joined(separator: ", ") ?? ""
+        fingerprint = node.tls?.fingerprint ?? ""
+        realityPublicKey = node.tls?.realityPublicKey ?? ""
+        realityShortId = node.tls?.realityShortId ?? ""
+
+        transportType = node.transport?.type ?? .tcp
+        transportPath = node.transport?.path ?? "/"
+        transportHost = node.transport?.host ?? ""
+        grpcServiceName = node.transport?.serviceName ?? ""
+        wsEarlyData = node.transport?.maxEarlyData.map(String.init) ?? ""
+
+        wgPrivateKey = node.privateKey ?? ""
+        wgPublicKey = node.publicKey ?? ""
+        wgPSK = node.preSharedKey ?? ""
+        wgAddress = node.localAddresses?.joined(separator: ", ") ?? "10.0.0.2/32"
+        wgMTU = String(node.mtu ?? 1420)
+        detourNodeID = node.detourNodeID
+    }
+
+    private func saveNode() {
+        let host = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else {
+            errorMessage = "Enter a server host or IP address."
+            return
+        }
+        guard let port = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)), (1...65535).contains(port) else {
+            errorMessage = "Enter a valid port between 1 and 65535."
+            return
+        }
+
+        let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "\(selectedProtocol.displayName) \(host)"
+            : name.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let earlyDataInt = Int(wsEarlyData.trimmingCharacters(in: .whitespacesAndNewlines))
+        let cleanTransportPath = transportPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTransportHost = transportHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanGRPCService = grpcServiceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let transport: VPNTransportConfig? = (!supportsTransport || transportType == .tcp) ? nil : VPNTransportConfig(
+            type: transportType,
+            path: transportType == .grpc ? nil : (cleanTransportPath.isEmpty ? "/" : cleanTransportPath),
+            host: cleanTransportHost.isEmpty ? nil : cleanTransportHost,
+            serviceName: transportType == .grpc ? cleanGRPCService : nil,
+            maxEarlyData: (transportType == .ws && (earlyDataInt ?? 0) > 0) ? earlyDataInt : nil,
+            earlyDataHeaderName: (transportType == .ws && (earlyDataInt ?? 0) > 0) ? "Sec-WebSocket-Protocol" : nil
+        )
+
+        let alpnList = alpnText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        let cleanSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanFP = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRealityPub = realityPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRealitySid = realityShortId.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let tls: VPNTLSConfig?
+        if !supportsTLS {
+            tls = nil
+        } else if tlsEnabled || requiresTLS {
+            let finalALPN = (selectedProtocol == .tuic && alpnList.isEmpty) ? ["h3"] : alpnList
+            tls = VPNTLSConfig(
+                enabled: true,
+                serverName: cleanSNI.isEmpty ? host : cleanSNI,
+                insecure: insecure,
+                alpn: finalALPN,
+                fingerprint: cleanFP.isEmpty ? nil : cleanFP,
+                realityPublicKey: (selectedProtocol == .vless && !cleanRealityPub.isEmpty) ? cleanRealityPub : nil,
+                realityShortId: (selectedProtocol == .vless && !cleanRealitySid.isEmpty) ? cleanRealitySid : nil
+            )
+        } else {
+            tls = nil
+        }
+
+        let addrs = wgAddress.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let cleanUUID = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMethod = method.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanObfsPassword = obfsPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHeartbeat = heartbeat.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanIdleCheck = idleCheckInterval.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanIdleTimeout = idleTimeout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keepPassword = selectedProtocol != .wireguard && !(selectedProtocol == .shadowtls && shadowTLSVersion == 1)
+
+        let endpointChanged: Bool = {
+            guard let existing = editingNode else { return false }
+            return existing.server != host || existing.port != port || existing.protocol != selectedProtocol
+        }()
+
+        let node = VPNNode(
+            id: editingNode?.id ?? UUID(),
+            name: displayName,
+            protocol: selectedProtocol,
+            server: host,
+            port: port,
+            uuid: (selectedProtocol == .vless || selectedProtocol == .vmess || selectedProtocol == .tuic) ? cleanUUID : nil,
+            flow: (selectedProtocol == .vless && !flow.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? flow.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            security: selectedProtocol == .vmess ? vmessSecurity : nil,
+            alterId: selectedProtocol == .vmess ? (Int(vmessAlterId.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) : nil,
+            password: keepPassword ? (password.isEmpty ? nil : password) : nil,
+            method: selectedProtocol == .shadowsocks ? (cleanMethod.isEmpty ? "aes-256-gcm" : cleanMethod) : nil,
+            obfsType: (selectedProtocol == .hysteria2 && !cleanObfsPassword.isEmpty) ? "salamander" : nil,
+            obfsPassword: (selectedProtocol == .hysteria2 && !cleanObfsPassword.isEmpty) ? cleanObfsPassword : nil,
+            upMbps: selectedProtocol == .hysteria2 ? Int(upMbps.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
+            downMbps: selectedProtocol == .hysteria2 ? Int(downMbps.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
+            privateKey: selectedProtocol == .wireguard ? wgPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            publicKey: selectedProtocol == .wireguard ? wgPublicKey.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            preSharedKey: (selectedProtocol == .wireguard && !wgPSK.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? wgPSK.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            localAddresses: selectedProtocol == .wireguard ? (addrs.isEmpty ? ["10.0.0.2/32"] : addrs) : nil,
+            mtu: selectedProtocol == .wireguard ? (Int(wgMTU.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1420) : nil,
+            username: ((selectedProtocol == .socks || selectedProtocol == .http) && !cleanUser.isEmpty) ? cleanUser : nil,
+            congestionControl: selectedProtocol == .tuic ? congestionControl : nil,
+            udpRelayMode: selectedProtocol == .tuic ? udpRelayMode : nil,
+            zeroRTTHandshake: selectedProtocol == .tuic ? zeroRTTHandshake : nil,
+            heartbeat: (selectedProtocol == .tuic && !cleanHeartbeat.isEmpty) ? cleanHeartbeat : nil,
+            idleSessionCheckInterval: (selectedProtocol == .anytls && !cleanIdleCheck.isEmpty) ? cleanIdleCheck : nil,
+            idleSessionTimeout: (selectedProtocol == .anytls && !cleanIdleTimeout.isEmpty) ? cleanIdleTimeout : nil,
+            minIdleSession: selectedProtocol == .anytls ? Int(minIdleSession.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
+            shadowTLSVersion: selectedProtocol == .shadowtls ? shadowTLSVersion : nil,
+            detourNodeID: detourNodeID,
+            transport: transport,
+            tls: tls,
+            subscriptionID: subscriptionID ?? editingNode?.subscriptionID,
+            latencyMs: endpointChanged ? nil : editingNode?.latencyMs,
+            originalURI: nil
+        )
+
+        if let existing = editingNode, let targetSubID = subscriptionID ?? existing.subscriptionID {
+            subscriptionService.updateNode(node, in: targetSubID)
+            if vpnManager.isConnected && (subscriptionService.activeNodeID == node.id || subscriptionService.settings.autoSelectFastest) {
+                Task {
+                    await vpnManager.hotReload(
+                        nodes: subscriptionService.activeNodesForConfig,
+                        activeNodeID: subscriptionService.activeNodeID,
+                        activeSubscription: subscriptionService.activeSubscription,
+                        settings: subscriptionService.settings
+                    )
+                }
+            }
+        } else {
+            subscriptionService.addManualNode(node)
+        }
+        dismiss()
+    }
+}

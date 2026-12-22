@@ -188,6 +188,10 @@ public final class SharedContainerStore: @unchecked Sendable {
         workingDirectory.appendingPathComponent("CrashReport-tunnel.log")
     }
 
+    public var widgetStatusURL: URL {
+        baseDirectory.appendingPathComponent("widget_status.json")
+    }
+
     public static func generateRandomSecret(byteCount: Int = 32) -> String {
         var bytes = [UInt8](repeating: 0, count: byteCount)
         let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
@@ -341,6 +345,25 @@ public final class SharedContainerStore: @unchecked Sendable {
         return text.isEmpty ? nil : text
     }
 
+    public func saveWidgetStatus(_ status: WidgetVPNStatus) {
+        lock.lock()
+        defer { lock.unlock() }
+        try? ensureDirectoryLocked(baseDirectory)
+        guard let data = try? encoder.encode(status) else { return }
+        try? writeProtectedData(data, to: widgetStatusURL)
+    }
+
+    public func loadWidgetStatus() -> WidgetVPNStatus? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try? Data(contentsOf: widgetStatusURL),
+              let status = try? decoder.decode(WidgetVPNStatus.self, from: data)
+        else {
+            return nil
+        }
+        return status
+    }
+
     private func writeProtectedData(_ data: Data, to url: URL) throws {
         #if os(iOS)
         try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -396,10 +419,21 @@ public final class SharedContainerStore: @unchecked Sendable {
 
     private static func discoverPacketTunnelBundleID(isExtension: Bool, fallbackMainID: String) -> (bundleID: String, isBundled: Bool) {
         if isExtension {
-            return (Bundle.main.bundleIdentifier ?? "\(fallbackMainID).tunnel", true)
+            let ext = Bundle.main.infoDictionary?["NSExtension"] as? [String: Any]
+            let pointID = ext?["NSExtensionPointIdentifier"] as? String
+            if pointID == "com.apple.networkextension.packet-tunnel",
+               let bundleID = Bundle.main.bundleIdentifier,
+               !bundleID.isEmpty
+            {
+                return (bundleID, true)
+            }
         }
 
-        if let plugInsURL = Bundle.main.builtInPlugInsURL,
+        let plugInsURL: URL? = isExtension
+            ? Bundle.main.bundleURL.deletingLastPathComponent()
+            : Bundle.main.builtInPlugInsURL
+
+        if let plugInsURL,
            let entries = try? FileManager.default.contentsOfDirectory(
                at: plugInsURL,
                includingPropertiesForKeys: nil,

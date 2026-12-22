@@ -528,31 +528,519 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertNil(decoded.earlyDataHeaderName)
     }
 
-    func testV130SpeedDefaultsAndFeatures() throws {
-        let node = VPNNode(name: "WS", protocol: .vless, server: "1.2.3.4", port: 443,
-            uuid: "11111111-2222-3333-4444-555555555555", flow: "xtls-rprx-vision",
-            transport: VPNTransportConfig(type: .ws, path: "/"),
-            tls: VPNTLSConfig(enabled: true, serverName: "a.com"))
-        var st = VPNSettings()
-        XCTAssertEqual(st.tunMTU, 1400)
-        st.blockAds = true
-        st.enableFakeIP = true
-        st.enableMultiplex = true
-        st.directRules = ["example.org", "10.1.0.0/16"]
-        let out = try SingBoxConfigGenerator.generate(nodes: [node], activeNodeID: node.id, settings: st)
-        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any])
-        let ob = try XCTUnwrap((json["outbounds"] as? [[String: Any]])?.first)
-        XCTAssertNil(ob["flow"])
-        XCTAssertEqual(ob["packet_encoding"] as? String, "xudp")
-        XCTAssertEqual(ob["udp_fragment"] as? Bool, true)
-        XCTAssertNotNil(ob["multiplex"])
+    func testNewProtocolsURIClashSingBoxAndRoundTrip() throws {
+        // TUIC v5 URI
+        let tuicURI = "tuic://11111111-2222-3333-4444-555555555555:tuicpass@tuic.example.com:8443?congestion_control=bbr&udp_relay_mode=quic&alpn=h3&sni=tuic.example.com&zero_rtt_handshake=1&heartbeat=10s#TUIC%20Node"
+        let tuic = try XCTUnwrap(URIProtocolParsers.parseNode(from: tuicURI))
+        XCTAssertEqual(tuic.protocol, .tuic)
+        XCTAssertEqual(tuic.uuid, "11111111-2222-3333-4444-555555555555")
+        XCTAssertEqual(tuic.password, "tuicpass")
+        XCTAssertEqual(tuic.congestionControl, "bbr")
+        XCTAssertEqual(tuic.udpRelayMode, "quic")
+        XCTAssertEqual(tuic.zeroRTTHandshake, true)
+        XCTAssertEqual(tuic.heartbeat, "10s")
+
+        // AnyTLS URI
+        let anytlsURI = "anytls://anypass@any.example.com:443?sni=any.example.com&fp=chrome&min_idle_session=2#AnyTLS%20Node"
+        let anytls = try XCTUnwrap(URIProtocolParsers.parseNode(from: anytlsURI))
+        XCTAssertEqual(anytls.protocol, .anytls)
+        XCTAssertEqual(anytls.password, "anypass")
+        XCTAssertEqual(anytls.minIdleSession, 2)
+        XCTAssertEqual(anytls.tls?.fingerprint, "chrome")
+
+        // ShadowTLS URI
+        let stlsURI = "shadowtls://stlpass@stls.example.com:443?version=3&sni=www.bing.com&fp=safari#ShadowTLS%20Node"
+        let stls = try XCTUnwrap(URIProtocolParsers.parseNode(from: stlsURI))
+        XCTAssertEqual(stls.protocol, .shadowtls)
+        XCTAssertEqual(stls.shadowTLSVersion, 3)
+        XCTAssertEqual(stls.password, "stlpass")
+        XCTAssertEqual(stls.tls?.serverName, "www.bing.com")
+
+        // SOCKS5 URI
+        let socksURI = "socks5://alice:bob@socks.example.com:1080#My%20SOCKS"
+        let socks = try XCTUnwrap(URIProtocolParsers.parseNode(from: socksURI))
+        XCTAssertEqual(socks.protocol, .socks)
+        XCTAssertEqual(socks.username, "alice")
+        XCTAssertEqual(socks.password, "bob")
+        XCTAssertEqual(socks.port, 1080)
+
+        // HTTP proxy URI (with credentials) & bare subscription URL rejection
+        let httpURI = "https://user:pass@proxy.example.com:8443#HTTP%20Exit"
+        let http = try XCTUnwrap(URIProtocolParsers.parseNode(from: httpURI))
+        XCTAssertEqual(http.protocol, .http)
+        XCTAssertEqual(http.username, "user")
+        XCTAssertEqual(http.tls?.enabled, true)
+        XCTAssertNil(URIProtocolParsers.parseNode(from: "https://example.com/sub?token=abc"))
+
+        // buildURI round-trip (clear originalURI to test reconstruction)
+        for original in [tuic, anytls, stls, socks, http] {
+            var copy = original
+            copy.originalURI = nil
+            let built = SingBoxConfigGenerator.buildURI(for: copy)
+            let reparsed = URIProtocolParsers.parseNode(from: built)
+            XCTAssertNotNil(reparsed, "Round-trip failed for \(original.protocol.rawValue): \(built)")
+            XCTAssertEqual(reparsed?.protocol, original.protocol)
+            XCTAssertEqual(reparsed?.server, original.server)
+            XCTAssertEqual(reparsed?.port, original.port)
+        }
+
+        // Clash YAML new protocols
+        let yaml = """
+        proxies:
+          - name: "CL TUIC"
+            type: tuic
+            server: t.example.com
+            port: 443
+            uuid: 11111111-2222-3333-4444-555555555555
+            password: pw
+          - name: "CL AnyTLS"
+            type: anytls
+            server: a.example.com
+            port: 443
+            password: pw
+          - name: "CL ShadowTLS"
+            type: shadowtls
+            server: s.example.com
+            port: 443
+            version: 3
+            password: pw
+          - name: "CL SOCKS"
+            type: socks5
+            server: k.example.com
+            port: 1080
+          - name: "CL HTTP"
+            type: http
+            server: h.example.com
+            port: 8080
+        """
+        let clashRes = try SubscriptionParser.parse(rawPayload: yaml)
+        XCTAssertEqual(clashRes.nodes.map(\.protocol), [.tuic, .anytls, .shadowtls, .socks, .http])
+    }
+
+    func testProxyChainingDetourCycleGuardAndOutboundTagMap() throws {
+        let entryID = UUID()
+        let exitID = UUID()
+        let cycleAID = UUID()
+        let cycleBID = UUID()
+
+        let entry = VPNNode(
+            id: entryID,
+            name: "Entry Node",
+            protocol: .shadowtls,
+            server: "entry.example.com",
+            port: 443,
+            password: "pw",
+            shadowTLSVersion: 3
+        )
+        let exit = VPNNode(
+            id: exitID,
+            name: "Exit Node",
+            protocol: .socks,
+            server: "exit.example.com",
+            port: 1080,
+            detourNodeID: entryID
+        )
+        let cycleA = VPNNode(
+            id: cycleAID,
+            name: "Cycle A",
+            protocol: .trojan,
+            server: "a.example.com",
+            port: 443,
+            password: "p",
+            detourNodeID: cycleBID
+        )
+        let cycleB = VPNNode(
+            id: cycleBID,
+            name: "Cycle B",
+            protocol: .trojan,
+            server: "b.example.com",
+            port: 443,
+            password: "p",
+            detourNodeID: cycleAID
+        )
+
+        let nodes = [entry, exit, cycleA, cycleB]
+        let tagMap = SingBoxConfigGenerator.outboundTagMap(for: nodes)
+        let jsonStr = try SingBoxConfigGenerator.generate(nodes: nodes, activeNodeID: exitID, settings: VPNSettings())
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any])
+        let outbounds = try XCTUnwrap(json["outbounds"] as? [[String: Any]])
+
+        let exitOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == tagMap[exitID] }))
+        XCTAssertEqual(exitOB["detour"] as? String, tagMap[entryID])
+        XCTAssertNil(exitOB["domain_resolver"])
+
+        let cycleAOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == tagMap[cycleAID] }))
+        let cycleBOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == tagMap[cycleBID] }))
+        XCTAssertNil(cycleAOB["detour"])
+        XCTAssertNil(cycleBOB["detour"])
+
+        // Ensure SubscriptionParser resolves sing-box JSON detour tags in 2nd pass
+        let parsed = try SubscriptionParser.parse(rawPayload: jsonStr)
+        let parsedEntry = try XCTUnwrap(parsed.nodes.first(where: { $0.name == "Entry Node" }))
+        let parsedExit = try XCTUnwrap(parsed.nodes.first(where: { $0.name == "Exit Node" }))
+        XCTAssertEqual(parsedExit.detourNodeID, parsedEntry.id)
+    }
+
+    func testSmartRoutingRemoteRuleSetsCustomRulesAndDNS() throws {
+        let node = VPNNode(
+            name: "SG",
+            protocol: .vless,
+            server: "sg.example.com",
+            port: 443,
+            uuid: "11111111-2222-3333-4444-555555555555"
+        )
+        var settings = VPNSettings()
+        settings.adBlockEnabled = true
+        settings.blockQUIC = true
+        settings.regionalBypass = .cn
+        settings.urlTestIntervalSeconds = 120
+        settings.urlTestToleranceMs = 80
+        settings.customRules = [
+            CustomRoutingRule(matchType: .domain, value: "bank.local", action: .direct, enabled: true),
+            CustomRoutingRule(matchType: .domainKeyword, value: "tracker", action: .block, enabled: true),
+            CustomRoutingRule(matchType: .ipCIDR, value: "203.0.113.5", action: .proxy, enabled: true),
+            CustomRoutingRule(matchType: .domainSuffix, value: "disabled.example", action: .block, enabled: false),
+        ]
+
+        let jsonStr = try SingBoxConfigGenerator.generate(nodes: [node], activeNodeID: node.id, settings: settings)
+        XCTAssertFalse(jsonStr.contains("\"download_detour\""))
+        XCTAssertFalse(jsonStr.contains("\"type\" : \"block\""))
+
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any])
+        let outbounds = try XCTUnwrap(json["outbounds"] as? [[String: Any]])
+        let auto = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "auto" }))
+        XCTAssertEqual(auto["interval"] as? String, "120s")
+        XCTAssertEqual(auto["tolerance"] as? Int, 80)
+
+        let route = try XCTUnwrap(json["route"] as? [String: Any])
+        let ruleSets = try XCTUnwrap(route["rule_set"] as? [[String: Any]])
+        let rsTags = Set(ruleSets.compactMap { $0["tag"] as? String })
+        XCTAssertEqual(rsTags, ["geosite-ads", "geoip-cn", "geosite-cn"])
+
+        let routeRules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        XCTAssertTrue(routeRules.contains(where: { $0["protocol"] as? String == "quic" && $0["action"] as? String == "reject" }))
+        XCTAssertTrue(routeRules.contains(where: { ($0["rule_set"] as? [String]) == ["geosite-ads"] && $0["action"] as? String == "reject" }))
+        XCTAssertTrue(routeRules.contains(where: { ($0["ip_cidr"] as? [String]) == ["203.0.113.5/32"] && $0["outbound"] as? String == "proxy" }))
+        XCTAssertFalse(jsonStr.contains("disabled.example"))
+
         let dns = try XCTUnwrap(json["dns"] as? [String: Any])
+        let dnsRules = try XCTUnwrap(dns["rules"] as? [[String: Any]])
+        XCTAssertFalse(dnsRules.contains(where: { $0["ip_cidr"] != nil }))
+        XCTAssertTrue(dnsRules.contains(where: { ($0["rule_set"] as? [String]) == ["geosite-ads"] && $0["action"] as? String == "reject" }))
+        XCTAssertTrue(dnsRules.contains(where: { ($0["rule_set"] as? [String]) == ["geosite-cn"] && $0["server"] as? String == "local" }))
+    }
+
+    func testLegacyV12DecodingAndBackupCryptoAndWidgetStatus() throws {
+        // Legacy v1.2 VPNSettings JSON without v1.3 fields
+        let legacySettingsJSON = #"{"routingMode":"rule","bypassLAN":true,"tunStack":"mixed","directDNS":"local","urlTestURL":"https://www.gstatic.com/generate_204"}"#
+        let decodedSettings = try JSONDecoder().decode(VPNSettings.self, from: Data(legacySettingsJSON.utf8))
+        XCTAssertEqual(decodedSettings.urlTestIntervalSeconds, 300)
+        XCTAssertEqual(decodedSettings.urlTestToleranceMs, 50)
+        XCTAssertEqual(decodedSettings.autoFailoverEnabled, true)
+        XCTAssertEqual(decodedSettings.failoverThreshold, 3)
+        XCTAssertEqual(decodedSettings.usageAlertsEnabled, true)
+        XCTAssertEqual(decodedSettings.liveActivityEnabled, true)
+        XCTAssertEqual(decodedSettings.adBlockEnabled, false)
+        XCTAssertEqual(decodedSettings.regionalBypass, .none)
+        XCTAssertEqual(decodedSettings.onDemandPolicy, .always)
+        XCTAssertEqual(decodedSettings.appLockEnabled, false)
+
+        // Legacy v1.2 VPNNode JSON without v1.3 optional fields
+        let legacyNodeJSON = #"{"id":"11111111-1111-1111-1111-111111111111","name":"Old","protocol":"trojan","server":"old.example.com","port":443,"password":"secret"}"#
+        let decodedNode = try JSONDecoder().decode(VPNNode.self, from: Data(legacyNodeJSON.utf8))
+        XCTAssertEqual(decodedNode.name, "Old")
+        XCTAssertNil(decodedNode.detourNodeID)
+        XCTAssertNil(decodedNode.shadowTLSVersion)
+
+        // BackupCrypto round-trip + wrong password + tampered payload
+        let state = PersistedAppState(
+            subscriptions: [SubscriptionProfile(name: "Main", nodes: [decodedNode])],
+            activeNodeID: decodedNode.id,
+            settings: VPNSettings(adBlockEnabled: true, regionalBypass: .kh)
+        )
+        let encrypted = try BackupCrypto.encrypt(state: state, password: "correct-horse-battery")
+        let decrypted = try BackupCrypto.decrypt(data: encrypted, password: "correct-horse-battery")
+        XCTAssertEqual(decrypted.subscriptions.first?.name, "Main")
+        XCTAssertEqual(decrypted.settings.adBlockEnabled, true)
+        XCTAssertEqual(decrypted.settings.regionalBypass, .kh)
+
+        XCTAssertThrowsError(try BackupCrypto.decrypt(data: encrypted, password: "wrong-password"))
+        XCTAssertThrowsError(try BackupCrypto.encrypt(state: state, password: "123"))
+
+        var tampered = encrypted
+        tampered[tampered.count - 4] ^= 0xFF
+        XCTAssertThrowsError(try BackupCrypto.decrypt(data: tampered, password: "correct-horse-battery"))
+
+        // WidgetVPNStatus persistence
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("xenzcore-widget-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = SharedContainerStore(overrideBaseDirectory: tempDir)
+        let status = WidgetVPNStatus(
+            isConnected: true,
+            statusText: "Connected",
+            activeServerName: "SG Node",
+            activeProtocol: "VLESS",
+            routingMode: .rule,
+            quotaSummary: "10 GB / 100 GB"
+        )
+        store.saveWidgetStatus(status)
+        let loaded = store.loadWidgetStatus()
+        XCTAssertEqual(loaded?.isConnected, true)
+        XCTAssertEqual(loaded?.activeServerName, "SG Node")
+        XCTAssertEqual(loaded?.quotaSummary, "10 GB / 100 GB")
+    }
+
+    func testV131ValidationAndCycleGuards() throws {
+        // CIDR validation
+        XCTAssertEqual(SingBoxConfigGenerator.validatedCIDR("1.2.3.4"), "1.2.3.4/32")
+        XCTAssertEqual(SingBoxConfigGenerator.validatedCIDR("10.0.0.0/24"), "10.0.0.0/24")
+        XCTAssertEqual(SingBoxConfigGenerator.validatedCIDR("2001:db8::1"), "2001:db8::1/128")
+        XCTAssertEqual(SingBoxConfigGenerator.validatedCIDR("2001:db8::/32"), "2001:db8::/32")
+        XCTAssertNil(SingBoxConfigGenerator.validatedCIDR("not-an-ip"))
+        XCTAssertNil(SingBoxConfigGenerator.validatedCIDR("1.2.3.4/33"))
+        XCTAssertNil(SingBoxConfigGenerator.validatedCIDR("2001:db8::1/129"))
+        XCTAssertNil(SingBoxConfigGenerator.validatedCIDR(""))
+
+        // HTTP URL validation
+        XCTAssertEqual(
+            SingBoxConfigGenerator.validatedHTTPURL("https://cp.cloudflare.com/generate_204"),
+            "https://cp.cloudflare.com/generate_204"
+        )
+        XCTAssertEqual(
+            SingBoxConfigGenerator.validatedHTTPURL("not a url"),
+            "https://www.gstatic.com/generate_204"
+        )
+        XCTAssertEqual(
+            SingBoxConfigGenerator.validatedHTTPURL("ftp://example.com"),
+            "https://www.gstatic.com/generate_204"
+        )
+
+        // Go duration normalization
+        XCTAssertEqual(SingBoxConfigGenerator.normalizeGoDuration("30"), "30s")
+        XCTAssertEqual(SingBoxConfigGenerator.normalizeGoDuration("1m30s"), "1m30s")
+        XCTAssertNil(SingBoxConfigGenerator.normalizeGoDuration("bad"))
+
+        // Generated config skips malformed ipCIDR, falls back invalid urlTestURL, and normalizes durations
+        let tuicNode = VPNNode(
+            name: "TUIC",
+            protocol: .tuic,
+            server: "tuic.example.com",
+            port: 8443,
+            uuid: "11111111-2222-3333-4444-555555555555",
+            password: "pw",
+            heartbeat: "15"
+        )
+        let anytlsNode = VPNNode(
+            name: "AnyTLS",
+            protocol: .anytls,
+            server: "any.example.com",
+            port: 443,
+            password: "pw",
+            idleSessionCheckInterval: "invalid",
+            idleSessionTimeout: "30s"
+        )
+        var settings = VPNSettings()
+        settings.urlTestURL = "not a url"
+        settings.customRules = [
+            CustomRoutingRule(matchType: .ipCIDR, value: "bad-cidr", action: .block, enabled: true),
+            CustomRoutingRule(matchType: .ipCIDR, value: "198.51.100.1", action: .direct, enabled: true),
+        ]
+        let jsonStr = try SingBoxConfigGenerator.generate(nodes: [tuicNode, anytlsNode], activeNodeID: tuicNode.id, settings: settings)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any])
+
+        let outbounds = try XCTUnwrap(json["outbounds"] as? [[String: Any]])
+        let auto = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "auto" }))
+        XCTAssertEqual(auto["url"] as? String, "https://www.gstatic.com/generate_204")
+
+        let tuicOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "TUIC" }))
+        XCTAssertEqual(tuicOB["heartbeat"] as? String, "15s")
+
+        let anytlsOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "AnyTLS" }))
+        XCTAssertNil(anytlsOB["idle_session_check_interval"])
+        XCTAssertEqual(anytlsOB["idle_session_timeout"] as? String, "30s")
+
+        let route = try XCTUnwrap(json["route"] as? [String: Any])
+        let rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        XCTAssertFalse(jsonStr.contains("bad-cidr"))
+        XCTAssertTrue(rules.contains(where: { ($0["ip_cidr"] as? [String]) == ["198.51.100.1/32"] && $0["outbound"] as? String == "direct" }))
+
+        // Detour cycle guard
+        let a = UUID(), b = UUID(), c = UUID(), d = UUID()
+        let chainNodes = [
+            VPNNode(id: a, name: "A", protocol: .trojan, server: "a.example.com", port: 443, password: "p", detourNodeID: b),
+            VPNNode(id: b, name: "B", protocol: .trojan, server: "b.example.com", port: 443, password: "p", detourNodeID: c),
+            VPNNode(id: c, name: "C", protocol: .trojan, server: "c.example.com", port: 443, password: "p"),
+            VPNNode(id: d, name: "D", protocol: .trojan, server: "d.example.com", port: 443, password: "p"),
+        ]
+        XCTAssertTrue(SingBoxConfigGenerator.wouldCreateDetourCycle(nodeID: a, proposedDetourID: a, in: chainNodes))
+        XCTAssertTrue(SingBoxConfigGenerator.wouldCreateDetourCycle(nodeID: b, proposedDetourID: a, in: chainNodes))
+        XCTAssertTrue(SingBoxConfigGenerator.wouldCreateDetourCycle(nodeID: c, proposedDetourID: a, in: chainNodes))
+        XCTAssertFalse(SingBoxConfigGenerator.wouldCreateDetourCycle(nodeID: d, proposedDetourID: a, in: chainNodes))
+    }
+
+    func testV140UnifiedSpeedTuningSchemaGuardsAndLegacyDecoding() throws {
+        // 1. Defaults & legacy cross-branch decoding
+        let defaults = VPNSettings()
+        XCTAssertEqual(defaults.tunMTU, 1400)
+        XCTAssertTrue(defaults.blockQUIC)
+        XCTAssertFalse(defaults.enableFakeIP)
+        XCTAssertFalse(defaults.enableTCPFastOpen)
+        XCTAssertFalse(defaults.enableMultiplex)
+
+        let legacyJSON = Data("""
+        {"blockAds": true, "trustedSSIDs": ["HomeWiFi", "Office"]}
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(VPNSettings.self, from: legacyJSON)
+        XCTAssertTrue(decodedLegacy.adBlockEnabled)
+        XCTAssertEqual(decodedLegacy.trustedWiFiSSIDs, ["HomeWiFi", "Office"])
+        XCTAssertEqual(decodedLegacy.tunMTU, 1400)
+        XCTAssertTrue(decodedLegacy.blockQUIC)
+
+        // 2. Full node matrix for TFO, multiplex, udp_fragment, VLESS flow guard
+        let entryID = UUID()
+        let nodes: [VPNNode] = [
+            VPNNode(
+                id: entryID,
+                name: "VLESS-Vision",
+                protocol: .vless,
+                server: "1.2.3.4",
+                port: 443,
+                uuid: "11111111-1111-1111-1111-111111111111",
+                flow: "xtls-rprx-vision",
+                tls: VPNTLSConfig(enabled: true, serverName: "example.com")
+            ),
+            VPNNode(
+                name: "VLESS-WS-BadFlow",
+                protocol: .vless,
+                server: "1.2.3.5",
+                port: 443,
+                uuid: "11111111-1111-1111-1111-111111111111",
+                flow: "xtls-rprx-vision",
+                transport: VPNTransportConfig(type: .ws, path: "/ws", host: "cdn.example.com", maxEarlyData: 2048),
+                tls: VPNTLSConfig(enabled: true, serverName: "cdn.example.com")
+            ),
+            VPNNode(
+                name: "VLESS-Plain-BadFlow",
+                protocol: .vless,
+                server: "1.2.3.6",
+                port: 80,
+                uuid: "11111111-1111-1111-1111-111111111111",
+                flow: "xtls-rprx-vision"
+            ),
+            VPNNode(name: "VMess", protocol: .vmess, server: "1.2.3.7", port: 443, uuid: "11111111-1111-1111-1111-111111111111"),
+            VPNNode(name: "Trojan", protocol: .trojan, server: "1.2.3.8", port: 443, password: "pw", tls: VPNTLSConfig(enabled: true, serverName: "t.example.com")),
+            VPNNode(name: "SS", protocol: .shadowsocks, server: "1.2.3.9", port: 8388, password: "pw", method: "aes-256-gcm"),
+            VPNNode(name: "Hy2", protocol: .hysteria2, server: "1.2.3.10", port: 443, password: "pw", tls: VPNTLSConfig(enabled: true, serverName: "h.example.com")),
+            VPNNode(name: "TUIC", protocol: .tuic, server: "1.2.3.11", port: 443, uuid: "11111111-1111-1111-1111-111111111111", password: "pw"),
+            VPNNode(name: "AnyTLS", protocol: .anytls, server: "1.2.3.12", port: 443, password: "pw"),
+            VPNNode(name: "ShadowTLS", protocol: .shadowtls, server: "1.2.3.13", port: 443, password: "pw", shadowTLSVersion: 3),
+            VPNNode(name: "SOCKS", protocol: .socks, server: "1.2.3.14", port: 1080),
+            VPNNode(name: "SOCKS-Detour", protocol: .socks, server: "1.2.3.15", port: 1080, detourNodeID: entryID),
+            VPNNode(name: "HTTP", protocol: .http, server: "1.2.3.16", port: 8080),
+        ]
+
+        var turbo = VPNSettings(
+            enableIPv6: true,
+            adBlockEnabled: true,
+            blockQUIC: true,
+            enableFakeIP: true,
+            enableTCPFastOpen: true,
+            enableMultiplex: true
+        )
+        turbo.customBypassDomains = ["internal.local"]
+
+        let configStr = try SingBoxConfigGenerator.generate(nodes: nodes, activeNodeID: entryID, settings: turbo)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(configStr.utf8)) as? [String: Any])
+
+        // DNS cache, optimistic DNS, FakeIP, offline AdBlock fallback, customBypassDomains
+        let dns = try XCTUnwrap(root["dns"] as? [String: Any])
         XCTAssertEqual(dns["cache_capacity"] as? Int, 4096)
-        XCTAssertTrue(out.contains("fakeip"))
-        XCTAssertTrue(out.contains("\"quic\""))
-        XCTAssertTrue(out.contains("10.1.0.0/16"))
-        XCTAssertEqual(SingBoxConfigGenerator.outboundTags(for: [node])[node.id], "WS")
-        let old = try JSONDecoder().decode(VPNSettings.self, from: Data("{}".utf8))
-        XCTAssertTrue(old.blockQUIC)
+        let optimistic = try XCTUnwrap(dns["optimistic"] as? [String: Any])
+        XCTAssertEqual(optimistic["enabled"] as? Bool, true)
+        let dnsServers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+        let fakeIP = try XCTUnwrap(dnsServers.first(where: { $0["tag"] as? String == "fakeip" }))
+        XCTAssertEqual(fakeIP["inet4_range"] as? String, "198.18.0.0/15")
+        XCTAssertEqual(fakeIP["inet6_range"] as? String, "fc00::/18")
+
+        let dnsRules = try XCTUnwrap(dns["rules"] as? [[String: Any]])
+        XCTAssertTrue(dnsRules.contains(where: { ($0["rule_set"] as? [String]) == ["geosite-ads"] && $0["action"] as? String == "reject" }))
+        XCTAssertTrue(dnsRules.contains(where: { ($0["domain_suffix"] as? [String]) == AdBlockRules.domainSuffixes && $0["action"] as? String == "reject" }))
+        XCTAssertTrue(dnsRules.contains(where: { ($0["domain_suffix"] as? [String]) == ["internal.local"] && $0["server"] as? String == "local" }))
+
+        let exp = try XCTUnwrap(root["experimental"] as? [String: Any])
+        let cacheFile = try XCTUnwrap(exp["cache_file"] as? [String: Any])
+        XCTAssertEqual(cacheFile["store_fakeip"] as? Bool, true)
+
+        // TUN udp_timeout, urltest idle_timeout, sniff timeout, route rule ordering
+        let inbounds = try XCTUnwrap(root["inbounds"] as? [[String: Any]])
+        XCTAssertEqual(inbounds.first?["udp_timeout"] as? String, "5m")
+
+        let route = try XCTUnwrap(root["route"] as? [String: Any])
+        let routeRules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        XCTAssertEqual(routeRules.first?["timeout"] as? String, "300ms")
+
+        let directIdx = try XCTUnwrap(routeRules.firstIndex(where: { $0["clash_mode"] as? String == "direct" }))
+        let quicIdx = try XCTUnwrap(routeRules.firstIndex(where: { $0["protocol"] as? String == "quic" && $0["action"] as? String == "reject" }))
+        let adsRuleIdx = try XCTUnwrap(routeRules.firstIndex(where: { ($0["rule_set"] as? [String]) == ["geosite-ads"] && $0["action"] as? String == "reject" }))
+        let adsOfflineIdx = try XCTUnwrap(routeRules.firstIndex(where: { ($0["domain_suffix"] as? [String]) == AdBlockRules.domainSuffixes && $0["action"] as? String == "reject" }))
+        let globalIdx = try XCTUnwrap(routeRules.firstIndex(where: { $0["clash_mode"] as? String == "global" }))
+        XCTAssertLessThan(directIdx, quicIdx)
+        XCTAssertLessThan(quicIdx, globalIdx)
+        XCTAssertLessThan(adsRuleIdx, globalIdx)
+        XCTAssertLessThan(adsOfflineIdx, globalIdx)
+        XCTAssertTrue(routeRules.contains(where: { ($0["domain_suffix"] as? [String]) == ["internal.local"] && $0["outbound"] as? String == "direct" }))
+
+        let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
+        let autoOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "auto" }))
+        XCTAssertEqual(autoOB["idle_timeout"] as? String, "30m")
+
+        func outbound(_ tag: String) throws -> [String: Any] {
+            try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == tag }))
+        }
+
+        // udp_fragment on all outbounds
+        for tag in ["VLESS-Vision", "VLESS-WS-BadFlow", "VLESS-Plain-BadFlow", "VMess", "Trojan", "SS", "Hy2", "TUIC", "AnyTLS", "ShadowTLS", "SOCKS", "SOCKS-Detour", "HTTP"] {
+            XCTAssertEqual(try outbound(tag)["udp_fragment"] as? Bool, true, "Missing udp_fragment on \(tag)")
+        }
+
+        // TFO matrix (never on AnyTLS, Hy2, TUIC, or detoured hops)
+        for tag in ["VLESS-Vision", "VLESS-WS-BadFlow", "VMess", "Trojan", "SS", "ShadowTLS", "SOCKS", "HTTP"] {
+            XCTAssertEqual(try outbound(tag)["tcp_fast_open"] as? Bool, true, "Missing tcp_fast_open on \(tag)")
+        }
+        for tag in ["AnyTLS", "Hy2", "TUIC", "SOCKS-Detour"] {
+            XCTAssertNil(try outbound(tag)["tcp_fast_open"], "Unexpected tcp_fast_open on \(tag)")
+        }
+
+        // Multiplex matrix (only VLESS no-flow, VMess, Trojan, SS)
+        for tag in ["VLESS-WS-BadFlow", "VLESS-Plain-BadFlow", "VMess", "Trojan", "SS"] {
+            XCTAssertNotNil(try outbound(tag)["multiplex"], "Missing multiplex on \(tag)")
+        }
+        for tag in ["VLESS-Vision", "Hy2", "TUIC", "AnyTLS", "ShadowTLS", "SOCKS", "SOCKS-Detour", "HTTP"] {
+            XCTAssertNil(try outbound(tag)["multiplex"], "Unexpected multiplex on \(tag)")
+        }
+
+        // VLESS flow stripped on WS & plain TCP with xudp default
+        XCTAssertEqual(try outbound("VLESS-Vision")["flow"] as? String, "xtls-rprx-vision")
+        XCTAssertNil(try outbound("VLESS-WS-BadFlow")["flow"])
+        XCTAssertEqual(try outbound("VLESS-WS-BadFlow")["packet_encoding"] as? String, "xudp")
+        XCTAssertNil(try outbound("VLESS-Plain-BadFlow")["flow"])
+        XCTAssertEqual(try outbound("VLESS-Plain-BadFlow")["packet_encoding"] as? String, "xudp")
+
+        // buildURI preserves ?ed=2048 on WebSocket path
+        let uri = SingBoxConfigGenerator.buildURI(for: nodes[1])
+        XCTAssertTrue(uri.contains("ed%3D2048") || uri.contains("ed=2048"), "Expected ?ed=2048 in URI: \(uri)")
+
+        // FakeIP disabled when WireGuard endpoint is present
+        let wgNode = VPNNode(name: "WG", protocol: .wireguard, server: "1.2.3.4", port: 51820, privateKey: "priv", publicKey: "pub")
+        let wgJSON = try SingBoxConfigGenerator.generate(nodes: [wgNode], activeNodeID: wgNode.id, settings: turbo)
+        let wgRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(wgJSON.utf8)) as? [String: Any])
+        let wgEndpoints = try XCTUnwrap(wgRoot["endpoints"] as? [[String: Any]])
+        XCTAssertEqual(wgEndpoints.first?["udp_fragment"] as? Bool, true)
+        let wgDNS = try XCTUnwrap(wgRoot["dns"] as? [String: Any])
+        let wgDNSServers = try XCTUnwrap(wgDNS["servers"] as? [[String: Any]])
+        XCTAssertFalse(wgDNSServers.contains(where: { $0["tag"] as? String == "fakeip" }))
+        let wgExp = try XCTUnwrap(wgRoot["experimental"] as? [String: Any])
+        let wgCache = try XCTUnwrap(wgExp["cache_file"] as? [String: Any])
+        XCTAssertEqual(wgCache["store_fakeip"] as? Bool, false)
     }
 }

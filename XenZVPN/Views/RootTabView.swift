@@ -7,43 +7,139 @@ struct RootTabView: View {
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var commandClient: TunnelCommandClient
+    @EnvironmentObject private var authManager: BiometricAuthManager
+    @EnvironmentObject private var liveActivityManager: LiveActivityManager
+
+    @State private var hasAutoPromptedLock = false
+    @State private var showPendingBackupRestore = false
+
+    private var currentServerName: String {
+        if subscriptionService.settings.autoSelectFastest {
+            if !commandClient.autoSelectedNodeTag.isEmpty {
+                return "Auto → \(commandClient.autoSelectedNodeTag)"
+            }
+            return "Auto (Fastest)"
+        }
+        return subscriptionService.activeNode?.name ?? "XenZVPN"
+    }
+
+    private var currentProtocolTag: String {
+        if subscriptionService.settings.autoSelectFastest {
+            return "AUTO"
+        }
+        return subscriptionService.activeNode?.protocol.shortTag ?? ""
+    }
+
+    private var currentQuotaSummary: String? {
+        guard let info = subscriptionService.activeSubscription?.userInfo else { return nil }
+        if info.total > 0 {
+            return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
+        }
+        return SubscriptionUserInfo.formatBytes(info.usedBytes)
+    }
 
     var body: some View {
-        TabView {
-            DashboardView()
-                .tabItem {
-                    Label("Connect", systemImage: "bolt.shield.fill")
-                }
+        ZStack {
+            TabView {
+                DashboardView()
+                    .tabItem {
+                        Label("Connect", systemImage: "bolt.shield.fill")
+                    }
 
-            SubscriptionsView()
-                .tabItem {
-                    Label("Subscriptions", systemImage: "rectangle.stack.fill")
-                }
+                SubscriptionsView()
+                    .tabItem {
+                        Label("Subscriptions", systemImage: "rectangle.stack.fill")
+                    }
 
-            LogsView()
-                .tabItem {
-                    Label("Logs", systemImage: "terminal.fill")
-                }
+                LogsView()
+                    .tabItem {
+                        Label("Logs", systemImage: "terminal.fill")
+                    }
 
-            SettingsView()
-                .tabItem {
-                    Label("Settings", systemImage: "slider.horizontal.3")
-                }
+                SettingsView()
+                    .tabItem {
+                        Label("Settings", systemImage: "slider.horizontal.3")
+                    }
+            }
+            .tint(Color("AccentColor"))
+
+            if authManager.isLocked {
+                lockOverlay
+                    .transition(.opacity)
+                    .zIndex(10)
+            }
         }
-        .tint(Color("AccentColor"))
         .onChange(of: vpnManager.status) { newStatus in
             if newStatus == .connected {
                 commandClient.connect()
+                startFailover()
+                liveActivityManager.start(
+                    serverName: currentServerName,
+                    protocolTag: currentProtocolTag,
+                    routingMode: subscriptionService.settings.routingMode,
+                    connectedDate: vpnManager.connectedDate ?? Date(),
+                    enabled: subscriptionService.settings.liveActivityEnabled
+                )
             } else if newStatus == .disconnected || newStatus == .invalid {
                 commandClient.disconnect()
+                vpnManager.stopFailoverMonitor()
+                liveActivityManager.end()
+            }
+            syncWidget()
+        }
+        .onChange(of: commandClient.telemetry) { telemetry in
+            guard vpnManager.isConnected else { return }
+            liveActivityManager.update(
+                serverName: currentServerName,
+                routingMode: subscriptionService.settings.routingMode,
+                downlinkBps: telemetry.downlinkBps,
+                uplinkBps: telemetry.uplinkBps,
+                isConnected: true,
+                enabled: subscriptionService.settings.liveActivityEnabled
+            )
+        }
+        .onChange(of: subscriptionService.settings.liveActivityEnabled) { enabled in
+            if enabled && vpnManager.isConnected {
+                liveActivityManager.start(
+                    serverName: currentServerName,
+                    protocolTag: currentProtocolTag,
+                    routingMode: subscriptionService.settings.routingMode,
+                    connectedDate: vpnManager.connectedDate ?? Date(),
+                    enabled: true
+                )
+            } else {
+                liveActivityManager.end()
+            }
+        }
+        .onChange(of: subscriptionService.activeNodeID) { _ in syncWidget() }
+        .onChange(of: subscriptionService.settings.routingMode) { _ in syncWidget() }
+        .onChange(of: subscriptionService.settings.autoSelectFastest) { _ in syncWidget() }
+        .onChange(of: commandClient.autoSelectedNodeTag) { _ in syncWidget() }
+        .onChange(of: authManager.isLocked) { locked in
+            if locked {
+                hasAutoPromptedLock = false
+                if scenePhase == .active {
+                    promptUnlockIfNeeded()
+                }
+            } else if subscriptionService.pendingBackupImportData != nil {
+                showPendingBackupRestore = true
+            }
+        }
+        .onChange(of: subscriptionService.pendingBackupImportData) { incoming in
+            if incoming != nil && !authManager.isLocked {
+                showPendingBackupRestore = true
             }
         }
         .onChange(of: scenePhase) { newPhase in
             switch newPhase {
             case .background:
                 commandClient.pauseForBackground()
+                hasAutoPromptedLock = false
+                authManager.lockIfNeeded(appLockEnabled: subscriptionService.settings.appLockEnabled)
             case .active:
                 commandClient.resumeFromBackground(vpnConnected: vpnManager.isConnected)
+                syncWidget()
+                promptUnlockIfNeeded()
             default:
                 break
             }
@@ -51,7 +147,22 @@ struct RootTabView: View {
         .onAppear {
             if vpnManager.status == .connected {
                 commandClient.connect()
+                startFailover()
+                liveActivityManager.start(
+                    serverName: currentServerName,
+                    protocolTag: currentProtocolTag,
+                    routingMode: subscriptionService.settings.routingMode,
+                    connectedDate: vpnManager.connectedDate ?? Date(),
+                    enabled: subscriptionService.settings.liveActivityEnabled
+                )
             }
+            syncWidget()
+            if authManager.isLocked {
+                promptUnlockIfNeeded()
+            }
+        }
+        .sheet(isPresented: $showPendingBackupRestore) {
+            BackupRestoreSheet()
         }
         .overlay(alignment: .top) {
             if let toast = subscriptionService.toastMessage {
@@ -68,6 +179,73 @@ struct RootTabView: View {
             }
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.8), value: subscriptionService.toastMessage)
+        .animation(.easeInOut(duration: 0.2), value: authManager.isLocked)
+    }
+
+    private func promptUnlockIfNeeded() {
+        guard authManager.isLocked, !hasAutoPromptedLock else { return }
+        hasAutoPromptedLock = true
+        Task { await authManager.unlock() }
+    }
+
+    private var lockOverlay: some View {
+        ZStack {
+            XenZTheme.background.ignoresSafeArea()
+            VStack(spacing: 18) {
+                Image(systemName: authManager.biometryIcon)
+                    .font(.system(size: 54))
+                    .foregroundStyle(XenZTheme.cyan)
+                Text("XenZVPN Locked")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.white)
+                Text("Authenticate with \(authManager.biometryDisplayName) to continue.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                if let err = authManager.lastError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(XenZTheme.rose)
+                        .padding(.horizontal, 24)
+                        .multilineTextAlignment(.center)
+                }
+                Button {
+                    Task { await authManager.unlock() }
+                } label: {
+                    Label("Unlock", systemImage: authManager.biometryIcon)
+                        .font(.headline)
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 12)
+                        .background(XenZTheme.cyan, in: Capsule())
+                }
+            }
+        }
+    }
+
+    private func startFailover() {
+        vpnManager.startFailoverMonitor(
+            commandClient: commandClient,
+            nodesProvider: { subscriptionService.activeNodesForConfig },
+            activeNodeIDProvider: { subscriptionService.activeNodeID },
+            settingsProvider: { subscriptionService.settings },
+            onFailover: { newNodeID, oldName, newName in
+                if let match = subscriptionService.activeNodesForConfig.first(where: { $0.id == newNodeID }) {
+                    subscriptionService.selectNode(match)
+                }
+                subscriptionService.showToast("Failover: \(oldName) → \(newName)")
+            }
+        )
+    }
+
+    private func syncWidget() {
+        vpnManager.syncWidgetStatus(
+            activeServerName: currentServerName,
+            activeProtocol: currentProtocolTag,
+            routingMode: subscriptionService.settings.routingMode,
+            quotaSummary: currentQuotaSummary
+        )
     }
 }
 

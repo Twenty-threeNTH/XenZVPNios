@@ -18,7 +18,9 @@ public enum SingBoxConfigGenerator {
         }
     }
 
-    private static let reservedTags: Set<String> = ["direct", "proxy", "auto", "tun-in", "block", "remote", "local", "bootstrap-hosts"]
+    private static let reservedTags: Set<String> = [
+        "direct", "proxy", "auto", "tun-in", "block", "remote", "local", "bootstrap-hosts", "geosite-ads", "fakeip",
+    ]
 
     private static let validUTLSFingerprints: Set<String> = [
         "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized",
@@ -26,12 +28,12 @@ public enum SingBoxConfigGenerator {
 
     private static let ansiRegex = try? NSRegularExpression(pattern: "(?:\\x1B\\[[0-9;]*[A-Za-z]|\\[[0-9;]+m)")
 
-    /// Deterministic outbound tag per node (same algorithm as `generate`).
-    public static func outboundTags(for nodes: [VPNNode]) -> [UUID: String] {
-        var used: Set<String> = reservedTags
+    /// Computes deterministic sing-box outbound/endpoint tags matching `generate(...)` 1:1.
+    public static func outboundTagMap(for nodes: [VPNNode]) -> [UUID: String] {
+        var usedTags: Set<String> = reservedTags
         var map: [UUID: String] = [:]
         for node in nodes {
-            map[node.id] = makeUniqueTag(from: node.name, fallback: node.protocol.shortTag, used: &used)
+            map[node.id] = makeUniqueTag(from: node.name, fallback: node.protocol.shortTag, used: &usedTags)
         }
         return map
     }
@@ -69,23 +71,23 @@ public enum SingBoxConfigGenerator {
             }
         }
 
-        var usedTags: Set<String> = reservedTags
-        var nodeTagsByID: [UUID: String] = [:]
+        let nodeTagsByID = outboundTagMap(for: nodes)
+        let nodesByID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
         var allNodeTags: [String] = []
         var endpoints: [[String: Any]] = []
         var outbounds: [[String: Any]] = []
 
         for node in nodes {
-            let tag = makeUniqueTag(from: node.name, fallback: node.protocol.shortTag, used: &usedTags)
-            nodeTagsByID[node.id] = tag
+            guard let tag = nodeTagsByID[node.id] else { continue }
             allNodeTags.append(tag)
+            let detourTag = resolveDetourTag(for: node, nodesByID: nodesByID, tagsByID: nodeTagsByID)
             let serverKey = node.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let domainResolver = bootstrapHosts[serverKey] != nil ? "bootstrap-hosts" : nil
+            let domainResolver = (detourTag == nil && bootstrapHosts[serverKey] != nil) ? "bootstrap-hosts" : nil
 
             if node.protocol == .wireguard {
-                endpoints.append(buildWireGuardEndpoint(node: node, tag: tag, domainResolver: domainResolver))
+                endpoints.append(buildWireGuardEndpoint(node: node, tag: tag, domainResolver: domainResolver, detour: detourTag))
             } else {
-                outbounds.append(buildOutbound(node: node, tag: tag, domainResolver: domainResolver, settings: settings))
+                outbounds.append(buildOutbound(node: node, tag: tag, domainResolver: domainResolver, detour: detourTag, settings: settings))
             }
         }
 
@@ -101,13 +103,16 @@ public enum SingBoxConfigGenerator {
         var selectorMembers: [String] = ["auto"]
         selectorMembers.append(contentsOf: allNodeTags)
 
+        let clampedInterval = max(60, min(3600, settings.urlTestIntervalSeconds))
+        let clampedTolerance = max(10, min(1000, settings.urlTestToleranceMs))
+
         let urlTestOutbound: [String: Any] = [
             "type": "urltest",
             "tag": "auto",
             "outbounds": allNodeTags,
-            "url": settings.urlTestURL.isEmpty ? "https://www.gstatic.com/generate_204" : settings.urlTestURL,
-            "interval": "5m",
-            "tolerance": 50,
+            "url": validatedHTTPURL(settings.urlTestURL),
+            "interval": "\(clampedInterval)s",
+            "tolerance": clampedTolerance,
             "idle_timeout": "30m",
         ]
 
@@ -139,34 +144,111 @@ public enum SingBoxConfigGenerator {
             ])
         }
 
-        let customBlock = ruleMatchers(settings.blockRules)
-        let customDirect = ruleMatchers(settings.directRules)
-        let customProxy = ruleMatchers(settings.proxyRules)
-        let bypassDomainsList = settings.customBypassDomains
+        let useFakeIP = settings.enableFakeIP && endpoints.isEmpty
+        let fakeIPQueryTypes = settings.enableIPv6 ? ["A", "AAAA"] : ["A"]
+        if useFakeIP {
+            var fakeIPServer: [String: Any] = [
+                "tag": "fakeip",
+                "type": "fakeip",
+                "inet4_range": "198.18.0.0/15",
+            ]
+            if settings.enableIPv6 {
+                fakeIPServer["inet6_range"] = "fc00::/18"
+            }
+            dnsServers.append(fakeIPServer)
+        }
+
+        // Build remote binary rule-sets (.srs)
+        var ruleSets: [[String: Any]] = []
+        var regionalRuleSetTags: [String] = []
+        var regionalDNSSiteTags: [String] = []
+
+        if settings.adBlockEnabled {
+            ruleSets.append([
+                "tag": "geosite-ads",
+                "type": "remote",
+                "format": "binary",
+                "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
+                "update_interval": "7d",
+            ])
+        }
+
+        if settings.regionalBypass != .none {
+            let code = settings.regionalBypass.rawValue
+            if let geoIPURL = settings.regionalBypass.geoIPRuleSetURL {
+                let tag = "geoip-\(code)"
+                ruleSets.append([
+                    "tag": tag,
+                    "type": "remote",
+                    "format": "binary",
+                    "url": geoIPURL,
+                    "update_interval": "7d",
+                ])
+                regionalRuleSetTags.append(tag)
+            }
+            if let geoSiteURL = settings.regionalBypass.geoSiteRuleSetURL {
+                let tag = "geosite-\(code)"
+                ruleSets.append([
+                    "tag": tag,
+                    "type": "remote",
+                    "format": "binary",
+                    "url": geoSiteURL,
+                    "update_interval": "7d",
+                ])
+                regionalRuleSetTags.append(tag)
+                regionalDNSSiteTags.append(tag)
+            }
+        }
+
+        let bypassDomains = settings.customBypassDomains
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        let adDomains = settings.blockAds ? AdBlockRules.domainSuffixes : []
-        let blockDomains = adDomains + customBlock.domains
-        let directDomains = bypassDomainsList + customDirect.domains
-        let useFakeIP = settings.enableFakeIP && endpoints.isEmpty
+        let enabledCustomRules = settings.customRules.filter {
+            $0.enabled && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
 
+        // Build DNS rules (never emit ip_cidr in dns.rules)
         var dnsRules: [[String: Any]] = [
             ["clash_mode": "direct", "server": "local"],
-            ["clash_mode": "global", "server": "remote"],
         ]
-        if !blockDomains.isEmpty {
-            dnsRules.append(["domain_suffix": blockDomains, "action": "reject"])
+        if settings.adBlockEnabled {
+            dnsRules.append(["rule_set": ["geosite-ads"], "action": "reject"])
+            dnsRules.append(["domain_suffix": AdBlockRules.domainSuffixes, "action": "reject"])
         }
-        if !directDomains.isEmpty {
-            dnsRules.append(["domain_suffix": directDomains, "server": "local"])
+        for rule in enabledCustomRules where rule.matchType != .ipCIDR && rule.action == .block {
+            let cleanValue = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            dnsRules.append([dnsOrRouteMatchKey(rule.matchType): [cleanValue], "action": "reject"])
         }
         if useFakeIP {
-            dnsServers.append(["tag": "fakeip", "type": "fakeip", "inet4_range": "198.18.0.0/15"] as [String: Any])
-            dnsRules.append(["query_type": ["A"], "server": "fakeip"])
-            if settings.enableIPv6 {
-                dnsServers[dnsServers.count - 1]["inet6_range"] = "fc00::/18"
-                dnsRules[dnsRules.count - 1]["query_type"] = ["A", "AAAA"]
+            dnsRules.append(["clash_mode": "global", "query_type": fakeIPQueryTypes, "server": "fakeip"])
+        }
+        dnsRules.append(["clash_mode": "global", "server": "remote"])
+        for rule in enabledCustomRules where rule.matchType != .ipCIDR && rule.action != .block {
+            let cleanValue = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            var entry: [String: Any] = [dnsOrRouteMatchKey(rule.matchType): [cleanValue]]
+            switch rule.action {
+            case .direct:
+                entry["server"] = "local"
+            case .proxy:
+                entry["server"] = "remote"
+            case .block:
+                break
             }
+            dnsRules.append(entry)
+        }
+        if !bypassDomains.isEmpty {
+            dnsRules.append(["domain_suffix": bypassDomains, "server": "local"])
+        }
+        if settings.regionalBypass != .none {
+            if let tld = settings.regionalBypass.countryTLDSuffix {
+                dnsRules.append(["domain_suffix": [tld], "server": "local"])
+            }
+            if !regionalDNSSiteTags.isEmpty {
+                dnsRules.append(["rule_set": regionalDNSSiteTags, "server": "local"])
+            }
+        }
+        if useFakeIP {
+            dnsRules.append(["query_type": fakeIPQueryTypes, "server": "fakeip"])
         }
 
         let dnsConfig: [String: Any] = [
@@ -199,42 +281,79 @@ public enum SingBoxConfigGenerator {
         var routeRules: [[String: Any]] = [
             ["action": "sniff", "timeout": "300ms"],
             ["protocol": "dns", "action": "hijack-dns"],
+            ["clash_mode": "direct", "outbound": "direct"],
         ]
+
         if settings.blockQUIC {
             routeRules.append(["protocol": "quic", "action": "reject"])
         }
-        if !blockDomains.isEmpty {
-            routeRules.append(["domain_suffix": blockDomains, "action": "reject"])
+
+        for rule in enabledCustomRules where rule.action == .block {
+            let rawValue = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            let formattedValue: String
+            if rule.matchType == .ipCIDR {
+                guard let validCIDR = validatedCIDR(rawValue) else { continue }
+                formattedValue = validCIDR
+            } else {
+                formattedValue = rawValue
+            }
+            routeRules.append([dnsOrRouteMatchKey(rule.matchType): [formattedValue], "action": "reject"])
         }
-        if !customBlock.cidrs.isEmpty {
-            routeRules.append(["ip_cidr": customBlock.cidrs, "action": "reject"])
+
+        if settings.adBlockEnabled {
+            routeRules.append(["rule_set": ["geosite-ads"], "action": "reject"])
+            routeRules.append(["domain_suffix": AdBlockRules.domainSuffixes, "action": "reject"])
         }
-        routeRules.append(["clash_mode": "direct", "outbound": "direct"])
+
         routeRules.append(["clash_mode": "global", "outbound": "proxy"])
+
+        for rule in enabledCustomRules where rule.action != .block {
+            let rawValue = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            let formattedValue: String
+            if rule.matchType == .ipCIDR {
+                guard let validCIDR = validatedCIDR(rawValue) else { continue }
+                formattedValue = validCIDR
+            } else {
+                formattedValue = rawValue
+            }
+            var entry: [String: Any] = [dnsOrRouteMatchKey(rule.matchType): [formattedValue]]
+            switch rule.action {
+            case .direct:
+                entry["outbound"] = "direct"
+            case .proxy:
+                entry["outbound"] = "proxy"
+            case .block:
+                break
+            }
+            routeRules.append(entry)
+        }
 
         if settings.bypassLAN {
             routeRules.append(["ip_is_private": true, "outbound": "direct"])
         }
 
-        if !directDomains.isEmpty {
-            routeRules.append(["domain_suffix": directDomains, "outbound": "direct"])
-        }
-        if !customDirect.cidrs.isEmpty {
-            routeRules.append(["ip_cidr": customDirect.cidrs, "outbound": "direct"])
-        }
-        if !customProxy.domains.isEmpty {
-            routeRules.append(["domain_suffix": customProxy.domains, "outbound": "proxy"])
-        }
-        if !customProxy.cidrs.isEmpty {
-            routeRules.append(["ip_cidr": customProxy.cidrs, "outbound": "proxy"])
+        if !bypassDomains.isEmpty {
+            routeRules.append(["domain_suffix": bypassDomains, "outbound": "direct"])
         }
 
-        let routeConfig: [String: Any] = [
+        if settings.regionalBypass != .none {
+            if let tld = settings.regionalBypass.countryTLDSuffix {
+                routeRules.append(["domain_suffix": [tld], "outbound": "direct"])
+            }
+            if !regionalRuleSetTags.isEmpty {
+                routeRules.append(["rule_set": regionalRuleSetTags, "outbound": "direct"])
+            }
+        }
+
+        var routeConfig: [String: Any] = [
             "default_domain_resolver": "local",
             "auto_detect_interface": true,
             "final": "proxy",
             "rules": routeRules,
         ]
+        if !ruleSets.isEmpty {
+            routeConfig["rule_set"] = ruleSets
+        }
 
         let validLogLevel = ["trace", "debug", "info", "warn", "error", "fatal", "panic"].contains(settings.logLevel.lowercased())
             ? settings.logLevel.lowercased()
@@ -268,6 +387,56 @@ public enum SingBoxConfigGenerator {
         return try serialize(root)
     }
 
+    private static func dnsOrRouteMatchKey(_ type: CustomRuleMatchType) -> String {
+        switch type {
+        case .domain: return "domain"
+        case .domainSuffix: return "domain_suffix"
+        case .domainKeyword: return "domain_keyword"
+        case .ipCIDR: return "ip_cidr"
+        }
+    }
+
+    private static func resolveDetourTag(
+        for node: VPNNode,
+        nodesByID: [UUID: VPNNode],
+        tagsByID: [UUID: String]
+    ) -> String? {
+        guard let targetID = node.detourNodeID,
+              targetID != node.id,
+              nodesByID[targetID] != nil,
+              let targetTag = tagsByID[targetID]
+        else {
+            return nil
+        }
+
+        var visited: Set<UUID> = [node.id]
+        var cursor: UUID? = targetID
+        while let currentID = cursor {
+            if visited.contains(currentID) {
+                return nil
+            }
+            visited.insert(currentID)
+            cursor = nodesByID[currentID]?.detourNodeID
+        }
+        return targetTag
+    }
+
+    /// Returns true if pointing `nodeID` through `proposedDetourID` would form a self-loop or multi-hop cycle.
+    public static func wouldCreateDetourCycle(nodeID: UUID, proposedDetourID: UUID, in nodes: [VPNNode]) -> Bool {
+        if proposedDetourID == nodeID { return true }
+        let nodesByID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var visited: Set<UUID> = [nodeID]
+        var cursor: UUID? = proposedDetourID
+        while let currentID = cursor {
+            if visited.contains(currentID) {
+                return true
+            }
+            visited.insert(currentID)
+            cursor = nodesByID[currentID]?.detourNodeID
+        }
+        return false
+    }
+
     /// Normalizes a raw sing-box JSON subscription payload so it includes a TUN inbound
     /// and matches the user's selected clash_api default_mode.
     public static func normalizeRawSingBoxConfig(_ rawJSON: String, settings: VPNSettings) throws -> String {
@@ -292,6 +461,7 @@ public enum SingBoxConfigGenerator {
                 "auto_route": true,
                 "strict_route": true,
                 "stack": settings.tunStack.rawValue,
+                "udp_timeout": "5m",
             ], at: 0)
             root["inbounds"] = inbounds
         }
@@ -310,13 +480,21 @@ public enum SingBoxConfigGenerator {
 
     // MARK: - Protocol Builders
 
-    private static func buildOutbound(node: VPNNode, tag: String, domainResolver: String? = nil, settings: VPNSettings = VPNSettings()) -> [String: Any] {
+    private static func buildOutbound(
+        node: VPNNode,
+        tag: String,
+        domainResolver: String? = nil,
+        detour: String? = nil,
+        settings: VPNSettings = VPNSettings()
+    ) -> [String: Any] {
         var obj: [String: Any] = [
             "tag": tag,
             "server": node.server,
             "server_port": node.port,
         ]
-        if let domainResolver, !domainResolver.isEmpty {
+        if let detour, !detour.isEmpty {
+            obj["detour"] = detour
+        } else if let domainResolver, !domainResolver.isEmpty {
             obj["domain_resolver"] = domainResolver
         }
 
@@ -403,25 +581,109 @@ public enum SingBoxConfigGenerator {
                 obj["tls"] = tls
             }
 
+        case .tuic:
+            obj["type"] = "tuic"
+            obj["uuid"] = node.uuid ?? ""
+            obj["password"] = node.password ?? ""
+            obj["congestion_control"] = (node.congestionControl?.isEmpty == false) ? node.congestionControl! : "bbr"
+            obj["udp_relay_mode"] = (node.udpRelayMode?.isEmpty == false) ? node.udpRelayMode! : "native"
+            if node.zeroRTTHandshake == true {
+                obj["zero_rtt_handshake"] = true
+            }
+            if let heartbeat = normalizeGoDuration(node.heartbeat) {
+                obj["heartbeat"] = heartbeat
+            }
+            var tlsConfig = node.tls ?? VPNTLSConfig(enabled: true, serverName: node.server, alpn: ["h3"])
+            tlsConfig.enabled = true
+            if tlsConfig.alpn.isEmpty {
+                tlsConfig.alpn = ["h3"]
+            }
+            if let tls = buildTLS(tlsConfig) {
+                obj["tls"] = tls
+            }
+
+        case .anytls:
+            obj["type"] = "anytls"
+            obj["password"] = node.password ?? ""
+            if let checkInterval = normalizeGoDuration(node.idleSessionCheckInterval) {
+                obj["idle_session_check_interval"] = checkInterval
+            }
+            if let idleTimeout = normalizeGoDuration(node.idleSessionTimeout) {
+                obj["idle_session_timeout"] = idleTimeout
+            }
+            if let minIdle = node.minIdleSession, minIdle > 0 {
+                obj["min_idle_session"] = minIdle
+            }
+            var tlsConfig = node.tls ?? VPNTLSConfig(enabled: true, serverName: node.server)
+            tlsConfig.enabled = true
+            if let tls = buildTLS(tlsConfig) {
+                obj["tls"] = tls
+            }
+
+        case .shadowtls:
+            let version = max(1, min(3, node.shadowTLSVersion ?? 3))
+            obj["type"] = "shadowtls"
+            obj["version"] = version
+            if version >= 2, let pass = node.password, !pass.isEmpty {
+                obj["password"] = pass
+            }
+            var tlsConfig = node.tls ?? VPNTLSConfig(enabled: true, serverName: node.server)
+            tlsConfig.enabled = true
+            if let tls = buildTLS(tlsConfig) {
+                obj["tls"] = tls
+            }
+
+        case .socks:
+            obj["type"] = "socks"
+            obj["version"] = "5"
+            if let username = node.username, !username.isEmpty {
+                obj["username"] = username
+            }
+            if let password = node.password, !password.isEmpty {
+                obj["password"] = password
+            }
+
+        case .http:
+            obj["type"] = "http"
+            if let username = node.username, !username.isEmpty {
+                obj["username"] = username
+            }
+            if let password = node.password, !password.isEmpty {
+                obj["password"] = password
+            }
+            if let tls = buildTLS(node.tls) {
+                obj["tls"] = tls
+            }
+
         case .wireguard:
             break
         }
 
         obj["udp_fragment"] = true
-        let tcpBased: Set<VPNProtocol> = [.vless, .vmess, .trojan, .shadowsocks]
-        if settings.enableTCPFastOpen, tcpBased.contains(node.protocol) {
+        let tfoSupported: Set<VPNProtocol> = [.vless, .vmess, .trojan, .shadowsocks, .shadowtls, .socks, .http]
+        if settings.enableTCPFastOpen, detour == nil, tfoSupported.contains(node.protocol) {
             obj["tcp_fast_open"] = true
         }
-        if settings.enableMultiplex, tcpBased.contains(node.protocol), !(obj["flow"] is String) {
+        let muxSupported: Set<VPNProtocol> = [.vless, .vmess, .trojan, .shadowsocks]
+        if settings.enableMultiplex, muxSupported.contains(node.protocol), !(obj["flow"] is String) {
             obj["multiplex"] = [
-                "enabled": true, "protocol": "h2mux", "max_connections": 4,
-                "min_streams": 4, "padding": false,
+                "enabled": true,
+                "protocol": "h2mux",
+                "max_connections": 4,
+                "min_streams": 4,
+                "padding": false,
             ] as [String: Any]
         }
+
         return obj
     }
 
-    private static func buildWireGuardEndpoint(node: VPNNode, tag: String, domainResolver: String? = nil) -> [String: Any] {
+    private static func buildWireGuardEndpoint(
+        node: VPNNode,
+        tag: String,
+        domainResolver: String? = nil,
+        detour: String? = nil
+    ) -> [String: Any] {
         let allowed = ((node.allowedIPs?.isEmpty == false) ? node.allowedIPs! : ["0.0.0.0/0", "::/0"]).map { normalizeCIDR($0) }
         var peer: [String: Any] = [
             "address": node.server,
@@ -446,33 +708,89 @@ public enum SingBoxConfigGenerator {
             "udp_fragment": true,
             "peers": [peer],
         ]
-        if let domainResolver, !domainResolver.isEmpty {
+        if let detour, !detour.isEmpty {
+            endpoint["detour"] = detour
+        } else if let domainResolver, !domainResolver.isEmpty {
             endpoint["domain_resolver"] = domainResolver
         }
         return endpoint
-    }
-
-    /// Splits user rule entries into domain suffixes and IP CIDRs.
-    static func ruleMatchers(_ entries: [String]) -> (domains: [String], cidrs: [String]) {
-        var domains: [String] = []
-        var cidrs: [String] = []
-        for raw in entries {
-            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !t.isEmpty else { continue }
-            let ipPart = t.split(separator: "/", maxSplits: 1).first.map(String.init) ?? t
-            if isIPAddress(ipPart) {
-                cidrs.append(normalizeCIDR(t))
-            } else {
-                domains.append(t.lowercased())
-            }
-        }
-        return (domains, cidrs)
     }
 
     private static func normalizeCIDR(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("/") else { return trimmed }
         return trimmed.contains(":") ? "\(trimmed)/128" : "\(trimmed)/32"
+    }
+
+    /// Validates an IPv4/IPv6 address or CIDR block using `inet_pton` and normalizes bare IPs to `/32` or `/128`.
+    public static func validatedCIDR(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("/") {
+            let parts = trimmed.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            let ipPart = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let prefixPart = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !ipPart.isEmpty,
+                  !prefixPart.isEmpty,
+                  prefixPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let prefix = Int(prefixPart)
+            else {
+                return nil
+            }
+            var ipv4 = in_addr()
+            if inet_pton(AF_INET, ipPart, &ipv4) == 1 {
+                return (0...32).contains(prefix) ? "\(ipPart)/\(prefix)" : nil
+            }
+            var ipv6 = in6_addr()
+            if inet_pton(AF_INET6, ipPart, &ipv6) == 1 {
+                return (0...128).contains(prefix) ? "\(ipPart)/\(prefix)" : nil
+            }
+            return nil
+        }
+
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, trimmed, &ipv4) == 1 {
+            return "\(trimmed)/32"
+        }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, trimmed, &ipv6) == 1 {
+            return "\(trimmed)/128"
+        }
+        return nil
+    }
+
+    /// Returns `raw` if it is a valid http/https URL with a non-empty host; otherwise returns `fallback`.
+    public static func validatedHTTPURL(_ raw: String, fallback: String = "https://www.gstatic.com/generate_204") -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty
+        else {
+            return fallback
+        }
+        return trimmed
+    }
+
+    private static let goDurationRegex = try? NSRegularExpression(pattern: "^(?:[0-9]+(?:\\.[0-9]+)?(?:ns|us|µs|ms|s|m|h))+$")
+
+    /// Validates Go duration syntax (e.g. `10s`, `1m30s`, `500ms`) and converts bare positive integers to seconds.
+    public static func normalizeGoDuration(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.allSatisfy({ $0.isASCII && $0.isNumber }), let seconds = Int(trimmed), seconds > 0 {
+            return "\(seconds)s"
+        }
+        guard let regex = goDurationRegex else { return nil }
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        guard regex.firstMatch(in: trimmed, options: [], range: range) != nil else {
+            return nil
+        }
+        return trimmed
     }
 
     private static func normalizeUTLSFingerprint(_ raw: String) -> String {
@@ -888,6 +1206,123 @@ public enum SingBoxConfigGenerator {
             comps.queryItems = items
             comps.fragment = node.name
             return comps.string ?? "wireguard://\(host):\(node.port)#\(fragment)"
+
+        case .tuic:
+            var comps = URLComponents()
+            comps.scheme = "tuic"
+            comps.user = node.uuid ?? ""
+            comps.password = node.password ?? ""
+            comps.host = node.server
+            comps.port = node.port
+            var items: [URLQueryItem] = [
+                URLQueryItem(name: "congestion_control", value: (node.congestionControl?.isEmpty == false) ? node.congestionControl! : "bbr"),
+                URLQueryItem(name: "udp_relay_mode", value: (node.udpRelayMode?.isEmpty == false) ? node.udpRelayMode! : "native"),
+            ]
+            if let sni = node.tls?.serverName, !sni.isEmpty {
+                items.append(URLQueryItem(name: "sni", value: sni))
+            }
+            if let alpn = node.tls?.alpn, !alpn.isEmpty {
+                items.append(URLQueryItem(name: "alpn", value: alpn.joined(separator: ",")))
+            } else {
+                items.append(URLQueryItem(name: "alpn", value: "h3"))
+            }
+            if node.tls?.insecure == true {
+                items.append(URLQueryItem(name: "allow_insecure", value: "1"))
+            }
+            if node.zeroRTTHandshake == true {
+                items.append(URLQueryItem(name: "zero_rtt_handshake", value: "1"))
+            }
+            if let hb = node.heartbeat, !hb.isEmpty {
+                items.append(URLQueryItem(name: "heartbeat", value: hb))
+            }
+            comps.queryItems = items
+            comps.fragment = node.name
+            return comps.string ?? "tuic://\(node.uuid ?? ""):\(node.password ?? "")@\(host):\(node.port)#\(fragment)"
+
+        case .anytls:
+            var comps = URLComponents()
+            comps.scheme = "anytls"
+            comps.user = node.password ?? ""
+            comps.host = node.server
+            comps.port = node.port
+            var items: [URLQueryItem] = []
+            if let sni = node.tls?.serverName, !sni.isEmpty {
+                items.append(URLQueryItem(name: "sni", value: sni))
+            }
+            if let fp = node.tls?.fingerprint, !fp.isEmpty {
+                items.append(URLQueryItem(name: "fp", value: fp))
+            }
+            if let alpn = node.tls?.alpn, !alpn.isEmpty {
+                items.append(URLQueryItem(name: "alpn", value: alpn.joined(separator: ",")))
+            }
+            if node.tls?.insecure == true {
+                items.append(URLQueryItem(name: "insecure", value: "1"))
+            }
+            if let ci = node.idleSessionCheckInterval, !ci.isEmpty {
+                items.append(URLQueryItem(name: "idle_session_check_interval", value: ci))
+            }
+            if let to = node.idleSessionTimeout, !to.isEmpty {
+                items.append(URLQueryItem(name: "idle_session_timeout", value: to))
+            }
+            if let minIdle = node.minIdleSession, minIdle > 0 {
+                items.append(URLQueryItem(name: "min_idle_session", value: String(minIdle)))
+            }
+            if !items.isEmpty { comps.queryItems = items }
+            comps.fragment = node.name
+            return comps.string ?? "anytls://\(node.password ?? "")@\(host):\(node.port)#\(fragment)"
+
+        case .shadowtls:
+            var comps = URLComponents()
+            comps.scheme = "shadowtls"
+            comps.user = node.password ?? ""
+            comps.host = node.server
+            comps.port = node.port
+            var items: [URLQueryItem] = [
+                URLQueryItem(name: "version", value: String(max(1, min(3, node.shadowTLSVersion ?? 3)))),
+            ]
+            if let sni = node.tls?.serverName, !sni.isEmpty {
+                items.append(URLQueryItem(name: "sni", value: sni))
+            }
+            if let fp = node.tls?.fingerprint, !fp.isEmpty {
+                items.append(URLQueryItem(name: "fp", value: fp))
+            }
+            if let alpn = node.tls?.alpn, !alpn.isEmpty {
+                items.append(URLQueryItem(name: "alpn", value: alpn.joined(separator: ",")))
+            }
+            if node.tls?.insecure == true {
+                items.append(URLQueryItem(name: "insecure", value: "1"))
+            }
+            comps.queryItems = items
+            comps.fragment = node.name
+            return comps.string ?? "shadowtls://\(node.password ?? "")@\(host):\(node.port)?version=\(node.shadowTLSVersion ?? 3)#\(fragment)"
+
+        case .socks:
+            var comps = URLComponents()
+            comps.scheme = "socks5"
+            if let user = node.username, !user.isEmpty {
+                comps.user = user
+                if let pass = node.password, !pass.isEmpty {
+                    comps.password = pass
+                }
+            }
+            comps.host = node.server
+            comps.port = node.port
+            comps.fragment = node.name
+            return comps.string ?? "socks5://\(host):\(node.port)#\(fragment)"
+
+        case .http:
+            var comps = URLComponents()
+            comps.scheme = (node.tls?.enabled == true) ? "https" : "http"
+            if let user = node.username, !user.isEmpty {
+                comps.user = user
+                if let pass = node.password, !pass.isEmpty {
+                    comps.password = pass
+                }
+            }
+            comps.host = node.server
+            comps.port = node.port
+            comps.fragment = node.name
+            return comps.string ?? "\(comps.scheme ?? "http")://\(host):\(node.port)#\(fragment)"
         }
     }
 

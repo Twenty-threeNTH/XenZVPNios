@@ -53,20 +53,28 @@ fi
 cp -R "${APP_SRC}" "${APP_DST}"
 
 EXT_BIN="${APP_DST}/PlugIns/XenZVPNTunnel.appex/XenZVPNTunnel"
+WIDGET_BIN="${APP_DST}/PlugIns/XenZVPNWidget.appex/XenZVPNWidget"
 APP_BIN="${APP_DST}/XenZVPN"
 if [[ ! -f "${EXT_BIN}" ]]; then
   echo "ERROR: Extension binary not found at ${EXT_BIN}" >&2
+  exit 1
+fi
+if [[ ! -f "${WIDGET_BIN}" ]]; then
+  echo "ERROR: Widget extension binary not found at ${WIDGET_BIN}" >&2
   exit 1
 fi
 
 # Resolve entitlements templates for ldid (TrollStore / pseudo-signed IPA)
 RESOLVED_APP_ENT="${BUILD_DIR}/app.entitlements"
 RESOLVED_EXT_ENT="${BUILD_DIR}/tunnel.entitlements"
+RESOLVED_WIDGET_ENT="${BUILD_DIR}/widget.entitlements"
 sed "s|__BASE_BUNDLE_IDENTIFIER__|${RESOLVED_BUNDLE_ID}|g" Scripts/entitlements-trollstore-app.plist > "${RESOLVED_APP_ENT}"
 sed "s|__BASE_BUNDLE_IDENTIFIER__|${RESOLVED_BUNDLE_ID}|g" Scripts/entitlements-trollstore-tunnel.plist > "${RESOLVED_EXT_ENT}"
+sed "s|__BASE_BUNDLE_IDENTIFIER__|${RESOLVED_BUNDLE_ID}|g" Scripts/entitlements-trollstore-widget.plist > "${RESOLVED_WIDGET_ENT}"
 
 echo "==> Embedding TrollStore entitlements with ldid"
 ldid -S"${RESOLVED_EXT_ENT}" "${EXT_BIN}"
+ldid -S"${RESOLVED_WIDGET_ENT}" "${WIDGET_BIN}"
 ldid -S"${RESOLVED_APP_ENT}" "${APP_BIN}"
 
 echo "==> Packaging ${IPA_PATH}"
@@ -78,23 +86,30 @@ echo "==> Packaging ${IPA_PATH}"
 shasum -a 256 "${IPA_PATH}" > "${IPA_PATH}.sha256"
 
 echo "==> Verifying XenZVPN.ipa contents and entitlements"
-unzip -l "${IPA_PATH}" | grep -E "XenZVPN\.app/XenZVPN$|XenZVPNTunnel\.appex/XenZVPNTunnel$"
+unzip -l "${IPA_PATH}" | grep -E "XenZVPN\.app/XenZVPN$|XenZVPNTunnel\.appex/XenZVPNTunnel$|XenZVPNWidget\.appex/XenZVPNWidget$"
 
 APP_ENT_DUMP="$(ldid -e "${APP_BIN}")"
 EXT_ENT_DUMP="$(ldid -e "${EXT_BIN}")"
+WIDGET_ENT_DUMP="$(ldid -e "${WIDGET_BIN}")"
 echo "--- App Entitlements ---"
 echo "${APP_ENT_DUMP}"
 echo "--- Extension Entitlements ---"
 echo "${EXT_ENT_DUMP}"
+echo "--- Widget Entitlements ---"
+echo "${WIDGET_ENT_DUMP}"
 
 echo "${APP_ENT_DUMP}" | grep -q "packet-tunnel-provider"
 echo "${APP_ENT_DUMP}" | grep -q "group.${RESOLVED_BUNDLE_ID}"
 echo "${EXT_ENT_DUMP}" | grep -q "packet-tunnel-provider"
 echo "${EXT_ENT_DUMP}" | grep -q "group.${RESOLVED_BUNDLE_ID}"
+echo "${WIDGET_ENT_DUMP}" | grep -q "packet-tunnel-provider"
+echo "${WIDGET_ENT_DUMP}" | grep -q "group.${RESOLVED_BUNDLE_ID}"
 ! echo "${APP_ENT_DUMP}" | grep -q "platform-application"
 ! echo "${EXT_ENT_DUMP}" | grep -q "platform-application"
+! echo "${WIDGET_ENT_DUMP}" | grep -q "platform-application"
 ! echo "${APP_ENT_DUMP}" | grep -q "TEAMID\."
 ! echo "${EXT_ENT_DUMP}" | grep -q "TEAMID\."
+! echo "${WIDGET_ENT_DUMP}" | grep -q "TEAMID\."
 
 echo "==> SUCCESS: Created ${IPA_PATH}"
 cat "${IPA_PATH}.sha256"

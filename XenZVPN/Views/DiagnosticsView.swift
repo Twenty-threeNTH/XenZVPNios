@@ -1,4 +1,5 @@
 import Libbox
+import Network
 import SwiftUI
 import UIKit
 import XenZCore
@@ -15,6 +16,10 @@ struct DiagnosticsView: View {
     @State private var isTestingServer = false
     @State private var serverCheckResult: String?
     @State private var serverCheckOK: Bool?
+    @State private var showNetworkTools = false
+    @State private var hardware = DeviceHardwareInfo.current()
+    @State private var networkHardwareText = "Checking…"
+    @State private var networkIsCellular = false
 
     private let store = SharedContainerStore.shared
     private var profile: ProvisioningProfileInfo { store.provisioningProfile }
@@ -50,6 +55,11 @@ struct DiagnosticsView: View {
             }
             .onAppear {
                 crashLogTail = store.loadCrashReportTail()
+                hardware = DeviceHardwareInfo.current()
+                refreshNetworkHardware()
+            }
+            .sheet(isPresented: $showNetworkTools) {
+                NetworkToolsView()
             }
             .confirmationDialog("Remove VPN Profile?", isPresented: $showRemoveConfirm, titleVisibility: .visible) {
                 Button("Remove Profile", role: .destructive) {
@@ -109,6 +119,13 @@ struct DiagnosticsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            Button {
+                showNetworkTools = true
+            } label: {
+                Label("Network Quality (RPM) & Leak Test", systemImage: "gauge.with.dots.needle.67percent")
+                    .foregroundStyle(XenZTheme.emerald)
+            }
         }
         .listRowBackground(XenZTheme.card)
     }
@@ -118,17 +135,24 @@ struct DiagnosticsView: View {
         serverCheckResult = nil
         serverCheckOK = nil
         let ipv4Only = !subscriptionService.settings.enableIPv6
+        let isUDP = node.protocol == .wireguard || node.protocol == .hysteria2 || node.protocol == .tuic
+        let protoLabel = isUDP ? "UDP" : "TCP"
         Task {
             let ips = await LatencyTester.resolveHost(node.server, ipv4Only: ipv4Only, timeout: 3.0)
-            let tcpTarget = ips.first ?? node.server
-            let latency = await LatencyTester.measureTCP(host: tcpTarget, port: node.port, timeout: 3.0)
+            let target = ips.first ?? node.server
+            let latency: Int?
+            if isUDP {
+                latency = await LatencyTester.measureUDPProbe(host: target, port: node.port, timeout: 3.0)
+            } else {
+                latency = await LatencyTester.measureTCP(host: target, port: node.port, timeout: 3.0)
+            }
 
             let dnsText = ips.isEmpty ? "DNS: failed" : "DNS: \(ips.joined(separator: ", "))"
             if let latency {
-                serverCheckResult = "\(dnsText)\nTCP \(tcpTarget):\(node.port) -> \(latency) ms"
+                serverCheckResult = "\(dnsText)\n\(protoLabel) \(target):\(node.port) -> \(latency) ms"
                 serverCheckOK = true
             } else {
-                serverCheckResult = "\(dnsText)\nTCP \(tcpTarget):\(node.port) -> timeout/failed"
+                serverCheckResult = "\(dnsText)\n\(protoLabel) \(target):\(node.port) -> timeout/failed"
                 serverCheckOK = false
             }
             isTestingServer = false
@@ -240,19 +264,87 @@ struct DiagnosticsView: View {
     }
 
     private var hardwareAndCoreSection: some View {
-        Section("Hardware & Core Engine") {
-            diagRow("Device Model", deviceMachineIdentifier())
+        let budget = DeviceHardwareInfo.networkExtensionMemoryBudgetBytes
+        let usedBytes = max(0, commandClient.memoryBytes)
+        let usageRatio = min(1.0, Double(usedBytes) / Double(budget))
+        let gaugeColor: Color = usageRatio >= 0.85 ? XenZTheme.rose : (usageRatio >= 0.65 ? XenZTheme.amber : XenZTheme.emerald)
+        let thermalColor: Color = {
+            switch hardware.thermalState {
+            case .nominal: return XenZTheme.emerald
+            case .fair: return XenZTheme.amber
+            case .serious, .critical: return XenZTheme.rose
+            @unknown default: return .secondary
+            }
+        }()
+
+        return Section("Hardware & Core Engine") {
+            diagRow("Device", "\(hardware.marketingName) (\(hardware.machineIdentifier))")
+            diagRow("Apple Silicon", "\(hardware.chipName) • \(hardware.architecture)")
+            diagRow("CPU Topology", hardware.cpuSummary)
+            diagRow("Physical RAM", SubscriptionUserInfo.formatBytes(hardware.physicalMemoryBytes))
+            diagRow("Crypto ISA", hardware.cryptoSummary)
+            diagRow("Display", hardware.displaySummary)
+            diagRow("Secure Enclave", hardware.biometryLabel)
+            HStack {
+                Text("Thermal State")
+                    .font(.subheadline)
+                Spacer()
+                Text(hardware.thermalLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(thermalColor)
+            }
+            diagRow("Low Power Mode", hardware.isLowPowerMode ? "On (Throttled UI)" : "Off")
+            diagRow("Network Path", networkHardwareText)
             diagRow("iOS Version", UIDevice.current.systemVersion)
-            diagRow("CPU Cores", "\(ProcessInfo.processInfo.activeProcessorCount)")
-            diagRow("Physical RAM", SubscriptionUserInfo.formatBytes(Int64(ProcessInfo.processInfo.physicalMemory)))
-            diagRow("Crypto Acceleration", "ARMv8 AES-GCM / SHA-256")
             diagRow("Core Engine", "sing-box \(LibboxVersion())")
+            diagRow("Go Runtime", LibboxGoVersion())
             diagRow("TUN Stack", subscriptionService.settings.tunStack.displayName)
             diagRow("Direct DNS", subscriptionService.settings.directDNS)
-            diagRow(
-                "Tunnel Memory",
-                commandClient.memoryBytes > 0 ? SubscriptionUserInfo.formatBytes(commandClient.memoryBytes) : "Idle"
-            )
+            if commandClient.goroutines > 0 {
+                diagRow("Go Goroutines", "\(commandClient.goroutines)")
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Tunnel Memory (50 MiB Cap)")
+                        .font(.subheadline)
+                    Spacer()
+                    Text(
+                        usedBytes > 0
+                            ? "\(SubscriptionUserInfo.formatBytes(usedBytes)) / 50 MB"
+                            : "Idle"
+                    )
+                    .font(.caption.monospaced())
+                    .foregroundStyle(usedBytes > 0 ? gaugeColor : .secondary)
+                }
+                if usedBytes > 0 {
+                    ProgressView(value: usageRatio)
+                        .tint(gaugeColor)
+                }
+            }
+            Button {
+                let rec = DeviceHardwareInfo.recommendedTuning(isCellular: networkIsCellular)
+                subscriptionService.updateSettings { s in
+                    s.tunStack = rec.tunStack
+                    s.tunMTU = rec.tunMTU
+                    s.urlTestIntervalSeconds = rec.urlTestIntervalSeconds
+                    s.liveActivityEnabled = rec.liveActivityEnabled
+                }
+                actionFeedback = rec.summary
+                subscriptionService.showToast(rec.summary)
+                if vpnManager.isConnected {
+                    Task {
+                        await vpnManager.hotReload(
+                            nodes: subscriptionService.activeNodesForConfig,
+                            activeNodeID: subscriptionService.activeNodeID,
+                            activeSubscription: subscriptionService.activeSubscription,
+                            settings: subscriptionService.settings
+                        )
+                    }
+                }
+            } label: {
+                Label("Apply Hardware-Optimal Settings", systemImage: "cpu.fill")
+                    .foregroundStyle(XenZTheme.emerald)
+            }
         }
         .listRowBackground(XenZTheme.card)
     }
@@ -326,13 +418,66 @@ struct DiagnosticsView: View {
         Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
     }
 
-    private func deviceMachineIdentifier() -> String {
-        var systemInfo = utsname()
-        uname(&systemInfo)
-        let mirror = Mirror(reflecting: systemInfo.machine)
-        return mirror.children.reduce(into: "") { result, element in
-            guard let value = element.value as? Int8, value != 0 else { return }
-            result.append(Character(UnicodeScalar(UInt8(value))))
+    private final class NetworkHardwareProbeState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var handled = false
+        private let monitor: NWPathMonitor
+        private let onFinish: @Sendable (String, Bool) -> Void
+
+        init(monitor: NWPathMonitor, onFinish: @escaping @Sendable (String, Bool) -> Void) {
+            self.monitor = monitor
+            self.onFinish = onFinish
+        }
+
+        func finish(text: String, isCellular: Bool) {
+            lock.lock()
+            guard !handled else {
+                lock.unlock()
+                return
+            }
+            handled = true
+            lock.unlock()
+            monitor.pathUpdateHandler = nil
+            monitor.cancel()
+            onFinish(text, isCellular)
+        }
+    }
+
+    private func refreshNetworkHardware() {
+        let monitor = NWPathMonitor()
+        let queue = DispatchQueue(label: "com.xenzvpn.ios.diag.net", qos: .utility)
+        let state = NetworkHardwareProbeState(monitor: monitor) { text, isCellular in
+            Task { @MainActor in
+                networkHardwareText = text
+                networkIsCellular = isCellular
+            }
+        }
+
+        monitor.pathUpdateHandler = { path in
+            let iface: String
+            let cellular = path.usesInterfaceType(.cellular)
+            if path.usesInterfaceType(.wifi) {
+                iface = "Wi-Fi"
+            } else if cellular {
+                iface = "Cellular"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                iface = "Ethernet"
+            } else if path.status == .satisfied {
+                iface = "Other"
+            } else {
+                iface = "Offline"
+            }
+            var flags: [String] = []
+            if path.supportsIPv4 { flags.append("IPv4") }
+            if path.supportsIPv6 { flags.append("IPv6") }
+            if path.isConstrained { flags.append("Low Data") }
+            if path.isExpensive && !cellular { flags.append("Expensive") }
+            let summary = flags.isEmpty ? iface : "\(iface) (\(flags.joined(separator: ", ")))"
+            state.finish(text: summary, isCellular: cellular)
+        }
+        monitor.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 2.5) {
+            state.finish(text: "Unavailable", isCellular: false)
         }
     }
 
@@ -347,9 +492,15 @@ struct DiagnosticsView: View {
             "Team: \(profile.teamName ?? "-")",
             "App Group: \(store.appGroupIdentifier) (shared=\(store.isUsingAppGroup))",
             "IPC: \(store.ipcTransportDescription) (sockLen=\(store.commandSocketURL.path.utf8.count))",
-            "Device: \(deviceMachineIdentifier()) | iOS \(UIDevice.current.systemVersion)",
-            "CPU: \(ProcessInfo.processInfo.activeProcessorCount) | RAM: \(SubscriptionUserInfo.formatBytes(Int64(ProcessInfo.processInfo.physicalMemory)))",
-            "Core: sing-box \(LibboxVersion()) | Stack: \(subscriptionService.settings.tunStack.rawValue) | Direct DNS: \(subscriptionService.settings.directDNS)",
+            "Device: \(hardware.marketingName) (\(hardware.machineIdentifier)) | iOS \(UIDevice.current.systemVersion)",
+            "SoC: \(hardware.chipName) (\(hardware.architecture)) | CPU: \(hardware.cpuSummary)",
+            "RAM: \(SubscriptionUserInfo.formatBytes(hardware.physicalMemoryBytes)) | Crypto: \(hardware.cryptoSummary)",
+            "Display: \(hardware.displaySummary) | Secure Enclave: \(hardware.biometryLabel)",
+            "Thermal: \(hardware.thermalLabel) | Low Power Mode: \(hardware.isLowPowerMode)",
+            "Network Path: \(networkHardwareText)",
+            "Core: sing-box \(LibboxVersion()) | Go: \(LibboxGoVersion()) | Goroutines: \(commandClient.goroutines)",
+            "Stack: \(subscriptionService.settings.tunStack.rawValue) | MTU: \(subscriptionService.settings.tunMTU) | Direct DNS: \(subscriptionService.settings.directDNS)",
+            "Tunnel Memory: \(commandClient.memoryBytes > 0 ? SubscriptionUserInfo.formatBytes(commandClient.memoryBytes) : "Idle") / 50 MiB",
             "VPN Status: \(vpnManager.statusText) | Profile Installed: \(vpnManager.hasInstalledProfile)",
             "Last Error: \(vpnManager.lastDisconnectDetail ?? store.loadLastTunnelError() ?? "none")",
             "Crash Log:\n\(crashLogTail ?? "none")",

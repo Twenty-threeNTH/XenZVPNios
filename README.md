@@ -1,36 +1,48 @@
-# XenZVPN (`XenZVPN.ipa`)
+# XenZVPN (`XenZVPN.ipa`) — v1.4.0
 
-Real multi-protocol iOS VPN client (`iOS 16.0+`) with full VPN configuration subscription support, powered by **`sing-box v1.14.10`** (`Libbox.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension.
+Multi-protocol iOS VPN client (`iOS 16.0+`) with full subscription management, speed/protocol tuning, smart routing, real-time diagnostics, widgets/Live Activity, and Apple Silicon hardware optimization, powered by **`sing-box v1.14.10`** (`Libbox.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension.
 
 ---
 
 ## Features
 
-- **Multi-Protocol Engine (`sing-box v1.14.10`)**:
-  - **VLESS** (including XTLS-Vision & Reality, WS, gRPC, HTTP, HTTPUpgrade)
+- **11 Proxy Protocols (`sing-box v1.14.10`)**:
+  - **VLESS** (XTLS-Vision & Reality with TLS/TCP guard, WS + Early Data `?ed=`, gRPC, HTTP, HTTPUpgrade, `xudp` default)
   - **VMess** (V2RayN Base64 JSON & URI)
   - **Trojan** (TLS, uTLS fingerprint, WS/gRPC)
   - **Shadowsocks** (SIP002 & legacy Base64)
-  - **Hysteria2** (including Salamander obfs & bandwidth hints)
-  - **WireGuard** (top-level `sing-box` `endpoints`, URI & `.conf` INI)
-- **VPN Configuration Subscriptions**:
-  - Remote subscription URLs supporting **Base64 / plaintext URI lists**, **Clash / Mihomo YAML**, **sing-box JSON** (with optional raw passthrough), and **WireGuard `.conf`**.
-  - Automatic HTTP header parsing: `Subscription-Userinfo` (`upload`, `download`, `total`, `expire`), `profile-title` (plain & `base64:`), `profile-update-interval`, `content-disposition`, `profile-web-page-url`, and `support-url`.
-  - Auto-update on launch when `profile-update-interval` has elapsed, plus pull-to-refresh.
-  - Deep-link import via `xenzvpn://import?url=<encoded_url>&name=<optional_name>` and `sing-box://`.
-- **Import Options**:
-  - Subscription URL sheet, Clipboard paste, `AVFoundation` QR code scanner, Files app document picker, and raw text/URI editor.
-- **Performance & Controls**:
-  - Concurrent TCP latency testing (`NWConnection`) & one-tap **Fastest Server** selection (`auto` / `urltest`).
-  - Live upload/download throughput sparkline, session totals, active connections, and extension memory usage via `LibboxCommandClient`.
-  - Live **Rule / Global / Direct** routing mode switching without disconnecting.
-  - Filterable live `sing-box` log console and active JSON config preview.
-- **Speed & Features (v1.3.0)**:
-  - Speed Profiles (Balanced / Turbo / Compatibility), MTU 1400 default, cached + optimistic DNS, optional FakeIP, TCP Fast Open and multiplexing.
-  - QUIC blocking, built-in ad blocker, custom direct / proxy / block routing rules.
-  - Seamless node switching without restarting the tunnel, plus an in-app speed test (ping, download, upload).
+  - **Hysteria2** (Salamander obfs & bandwidth hints)
+  - **TUIC v5** (BBR/Cubic/New Reno, Native/QUIC UDP relay, 0-RTT, heartbeat)
+  - **AnyTLS** (idle session pool tuning)
+  - **ShadowTLS** (v1 / v2 / v3)
+  - **WireGuard** (top-level `sing-box` `endpoints`, URI & `.conf` INI, `udp_fragment`)
+  - **SOCKS5** & **HTTP / HTTPS** proxies
+  - **Chained Proxies (`detour`)**: cycle-safe multi-hop entry → exit routing across any nodes
+- **Speed Profiles, DNS Cache & Protocol Tuning**:
+  - One-tap **Speed Profiles** (**Balanced** / **Turbo** / **Compat**) plus individual toggles for **Block QUIC** (default on, evaluated before global routing), **FakeIP** instant DNS (auto-disabled with WireGuard), **TCP Fast Open** (safely excluded on AnyTLS, UDP protocols, and detoured hops), and **`h2mux` Multiplex** (VLESS without flow, VMess, Trojan, Shadowsocks).
+  - Optimized defaults: **TUN MTU 1400**, `udp_timeout: 5m`, `urltest.idle_timeout: 30m`, `sniff` timeout `300ms`, `udp_fragment: true`, DNS `cache_capacity: 4096` with **optimistic caching** enabled.
+  - **DNS Presets** (`1.1.1.1 DoH`, `8.8.8.8 DoH`, `Quad9 DoH`, `1.1.1.1 UDP`), persistent `cache_file`, and a **Flush DNS Cache** button.
+  - Top-level **Apply Changes to Active Tunnel** button with 12-second IPC timeout protection.
+- **Smart Routing & Subscriptions**:
+  - Remote subscription URLs (**Base64 / plaintext URI lists**, **Clash / Mihomo YAML via `Yams 6.4.1`**, **sing-box JSON**, and **WireGuard `.conf`**).
+  - HTTP header parsing (`Subscription-Userinfo`, `profile-title`, `profile-update-interval`, `profile-web-page-url`, `support-url`).
+  - Remote binary `.srs` rule sets (`geosite-ads` + regional direct bypass for KH/CN/VN/TH/SG/JP/KR/ID/US/RU/IR) paired with an **offline `AdBlockRules` fallback**, custom bypass domains in both DNS and route rules, and validated custom routing rules.
+  - **Node Edit & Duplicate**, instant in-tunnel switching (`selectOutbound`), real in-tunnel `urltest` ping times (with UDP probes for WireGuard/Hysteria2/TUIC), **Auto-Failover** with notifications, and **80% quota / 3-day expiry alerts** (auto re-arm on quota reset).
+  - **Encrypted Backup & iCloud Sync** (PBKDF2-SHA256 120k rounds + CryptoKit AES-256-GCM `.xenzbackup` with key-buffer zeroing and direct open-in support).
+- **Network Quality, Security & Live Monitoring**:
+  - **Live Connections Monitor** with per-connection host, outbound, speed, shared duration timer, unified search, close connection, and one-tap Direct/Proxy/Block rule creation.
+  - **Apple-style Network Quality Test (RPM)** via native `Libbox` (`mensura.cdn-apple.com`), plus **STUN / NAT Type Test** (RFC 5780 mapping & filtering), **DNS / IP / ASN / IPv6 Leak Test**, **Service Reachability**, and chunked **Cloudflare Throughput Test**.
+  - **Kill Switch** (`includeAllNetworks`) with trade-offs warning & **On-Demand Rules** (Always On, Untrusted Wi-Fi SSIDs, Wi-Fi Only, Cellular Only, Captive Portal Probe).
+  - **Face ID / Touch ID / Optic ID** app lock & secrets/QR protection (auto-unlock prompt + auth required to toggle security settings).
+- **iOS System Integration**:
+  - Home Screen & Lock Screen **Widgets** with quota display & one-tap toggle.
+  - **Live Activity / Dynamic Island** live throughput & server ticker (`iOS 16.1+`).
+  - **Control Center Toggle** (`iOS 18.0+`) synced with `ControlCenter.shared.reloadAllControls()`.
+  - **Siri Shortcuts / App Intents** (Toggle, Connect, Disconnect, Restart, Set Routing Mode).
+- **Hardware Engine & Optimization**:
+  - Apple Silicon SoC detection (`A15`–`A19 Pro`, `M1`–`M4`), `arm64e`, P/E core topology, hardware crypto ISA probes (`AES-GCM`, `PMULL`, `SHA-256`, `SHA-512`, `SHA-3`), thermal & Low Power Mode adaptive telemetry throttling, **50 MiB Jetsam memory budget gauge**, live Go goroutine count, and one-tap **Optimize for This Device** tuning.
 - **StoreKit 2 Scaffolding**:
-  - Ready-to-test **XenZVPN Pro** paywall backed by `XenZVPN/Resources/Products.storekit` (`com.xenzvpn.ios.pro.monthly` and `com.xenzvpn.ios.pro.yearly` placeholder IDs). All core VPN features remain unlocked so you can test immediately.
+  - Ready-to-test **XenZVPN Pro** paywall backed by `XenZVPN/Resources/Products.storekit`.
 
 ---
 
@@ -38,11 +50,12 @@ Real multi-protocol iOS VPN client (`iOS 16.0+`) with full VPN configuration sub
 
 Every push, pull request, and manual dispatch runs `.github/workflows/build-ipa.yml` on `macos-15`:
 
-1. Runs `swift test --package-path Packages/XenZCore`.
-2. Builds (or restores from cache) `Frameworks/Libbox.xcframework` from pinned `SagerNet/sing-box v1.14.10` (`ios/arm64`).
-3. Generates `XenZVPN.xcodeproj` with `xcodegen`, archives `XenZVPN.app` + `PlugIns/XenZVPNTunnel.appex` unsigned, embeds resolved TrollStore entitlements with `ldid`, and outputs `dist/XenZVPN.ipa` + `dist/XenZVPN.ipa.sha256`.
-4. Download **`XenZVPN-ipa`** from **GitHub → Actions → latest run → Artifacts**.
-5. Pushing a `v*` tag (e.g., `git tag v1.0.0 && git push --tags`) automatically attaches `XenZVPN.ipa` to a GitHub Release.
+1. Dynamically selects the newest stable Xcode installation.
+2. Runs `swift test --package-path Packages/XenZCore` (`Yams 6.4.1`).
+3. Builds (or restores from cache) `Frameworks/Libbox.xcframework` from pinned `SagerNet/sing-box v1.14.10` (`ios/arm64`).
+4. Generates `XenZVPN.xcodeproj` with `xcodegen`, archives `XenZVPN.app` + `PlugIns/XenZVPNTunnel.appex` + `PlugIns/XenZVPNWidget.appex` unsigned, embeds resolved TrollStore entitlements with `ldid`, verifies all three binaries, and outputs `dist/XenZVPN.ipa` + `dist/XenZVPN.ipa.sha256`.
+5. Download **`XenZVPN-ipa`** from **GitHub → Actions → latest run → Artifacts**.
+6. Pushing a `v*` tag automatically attaches `XenZVPN.ipa` to a GitHub Release.
 
 ---
 
@@ -50,21 +63,14 @@ Every push, pull request, and manual dispatch runs `.github/workflows/build-ipa.
 
 > **Important:** iOS requires `com.apple.developer.networking.networkextension` (`packet-tunnel-provider`) and `com.apple.security.application-groups` entitlements for a working VPN tunnel.
 
-- **TrollStore** (supported iOS builds): Install `XenZVPN.ipa` directly. The CI script embeds the resolved TrollStore entitlements using `ldid` so the Network Extension and App Group work out of the box.
-- **Non-TrollStore Devices** (ESign / Sideloadly / Xcode): A **free Apple ID cannot sign `packet-tunnel-provider`**. Re-sign `XenZVPN.ipa` with a **paid Apple Developer Program certificate** (or Enterprise/Distribution certificate) configured with matching App IDs (`<bundle_id>` and `<bundle_id>.tunnel`), the **Network Extensions (Packet Tunnel)** capability, and the **App Group** (`group.<bundle_id>`).
-
----
-
-## Customization
-
-1. **Bundle ID & App Group**: Edit `Config/Base.xcconfig` (`BASE_BUNDLE_IDENTIFIER` — default `com.xenzvpn.ios`). Both targets and `SharedContainerStore` automatically derive `<id>.tunnel` and `group.<id>` from `Info.plist`. You can also override `bundle_id` in GitHub Actions **Run workflow**.
-2. **StoreKit 2 Product IDs**: Update `XenZVPN/Resources/Products.storekit`, `StoreKitManager.productIDs`, and `PaywallView.swift` with your real App Store Connect subscription IDs before App Store release.
+- **TrollStore** (supported iOS builds): Install `XenZVPN.ipa` directly. The CI script embeds resolved TrollStore entitlements with `ldid` across the app, tunnel, and widget extensions.
+- **Non-TrollStore Devices** (ESign / Sideloadly / Xcode): A **free Apple ID cannot sign `packet-tunnel-provider`**. Re-sign with a **paid Apple Developer Program certificate** matching `<bundle_id>`, `<bundle_id>.tunnel`, `<bundle_id>.widget`, and App Group `group.<bundle_id>`.
 
 ---
 
 ## Building Locally on macOS
 
-Requirements: Xcode 16+, Go 1.26, `xcodegen`, `ldid`.
+Requirements: Xcode 16+ (or 26.x), Go 1.26, `xcodegen`, `ldid`.
 
 ```bash
 brew install xcodegen ldid
@@ -73,7 +79,7 @@ chmod +x Scripts/build_libbox.sh Scripts/package_ipa.sh
 # Build Libbox.xcframework (add --with-simulator if testing in iOS Simulator)
 ./Scripts/build_libbox.sh
 
-# Run core parser & config generator tests
+# Run core parser, crypto & config generator tests
 swift test --package-path Packages/XenZCore
 
 # Generate XenZVPN.xcodeproj, archive, sign entitlements with ldid, and build dist/XenZVPN.ipa
@@ -85,11 +91,12 @@ swift test --package-path Packages/XenZCore
 ## Repository Layout
 
 ```text
-Config/Base.xcconfig                     # Bundle ID, App Group, version, deployment target
-project.yml                              # XcodeGen project specification
-Packages/XenZCore/                       # Shared Swift package (models, parsers, sing-box v1.14 generator, tests)
-XenZVPN/                                 # Main SwiftUI iOS app, services, views, StoreKit 2, assets
+Config/Base.xcconfig                     # Bundle ID, App Group, version (1.4.0), deployment target
+project.yml                              # XcodeGen project specification (App, Tunnel, Widget)
+Packages/XenZCore/                       # Shared Swift package (models, parsers, crypto, ad rules, sing-box v1.14 generator, tests)
+XenZVPN/                                 # Main SwiftUI iOS app, services, hardware engine, intents, views, StoreKit 2
 XenZVPNTunnel/                           # NEPacketTunnelProvider Network Extension + Libbox platform bridge
+XenZVPNWidget/                           # Home/Lock Screen Widgets, Live Activity, iOS 18 Control Center toggle
 Scripts/                                 # build_libbox.sh, package_ipa.sh, TrollStore entitlement templates
 .github/workflows/build-ipa.yml          # Automated macOS CI building XenZVPN.ipa
 ```

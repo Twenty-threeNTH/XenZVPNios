@@ -65,6 +65,10 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>XenZVPN uses the camera to scan QR codes for importing VPN server configurations and subscription links.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>XenZVPN uses Face ID to protect your VPN profiles, server credentials, and configuration secrets.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

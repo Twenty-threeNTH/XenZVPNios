@@ -1,4 +1,5 @@
 import Foundation
+import Libbox
 import XenZCore
 
 private final class SubscriptionSessionDelegate: NSObject, URLSessionTaskDelegate {
@@ -33,14 +34,16 @@ final class SubscriptionService: ObservableObject {
     @Published var isRefreshing = false
     @Published var isTestingLatency = false
     @Published var toastMessage: String?
+    @Published var pendingBackupImportData: Data?
 
-    private var toastTask: Task<Void, Never>?
     private let store = SharedContainerStore.shared
     private let session: URLSession
     private let sessionDelegate = SubscriptionSessionDelegate()
     private let persistenceQueue = DispatchQueue(label: "com.xenzvpn.ios.persistence", qos: .utility)
+    private var toastTask: Task<Void, Never>?
 
     init() {
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -50,7 +53,7 @@ final class SubscriptionService: ObservableObject {
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 35
         config.httpAdditionalHeaders = [
-            "User-Agent": "XenZVPN/\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3") (iOS; sing-box 1.14.10)",
+            "User-Agent": "XenZVPN/\(appVersion) (iOS; sing-box \(LibboxVersion()))",
         ]
         session = URLSession(configuration: config, delegate: sessionDelegate, delegateQueue: nil)
         load()
@@ -248,7 +251,6 @@ final class SubscriptionService: ObservableObject {
             subscriptions[idx].lastError = nil
             if let userInfo = headers.userInfo {
                 subscriptions[idx].userInfo = userInfo
-                UsageAlerts.check(subscriptions[idx])
             }
             if let interval = headers.updateIntervalHours {
                 subscriptions[idx].autoUpdateIntervalHours = interval
@@ -271,6 +273,12 @@ final class SubscriptionService: ObservableObject {
             }
             save()
             showToast("Updated \"\(subscriptions[idx].name)\" (\(updatedNodes.count) nodes)")
+            Task {
+                await SubscriptionAlertService.shared.evaluateAlerts(
+                    subscriptions: subscriptions,
+                    enabled: settings.usageAlertsEnabled
+                )
+            }
         } catch {
             if let idx = subscriptions.firstIndex(where: { $0.id == profileID }) {
                 subscriptions[idx].lastError = error.localizedDescription
@@ -354,6 +362,105 @@ final class SubscriptionService: ObservableObject {
         showToast("Added \"\(node.name)\"")
     }
 
+    func updateNode(_ updated: VPNNode, in subscriptionID: UUID) {
+        guard let sIdx = subscriptions.firstIndex(where: { $0.id == subscriptionID }),
+              let nIdx = subscriptions[sIdx].nodes.firstIndex(where: { $0.id == updated.id })
+        else {
+            return
+        }
+        var copy = updated
+        copy.subscriptionID = subscriptionID
+        // Clear originalURI so QR/URI export reflects the edited fields.
+        copy.originalURI = nil
+        subscriptions[sIdx].nodes[nIdx] = copy
+        subscriptions[sIdx].lastUpdated = Date()
+        save()
+        showToast("Updated \"\(copy.name)\"")
+    }
+
+    func duplicateNode(_ node: VPNNode, in subscriptionID: UUID) {
+        guard let sIdx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) else { return }
+        var copy = node
+        copy.id = UUID()
+        copy.name = "\(node.name) Copy"
+        copy.subscriptionID = subscriptionID
+        copy.latencyMs = nil
+        copy.originalURI = nil
+        if let nIdx = subscriptions[sIdx].nodes.firstIndex(where: { $0.id == node.id }) {
+            subscriptions[sIdx].nodes.insert(copy, at: nIdx + 1)
+        } else {
+            subscriptions[sIdx].nodes.append(copy)
+        }
+        save()
+        showToast("Duplicated \"\(node.name)\"")
+    }
+
+    func addCustomRule(_ rule: CustomRoutingRule) {
+        let trimmed = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var normalized = rule
+        normalized.value = trimmed
+        settings.customRules.removeAll {
+            $0.matchType == normalized.matchType &&
+                $0.value.caseInsensitiveCompare(normalized.value) == .orderedSame
+        }
+        settings.customRules.insert(normalized, at: 0)
+        save()
+        showToast("Rule added: \(normalized.action.displayName) \(normalized.value)")
+    }
+
+    func removeCustomRule(_ id: UUID) {
+        settings.customRules.removeAll { $0.id == id }
+        save()
+    }
+
+    func toggleCustomRule(_ id: UUID) {
+        guard let idx = settings.customRules.firstIndex(where: { $0.id == id }) else { return }
+        settings.customRules[idx].enabled.toggle()
+        save()
+    }
+
+    func exportEncryptedBackup(password: String) throws -> Data {
+        let state = PersistedAppState(
+            subscriptions: subscriptions,
+            activeNodeID: activeNodeID,
+            activeSubscriptionID: activeSubscriptionID,
+            settings: settings
+        )
+        return try BackupCrypto.encrypt(state: state, password: password)
+    }
+
+    func importEncryptedBackup(data: Data, password: String) throws {
+        let restored = try BackupCrypto.decrypt(data: data, password: password)
+        subscriptions = restored.subscriptions
+        activeSubscriptionID = restored.activeSubscriptionID
+        activeNodeID = restored.activeNodeID
+        settings = restored.settings
+        normalizeSelection()
+        save()
+        showToast("Restored \(subscriptions.count) profile(s)")
+    }
+
+    func iCloudBackupURL() -> URL? {
+        guard let root = FileManager.default.url(forUbiquityContainerIdentifier: nil) else {
+            return nil
+        }
+        let dir = root.appendingPathComponent("Documents", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("XenZVPN.xenzbackup")
+    }
+
+    func saveBackupToiCloud(password: String) throws -> URL {
+        guard let url = iCloudBackupURL() else {
+            throw NSError(domain: "SubscriptionService", code: 404, userInfo: [
+                NSLocalizedDescriptionKey: "iCloud container is unavailable on this build. Use Export Backup to save directly to iCloud Drive in Files.",
+            ])
+        }
+        let encrypted = try exportEncryptedBackup(password: password)
+        try encrypted.write(to: url, options: [.atomic])
+        return url
+    }
+
     func deleteSubscription(_ id: UUID) {
         subscriptions.removeAll { $0.id == id }
         normalizeSelection()
@@ -380,7 +487,11 @@ final class SubscriptionService: ObservableObject {
         save()
     }
 
-    func testLatency(for subscriptionID: UUID? = nil) async {
+    func testLatency(
+        for subscriptionID: UUID? = nil,
+        commandClient: TunnelCommandClient? = nil,
+        vpnConnected: Bool = false
+    ) async {
         guard !isTestingLatency else { return }
         isTestingLatency = true
         defer { isTestingLatency = false }
@@ -393,11 +504,54 @@ final class SubscriptionService: ObservableObject {
         }
         guard !targetNodes.isEmpty else { return }
 
-        let results = await LatencyTester.measureAll(nodes: targetNodes)
+        // Prefer real in-tunnel sing-box URLTest for the active subscription when connected.
+        var usedInTunnelURLTest = false
+        if vpnConnected,
+           let commandClient,
+           let activeSub = activeSubscription,
+           !activeSub.useRawConfig,
+           (subscriptionID == nil || subscriptionID == activeSub.id)
+        {
+            let tagMap = SingBoxConfigGenerator.outboundTagMap(for: activeNodesForConfig)
+            let delays = await commandClient.runURLTest(groupTag: "auto")
+            if !delays.isEmpty {
+                usedInTunnelURLTest = true
+                for sIdx in subscriptions.indices where subscriptions[sIdx].id == activeSub.id {
+                    for nIdx in subscriptions[sIdx].nodes.indices {
+                        let nodeID = subscriptions[sIdx].nodes[nIdx].id
+                        if let tag = tagMap[nodeID],
+                           let ms = delays[tag],
+                           ms > 0,
+                           ms <= TunnelCommandClient.maxValidDelayMs
+                        {
+                            subscriptions[sIdx].nodes[nIdx].latencyMs = ms
+                        } else {
+                            subscriptions[sIdx].nodes[nIdx].latencyMs = -1
+                        }
+                    }
+                }
+                save()
+                if subscriptionID == activeSub.id {
+                    return
+                }
+            }
+        }
+
+        let probeNodes: [VPNNode]
+        if usedInTunnelURLTest, let activeSub = activeSubscription, subscriptionID == nil {
+            probeNodes = targetNodes.filter { $0.subscriptionID != activeSub.id }
+        } else {
+            probeNodes = targetNodes
+        }
+        guard !probeNodes.isEmpty else { return }
+
+        let results = await LatencyTester.measureAll(nodes: probeNodes)
+        let probedIDs = Set(probeNodes.map(\.id))
         for sIdx in subscriptions.indices {
             if let subscriptionID, subscriptions[sIdx].id != subscriptionID { continue }
             for nIdx in subscriptions[sIdx].nodes.indices {
                 let id = subscriptions[sIdx].nodes[nIdx].id
+                guard probedIDs.contains(id) else { continue }
                 if let ms = results[id] {
                     subscriptions[sIdx].nodes[nIdx].latencyMs = ms
                 } else {
@@ -523,12 +677,14 @@ final class SubscriptionService: ObservableObject {
     }
 
     func showToast(_ message: String) {
-        toastMessage = message
         toastTask?.cancel()
-        toastTask = Task { [weak self] in
+        toastMessage = message
+        toastTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled else { return }
-            self?.toastMessage = nil
+            if self?.toastMessage == message {
+                self?.toastMessage = nil
+            }
         }
     }
 }
@@ -536,61 +692,5 @@ final class SubscriptionService: ObservableObject {
 private extension String {
     var nonEmpty: String? {
         isEmpty ? nil : self
-    }
-}
-
-extension SubscriptionService {
-    func updateNode(_ node: VPNNode) {
-        for s in subscriptions.indices {
-            if let n = subscriptions[s].nodes.firstIndex(where: { $0.id == node.id }) {
-                subscriptions[s].nodes[n] = node
-                save()
-                showToast("Saved \"\(node.name)\"")
-                return
-            }
-        }
-    }
-
-    func duplicateNode(_ node: VPNNode, in subscriptionID: UUID) {
-        guard let s = subscriptions.firstIndex(where: { $0.id == subscriptionID }),
-              let n = subscriptions[s].nodes.firstIndex(where: { $0.id == node.id }) else { return }
-        var copy = node
-        copy.id = UUID()
-        copy.name = node.name + " Copy"
-        copy.latencyMs = nil
-        subscriptions[s].nodes.insert(copy, at: n + 1)
-        save()
-        showToast("Duplicated \"\(node.name)\"")
-    }
-
-    // MARK: - Backup
-
-    func exportBackupData() -> Data? {
-        let state = PersistedAppState(
-            subscriptions: subscriptions,
-            activeNodeID: activeNodeID,
-            activeSubscriptionID: activeSubscriptionID,
-            settings: settings
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        return try? encoder.encode(state)
-    }
-
-    func importBackup(_ data: Data) {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let state = try? decoder.decode(PersistedAppState.self, from: data) else {
-            showToast("Invalid backup file")
-            return
-        }
-        subscriptions = state.subscriptions
-        settings = state.settings
-        activeSubscriptionID = state.activeSubscriptionID
-        activeNodeID = state.activeNodeID
-        normalizeSelection()
-        save()
-        showToast("Backup restored (\(state.subscriptions.count) subscriptions)")
     }
 }

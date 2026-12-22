@@ -204,16 +204,42 @@ enum LatencyTester {
         return addresses
     }
 
-    /// Probes each unique host:port endpoint once and fans out results to all matching nodes.
+    static func measureUDPProbe(host: String, port: Int, timeout: TimeInterval = 2.0) async -> Int? {
+        guard (1...65535).contains(port),
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(port))
+        else {
+            return nil
+        }
+
+        let probeHost = SingBoxConfigGenerator.extractEmbeddedIP(from: host) ?? host
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(probeHost), port: nwPort)
+        let connection = NWConnection(to: endpoint, using: .udp)
+        let box = TCPProbeBox(connection: connection)
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                box.attach(continuation: continuation, timeout: timeout, queue: sharedQueue)
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    private static func isUDPProtocol(_ proto: VPNProtocol) -> Bool {
+        proto == .wireguard || proto == .hysteria2 || proto == .tuic
+    }
+
+    /// Probes each unique transport:host:port endpoint once and fans out results to all matching nodes.
     static func measureAll(nodes: [VPNNode], maxConcurrency: Int = 8) async -> [UUID: Int] {
-        var groups: [String: (host: String, port: Int, nodeIDs: [UUID])] = [:]
+        var groups: [String: (host: String, port: Int, isUDP: Bool, nodeIDs: [UUID])] = [:]
         for node in nodes {
-            let key = "\(node.server.lowercased()):\(node.port)"
+            let udp = isUDPProtocol(node.protocol)
+            let key = "\(udp ? "udp" : "tcp"):\(node.server.lowercased()):\(node.port)"
             if var existing = groups[key] {
                 existing.nodeIDs.append(node.id)
                 groups[key] = existing
             } else {
-                groups[key] = (host: node.server, port: node.port, nodeIDs: [node.id])
+                groups[key] = (host: node.server, port: node.port, isUDP: udp, nodeIDs: [node.id])
             }
         }
 
@@ -227,7 +253,9 @@ enum LatencyTester {
             for _ in 0..<min(maxConcurrency, uniqueTargets.count) {
                 if let target = iterator.next() {
                     group.addTask {
-                        let ms = await measureTCP(host: target.host, port: target.port)
+                        let ms = target.isUDP
+                            ? await measureUDPProbe(host: target.host, port: target.port)
+                            : await measureTCP(host: target.host, port: target.port)
                         return (target.nodeIDs, ms)
                     }
                 }
@@ -244,7 +272,9 @@ enum LatencyTester {
                 }
                 if let nextTarget = iterator.next() {
                     group.addTask {
-                        let ms = await measureTCP(host: nextTarget.host, port: nextTarget.port)
+                        let ms = nextTarget.isUDP
+                            ? await measureUDPProbe(host: nextTarget.host, port: nextTarget.port)
+                            : await measureTCP(host: nextTarget.host, port: nextTarget.port)
                         return (nextTarget.nodeIDs, ms)
                     }
                 }

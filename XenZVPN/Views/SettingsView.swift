@@ -1,19 +1,17 @@
+import AppIntents
 import Libbox
 import SwiftUI
-import UniformTypeIdentifiers
 import XenZCore
 
 struct SettingsView: View {
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var storeKitManager: StoreKitManager
+    @EnvironmentObject private var authManager: BiometricAuthManager
 
     @State private var showPaywall = false
     @State private var showDiagnostics = false
-    @State private var trustedSSIDText = ""
-    @State private var showBackupImporter = false
-    @AppStorage("autoFailover") private var autoFailover = true
-    @State private var bypassDomainsText = ""
+    @State private var showBackupSheet = false
 
     var body: some View {
         NavigationStack {
@@ -62,39 +60,50 @@ struct SettingsView: View {
                                     activeSubscription: subscriptionService.activeSubscription,
                                     settings: subscriptionService.settings
                                 )
-                                subscriptionService.showToast("Settings applied")
+                                subscriptionService.showToast("Settings applied to active tunnel")
                             }
                         } label: {
-                            Label("Apply Changes to Active Tunnel", systemImage: "arrow.triangle.2.circlepath")
-                                .foregroundStyle(XenZTheme.amber)
+                            HStack {
+                                Label("Apply Changes to Active Tunnel", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(XenZTheme.cyan)
+                                Spacer()
+                                Image(systemName: "bolt.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(XenZTheme.cyan)
+                            }
                         }
-                    } footer: {
-                        Text("Tunnel, DNS and speed changes take effect after applying. Kill Switch needs a manual reconnect.")
                     }
                     .listRowBackground(XenZTheme.card)
                 }
 
                 Section {
-                    profileButton("Balanced (Recommended)") { $0.tunMTU = 1400; $0.tunStack = .mixed; $0.blockQUIC = true; $0.enableFakeIP = false; $0.enableTCPFastOpen = false; $0.enableMultiplex = false }
-                    profileButton("Turbo (Max Speed)") { $0.tunMTU = 1400; $0.tunStack = .system; $0.blockQUIC = true; $0.enableFakeIP = true; $0.enableTCPFastOpen = true; $0.enableMultiplex = false }
-                    profileButton("Compatibility (Strict ISP)") { $0.tunMTU = 1280; $0.tunStack = .gvisor; $0.blockQUIC = true; $0.enableFakeIP = false; $0.enableTCPFastOpen = false; $0.enableMultiplex = false }
-                    Toggle("Block QUIC (faster over TCP proxies)", isOn: binding(\.blockQUIC))
-                    Toggle("FakeIP (instant DNS)", isOn: binding(\.enableFakeIP))
-                    Toggle("TCP Fast Open", isOn: binding(\.enableTCPFastOpen))
-                    Toggle("Multiplex (h2mux)", isOn: binding(\.enableMultiplex))
-                    Toggle("Ad & Tracker Blocker", isOn: binding(\.blockAds))
-                    NavigationLink("Routing Rules (Direct / Proxy / Block)") { RoutingRulesView() }
-                    NavigationLink("VPN Speed Test") { SpeedTestView() }
-                    NavigationLink("Live Connections") { ConnectionsView() }
-                    Toggle("Auto-failover to fastest server", isOn: $autoFailover)
-                } header: {
-                    Text("Speed & Features")
-                } footer: {
-                    Text("FakeIP is skipped automatically for WireGuard nodes. Multiplex is skipped for Vision flows.")
-                }
-                .listRowBackground(XenZTheme.card)
+                    NavigationLink {
+                        RoutingRulesView()
+                    } label: {
+                        HStack {
+                            Label("Smart Routing & Rules", systemImage: "line.3.horizontal.decrease.circle")
+                                .foregroundStyle(.white)
+                            Spacer()
+                            Text(routingBadgeText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
 
-                Section {
+                    NavigationLink {
+                        OnDemandSettingsView()
+                    } label: {
+                        HStack {
+                            Label("Kill Switch & On-Demand", systemImage: "shield.lefthalf.filled")
+                                .foregroundStyle(.white)
+                            Spacer()
+                            Text(onDemandBadgeText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     Picker("TUN Stack", selection: binding(\.tunStack)) {
                         ForEach(TUNStack.allCases) { stack in
                             Text(stack.displayName).tag(stack)
@@ -106,39 +115,88 @@ struct SettingsView: View {
                     Toggle("Bypass LAN & Private IPs", isOn: binding(\.bypassLAN))
                     Toggle("Enable IPv6 Tunnel", isOn: binding(\.enableIPv6))
                     Toggle("Auto-Select Fastest (urltest)", isOn: binding(\.autoSelectFastest))
-                    Toggle("Kill Switch (includeAllNetworks)", isOn: binding(\.killSwitchEnabled))
-                    Toggle("Connect On Demand", isOn: Binding(
-                        get: { subscriptionService.settings.onDemandEnabled },
-                        set: { value in
-                            subscriptionService.updateSettings { $0.onDemandEnabled = value }
-                            refreshOnDemand()
+
+                    Button {
+                        let rec = DeviceHardwareInfo.recommendedTuning()
+                        subscriptionService.updateSettings { s in
+                            s.tunStack = rec.tunStack
+                            s.tunMTU = rec.tunMTU
+                            s.urlTestIntervalSeconds = rec.urlTestIntervalSeconds
+                            s.liveActivityEnabled = rec.liveActivityEnabled
                         }
-                    ))
-                    if subscriptionService.settings.onDemandEnabled {
-                        Toggle("  Auto-connect on Wi-Fi", isOn: Binding(
-                            get: { subscriptionService.settings.onDemandWiFi },
-                            set: { v in subscriptionService.updateSettings { $0.onDemandWiFi = v }; refreshOnDemand() }
-                        ))
-                        Toggle("  Auto-connect on Cellular", isOn: Binding(
-                            get: { subscriptionService.settings.onDemandCellular },
-                            set: { v in subscriptionService.updateSettings { $0.onDemandCellular = v }; refreshOnDemand() }
-                        ))
-                        TextField("Trusted Wi-Fi names (comma separated)", text: $trustedSSIDText)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(.subheadline)
-                            .onSubmit {
-                                let names = trustedSSIDText.split(separator: ",")
-                                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                                    .filter { !$0.isEmpty }
-                                subscriptionService.updateSettings { $0.trustedSSIDs = names }
-                                refreshOnDemand()
-                            }
+                        subscriptionService.showToast(rec.summary)
+                    } label: {
+                        Label("Optimize for This Device", systemImage: "cpu.fill")
+                            .foregroundStyle(XenZTheme.emerald)
                     }
                 } header: {
                     Text("Routing & Tunnel")
                 } footer: {
-                    Text("Kill Switch blocks non-VPN traffic if the tunnel drops. Requires reconnecting to take effect.")
+                    Text("Kill Switch blocks non-VPN traffic if the tunnel drops. Reconnect or apply settings for tunnel changes to take effect.")
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section {
+                    HStack(spacing: 8) {
+                        speedProfileButton("Balanced") { s in
+                            s.tunMTU = 1400
+                            s.tunStack = .mixed
+                            s.blockQUIC = true
+                            s.enableFakeIP = false
+                            s.enableTCPFastOpen = false
+                            s.enableMultiplex = false
+                        }
+                        speedProfileButton("Turbo") { s in
+                            s.tunMTU = 1400
+                            s.tunStack = .mixed
+                            s.blockQUIC = true
+                            s.enableFakeIP = true
+                            s.enableTCPFastOpen = true
+                            s.enableMultiplex = true
+                        }
+                        speedProfileButton("Compat") { s in
+                            s.tunMTU = 1280
+                            s.tunStack = .system
+                            s.blockQUIC = false
+                            s.enableFakeIP = false
+                            s.enableTCPFastOpen = false
+                            s.enableMultiplex = false
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    Toggle("Block QUIC (Force Fast TCP)", isOn: binding(\.blockQUIC))
+                    Toggle("FakeIP Instant DNS", isOn: binding(\.enableFakeIP))
+                    Toggle("TCP Fast Open", isOn: binding(\.enableTCPFastOpen))
+                    Toggle("Multiplex (h2mux)", isOn: binding(\.enableMultiplex))
+                } header: {
+                    Text("Speed & Protocol Tuning")
+                } footer: {
+                    Text("Balanced avoids outer VPN fragmentation (MTU 1400) and QUIC stalls. Turbo adds FakeIP, TFO, and h2mux (safely skipped on incompatible protocols). Use Compat on restrictive networks.")
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("Auto-Failover & URL Test") {
+                    Toggle("Auto-Failover on Failures", isOn: binding(\.autoFailoverEnabled))
+                    Stepper("Failure Threshold: \(subscriptionService.settings.failoverThreshold)", value: binding(\.failoverThreshold), in: 1...10)
+                    Stepper("URLTest Tolerance: \(subscriptionService.settings.urlTestToleranceMs) ms", value: binding(\.urlTestToleranceMs), in: 10...500, step: 10)
+                    Picker("Test Interval", selection: binding(\.urlTestIntervalSeconds)) {
+                        Text("1 min").tag(60)
+                        Text("3 min").tag(180)
+                        Text("5 min").tag(300)
+                        Text("10 min").tag(600)
+                        Text("30 min").tag(1800)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("URLTest Probe URL")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("https://www.gstatic.com/generate_204", text: binding(\.urlTestURL))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .font(.caption.monospaced())
+                    }
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -152,24 +210,16 @@ struct SettingsView: View {
                             .autocorrectionDisabled()
                             .font(.subheadline.monospaced())
                     }
-                    HStack(spacing: 8) {
-                        Text("Remote")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        remoteDNSPresetButton("1.1.1.1 DoH", value: "https://1.1.1.1/dns-query")
-                        remoteDNSPresetButton("8.8.8.8 DoH", value: "https://8.8.8.8/dns-query")
-                        remoteDNSPresetButton("Quad9 DoH", value: "https://9.9.9.9/dns-query")
-                        remoteDNSPresetButton("1.1.1.1 UDP", value: "1.1.1.1")
-                    }
-                    Button(role: .destructive) {
-                        let dir = SharedContainerStore.shared.workingDirectory
-                        for n in ["cache.db", "cache.db-wal", "cache.db-shm"] {
-                            try? FileManager.default.removeItem(at: dir.appendingPathComponent(n))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Text("Remote")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            remoteDNSPresetButton("1.1.1.1 DoH", value: "https://1.1.1.1/dns-query")
+                            remoteDNSPresetButton("8.8.8.8 DoH", value: "https://8.8.8.8/dns-query")
+                            remoteDNSPresetButton("Quad9 DoH", value: "https://9.9.9.9/dns-query")
+                            remoteDNSPresetButton("1.1.1.1 UDP", value: "1.1.1.1")
                         }
-                        subscriptionService.showToast("DNS cache cleared. Reconnect to apply.")
-                    } label: {
-                        Label("Flush DNS Cache", systemImage: "trash")
                     }
                     HStack {
                         Text("Direct DNS")
@@ -189,26 +239,22 @@ struct SettingsView: View {
                         dnsPresetButton("1.1.1.1", value: "1.1.1.1")
                         dnsPresetButton("8.8.8.8", value: "8.8.8.8")
                     }
-                }
-                .listRowBackground(XenZTheme.card)
-
-                Section("Custom Bypass Domains") {
-                    TextField("example.com, internal.local", text: $bypassDomainsText)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.subheadline.monospaced())
-                        .onChange(of: bypassDomainsText) { newValue in
-                            let domains = newValue
-                                .split(separator: ",")
-                                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                                .filter { !$0.isEmpty }
-                            subscriptionService.updateSettings { $0.customBypassDomains = domains }
+                    Button(role: .destructive) {
+                        let dir = SharedContainerStore.shared.workingDirectory
+                        for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
+                            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
                         }
+                        subscriptionService.showToast("DNS cache cleared. Reconnect to apply.")
+                    } label: {
+                        Label("Flush DNS Cache", systemImage: "trash")
+                    }
                 }
                 .listRowBackground(XenZTheme.card)
 
-                Section("Subscriptions & Logging") {
+                Section("Subscriptions, Alerts & Live Activity") {
                     Toggle("Auto-Update on Launch", isOn: binding(\.autoUpdateOnLaunch))
+                    Toggle("Usage (80%) & Expiry (3d) Alerts", isOn: binding(\.usageAlertsEnabled))
+                    Toggle("Live Activity / Dynamic Island", isOn: binding(\.liveActivityEnabled))
                     Picker("Log Level", selection: binding(\.logLevel)) {
                         Text("Trace").tag("trace")
                         Text("Debug").tag("debug")
@@ -219,24 +265,38 @@ struct SettingsView: View {
                 }
                 .listRowBackground(XenZTheme.card)
 
-                Section("Security & Privacy") {
+                Section("Security, Privacy & Backup") {
+                    Toggle("App Lock (\(authManager.biometryDisplayName))", isOn: protectedToggleBinding(
+                        \.appLockEnabled,
+                        reason: "Authenticate to change App Lock."
+                    ))
+                    Toggle("Protect Secrets & QR Codes", isOn: protectedToggleBinding(
+                        \.lockSecretsOnly,
+                        reason: "Authenticate to change secret protection."
+                    ))
+                    Button {
+                        showBackupSheet = true
+                    } label: {
+                        HStack {
+                            Label("Encrypted Backup & iCloud Sync", systemImage: "externaldrive.badge.icloud")
+                                .foregroundStyle(XenZTheme.cyan)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     infoRow("At-Rest Encryption", "iOS Data Protection + No iCloud Backup")
                     infoRow("Subscription Fetch", "TLS 1.2+ Ephemeral (No Downgrades)")
                     infoRow("IPC Authentication", "Per-Session 256-bit Random Secret")
                 }
                 .listRowBackground(XenZTheme.card)
 
-                Section("Backup") {
-                    if let url = backupFileURL() {
-                        ShareLink(item: url) {
-                            Label("Export Backup (subscriptions + settings)", systemImage: "square.and.arrow.up")
-                        }
-                    }
-                    Button {
-                        showBackupImporter = true
-                    } label: {
-                        Label("Import Backup", systemImage: "square.and.arrow.down")
-                    }
+                Section("Shortcuts & Widgets") {
+                    ShortcutsLink()
+                    Text("Add XenZVPN widgets to your Home Screen, Lock Screen, or iOS 18 Control Center for one-tap VPN control.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -265,27 +325,31 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(XenZTheme.background)
             .navigationTitle("Settings")
-            .onAppear {
-                bypassDomainsText = subscriptionService.settings.customBypassDomains.joined(separator: ", ")
-            }
             .sheet(isPresented: $showPaywall) {
                 PaywallView()
-            }
-            .fileImporter(isPresented: $showBackupImporter, allowedContentTypes: [.json]) { result in
-                guard case let .success(url) = result else { return }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
-                    subscriptionService.importBackup(data)
-                }
-            }
-            .onAppear {
-                trustedSSIDText = subscriptionService.settings.trustedSSIDs.joined(separator: ", ")
             }
             .sheet(isPresented: $showDiagnostics) {
                 DiagnosticsView()
             }
+            .sheet(isPresented: $showBackupSheet) {
+                BackupRestoreSheet()
+            }
         }
+    }
+
+    private var routingBadgeText: String {
+        var tags: [String] = []
+        if subscriptionService.settings.adBlockEnabled { tags.append("AdBlock") }
+        if subscriptionService.settings.regionalBypass != .none { tags.append(subscriptionService.settings.regionalBypass.rawValue.uppercased()) }
+        if !subscriptionService.settings.customRules.isEmpty { tags.append("\(subscriptionService.settings.customRules.count) rules") }
+        return tags.isEmpty ? "Default" : tags.joined(separator: " • ")
+    }
+
+    private var onDemandBadgeText: String {
+        if subscriptionService.settings.onDemandEnabled {
+            return subscriptionService.settings.onDemandPolicy.displayName
+        }
+        return subscriptionService.settings.killSwitchEnabled ? "Kill Switch" : "Off"
     }
 
     private func binding<Value>(_ keyPath: WritableKeyPath<VPNSettings, Value>) -> Binding<Value> {
@@ -297,13 +361,27 @@ struct SettingsView: View {
         )
     }
 
-    private func profileButton(_ title: String, _ apply: @escaping (inout VPNSettings) -> Void) -> some View {
-        Button {
-            subscriptionService.updateSettings(apply)
-            subscriptionService.showToast("Profile applied: \(title)")
-        } label: {
-            Label(title, systemImage: "speedometer").foregroundStyle(XenZTheme.cyan)
-        }
+    private func protectedToggleBinding(
+        _ keyPath: WritableKeyPath<VPNSettings, Bool>,
+        reason: String
+    ) -> Binding<Bool> {
+        Binding(
+            get: { subscriptionService.settings[keyPath: keyPath] },
+            set: { newValue in
+                if newValue && !authManager.canAuthenticateDevice {
+                    subscriptionService.showToast("Set up Face ID, Touch ID, or a device passcode first.")
+                    return
+                }
+                Task {
+                    let ok = await authManager.authenticate(reason: reason)
+                    if ok {
+                        subscriptionService.updateSettings { $0[keyPath: keyPath] = newValue }
+                    } else {
+                        subscriptionService.showToast("Authentication required to change this setting.")
+                    }
+                }
+            }
+        )
     }
 
     private func infoRow(_ title: String, _ value: String) -> some View {
@@ -317,16 +395,20 @@ struct SettingsView: View {
         }
     }
 
-    private func backupFileURL() -> URL? {
-        guard let data = subscriptionService.exportBackupData() else { return nil }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("XenZVPN-backup.json")
-        try? data.write(to: url, options: .atomic)
-        return url
-    }
-
-    private func refreshOnDemand() {
-        let current = subscriptionService.settings
-        Task { await vpnManager.updateOnDemand(enabled: current.onDemandEnabled, settings: current) }
+    private func speedProfileButton(_ title: String, apply: @escaping (inout VPNSettings) -> Void) -> some View {
+        Button {
+            subscriptionService.updateSettings(apply)
+            subscriptionService.showToast("Applied \(title) profile")
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(XenZTheme.background, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(XenZTheme.cardBorder, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
     }
 
     private func remoteDNSPresetButton(_ label: String, value: String) -> some View {

@@ -76,6 +76,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         setupOptions.oomKillerEnabled = true
         setupOptions.crashReportSource = "tunnel"
         setupOptions.debug = false
+        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7"
+        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1"
+        let tunnelMeta: [String: Any] = [
+            "source": "tunnel",
+            "ios": ProcessInfo.processInfo.operatingSystemVersionString,
+            "ram_mb": Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024)),
+            "cores": ProcessInfo.processInfo.activeProcessorCount,
+        ]
+        if let metaData = try? JSONSerialization.data(withJSONObject: tunnelMeta, options: [.sortedKeys]),
+           let metaJSON = String(data: metaData, encoding: .utf8)
+        {
+            setupOptions.platformMetadata = metaJSON
+        }
 
         let useLoopback = store.usesLoopbackIPC || ((protoConfig?["useLoopbackIPC"] as? Bool) == true)
         if useLoopback {
@@ -113,6 +126,40 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         writeMessage("(XenZVPN) Tunnel started with sing-box \(LibboxVersion()) [IPC: \(useLoopback ? "TCP" : "Unix")]")
+        persistWidgetStatus(isConnected: true, statusText: "Connected")
+    }
+
+    private func persistWidgetStatus(isConnected: Bool, statusText: String) {
+        let existing = store.loadWidgetStatus()
+        let state = store.loadAppState()
+        let activeNode = state.activeNodeID.flatMap { id in
+            state.subscriptions.flatMap(\.nodes).first(where: { $0.id == id })
+        }
+        let activeSub = state.activeSubscriptionID.flatMap { id in
+            state.subscriptions.first(where: { $0.id == id })
+        } ?? state.subscriptions.first
+        let quotaSummary: String? = {
+            guard let info = activeSub?.userInfo else { return existing?.quotaSummary }
+            if info.total > 0 {
+                return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
+            }
+            return SubscriptionUserInfo.formatBytes(info.usedBytes)
+        }()
+        let serverName = state.settings.autoSelectFastest
+            ? "Auto (Fastest)"
+            : (activeNode?.name ?? existing?.activeServerName ?? "XenZVPN")
+        let protocolTag = state.settings.autoSelectFastest
+            ? "AUTO"
+            : (activeNode?.protocol.shortTag ?? existing?.activeProtocol ?? "")
+        store.saveWidgetStatus(WidgetVPNStatus(
+            isConnected: isConnected,
+            statusText: statusText,
+            activeServerName: serverName,
+            activeProtocol: protocolTag,
+            routingMode: state.settings.routingMode,
+            quotaSummary: quotaSummary,
+            updatedAt: Date()
+        ))
     }
 
     private func startServiceLocked(configContent: String) throws {
@@ -166,6 +213,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 server.close()
                 commandServer = nil
             }
+            persistWidgetStatus(isConnected: false, statusText: "Disconnected")
             completionHandler()
         }
     }

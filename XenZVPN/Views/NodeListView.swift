@@ -32,7 +32,41 @@ struct NodeListView: View {
         }
     }
 
+    private func detourName(for node: VPNNode, in sub: SubscriptionProfile) -> String? {
+        guard let detourID = node.detourNodeID else { return nil }
+        return sub.nodes.first(where: { $0.id == detourID })?.name
+    }
+
+    private var quotaSummary: String? {
+        guard let info = subscriptionService.activeSubscription?.userInfo else { return nil }
+        if info.total > 0 {
+            return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
+        }
+        return SubscriptionUserInfo.formatBytes(info.usedBytes)
+    }
+
+    private var activeTagMap: [UUID: String] {
+        guard vpnManager.isConnected,
+              subscriptionService.activeSubscription?.id == subscriptionID
+        else {
+            return [:]
+        }
+        return SingBoxConfigGenerator.outboundTagMap(for: subscriptionService.activeNodesForConfig)
+    }
+
+    private func displayedLatency(for node: VPNNode, tagMap: [UUID: String]) -> Int? {
+        if let tag = tagMap[node.id],
+           let live = commandClient.groupItemDelays[tag],
+           live > 0,
+           live <= TunnelCommandClient.maxValidDelayMs
+        {
+            return live
+        }
+        return node.latencyMs
+    }
+
     var body: some View {
+        let tagMap = activeTagMap
         List {
             if let sub = subscription {
                 if let raw = sub.rawSingBoxConfig, !raw.isEmpty {
@@ -78,14 +112,16 @@ struct NodeListView: View {
                         ForEach(displayedNodes) { node in
                             Button {
                                 subscriptionService.selectNode(node)
-                                if vpnManager.isConnected,
-                                   !commandClient.switchNodeInPlace(nodes: subscriptionService.activeNodesForConfig, nodeID: node.id) {
+                                if vpnManager.isConnected {
                                     Task {
-                                        await vpnManager.hotReload(
+                                        await vpnManager.switchNodeOrReload(
+                                            targetNode: node,
                                             nodes: subscriptionService.activeNodesForConfig,
                                             activeNodeID: subscriptionService.activeNodeID,
                                             activeSubscription: subscriptionService.activeSubscription,
-                                            settings: subscriptionService.settings
+                                            settings: subscriptionService.settings,
+                                            commandClient: commandClient,
+                                            quotaSummary: quotaSummary
                                         )
                                     }
                                 }
@@ -104,12 +140,20 @@ struct NodeListView: View {
                                                 .foregroundStyle(.white)
                                                 .lineLimit(1)
                                         }
-                                        Text(node.endpointDescription)
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(.secondary)
+                                        HStack(spacing: 6) {
+                                            Text(node.endpointDescription)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(.secondary)
+                                            if let hop = detourName(for: node, in: sub) {
+                                                Text("↳ via \(hop)")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(XenZTheme.cyan)
+                                                    .lineLimit(1)
+                                            }
+                                        }
                                     }
                                     Spacer()
-                                    latencyBadge(liveDelay(for: node) ?? node.latencyMs)
+                                    latencyBadge(displayedLatency(for: node, tagMap: tagMap))
                                     if subscriptionService.activeNodeID == node.id {
                                         Image(systemName: "checkmark.circle.fill")
                                             .foregroundStyle(XenZTheme.cyan)
@@ -125,23 +169,25 @@ struct NodeListView: View {
                                     Label("Delete", systemImage: "trash")
                                 }
                                 Button {
-                                    inspectedNode = node
-                                } label: {
-                                    Label("Details", systemImage: "info.circle")
-                                }
-                                .tint(XenZTheme.cyan)
-                                Button {
                                     editingNode = node
                                 } label: {
                                     Label("Edit", systemImage: "pencil")
                                 }
                                 .tint(XenZTheme.amber)
                                 Button {
+                                    inspectedNode = node
+                                } label: {
+                                    Label("Details", systemImage: "info.circle")
+                                }
+                                .tint(XenZTheme.cyan)
+                            }
+                            .swipeActions(edge: .leading) {
+                                Button {
                                     subscriptionService.duplicateNode(node, in: subscriptionID)
                                 } label: {
                                     Label("Duplicate", systemImage: "plus.square.on.square")
                                 }
-                                .tint(.indigo)
+                                .tint(XenZTheme.emerald)
                             }
                         }
                     }
@@ -172,14 +218,25 @@ struct NodeListView: View {
                         }
                     }
                     Button {
-                        if commandClient.isConnected {
-                            commandClient.runURLTest()
-                            subscriptionService.showToast("Testing through the tunnel…")
-                            return
-                        }
                         Task {
-                            await subscriptionService.testLatency(for: subscriptionID)
-                            subscriptionService.selectFastestNode(in: subscriptionID)
+                            await subscriptionService.testLatency(
+                                for: subscriptionID,
+                                commandClient: commandClient,
+                                vpnConnected: vpnManager.isConnected
+                            )
+                            if let fastest = subscriptionService.selectFastestNode(in: subscriptionID),
+                               vpnManager.isConnected
+                            {
+                                await vpnManager.switchNodeOrReload(
+                                    targetNode: fastest,
+                                    nodes: subscriptionService.activeNodesForConfig,
+                                    activeNodeID: subscriptionService.activeNodeID,
+                                    activeSubscription: subscriptionService.activeSubscription,
+                                    settings: subscriptionService.settings,
+                                    commandClient: commandClient,
+                                    quotaSummary: quotaSummary
+                                )
+                            }
                         }
                     } label: {
                         if subscriptionService.isTestingLatency {
@@ -191,11 +248,13 @@ struct NodeListView: View {
                 }
             }
         }
-        .sheet(item: $editingNode) { node in
-            NodeEditSheet(node: node)
-        }
         .sheet(item: $inspectedNode) { node in
-            NodeDetailSheet(node: node)
+            NodeDetailSheet(node: node, subscriptionID: subscriptionID) {
+                editingNode = node
+            }
+        }
+        .sheet(item: $editingNode) { node in
+            NodeEditorSheet(editingNode: node, subscriptionID: subscriptionID)
         }
     }
 
@@ -213,15 +272,6 @@ struct NodeListView: View {
                 .overlay(Capsule().stroke(XenZTheme.cardBorder, lineWidth: isSelected ? 0 : 1))
         }
         .buttonStyle(.plain)
-    }
-
-    /// In-tunnel URL-test delay (ms) for a node while connected; -1 on failure.
-    private func liveDelay(for node: VPNNode) -> Int? {
-        guard commandClient.isConnected,
-              let tag = SingBoxConfigGenerator.outboundTags(for: subscriptionService.activeNodesForConfig)[node.id],
-              let delay = commandClient.nodeDelays[tag] else { return nil }
-        if delay >= TunnelCommandClient.delayFailure { return -1 }
-        return delay > 0 ? Int(delay) : nil
     }
 
     @ViewBuilder
@@ -248,6 +298,11 @@ struct NodeListView: View {
         case .shadowsocks: return XenZTheme.emerald
         case .hysteria2: return Color.orange
         case .wireguard: return Color.mint
+        case .tuic: return Color.indigo
+        case .anytls: return Color.teal
+        case .shadowtls: return Color.pink
+        case .socks: return Color.gray
+        case .http: return Color.blue
         }
     }
 }
@@ -257,19 +312,50 @@ private struct NodeDetailSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var subscriptionService: SubscriptionService
+    @EnvironmentObject private var authManager: BiometricAuthManager
     let node: VPNNode
+    let subscriptionID: UUID
+    let onEdit: () -> Void
 
     @State private var qrImage: UIImage?
+    @State private var secretsUnlocked = false
+
+    private var needsSecretAuth: Bool {
+        (subscriptionService.settings.appLockEnabled || subscriptionService.settings.lockSecretsOnly) && !secretsUnlocked
+    }
 
     private var shareURI: String {
         SingBoxConfigGenerator.buildURI(for: node)
     }
 
+    private var detourLabel: String? {
+        guard let detourID = node.detourNodeID,
+              let sub = subscriptionService.subscriptions.first(where: { $0.id == subscriptionID }),
+              let hop = sub.nodes.first(where: { $0.id == detourID })
+        else {
+            return nil
+        }
+        return "\(hop.name) (\(hop.protocol.shortTag))"
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                if let qrImage {
-                    Section("Share QR Code") {
+                Section("Share QR Code & URI") {
+                    if needsSecretAuth {
+                        Button {
+                            Task {
+                                let ok = await authManager.authenticate(reason: "Authenticate to reveal node URI and QR code.")
+                                if ok {
+                                    secretsUnlocked = true
+                                    qrImage = Self.makeQRCodeImage(from: shareURI)
+                                }
+                            }
+                        } label: {
+                            Label("Unlock with \(authManager.biometryDisplayName)", systemImage: authManager.biometryIcon)
+                                .foregroundStyle(XenZTheme.cyan)
+                        }
+                    } else if let qrImage {
                         HStack {
                             Spacer()
                             Image(uiImage: qrImage)
@@ -290,8 +376,8 @@ private struct NodeDetailSheet: View {
                                 .foregroundStyle(XenZTheme.cyan)
                         }
                     }
-                    .listRowBackground(XenZTheme.card)
                 }
+                .listRowBackground(XenZTheme.card)
 
                 if let compatWarning = node.singBoxCompatibilityWarning {
                     Section("Compatibility Notice") {
@@ -312,6 +398,24 @@ private struct NodeDetailSheet: View {
                     detailRow("Port", "\(node.port)")
                     if let latency = node.latencyMs, latency > 0 {
                         detailRow("Latency", "\(latency) ms")
+                    }
+                    if let hop = detourLabel {
+                        detailRow("Detour Hop", hop)
+                    }
+                    if let cc = node.congestionControl, !cc.isEmpty {
+                        detailRow("Congestion", cc)
+                    }
+                    if let relay = node.udpRelayMode, !relay.isEmpty {
+                        detailRow("UDP Relay", relay)
+                    }
+                    if let stlsVer = node.shadowTLSVersion {
+                        detailRow("ShadowTLS", "v\(stlsVer)")
+                    }
+                    if let up = node.upMbps, up > 0 {
+                        detailRow("Up Mbps", "\(up)")
+                    }
+                    if let down = node.downMbps, down > 0 {
+                        detailRow("Down Mbps", "\(down)")
                     }
                 }
                 if let tls = node.tls, tls.enabled {
@@ -340,11 +444,19 @@ private struct NodeDetailSheet: View {
             .navigationTitle("Node Details")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
-                if qrImage == nil {
+                if !needsSecretAuth && qrImage == nil {
                     qrImage = Self.makeQRCodeImage(from: shareURI)
                 }
             }
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Edit") {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            onEdit()
+                        }
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
