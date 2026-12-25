@@ -141,7 +141,7 @@ final class SubscriptionService: ObservableObject {
     private var debouncedSaveTask: Task<Void, Never>?
 
     init() {
-        let resolvedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.5"
+        let resolvedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.6"
         self.appVersion = resolvedVersion
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil

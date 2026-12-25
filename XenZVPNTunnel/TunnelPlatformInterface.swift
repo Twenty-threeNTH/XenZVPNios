@@ -13,7 +13,7 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     private var networkSettings: NEPacketTunnelNetworkSettings?
     private var nwMonitor: NWPathMonitor?
     private var lastNetworkPath: String?
-    private var lastRouteSignature: String?
+    private var lastGatewaySignature: String?
     private var lastInterfaceIndex: Int32?
     private var isClearingDNSCache = false
     private var pendingDNSCacheClear = false
@@ -223,13 +223,13 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
         try await tunnel.setTunnelNetworkSettings(settings)
         setNetworkSettings(settings)
 
+        if let tunFd = tunnel.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, tunFd >= 0 {
+            return tunFd
+        }
+
         let fdFromLoop = LibboxGetTunnelFileDescriptor()
         if fdFromLoop != -1 {
             return fdFromLoop
-        }
-
-        if let tunFd = tunnel.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, tunFd >= 0 {
-            return tunFd
         }
 
         throw NSError(domain: "TunnelPlatformInterface", code: 3, userInfo: [
@@ -292,19 +292,17 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
         listener.updateNetworkPath(description)
         let defaultInterface = (path.status != .unsatisfied) ? path.availableInterfaces.first : nil
         let currentIndex: Int32 = defaultInterface.map { Int32($0.index) } ?? -1
-        let interfaces = path.availableInterfaces.map { "\($0.name)#\($0.index)" }.joined(separator: ",")
         let gateways = path.gateways.map { "\($0)" }.sorted().joined(separator: ",")
-        let routeSignature = "\(path.status)|\(interfaces)|\(gateways)"
 
         stateLock.lock()
         if description == lastNetworkPath {
             stateLock.unlock()
             return
         }
-        let previousRouteSignature = lastRouteSignature
+        let previousGatewaySignature = lastGatewaySignature
         let previousInterfaceIndex = lastInterfaceIndex
         lastNetworkPath = description
-        lastRouteSignature = routeSignature
+        lastGatewaySignature = gateways
         lastInterfaceIndex = currentIndex
         stateLock.unlock()
 
@@ -318,12 +316,14 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
             isExpensive: path.isExpensive,
             isConstrained: path.isConstrained
         )
-        // Flush stale sockets on same-index gateway/CGNAT/tower rebinds where sing-box skips reset.
+        // Flush stale sockets only on genuine same-index gateway changes (ignore Dual-SIM availableInterfaces churn).
         if path.status == .satisfied,
-           let previousRouteSignature,
-           routeSignature != previousRouteSignature,
            previousInterfaceIndex == currentIndex,
-           currentIndex >= 0
+           currentIndex >= 0,
+           let previousGatewaySignature,
+           !previousGatewaySignature.isEmpty,
+           !gateways.isEmpty,
+           gateways != previousGatewaySignature
         {
             tunnel.resetNetworkDebounced()
         }
@@ -356,7 +356,7 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
         let monitor = nwMonitor
         nwMonitor = nil
         lastNetworkPath = nil
-        lastRouteSignature = nil
+        lastGatewaySignature = nil
         lastInterfaceIndex = nil
         stateLock.unlock()
         monitor?.cancel()
@@ -680,7 +680,7 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
         let monitor = nwMonitor
         nwMonitor = nil
         lastNetworkPath = nil
-        lastRouteSignature = nil
+        lastGatewaySignature = nil
         lastInterfaceIndex = nil
         stateLock.unlock()
         monitor?.cancel()

@@ -48,6 +48,46 @@ public enum SingBoxConfigGenerator {
         "push-apple.com.akadns.net",
     ]
 
+    /// Speedtest and Apple Mensura domains protected from AdBlock false positives and FakeIP bogons.
+    public static let speedtestAllowDomains: [String] = [
+        "speedtest.net",
+        "ooklaserver.net",
+        "speedtestcustom.com",
+        "mensura.cdn-apple.com",
+    ]
+
+    /// Deterministic bootstrap IPs for well-known remote DoH/DoT/DoQ hostnames to prevent DNS chicken-and-egg stalls.
+    internal static let wellKnownDNSBootstrapHosts: [String: [String]] = [
+        "dns.google": ["8.8.8.8", "8.8.4.4"],
+        "cloudflare-dns.com": ["1.1.1.1", "1.0.0.1"],
+        "one.one.one.one": ["1.1.1.1", "1.0.0.1"],
+        "dns.quad9.net": ["9.9.9.9", "149.112.112.112"],
+    ]
+
+    internal static func effectiveSpeedtestAllowDomains(
+        bypassDomains: [String],
+        enabledCustomRules: [CustomRoutingRule]
+    ) -> [String] {
+        let overrides = (bypassDomains + enabledCustomRules.map(\.value))
+            .map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            }
+            .filter { !$0.isEmpty }
+        guard !overrides.isEmpty else { return speedtestAllowDomains }
+        return speedtestAllowDomains.filter { domain in
+            let lower = domain.lowercased()
+            return !overrides.contains { override in
+                override == lower
+                    || override.hasSuffix("." + lower)
+                    || lower.hasSuffix("." + override)
+                    || override.contains(lower)
+                    || lower.contains(override)
+            }
+        }
+    }
+
     private static let ansiRegex = try? NSRegularExpression(pattern: "(?:\\x1B\\[[0-9;]*[A-Za-z]|\\[[0-9;]+m)")
     private static let goDurationRegex = try? NSRegularExpression(pattern: "^(?:[0-9]+(?:\\.[0-9]+)?(?:ns|us|µs|ms|s|m|h))+$")
 

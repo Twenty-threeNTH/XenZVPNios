@@ -10,6 +10,7 @@ extension SingBoxConfigGenerator {
         useFakeIP: Bool
     ) -> [String: Any] {
         // Build DNS servers using sing-box v1.14 typed server format
+        var effectiveBootstrapHosts = bootstrapHosts
         let localDNSResult = buildDNSServer(
             tag: "local",
             input: settings.directDNS,
@@ -22,8 +23,12 @@ extension SingBoxConfigGenerator {
             input: settings.remoteDNS,
             defaultType: "https",
             fallback: "https://dns.google/dns-query",
-            detour: "proxy"
+            detour: "proxy",
+            wellKnownHostIPs: wellKnownDNSBootstrapHosts
         )
+        if let entry = remoteDNSResult.bootstrapHostEntry, effectiveBootstrapHosts[entry.host] == nil {
+            effectiveBootstrapHosts[entry.host] = entry.ips
+        }
         var dnsServers: [[String: Any]] = [remoteDNSResult.server, localDNSResult.server]
         if localDNSResult.needsSystemBootstrap {
             dnsServers.append([
@@ -31,11 +36,11 @@ extension SingBoxConfigGenerator {
                 "type": "local",
             ])
         }
-        if !bootstrapHosts.isEmpty {
+        if !effectiveBootstrapHosts.isEmpty {
             dnsServers.append([
                 "tag": "bootstrap-hosts",
                 "type": "hosts",
-                "predefined": bootstrapHosts,
+                "predefined": effectiveBootstrapHosts,
             ])
         }
 
@@ -57,6 +62,15 @@ extension SingBoxConfigGenerator {
         var dnsRules: [[String: Any]] = [
             ["clash_mode": "direct", "server": "local"],
         ]
+
+        // Protect Speedtest / Apple Mensura from AdBlock false positives and FakeIP bogons (respecting user overrides)
+        let speedtestDomains = effectiveSpeedtestAllowDomains(
+            bypassDomains: bypassDomains,
+            enabledCustomRules: enabledCustomRules
+        )
+        if (settings.adBlockEnabled || useFakeIP) && !speedtestDomains.isEmpty {
+            dnsRules.append(["domain_suffix": speedtestDomains, "server": "remote"])
+        }
 
         // (2) adBlock / custom .block -> reject
         if settings.adBlockEnabled {
@@ -135,8 +149,9 @@ extension SingBoxConfigGenerator {
         input: String,
         defaultType: String,
         fallback: String,
-        detour: String?
-    ) -> (server: [String: Any], needsSystemBootstrap: Bool) {
+        detour: String?,
+        wellKnownHostIPs: [String: [String]] = [:]
+    ) -> (server: [String: Any], needsSystemBootstrap: Bool, bootstrapHostEntry: (host: String, ips: [String])?) {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let effective = trimmed.isEmpty ? fallback : trimmed
 
@@ -144,7 +159,7 @@ extension SingBoxConfigGenerator {
 
         if effective.lowercased() == "local" {
             obj["type"] = "local"
-            return (obj, false)
+            return (obj, false, nil)
         }
 
         if let url = URL(string: effective), let scheme = url.scheme?.lowercased(), let host = url.host, !host.isEmpty {
@@ -185,15 +200,20 @@ extension SingBoxConfigGenerator {
                 obj["detour"] = detour
             }
             var needsSystemBootstrap = false
+            var bootstrapHostEntry: (host: String, ips: [String])?
             if !isIPAddress(cleanedHost) {
+                let lowerHost = cleanedHost.lowercased()
                 if tag == "local" {
                     obj["domain_resolver"] = "system-bootstrap"
                     needsSystemBootstrap = true
+                } else if tag == "remote", let knownIPs = wellKnownHostIPs[lowerHost] {
+                    obj["domain_resolver"] = "bootstrap-hosts"
+                    bootstrapHostEntry = (lowerHost, knownIPs)
                 } else {
                     obj["domain_resolver"] = "local"
                 }
             }
-            return (obj, needsSystemBootstrap)
+            return (obj, needsSystemBootstrap, bootstrapHostEntry)
         }
 
         var serverHost = effective
@@ -234,14 +254,19 @@ extension SingBoxConfigGenerator {
             obj["detour"] = detour
         }
         var needsSystemBootstrap = false
+        var bootstrapHostEntry: (host: String, ips: [String])?
         if !isIPAddress(cleanedHost) {
+            let lowerHost = cleanedHost.lowercased()
             if tag == "local" {
                 obj["domain_resolver"] = "system-bootstrap"
                 needsSystemBootstrap = true
+            } else if tag == "remote", let knownIPs = wellKnownHostIPs[lowerHost] {
+                obj["domain_resolver"] = "bootstrap-hosts"
+                bootstrapHostEntry = (lowerHost, knownIPs)
             } else {
                 obj["domain_resolver"] = "local"
             }
         }
-        return (obj, needsSystemBootstrap)
+        return (obj, needsSystemBootstrap, bootstrapHostEntry)
     }
 }

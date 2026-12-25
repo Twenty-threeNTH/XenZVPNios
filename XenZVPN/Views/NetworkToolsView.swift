@@ -79,6 +79,12 @@ struct NetworkToolsView: View {
                     .font(.caption)
             }
 
+            if diagnostics.nqHTTP3 && subscriptionService.settings.blockQUIC {
+                Text("HTTP/3 requires QUIC — disable Block QUIC in Settings or keep HTTP/3 off.")
+                    .font(.caption)
+                    .foregroundStyle(XenZTheme.amber)
+            }
+
             if let err = diagnostics.nqError {
                 Text(err)
                     .font(.caption)
@@ -246,7 +252,10 @@ struct NetworkToolsView: View {
     }
 
     private var reachabilityCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let ooklaBlocked = diagnostics.reachabilityResults.contains(where: { $0.name == "Ookla Speedtest" && !$0.isReachable })
+        let nonCFReachable = diagnostics.reachabilityResults.contains(where: { ($0.name == "Apple Mensura" || $0.name == "Google 204") && $0.isReachable })
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label("Service Reachability", systemImage: "globe")
                     .font(.headline)
@@ -266,7 +275,7 @@ struct NetworkToolsView: View {
             }
 
             if diagnostics.reachabilityResults.isEmpty {
-                Text("Probe Cloudflare, Google, GitHub, YouTube, and OpenAI through the current route.")
+                Text("Probe Cloudflare, Google, GitHub, YouTube, OpenAI, Ookla Speedtest, and Apple Mensura through the current route.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -289,6 +298,23 @@ struct NetworkToolsView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                }
+
+                if ooklaBlocked && nonCFReachable {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(XenZTheme.amber)
+                            .padding(.top, 1)
+                        Text("Active VPN node cannot reach Cloudflare-hosted Speedtest APIs (www.speedtest.net). This commonly happens on Cloudflare Worker/Pages nodes without a working ProxyIP. Use the built-in Quick Throughput or RPM tests (Apple/CacheFly mirrors), chain with WARP, or switch to a VPS node.")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.92))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(XenZTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(XenZTheme.amber.opacity(0.45), lineWidth: 1))
                 }
             }
         }
@@ -313,7 +339,7 @@ struct NetworkToolsView: View {
                     .lineLimit(1)
             }
 
-            Text("Adaptive 5–10 MB download with automatic mirror fallback (OVH → CacheFly → Cloudflare) plus upload throughput check.")
+            Text("Adaptive 5–10 MB download with automatic mirror fallback (Apple CDN → CacheFly → OVH → Cloudflare) plus upload throughput check.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 

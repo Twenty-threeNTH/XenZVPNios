@@ -71,6 +71,11 @@ final class NetworkDiagnosticsService: ObservableObject {
     private var nqStandaloneTest: LibboxNetworkQualityTest?
     private var nqSession: LibboxNetworkQualityTestSession?
     private var nqRunToken: UInt64 = 0
+    private var nqFallbackAttempted = false
+    private var activeNQConfigURL: String = NetworkDiagnosticsService.defaultNQConfigURL
+    private var activeNQSerial = false
+    private var activeNQHTTP3 = false
+    private var activeNQMaxRuntime: Int32 = 20
 
     // MARK: - Libbox STUN / NAT Type Test
     @Published var stunServer: String = LibboxSTUNDefaultServer
@@ -359,6 +364,8 @@ final class NetworkDiagnosticsService: ObservableObject {
             ("GitHub", "https://github.com"),
             ("YouTube", "https://www.youtube.com"),
             ("OpenAI", "https://api.openai.com"),
+            ("Ookla Speedtest", "https://www.speedtest.net"),
+            ("Apple Mensura", "https://mensura.cdn-apple.com/api/v1/gm/config"),
         ]
 
         let items = await withTaskGroup(of: ReachabilityCheckItem.self) { group in
@@ -428,12 +435,17 @@ final class NetworkDiagnosticsService: ObservableObject {
         let serial = nqSerial
         let http3 = nqHTTP3
         let maxRuntime = max(10, min(60, nqMaxRuntimeSeconds))
+        nqFallbackAttempted = !vpnConnected
+        activeNQConfigURL = configURL
+        activeNQSerial = serial
+        activeNQHTTP3 = http3
+        activeNQMaxRuntime = maxRuntime
         let handler = NQHandler(owner: self, token: token)
 
         if vpnConnected {
             Task.detached(priority: .userInitiated) { [weak self] in
                 guard let standalone = LibboxNewStandaloneCommandClient() else {
-                    await self?.finishNQError("Failed to create tunnel command client.", token: token)
+                    await self?.handleNQStartupFailure("Failed to create tunnel command client.", token: token)
                     return
                 }
                 do {
@@ -449,17 +461,51 @@ final class NetworkDiagnosticsService: ObservableObject {
                     await self?.storeNQSession(boxed, token: token)
                 } catch {
                     try? standalone.disconnect()
-                    await self?.finishNQError(error.localizedDescription, token: token)
+                    await self?.handleNQStartupFailure(error.localizedDescription, token: token)
                 }
             }
         } else {
-            guard let test = LibboxNewNetworkQualityTest() else {
-                finishNQError("Network quality test is unavailable.", token: token)
-                return
-            }
-            nqStandaloneTest = test
-            test.start(configURL, serial: serial, maxRuntimeSeconds: maxRuntime, http3: http3, handler: handler)
+            startStandaloneNQTest(
+                configURL: configURL,
+                serial: serial,
+                maxRuntime: maxRuntime,
+                http3: http3,
+                token: token
+            )
         }
+    }
+
+    private func startStandaloneNQTest(
+        configURL: String,
+        serial: Bool,
+        maxRuntime: Int32,
+        http3: Bool,
+        token: UInt64
+    ) {
+        guard let test = LibboxNewNetworkQualityTest() else {
+            finishNQError("Network quality test is unavailable.", token: token)
+            return
+        }
+        let handler = NQHandler(owner: self, token: token)
+        nqStandaloneTest = test
+        test.start(configURL, serial: serial, maxRuntimeSeconds: maxRuntime, http3: http3, handler: handler)
+    }
+
+    private func handleNQStartupFailure(_ message: String, token: UInt64) {
+        guard nqRunToken == token else { return }
+        if nqPhase <= 0 && !nqFallbackAttempted {
+            nqFallbackAttempted = true
+            nqSession = nil
+            startStandaloneNQTest(
+                configURL: activeNQConfigURL,
+                serial: activeNQSerial,
+                maxRuntime: activeNQMaxRuntime,
+                http3: activeNQHTTP3,
+                token: token
+            )
+            return
+        }
+        finishNQError(message, token: token)
     }
 
     func cancelNetworkQualityTest() {
@@ -558,7 +604,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         func onError(_ message: String?) {
             let text = message ?? "Network quality test failed."
             Task { @MainActor [weak owner, token] in
-                owner?.finishNQError(text, token: token)
+                owner?.handleNQStartupFailure(text, token: token)
             }
         }
     }
@@ -885,14 +931,15 @@ final class NetworkDiagnosticsService: ObservableObject {
         quickMirrorHost = nil
 
         let downloadMirrors: [String] = [
-            "https://proof.ovh.net/files/10Mb.dat",
+            "https://mensura.cdn-apple.com/api/v1/gm/large",
             "https://cachefly.cachefly.net/10mb.test",
+            "https://proof.ovh.net/files/10Mb.dat",
             "https://speed.cloudflare.com/__down?bytes=10000000",
         ]
-        let uploadEndpoints: [String] = [
-            "https://speed.cloudflare.com/__up",
-            "https://postman-echo.com/post",
-            "https://httpbin.org/post",
+        let uploadEndpoints: [(url: String, method: String, byteCount: Int)] = [
+            ("https://mensura.cdn-apple.com/api/v1/gm/slurp", "PUT", 2 * 1024 * 1024),
+            ("https://speed.cloudflare.com/__up", "POST", 2 * 1024 * 1024),
+            ("https://httpbin.org/post", "POST", 512 * 1024),
         ]
 
         quickSpeedTask = Task { [weak self] in
@@ -985,18 +1032,18 @@ final class NetworkDiagnosticsService: ObservableObject {
 
             if Task.isCancelled || self.quickSpeedToken != token { return }
 
-            let payload = Data(repeating: 0x58, count: 2 * 1024 * 1024)
             var uploadSucceeded = false
             var lastUploadError: String?
 
             for endpoint in uploadEndpoints {
                 if Task.isCancelled || self.quickSpeedToken != token { return }
-                guard let upURL = URL(string: endpoint) else { continue }
+                guard let upURL = URL(string: endpoint.url) else { continue }
+                let payload = Data(repeating: 0x58, count: endpoint.byteCount)
                 let upSession = self.makeEphemeralSession(timeout: 12)
                 defer { upSession.finishTasksAndInvalidate() }
 
                 var upReq = URLRequest(url: upURL, timeoutInterval: 12)
-                upReq.httpMethod = "POST"
+                upReq.httpMethod = endpoint.method
                 upReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
                 upReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
                 upReq.httpBody = payload

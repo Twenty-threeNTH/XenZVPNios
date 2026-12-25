@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Libbox
 import NetworkExtension
@@ -152,8 +153,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             setupOptions.oomMemoryLimit = 0
             setupOptions.crashReportSource = "tunnel"
             setupOptions.debug = false
-            setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "14"
-            setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.5"
+            setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "15"
+            setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.6"
             let tunnelMeta: [String: Any] = [
                 "source": "tunnel",
                 "ios": ProcessInfo.processInfo.operatingSystemVersionString,
@@ -214,6 +215,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         }
     }
 
+    private static func currentMemoryFootprintBytes() -> UInt64? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        return info.phys_footprint
+    }
+
     private func installMemoryPressureMonitor() {
         let source = DispatchSource.makeMemoryPressureSource(
             eventMask: [.warning, .critical],
@@ -251,23 +264,42 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
     private func handleMemoryPressure(_ event: DispatchSource.MemoryPressureEvent) {
         let now = CFAbsoluteTimeGetCurrent()
+        let criticalFootprintThreshold: UInt64 = 43 * 1024 * 1024
+        let footprint = Self.currentMemoryFootprintBytes()
+        let footprintLabel = footprint.map { String(format: "%.1f MB", Double($0) / (1024 * 1024)) } ?? "unknown"
+
         if event.contains(.critical) {
+            if let footprint, footprint >= criticalFootprintThreshold {
+                stateLock.lock()
+                guard !storedServiceStopped,
+                      let server = storedCommandServer,
+                      now - lastCriticalPressureAt >= 15.0
+                else {
+                    stateLock.unlock()
+                    return
+                }
+                lastCriticalPressureAt = now
+                stateLock.unlock()
+
+                let message = "High tunnel memory footprint (\(footprintLabel)); preemptively reset tunnel sockets to prevent iOS Jetsam termination."
+                Self.logger.error("\(message, privacy: .public)")
+                store.saveLastTunnelError(message)
+                writeMessage("(XenZVPN) Critical tunnel memory pressure (\(footprintLabel)) — resetting network sockets to preempt iOS Jetsam OOM", level: 2)
+                server.resetNetwork()
+                return
+            }
+
+            // System-wide iOS critical pressure while the tunnel itself has headroom (e.g. heavy foreground app like Speedtest).
             stateLock.lock()
-            guard !storedServiceStopped,
-                  let server = storedCommandServer,
-                  now - lastCriticalPressureAt >= 5.0
-            else {
+            guard !storedServiceStopped, now - lastWarningPressureAt >= 10.0 else {
                 stateLock.unlock()
                 return
             }
-            lastCriticalPressureAt = now
+            lastWarningPressureAt = now
             stateLock.unlock()
 
-            let message = "High memory pressure detected; preemptively reset tunnel sockets to prevent iOS Jetsam termination."
-            Self.logger.error("\(message, privacy: .public)")
-            store.saveLastTunnelError(message)
-            writeMessage("(XenZVPN) Critical memory pressure — resetting network sockets to preempt iOS Jetsam OOM", level: 2)
-            server.resetNetwork()
+            Self.logger.warning("System critical memory pressure received, but tunnel footprint is \(footprintLabel, privacy: .public) (< 43 MB); keeping active sockets alive.")
+            writeMessage("(XenZVPN) System memory pressure (tunnel \(footprintLabel)) — keeping active sockets alive", level: 3)
             return
         }
 
@@ -280,8 +312,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             lastWarningPressureAt = now
             stateLock.unlock()
 
-            Self.logger.warning("Memory pressure warning received; sing-box 40 MiB soft limit / OOM guard active.")
-            writeMessage("(XenZVPN) Memory pressure warning — sing-box 40 MiB soft limit / OOM guard active", level: 3)
+            Self.logger.warning("Memory pressure warning received (tunnel \(footprintLabel, privacy: .public)); sing-box 40 MiB soft limit / OOM guard active.")
+            writeMessage("(XenZVPN) Memory pressure warning (tunnel \(footprintLabel)) — sing-box 40 MiB soft limit / OOM guard active", level: 3)
         }
     }
 

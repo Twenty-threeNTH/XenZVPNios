@@ -13,6 +13,7 @@ extension SingBoxConfigGenerator {
             tunAddresses.append("fdfe:dcba:9876::1/126")
         }
 
+        let effectiveStack: TUNStack = settings.killSwitchEnabled ? .gvisor : settings.tunStack
         var tunInbound: [String: Any] = [
             "type": "tun",
             "tag": "tun-in",
@@ -20,10 +21,10 @@ extension SingBoxConfigGenerator {
             "mtu": effectiveTUNMTU(for: settings),
             "auto_route": true,
             "strict_route": true,
-            "stack": settings.tunStack.rawValue,
+            "stack": effectiveStack.rawValue,
             "udp_timeout": "5m",
         ]
-        if settings.tunStack != .system {
+        if effectiveStack != .system {
             tunInbound["endpoint_independent_nat"] = true
         }
         return tunInbound

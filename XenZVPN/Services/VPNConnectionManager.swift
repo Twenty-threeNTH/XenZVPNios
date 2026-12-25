@@ -60,6 +60,7 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     private static let clearDNSCacheMessage = Data("CLEAR_DNS_CACHE".utf8)
+    private static let lastDNSFingerprintKey = "xenzvpn.lastDNSFingerprint"
 
     private let store = SharedContainerStore.shared
     private var manager: NETunnelProviderManager?
@@ -177,6 +178,12 @@ final class VPNConnectionManager: ObservableObject {
         }.value
     }
 
+    private func dnsSettingsFingerprint(for settings: VPNSettings) -> String {
+        let remote = settings.remoteDNS.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let direct = settings.directDNS.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(remote)|\(direct)|fakeip=\(settings.enableFakeIP)|ipv6=\(settings.enableIPv6)"
+    }
+
     func connect(
         nodes: [VPNNode],
         activeNodeID: UUID?,
@@ -248,8 +255,13 @@ final class VPNConnectionManager: ObservableObject {
                 self.loadedSubscriptionID = activeSubscription?.id
                 self.loadedNodeTagMap = SingBoxConfigGenerator.outboundTagMap(for: nodes)
 
-                // Safe pre-start DNS cache cleanup (unlinks SQLite files only when tunnel is stopped).
-                self.clearStaleDNSCacheFilesIfStopped()
+                // Preserve cached .srs rule-sets when DNS settings haven't changed; unlink stale cache.db only when safe/needed.
+                let fingerprint = self.dnsSettingsFingerprint(for: settings)
+                let previousFingerprint = UserDefaults.standard.string(forKey: Self.lastDNSFingerprintKey)
+                if (!settings.adBlockEnabled && settings.regionalBypass == .none) || previousFingerprint != fingerprint {
+                    self.clearStaleDNSCacheFilesIfStopped()
+                }
+                UserDefaults.standard.set(fingerprint, forKey: Self.lastDNSFingerprintKey)
 
                 self.stageText = "Configuring iOS VPN profile…"
                 let sessionSecret: String?
@@ -263,8 +275,8 @@ final class VPNConnectionManager: ObservableObject {
                     setupOptions.logMaxLines = 300
                     setupOptions.crashReportSource = "app"
                     setupOptions.debug = false
-                    setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "14"
-                    setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.5"
+                    setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "15"
+                    setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.6"
                     setupOptions.platformMetadata = DeviceHardwareInfo.platformMetadataJSON()
                     setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
                     setupOptions.commandServerSecret = freshSecret

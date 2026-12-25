@@ -84,6 +84,14 @@ extension SingBoxConfigGenerator {
             routeRules.append([dnsOrRouteMatchKey(rule.matchType): [formattedValue], "action": "reject"])
         }
 
+        let speedtestDomains = effectiveSpeedtestAllowDomains(
+            bypassDomains: bypassDomains,
+            enabledCustomRules: enabledCustomRules
+        )
+        if settings.adBlockEnabled && !speedtestDomains.isEmpty {
+            routeRules.append(["domain_suffix": speedtestDomains, "outbound": "proxy"])
+        }
+
         if settings.adBlockEnabled {
             routeRules.append(["rule_set": ["geosite-ads"], "action": "reject"])
             routeRules.append(["domain_suffix": AdBlockRules.domainSuffixes, "action": "reject"])

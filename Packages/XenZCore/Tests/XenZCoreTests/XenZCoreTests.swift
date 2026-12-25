@@ -1082,7 +1082,20 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertEqual(remoteDNS["type"] as? String, "h3")
         XCTAssertEqual(remoteDNS["server"] as? String, "dns.google")
         XCTAssertEqual(remoteDNS["path"] as? String, "/dns-query")
-        XCTAssertEqual(remoteDNS["domain_resolver"] as? String, "local")
+        XCTAssertEqual(remoteDNS["domain_resolver"] as? String, "bootstrap-hosts")
+        let wellKnownBootstrap = try XCTUnwrap(servers.first(where: { $0["tag"] as? String == "bootstrap-hosts" }))
+        let predefinedHosts = try XCTUnwrap(wellKnownBootstrap["predefined"] as? [String: [String]])
+        XCTAssertEqual(predefinedHosts["dns.google"], ["8.8.8.8", "8.8.4.4"])
+
+        // Unknown custom DoH hostname still uses local resolver
+        var unknownDoHSettings = VPNSettings()
+        unknownDoHSettings.remoteDNS = "https://custom-doh.example.com/dns-query"
+        let unknownDoHJSON = try SingBoxConfigGenerator.generate(nodes: [baseNode], activeNodeID: baseNode.id, settings: unknownDoHSettings)
+        let unknownDoHRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(unknownDoHJSON.utf8)) as? [String: Any])
+        let unknownDoHServers = try XCTUnwrap((unknownDoHRoot["dns"] as? [String: Any])?["servers"] as? [[String: Any]])
+        let unknownRemote = try XCTUnwrap(unknownDoHServers.first(where: { $0["tag"] as? String == "remote" }))
+        XCTAssertEqual(unknownRemote["domain_resolver"] as? String, "local")
+        XCTAssertFalse(unknownDoHServers.contains(where: { $0["tag"] as? String == "bootstrap-hosts" }))
 
         // 2. tcp:// scheme, bare host:port, and IPv6 DoH (no brackets, no domain_resolver)
         settings.directDNS = "1.1.1.1:5353"
@@ -2292,5 +2305,106 @@ final class XenZCoreTests: XCTestCase {
         } else {
             XCTFail("Expected .ovpn URL to resolve as .unsupported")
         }
+    }
+
+    func testV146SpeedtestCompatKillSwitchGVisorAndDNSBootstrap() throws {
+        let node = VPNNode(
+            name: "SG",
+            protocol: .vless,
+            server: "1.2.3.4",
+            port: 443,
+            uuid: "11111111-2222-3333-4444-555555555555",
+            tls: VPNTLSConfig(enabled: true, serverName: "example.com")
+        )
+        let rawConfig = #"{"outbounds":[{"type":"direct","tag":"direct"}]}"#
+
+        // 1. Kill Switch forces gvisor + endpoint_independent_nat; default keeps system without endpoint_independent_nat
+        var killSwitchSettings = VPNSettings()
+        killSwitchSettings.tunStack = .system
+        killSwitchSettings.killSwitchEnabled = true
+
+        let ksGen = try SingBoxConfigGenerator.generate(nodes: [node], activeNodeID: node.id, settings: killSwitchSettings)
+        let ksGenRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ksGen.utf8)) as? [String: Any])
+        let ksGenTun = try XCTUnwrap((ksGenRoot["inbounds"] as? [[String: Any]])?.first)
+        XCTAssertEqual(ksGenTun["stack"] as? String, "gvisor")
+        XCTAssertEqual(ksGenTun["endpoint_independent_nat"] as? Bool, true)
+
+        let ksNorm = try SingBoxConfigGenerator.normalizeRawSingBoxConfig(rawConfig, settings: killSwitchSettings)
+        let ksNormRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ksNorm.utf8)) as? [String: Any])
+        let ksNormTun = try XCTUnwrap((ksNormRoot["inbounds"] as? [[String: Any]])?.first)
+        XCTAssertEqual(ksNormTun["stack"] as? String, "gvisor")
+        XCTAssertEqual(ksNormTun["endpoint_independent_nat"] as? Bool, true)
+
+        let defaultSettings = VPNSettings()
+        let defGen = try SingBoxConfigGenerator.generate(nodes: [node], activeNodeID: node.id, settings: defaultSettings)
+        let defGenRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(defGen.utf8)) as? [String: Any])
+        let defGenTun = try XCTUnwrap((defGenRoot["inbounds"] as? [[String: Any]])?.first)
+        XCTAssertEqual(defGenTun["stack"] as? String, "system")
+        XCTAssertNil(defGenTun["endpoint_independent_nat"])
+
+        // 2. Well-known DoH endpoints populate bootstrap-hosts and wire remote.domain_resolver
+        let wellKnownCases: [(url: String, host: String, ips: [String])] = [
+            ("https://dns.google/dns-query", "dns.google", ["8.8.8.8", "8.8.4.4"]),
+            ("https://cloudflare-dns.com/dns-query", "cloudflare-dns.com", ["1.1.1.1", "1.0.0.1"]),
+            ("https://dns.quad9.net/dns-query", "dns.quad9.net", ["9.9.9.9", "149.112.112.112"]),
+        ]
+        for entry in wellKnownCases {
+            var s = VPNSettings()
+            s.remoteDNS = entry.url
+            let json = try SingBoxConfigGenerator.generate(nodes: [node], activeNodeID: node.id, settings: s)
+            let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+            let servers = try XCTUnwrap((root["dns"] as? [String: Any])?["servers"] as? [[String: Any]])
+            let remote = try XCTUnwrap(servers.first(where: { $0["tag"] as? String == "remote" }))
+            let bootstrap = try XCTUnwrap(servers.first(where: { $0["tag"] as? String == "bootstrap-hosts" }))
+            let predefined = try XCTUnwrap(bootstrap["predefined"] as? [String: [String]])
+            XCTAssertEqual(remote["domain_resolver"] as? String, "bootstrap-hosts", "Expected bootstrap-hosts for \(entry.url)")
+            XCTAssertEqual(predefined[entry.host], entry.ips, "Expected bootstrap IPs for \(entry.host)")
+        }
+
+        // 3. Speedtest allowlist protects against AdBlock and FakeIP, ordered after clash_mode: direct
+        var allowSettings = VPNSettings()
+        allowSettings.adBlockEnabled = true
+        allowSettings.enableFakeIP = true
+        let allowJSON = try SingBoxConfigGenerator.generate(nodes: [node], activeNodeID: node.id, settings: allowSettings)
+        let allowRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(allowJSON.utf8)) as? [String: Any])
+
+        let dnsRules = try XCTUnwrap((allowRoot["dns"] as? [String: Any])?["rules"] as? [[String: Any]])
+        let dnsDirectIdx = try XCTUnwrap(dnsRules.firstIndex(where: { $0["clash_mode"] as? String == "direct" }))
+        let dnsSpeedtestIdx = try XCTUnwrap(dnsRules.firstIndex(where: {
+            ($0["domain_suffix"] as? [String]) == SingBoxConfigGenerator.speedtestAllowDomains && $0["server"] as? String == "remote"
+        }))
+        let dnsAdsIdx = try XCTUnwrap(dnsRules.firstIndex(where: {
+            ($0["rule_set"] as? [String]) == ["geosite-ads"] && $0["action"] as? String == "reject"
+        }))
+        let dnsFakeIPIdx = try XCTUnwrap(dnsRules.firstIndex(where: { $0["server"] as? String == "fakeip" }))
+        XCTAssertLessThan(dnsDirectIdx, dnsSpeedtestIdx)
+        XCTAssertLessThan(dnsSpeedtestIdx, dnsAdsIdx)
+        XCTAssertLessThan(dnsSpeedtestIdx, dnsFakeIPIdx)
+
+        let routeRules = try XCTUnwrap((allowRoot["route"] as? [String: Any])?["rules"] as? [[String: Any]])
+        let routeDirectIdx = try XCTUnwrap(routeRules.firstIndex(where: { $0["clash_mode"] as? String == "direct" }))
+        let routeSpeedtestIdx = try XCTUnwrap(routeRules.firstIndex(where: {
+            ($0["domain_suffix"] as? [String]) == SingBoxConfigGenerator.speedtestAllowDomains && $0["outbound"] as? String == "proxy"
+        }))
+        let routeAdsIdx = try XCTUnwrap(routeRules.firstIndex(where: {
+            ($0["rule_set"] as? [String]) == ["geosite-ads"] && $0["action"] as? String == "reject"
+        }))
+        XCTAssertLessThan(routeDirectIdx, routeSpeedtestIdx)
+        XCTAssertLessThan(routeSpeedtestIdx, routeAdsIdx)
+
+        // 4. User custom bypass/rules override speedtestAllowDomains cleanly
+        allowSettings.customBypassDomains = ["speedtest.net"]
+        allowSettings.customRules = [
+            CustomRoutingRule(matchType: .domainSuffix, value: "mensura.cdn-apple.com", action: .block, enabled: true),
+        ]
+        let overrideJSON = try SingBoxConfigGenerator.generate(nodes: [node], activeNodeID: node.id, settings: allowSettings)
+        let overrideRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(overrideJSON.utf8)) as? [String: Any])
+        let overrideDNSRules = try XCTUnwrap((overrideRoot["dns"] as? [String: Any])?["rules"] as? [[String: Any]])
+        let filteredSpeedtest = try XCTUnwrap(overrideDNSRules.first(where: {
+            $0["server"] as? String == "remote" && ($0["domain_suffix"] as? [String]) != nil
+        })?["domain_suffix"] as? [String])
+        XCTAssertEqual(filteredSpeedtest, ["ooklaserver.net", "speedtestcustom.com"])
+        XCTAssertFalse(filteredSpeedtest.contains("speedtest.net"))
+        XCTAssertFalse(filteredSpeedtest.contains("mensura.cdn-apple.com"))
     }
 }
