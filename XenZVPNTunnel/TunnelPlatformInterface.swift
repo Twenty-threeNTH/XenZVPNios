@@ -22,7 +22,7 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
     private var networkSettings: NEPacketTunnelNetworkSettings?
     private var nwMonitor: NWPathMonitor?
     private var lastNetworkPath: String?
-    private var lastPathStatus: NWPath.Status?
+    private var lastPathStatus: Network.NWPath.Status?
     private var lastGatewaySignature: String?
     private var lastInterfaceIndex: Int32?
     private var lastInterfaceType: NWInterface.InterfaceType?
@@ -165,7 +165,7 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
 
         let transition = withStateLock { () -> (
             duplicate: Bool,
-            previousStatus: NWPath.Status?,
+            previousStatus: Network.NWPath.Status?,
             previousInterfaceIndex: Int32?,
             previousInterfaceType: NWInterface.InterfaceType?,
             previousGatewaySignature: String?
