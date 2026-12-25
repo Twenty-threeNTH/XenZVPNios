@@ -375,7 +375,14 @@ func testEngineConfigJSON() string {
 
 func TestEngineLifecycleIPCUnixAndLoopbackAuth(t *testing.T) {
 	tmpDir := t.TempDir()
-	sockPath := filepath.Join(tmpDir, "command.sock")
+	// macOS sockaddr_un.sun_path is limited to 104 bytes; t.TempDir() under
+	// /var/folders/.../<long test name> exceeds that limit.
+	sockDir, err := os.MkdirTemp("/tmp", "xz-")
+	if err != nil {
+		t.Fatalf("MkdirTemp(/tmp): %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "c.sock")
 
 	opts := &SetupOptions{
 		BasePath:          tmpDir,

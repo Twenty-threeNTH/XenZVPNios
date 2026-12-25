@@ -56,12 +56,10 @@ func runDirectSTUNTest(ctx context.Context, server string) stunResult {
 		return stunResult{Error: fmt.Sprintf("resolve %s: %v", target, err)}
 	}
 
-	network := "udp4"
-	if primaryAddr.IP.To4() == nil {
-		network = "udp6"
-	}
-	conn, err := net.ListenUDP(network, &net.UDPAddr{IP: net.IPv4zero, Port: 0})
-	if network == "udp6" {
+	var conn *net.UDPConn
+	if primaryAddr.IP.To4() != nil {
+		conn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	} else {
 		conn, err = net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6zero, Port: 0})
 	}
 	if err != nil {
