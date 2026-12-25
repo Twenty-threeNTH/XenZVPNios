@@ -46,10 +46,15 @@ public enum SubscriptionParser {
             guard !nodes.isEmpty else {
                 throw ParserError.noValidNodes
             }
-            return ImportResult(format: .singBoxJSON, nodes: nodes, rawSingBoxConfig: nil)
+            let hasXrayEntry = array.contains { isXrayStyleJSON($0) || $0["protocol"] is String }
+            return ImportResult(
+                format: hasXrayEntry ? .xrayJSON : .singBoxJSON,
+                nodes: nodes,
+                rawXrayConfig: nil
+            )
         }
 
-        // 2. Single JSON object: Xray / V2Ray JSON OR sing-box JSON
+        // 2. Single JSON object: Xray / V2Ray JSON OR legacy sing-box JSON
         if trimmed.hasPrefix("{"),
            let data = trimmed.data(using: .utf8),
            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -66,15 +71,19 @@ public enum SubscriptionParser {
                     fallbackName: fallbackName,
                     subscriptionID: subscriptionID
                 )
-                guard !nodes.isEmpty else {
+                if nodes.isEmpty && json["inbounds"] == nil && json["routing"] == nil {
                     throw ParserError.noValidNodes
                 }
-                return ImportResult(format: .singBoxJSON, nodes: nodes, rawSingBoxConfig: nil)
+                return ImportResult(format: .xrayJSON, nodes: nodes, rawXrayConfig: trimmed)
             }
 
             if json["outbounds"] != nil || json["endpoints"] != nil {
                 let nodes = extractSingBoxNodes(from: json, subscriptionID: subscriptionID)
-                return ImportResult(format: .singBoxJSON, nodes: nodes, rawSingBoxConfig: trimmed)
+                guard !nodes.isEmpty else {
+                    throw ParserError.noValidNodes
+                }
+                // Never pass legacy sing-box JSON raw to Xray-core; import extracted nodes cleanly.
+                return ImportResult(format: .singBoxJSON, nodes: nodes, rawXrayConfig: nil)
             }
         }
 
@@ -228,6 +237,8 @@ public enum SubscriptionParser {
                     else {
                         continue
                     }
+                    let rawEnc = nonEmpty(stringValue(user["encryption"]) ?? stringValue(vnext["encryption"]))
+                    let vlessEnc = (rawEnc?.lowercased() == "none") ? nil : rawEnc
                     let transport = parseXrayTransport(stream)
                     let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: transport?.host, forceTLS: false)
                     let name = rawTag ?? "VLESS \(server)"
@@ -237,7 +248,8 @@ public enum SubscriptionParser {
                         server: cleanIPv6Host(server),
                         port: port,
                         uuid: uuid,
-                        flow: nonEmpty(stringValue(user["flow"])),
+                        flow: nonEmpty(stringValue(user["flow"]) ?? stringValue(vnext["flow"])),
+                        vlessEncryption: vlessEnc,
                         transport: transport,
                         tls: tls,
                         subscriptionID: subscriptionID
@@ -326,6 +338,45 @@ public enum SubscriptionParser {
                         subscriptionID: subscriptionID
                     ), originalTag: rawTag, detourTag: detourTag)
                 }
+
+            case "hysteria", "hysteria2", "hy2":
+                guard let server = nonEmpty(stringValue(settings["address"])),
+                      let port = validatedPort(intValue(settings["port"]) ?? 443)
+                else {
+                    continue
+                }
+                let hySettings = stream?["hysteriaSettings"] as? [String: Any]
+                let password = stringValue(hySettings?["auth"]) ?? stringValue(settings["password"]) ?? ""
+                let finalmask = stream?["finalmask"] as? [String: Any]
+                let udpMasks = finalmask?["udp"] as? [[String: Any]] ?? []
+                var obfsType: String?
+                var obfsPassword: String?
+                for mask in udpMasks {
+                    if let mType = nonEmpty(stringValue(mask["type"]))?.lowercased(), mType == "salamander" {
+                        let mSettings = mask["settings"] as? [String: Any]
+                        obfsType = "salamander"
+                        obfsPassword = nonEmpty(stringValue(mSettings?["password"]))
+                        break
+                    }
+                }
+                let quicParams = finalmask?["quicParams"] as? [String: Any]
+                let upMbps = parseMbps(quicParams?["brutalUp"] ?? quicParams?["up"])
+                let downMbps = parseMbps(quicParams?["brutalDown"] ?? quicParams?["down"])
+                let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: nil, forceTLS: true)
+                let name = rawTag ?? "Hysteria2 \(server)"
+                appendNode(VPNNode(
+                    name: name,
+                    protocol: .hysteria2,
+                    server: cleanIPv6Host(server),
+                    port: port,
+                    password: password,
+                    obfsType: obfsType,
+                    obfsPassword: obfsPassword,
+                    upMbps: upMbps,
+                    downMbps: downMbps,
+                    tls: tls,
+                    subscriptionID: subscriptionID
+                ), originalTag: rawTag, detourTag: detourTag)
 
             case "socks", "socks5", "socks4", "socks4a", "socks5h":
                 let servers = settings["servers"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
@@ -478,7 +529,9 @@ public enum SubscriptionParser {
                 alpn: stringArray(realitySettings?["alpn"]),
                 fingerprint: nonEmpty(stringValue(realitySettings?["fingerprint"])),
                 realityPublicKey: realityPubKey,
-                realityShortId: nonEmpty(stringValue(realitySettings?["shortId"]) ?? stringValue(realitySettings?["sid"]))
+                realityShortId: nonEmpty(stringValue(realitySettings?["shortId"]) ?? stringValue(realitySettings?["sid"])),
+                realitySpiderX: nonEmpty(stringValue(realitySettings?["spiderX"]) ?? stringValue(realitySettings?["spx"])),
+                realityMldsa65Verify: nonEmpty(stringValue(realitySettings?["mldsa65Verify"]) ?? stringValue(realitySettings?["pqv"]))
             )
         }
 
@@ -488,7 +541,9 @@ public enum SubscriptionParser {
                 serverName: nonEmpty(stringValue(tlsSettings?["serverName"])) ?? hostFallback ?? defaultServer,
                 insecure: boolValue(tlsSettings?["allowInsecure"]),
                 alpn: stringArray(tlsSettings?["alpn"]),
-                fingerprint: nonEmpty(stringValue(tlsSettings?["fingerprint"]))
+                fingerprint: nonEmpty(stringValue(tlsSettings?["fingerprint"])),
+                pinnedPeerCertSha256: nonEmpty(stringValue(tlsSettings?["pinnedPeerCertSha256"]) ?? stringValue(tlsSettings?["pinnedPeerCertificateChainSha256"])),
+                verifyPeerCertByName: nonEmpty(stringValue(tlsSettings?["verifyPeerCertByName"]))
             )
         }
 
@@ -500,6 +555,58 @@ public enum SubscriptionParser {
         let network = (stream["network"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "tcp"
 
         switch network {
+        case "xhttp", "splithttp":
+            let xhttp = (stream["xhttpSettings"] as? [String: Any])
+                ?? (stream["splithttpSettings"] as? [String: Any])
+            let extraString: String?
+            if let extraStr = nonEmpty(stringValue(xhttp?["extra"])) {
+                extraString = extraStr
+            } else if let extraObj = xhttp?["extra"],
+                      JSONSerialization.isValidJSONObject(extraObj),
+                      let data = try? JSONSerialization.data(withJSONObject: extraObj, options: [.sortedKeys]),
+                      let serialized = String(data: data, encoding: .utf8)
+            {
+                extraString = serialized
+            } else {
+                extraString = nil
+            }
+            return VPNTransportConfig(
+                type: .xhttp,
+                path: nonEmpty(stringValue(xhttp?["path"])) ?? "/",
+                host: nonEmpty(stringValue(xhttp?["host"])),
+                xhttpMode: nonEmpty(stringValue(xhttp?["mode"])),
+                xhttpExtra: extraString
+            )
+
+        case "kcp", "mkcp":
+            let kcp = stream["kcpSettings"] as? [String: Any]
+            let legacyHeader = (kcp?["header"] as? [String: Any]).flatMap { nonEmpty(stringValue($0["type"])) }
+            var seed = nonEmpty(stringValue(kcp?["seed"]))
+            var headerType = (legacyHeader?.lowercased() == "none") ? nil : legacyHeader
+
+            if let finalmask = stream["finalmask"] as? [String: Any],
+               let udpMasks = finalmask["udp"] as? [[String: Any]]
+            {
+                for mask in udpMasks {
+                    guard (mask["type"] as? String)?.lowercased() == "mkcp-legacy",
+                          let maskSettings = mask["settings"] as? [String: Any]
+                    else {
+                        continue
+                    }
+                    if seed == nil, let val = nonEmpty(stringValue(maskSettings["value"])) {
+                        seed = val
+                    }
+                    if headerType == nil, let hdr = nonEmpty(stringValue(maskSettings["header"])), hdr.lowercased() != "none" {
+                        headerType = hdr
+                    }
+                }
+            }
+            return VPNTransportConfig(
+                type: .kcp,
+                kcpSeed: seed,
+                kcpHeaderType: headerType
+            )
+
         case "ws", "websocket":
             let ws = stream["wsSettings"] as? [String: Any]
             let headers = stringDictionary(ws?["headers"])
@@ -519,6 +626,7 @@ public enum SubscriptionParser {
             let grpc = stream["grpcSettings"] as? [String: Any]
             return VPNTransportConfig(
                 type: .grpc,
+                host: nonEmpty(stringValue(grpc?["authority"])),
                 serviceName: nonEmpty(stringValue(grpc?["serviceName"])) ?? ""
             )
 
@@ -546,8 +654,9 @@ public enum SubscriptionParser {
             )
 
         case "tcp", "raw", "":
-            let tcp = stream["tcpSettings"] as? [String: Any]
-            let header = tcp?["header"] as? [String: Any]
+            let rawOrTCP = (stream["rawSettings"] as? [String: Any])
+                ?? (stream["tcpSettings"] as? [String: Any])
+            let header = rawOrTCP?["header"] as? [String: Any]
             if (header?["type"] as? String)?.lowercased() == "http" {
                 let request = header?["request"] as? [String: Any]
                 let pathVal = (request?["path"] as? [Any]).flatMap { stringValue($0.first) }
@@ -557,9 +666,10 @@ public enum SubscriptionParser {
                 let hostVal = (rawHost as? [Any]).flatMap { stringValue($0.first) }
                     ?? stringValue(rawHost)
                 return VPNTransportConfig(
-                    type: .http,
+                    type: .tcp,
                     path: nonEmpty(pathVal) ?? "/",
-                    host: nonEmpty(hostVal)
+                    host: nonEmpty(hostVal),
+                    tcpHeaderType: "http"
                 )
             }
             return nil
@@ -933,6 +1043,13 @@ public enum SubscriptionParser {
             }
         }
         return out.isEmpty ? nil : out
+    }
+
+    private static func parseMbps(_ value: Any?) -> Int? {
+        if let i = intValue(value) { return i }
+        guard let s = stringValue(value) else { return nil }
+        let digits = s.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+        return Int(digits)
     }
 
     private static func nonEmpty(_ value: String?) -> String? {

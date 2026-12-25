@@ -47,7 +47,7 @@ targets:
           - "@executable_path/Frameworks"
     dependencies:
       - package: XenZCore
-      - framework: Frameworks/Libbox.xcframework
+      - framework: Frameworks/LibXray.xcframework
         embed: false
       - target: XenZVPNTunnel
         embed: true
@@ -90,11 +90,10 @@ targets:
           - "@executable_path/../../Frameworks"
     dependencies:
       - package: XenZCore
-      - framework: Frameworks/Libbox.xcframework
+      - framework: Frameworks/LibXray.xcframework
         embed: false
       - sdk: NetworkExtension.framework
       - sdk: Network.framework
-      - sdk: UIKit.framework
       - sdk: UserNotifications.framework
       - sdk: libresolv.tbd
 

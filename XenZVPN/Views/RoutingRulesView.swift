@@ -8,11 +8,15 @@ struct RoutingRulesView: View {
     @State private var showAddRule = false
     @State private var bypassDomainsText = ""
     @State private var isApplying = false
+    @State private var geoAssets = SharedContainerStore.shared.geoAssetAvailability
+    @State private var isDownloadingGeoAssets = false
+    @State private var geoAssetMessage: String?
+    @State private var geoAssetError: String?
 
     var body: some View {
         Form {
             Section {
-                Toggle("Ad & Tracker Blocker (geosite-ads)", isOn: binding(\.adBlockEnabled))
+                Toggle("Ad & Tracker Blocker (geosite:category-ads-all)", isOn: binding(\.adBlockEnabled))
                 Toggle("Block QUIC (UDP/443)", isOn: binding(\.blockQUIC))
                 Picker("Regional Direct Bypass", selection: binding(\.regionalBypass)) {
                     ForEach(RegionalBypassCountry.allCases) { country in
@@ -20,9 +24,63 @@ struct RoutingRulesView: View {
                     }
                 }
             } header: {
-                Text("Remote Rule Sets (.srs)")
+                Text("Smart Filtering & Regional Bypass")
             } footer: {
-                Text("Downloads lightweight binary sing-box rule sets via CDN mirror with automatic 7-day updates. Regional bypass sends matching domestic domains, banking/telecom services, and country IPs direct while routing international traffic through the VPN.")
+                Text("Regional bypass sends matching domestic domains, banking/telecom services, and country IPs direct while routing international traffic through the VPN.")
+            }
+            .listRowBackground(XenZTheme.card)
+
+            Section {
+                geoAssetStatusRow(
+                    title: "GeoIP Database (geoip.dat)",
+                    installed: geoAssets.hasGeoIP,
+                    url: SharedContainerStore.shared.geoIPURL
+                )
+                geoAssetStatusRow(
+                    title: "GeoSite Database (geosite.dat)",
+                    installed: geoAssets.hasGeoSite,
+                    url: SharedContainerStore.shared.geoSiteURL
+                )
+
+                Button {
+                    downloadGeoDatabases()
+                } label: {
+                    HStack {
+                        if isDownloadingGeoAssets {
+                            ProgressView()
+                                .tint(XenZTheme.cyan)
+                            Text("Downloading Geo Databases…")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(XenZTheme.cyan)
+                        } else {
+                            Label(
+                                (geoAssets.hasGeoIP && geoAssets.hasGeoSite)
+                                    ? "Update Geo Databases"
+                                    : "Download / Update Geo Databases",
+                                systemImage: "arrow.down.circle.fill"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(XenZTheme.cyan)
+                        }
+                        Spacer()
+                    }
+                }
+                .disabled(isDownloadingGeoAssets)
+
+                if let geoAssetMessage {
+                    Text(geoAssetMessage)
+                        .font(.caption)
+                        .foregroundStyle(XenZTheme.emerald)
+                }
+                if let geoAssetError {
+                    Text(geoAssetError)
+                        .font(.caption)
+                        .foregroundStyle(XenZTheme.rose)
+                }
+            } header: {
+                Text("GeoIP & GeoSite Databases (.dat)")
+            } footer: {
+                Text("Optional Xray-core databases (geoip.dat & geosite.dat) unlock full country IP CIDR and geosite:category-ads-all matching. Offline private LAN bypass, Apple OTA/APNs protection, Speedtest allowlist, built-in AdBlock suffixes, and curated .kh / regional domains work automatically even without downloading .dat files.")
             }
             .listRowBackground(XenZTheme.card)
 
@@ -145,12 +203,60 @@ struct RoutingRulesView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             bypassDomainsText = subscriptionService.settings.customBypassDomains.joined(separator: ", ")
+            geoAssets = SharedContainerStore.shared.geoAssetAvailability
         }
         .onDisappear {
             subscriptionService.save()
         }
         .sheet(isPresented: $showAddRule) {
             AddRoutingRuleSheet()
+        }
+    }
+
+    private func geoAssetStatusRow(title: String, installed: Bool, url: URL) -> some View {
+        let sizeText: String? = {
+            guard installed,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let bytes = attrs[.size] as? NSNumber,
+                  bytes.int64Value > 0
+            else {
+                return nil
+            }
+            return SubscriptionUserInfo.formatBytes(bytes.int64Value)
+        }()
+
+        return HStack {
+            Text(title)
+                .font(.subheadline)
+            Spacer()
+            HStack(spacing: 4) {
+                Image(systemName: installed ? "checkmark.circle.fill" : "circle.dashed")
+                    .font(.caption)
+                Text(installed ? (sizeText.map { "Installed (\($0))" } ?? "Installed") : "Not Installed")
+                    .font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(installed ? XenZTheme.emerald : .secondary)
+        }
+    }
+
+    @MainActor
+    private func downloadGeoDatabases() {
+        guard !isDownloadingGeoAssets else { return }
+        isDownloadingGeoAssets = true
+        geoAssetMessage = nil
+        geoAssetError = nil
+        Task {
+            defer { isDownloadingGeoAssets = false }
+            let result = await subscriptionService.downloadGeoAssets()
+            geoAssets = SharedContainerStore.shared.geoAssetAvailability
+            switch result {
+            case .success(let summary):
+                geoAssetMessage = summary
+                subscriptionService.showToast(summary)
+            case .failure(let error):
+                geoAssetError = error.localizedDescription
+                subscriptionService.showToast("Geo database download failed")
+            }
         }
     }
 
@@ -184,7 +290,7 @@ private struct AddRoutingRuleSheet: View {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         if matchType == .ipCIDR {
-            return SingBoxConfigGenerator.validatedCIDR(trimmed)
+            return XrayConfigGenerator.validatedCIDR(trimmed)
         }
         return trimmed
     }

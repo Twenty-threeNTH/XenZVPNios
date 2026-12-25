@@ -251,6 +251,14 @@ struct SubscriptionsView: View {
                         .padding(.vertical, 2)
                         .background(XenZTheme.cyan, in: Capsule())
                 }
+                if sub.useRawConfig, let raw = sub.rawXrayConfig, !raw.isEmpty {
+                    Text("RAW XRAY")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(XenZTheme.amber, in: Capsule())
+                }
                 Spacer()
                 Text("\(sub.nodes.count) nodes")
                     .font(.caption.monospacedDigit())
@@ -617,7 +625,7 @@ private struct AddSubscriptionSheet: View {
             Form {
                 Section("Subscription or Universal Link") {
                     TextField("Name (optional)", text: $name)
-                    TextField("https://…, v2box://, happ://, ajk://, warp://", text: $url)
+                    TextField("https://…, xray://, v2box://, happ://, warp://", text: $url)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
@@ -625,7 +633,7 @@ private struct AddSubscriptionSheet: View {
                 .listRowBackground(XenZTheme.card)
 
                 Section {
-                    Text("Supports remote subscriptions, Happ, V2Box, AJK, Shadowrocket, Hiddify, Sing-Box, Clash YAML, WARP, Xray JSON, and direct protocol URIs (VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC, AnyTLS, ShadowTLS, WireGuard, SOCKS, HTTP, SSH).")
+                    Text("Supports remote subscriptions, Xray JSON, Happ, V2Box, AJK, Shadowrocket, Hiddify, Clash YAML, WARP, and direct protocol URIs (VLESS + XHTTP/REALITY/Encryption, VMess, Trojan, Shadowsocks, Hysteria2, WireGuard, SOCKS, HTTP).")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -768,7 +776,13 @@ private struct EditSubscriptionSheet: View {
     @State private var name: String = ""
     @State private var url: String = ""
     @State private var intervalHours: Int = 24
+    @State private var useRawConfig: Bool = false
     @State private var errorMessage: String?
+
+    private var hasRawXrayConfig: Bool {
+        guard let raw = subscription.rawXrayConfig else { return false }
+        return !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private func validatedRemoteURL(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -795,6 +809,9 @@ private struct EditSubscriptionSheet: View {
                             .keyboardType(.URL)
                         Stepper("Auto-Update: Every \(intervalHours)h", value: $intervalHours, in: 1...168)
                     }
+                    if hasRawXrayConfig {
+                        Toggle("Use Raw Xray JSON", isOn: $useRawConfig)
+                    }
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -815,6 +832,7 @@ private struct EditSubscriptionSheet: View {
                 name = subscription.name
                 url = subscription.url ?? ""
                 intervalHours = subscription.autoUpdateIntervalHours ?? 24
+                useRawConfig = subscription.useRawConfig
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -839,6 +857,9 @@ private struct EditSubscriptionSheet: View {
                             if subscription.isRemote, let validURL {
                                 subscriptionService.subscriptions[idx].url = validURL
                                 subscriptionService.subscriptions[idx].autoUpdateIntervalHours = intervalHours
+                            }
+                            if hasRawXrayConfig {
+                                subscriptionService.subscriptions[idx].useRawConfig = useRawConfig
                             }
                             subscriptionService.save()
                             subscriptionService.showToast("Subscription saved")

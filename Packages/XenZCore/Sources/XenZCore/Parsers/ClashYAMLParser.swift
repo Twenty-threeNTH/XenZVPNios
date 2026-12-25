@@ -54,6 +54,8 @@ public enum ClashYAMLParser {
             let realityOpts = dict["reality-opts"] as? [String: Any]
             let realityPubKey = nonEmpty(stringValue(realityOpts?["public-key"]))
             let tlsEnabled = boolValue(dict["tls"]) || realityPubKey != nil
+            let rawEnc = nonEmpty(stringValue(dict["encryption"]))
+            let vlessEnc = (rawEnc?.lowercased() == "none") ? nil : rawEnc
             let tls = tlsEnabled ? VPNTLSConfig(
                 enabled: true,
                 serverName: nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(transport?.host) ?? server,
@@ -61,7 +63,10 @@ public enum ClashYAMLParser {
                 alpn: stringArray(dict["alpn"]),
                 fingerprint: nonEmpty(stringValue(dict["client-fingerprint"])),
                 realityPublicKey: realityPubKey,
-                realityShortId: nonEmpty(stringValue(realityOpts?["short-id"]))
+                realityShortId: nonEmpty(stringValue(realityOpts?["short-id"])),
+                pinnedPeerCertSha256: nonEmpty(stringValue(dict["fingerprint"]) ?? stringValue(dict["pcs"])),
+                verifyPeerCertByName: nonEmpty(stringValue(dict["vcn"])),
+                realitySpiderX: nonEmpty(stringValue(realityOpts?["spider-x"]) ?? stringValue(realityOpts?["spiderX"]))
             ) : nil
             return VPNNode(
                 name: name,
@@ -70,6 +75,7 @@ public enum ClashYAMLParser {
                 port: port,
                 uuid: uuid,
                 flow: nonEmpty(stringValue(dict["flow"])),
+                vlessEncryption: vlessEnc,
                 packetEncoding: nonEmpty(stringValue(dict["packet-encoding"])),
                 transport: transport,
                 tls: tls,
@@ -356,6 +362,35 @@ public enum ClashYAMLParser {
                 type: .http,
                 path: nonEmpty(pathVal) ?? "/",
                 host: nonEmpty(hostVal)
+            )
+        case "xhttp", "splithttp":
+            let opts = (dict["xhttp-opts"] as? [String: Any]) ?? (dict["splithttp-opts"] as? [String: Any])
+            let extraString: String?
+            if let s = nonEmpty(stringValue(opts?["extra"])) {
+                extraString = s
+            } else if let obj = opts?["extra"],
+                      JSONSerialization.isValidJSONObject(obj),
+                      let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+                      let serialized = String(data: data, encoding: .utf8)
+            {
+                extraString = serialized
+            } else {
+                extraString = nil
+            }
+            return VPNTransportConfig(
+                type: .xhttp,
+                path: nonEmpty(stringValue(opts?["path"])) ?? "/",
+                host: nonEmpty(stringValue(opts?["host"])),
+                xhttpMode: nonEmpty(stringValue(opts?["mode"])),
+                xhttpExtra: extraString
+            )
+        case "kcp", "mkcp":
+            let opts = dict["kcp-opts"] as? [String: Any]
+            let headerType = nonEmpty(stringValue(opts?["header-type"]) ?? stringValue(opts?["type"]))
+            return VPNTransportConfig(
+                type: .kcp,
+                kcpSeed: nonEmpty(stringValue(opts?["seed"])),
+                kcpHeaderType: (headerType?.lowercased() == "none") ? nil : headerType
             )
         case "httpupgrade":
             let opts = (dict["httpupgrade-opts"] as? [String: Any]) ?? (dict["ws-opts"] as? [String: Any])

@@ -1,4 +1,4 @@
-import Libbox
+import LibXray
 import Network
 import SwiftUI
 import UIKit
@@ -78,7 +78,7 @@ struct DiagnosticsView: View {
             if let node = subscriptionService.activeNode {
                 diagRow("Node", node.name)
                 diagRow("Endpoint", "\(node.protocol.shortTag) • \(node.endpointDescription)")
-                if let embeddedIP = SingBoxConfigGenerator.extractEmbeddedIP(from: node.server) {
+                if let embeddedIP = XrayConfigGenerator.extractEmbeddedIP(from: node.server) {
                     diagRow("Embedded IP", embeddedIP)
                 }
                 if let transport = node.transport {
@@ -88,10 +88,10 @@ struct DiagnosticsView: View {
                 if let sni = node.tls?.serverName, !sni.isEmpty {
                     diagRow("SNI", sni)
                 }
-                if let compatWarning = node.singBoxCompatibilityWarning {
+                if let compatWarning = node.xrayCompatibilityWarning {
                     Label(compatWarning, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(XenZTheme.amber)
+                        .foregroundStyle(node.isXraySupported ? XenZTheme.amber : XenZTheme.rose)
                 }
 
                 Button {
@@ -260,7 +260,8 @@ struct DiagnosticsView: View {
     }
 
     private var storageAndIPCSection: some View {
-        Section("App Group & IPC") {
+        let geo = store.geoAssetAvailability
+        return Section("App Group & IPC") {
             diagRow("Resolved App Group", store.appGroupIdentifier)
             statusRow(
                 "Shared Container",
@@ -271,6 +272,7 @@ struct DiagnosticsView: View {
             diagRow("IPC Transport", store.ipcTransportDescription)
             diagRow("Socket Path Length", "\(store.commandSocketURL.path.utf8.count) bytes")
             diagRow("Config Nodes", "\(subscriptionService.activeNodesForConfig.count)")
+            diagRow("Geo Databases", "geoip=\(geo.hasGeoIP ? "installed" : "none"), geosite=\(geo.hasGeoSite ? "installed" : "none")")
         }
         .listRowBackground(XenZTheme.card)
     }
@@ -341,9 +343,9 @@ struct DiagnosticsView: View {
             diagRow("Low Power Mode", hardware.isLowPowerMode ? "On (Throttled UI)" : "Off")
             diagRow("Network Path", networkHardwareText)
             diagRow("iOS Version", UIDevice.current.systemVersion)
-            diagRow("Core Engine", "sing-box \(LibboxVersion())")
-            diagRow("Go Runtime", LibboxGoVersion())
-            diagRow("TUN Stack", subscriptionService.settings.tunStack.displayName)
+            diagRow("Core Engine", "Xray-core \(LibXrayVersion())")
+            diagRow("Go Runtime", LibXrayGoVersion())
+            diagRow("TUN Stack", "Xray Lightweight (kqueue)")
             diagRow("TUN MTU", subscriptionService.settings.tunMTU == 0 ? "Auto (4064)" : "\(subscriptionService.settings.tunMTU)")
             diagRow("Direct DNS", subscriptionService.settings.directDNS)
             DiagnosticsTelemetryRows(telemetryStore: commandClient.telemetryStore)
@@ -530,8 +532,8 @@ struct DiagnosticsView: View {
             "Display: \(hardware.displaySummary) | Secure Enclave: \(hardware.biometryLabel)",
             "Thermal: \(hardware.thermalLabel) | Low Power Mode: \(hardware.isLowPowerMode)",
             "Network Path: \(networkHardwareText)",
-            "Core: sing-box \(LibboxVersion()) | Go: \(LibboxGoVersion()) | Goroutines: \(commandClient.goroutines)",
-            "Stack: \(subscriptionService.settings.tunStack.rawValue) | MTU: \(mtuText) | Direct DNS: \(subscriptionService.settings.directDNS)",
+            "Core: Xray-core \(LibXrayVersion()) | Go: \(LibXrayGoVersion()) | Goroutines: \(commandClient.goroutines)",
+            "Stack: xray-lightweight | MTU: \(mtuText) | Direct DNS: \(subscriptionService.settings.directDNS)",
             "Tunnel Memory: \(memText)",
             "VPN Status: \(vpnManager.statusText) | Profile Installed: \(vpnManager.hasInstalledProfile)",
             "Last Error: \(vpnManager.lastDisconnectDetail ?? store.loadLastTunnelError() ?? "none")",

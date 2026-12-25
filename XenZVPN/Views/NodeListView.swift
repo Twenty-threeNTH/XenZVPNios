@@ -71,10 +71,10 @@ struct NodeListView: View {
         let tagMap = activeTagMap
         List {
             if let sub = subscription {
-                if let raw = sub.rawSingBoxConfig, !raw.isEmpty {
+                if let raw = sub.rawXrayConfig, !raw.isEmpty {
                     Section("Config Mode") {
                         Toggle(
-                            "Use Raw sing-box JSON",
+                            "Use Raw Xray JSON",
                             isOn: Binding(
                                 get: { sub.useRawConfig },
                                 set: { value in
@@ -139,19 +139,42 @@ struct NodeListView: View {
                                                 .background(protocolColor(node.protocol), in: RoundedRectangle(cornerRadius: 5))
                                             Text(node.name)
                                                 .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(.white)
+                                                .foregroundStyle(node.isXraySupported ? .white : .secondary)
                                                 .lineLimit(1)
+                                            if !node.isXraySupported {
+                                                Text("UNSUPPORTED")
+                                                    .font(.system(size: 8, weight: .bold))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(XenZTheme.rose, in: Capsule())
+                                            } else if node.xrayCompatibilityWarning != nil {
+                                                Image(systemName: "exclamationmark.triangle.fill")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(XenZTheme.amber)
+                                            }
                                         }
                                         HStack(spacing: 6) {
                                             Text(node.endpointDescription)
                                                 .font(.caption2.monospaced())
                                                 .foregroundStyle(.secondary)
+                                            if let transport = node.transport, transport.type == .xhttp || transport.type == .kcp {
+                                                Text(transport.type == .xhttp ? "XHTTP" : "mKCP")
+                                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                                    .foregroundStyle(XenZTheme.cyan)
+                                            }
                                             if let hop = detourName(for: node, in: sub) {
                                                 Text("↳ via \(hop)")
                                                     .font(.caption2)
                                                     .foregroundStyle(XenZTheme.cyan)
                                                     .lineLimit(1)
                                             }
+                                        }
+                                        if !node.isXraySupported, let compatWarning = node.xrayCompatibilityWarning {
+                                            Text(compatWarning)
+                                                .font(.caption2)
+                                                .foregroundStyle(XenZTheme.rose.opacity(0.9))
+                                                .lineLimit(2)
                                         }
                                     }
                                     Spacer()
@@ -332,7 +355,7 @@ private struct NodeDetailSheet: View {
     }
 
     private var shareURI: String {
-        SingBoxConfigGenerator.buildURI(for: node)
+        XrayConfigGenerator.buildURI(for: node)
     }
 
     private var detourLabel: String? {
@@ -386,11 +409,11 @@ private struct NodeDetailSheet: View {
                 }
                 .listRowBackground(XenZTheme.card)
 
-                if let compatWarning = node.singBoxCompatibilityWarning {
-                    Section("Compatibility Notice") {
+                if let compatWarning = node.xrayCompatibilityWarning {
+                    Section(node.isXraySupported ? "Compatibility Notice" : "Unsupported on Xray-core") {
                         Label(compatWarning, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(XenZTheme.amber)
+                            .foregroundStyle(node.isXraySupported ? XenZTheme.amber : XenZTheme.rose)
                     }
                     .listRowBackground(XenZTheme.card)
                 }
@@ -399,12 +422,19 @@ private struct NodeDetailSheet: View {
                     detailRow("Name", node.name)
                     detailRow("Protocol", node.protocol.displayName)
                     detailRow("Host", node.server)
-                    if let embeddedIP = SingBoxConfigGenerator.extractEmbeddedIP(from: node.server) {
+                    if let embeddedIP = XrayConfigGenerator.extractEmbeddedIP(from: node.server) {
                         detailRow("Embedded IP", embeddedIP)
                     }
                     detailRow("Port", "\(node.port)")
                     if let latency = node.latencyMs, latency > 0 {
                         detailRow("Latency", "\(latency) ms")
+                    }
+                    if node.protocol == .vless,
+                       let enc = node.vlessEncryption?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !enc.isEmpty,
+                       enc.lowercased() != "none"
+                    {
+                        detailRow("VLESS Encryption", needsSecretAuth ? "••••••••" : enc)
                     }
                     if let hop = detourLabel {
                         detailRow("Detour Hop", hop)
@@ -426,20 +456,46 @@ private struct NodeDetailSheet: View {
                     }
                 }
                 if let tls = node.tls, tls.enabled {
-                    Section("TLS") {
+                    Section("TLS / REALITY") {
                         detailRow("SNI", tls.serverName ?? "-")
-                        detailRow("Insecure", tls.insecure ? "Yes" : "No")
+                        if tls.insecure {
+                            detailRow("Legacy Insecure", "Ignored by Xray v26")
+                        }
+                        if let pcs = tls.pinnedPeerCertSha256, !pcs.isEmpty {
+                            detailRow("Cert Pin (SHA-256)", pcs)
+                        }
+                        if let vcn = tls.verifyPeerCertByName, !vcn.isEmpty {
+                            detailRow("Verify Cert Name", vcn)
+                        }
                         if let fp = tls.fingerprint { detailRow("uTLS", fp) }
                         if !tls.alpn.isEmpty { detailRow("ALPN", tls.alpn.joined(separator: ", ")) }
-                        if tls.realityPublicKey != nil { detailRow("Reality", "Enabled") }
+                        if tls.realityPublicKey != nil { detailRow("REALITY", "Enabled") }
+                        if let spx = tls.realitySpiderX, !spx.isEmpty {
+                            detailRow("SpiderX", spx)
+                        }
+                        if let pqv = tls.realityMldsa65Verify, !pqv.isEmpty {
+                            detailRow("ML-DSA-65 Verify", "Enabled")
+                        }
                     }
                 }
                 if let transport = node.transport {
                     Section("Transport") {
                         detailRow("Type", transport.type.rawValue.uppercased())
+                        if let mode = transport.xhttpMode, !mode.isEmpty {
+                            detailRow("XHTTP Mode", mode)
+                        }
                         if let host = transport.host { detailRow("Host", host) }
                         if let path = transport.path { detailRow("Path", path) }
+                        if let extra = transport.xhttpExtra, !extra.isEmpty {
+                            detailRow("XHTTP Extra", extra)
+                        }
                         if let svc = transport.serviceName { detailRow("Service", svc) }
+                        if let headerType = transport.kcpHeaderType, !headerType.isEmpty {
+                            detailRow("mKCP Header", headerType)
+                        }
+                        if let seed = transport.kcpSeed, !seed.isEmpty {
+                            detailRow("mKCP Seed", needsSecretAuth ? "••••••••" : seed)
+                        }
                         if let ed = transport.maxEarlyData, ed > 0 {
                             detailRow("Early Data", "\(ed) bytes")
                         }

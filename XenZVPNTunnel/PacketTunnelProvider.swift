@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-import Libbox
+import LibXray
 import NetworkExtension
 import os.log
 import XenZCore
@@ -8,6 +8,7 @@ import XenZCore
 public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private static let logger = Logger(subsystem: "com.xenzvpn.ios.tunnel", category: "PacketTunnelProvider")
     private static let clearDNSCacheCommand = "CLEAR_DNS_CACHE"
+    private static let resetNetworkCommand = "RESET_NETWORK"
 
     private let stateLock = NSLock()
     private let serviceQueue = DispatchQueue(label: "com.xenzvpn.ios.tunnel.service")
@@ -16,59 +17,49 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
     private var storedPlatformInterface: TunnelPlatformInterface?
     private var platformInterface: TunnelPlatformInterface {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        if let existing = storedPlatformInterface {
-            return existing
-        }
-        let created = TunnelPlatformInterface(self)
-        storedPlatformInterface = created
-        return created
-    }
-
-    private var storedCommandServer: LibboxCommandServer?
-    private var commandServer: LibboxCommandServer? {
-        get {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            return storedCommandServer
-        }
-        set {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            storedCommandServer = newValue
+        withStateLock {
+            if let existing = storedPlatformInterface {
+                return existing
+            }
+            let created = TunnelPlatformInterface(self)
+            storedPlatformInterface = created
+            return created
         }
     }
 
     private var storedServiceStopped = false
     var isServiceStopped: Bool {
-        get {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            return storedServiceStopped
-        }
-        set {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            storedServiceStopped = newValue
-        }
+        get { withStateLock { storedServiceStopped } }
+        set { withStateLock { storedServiceStopped = newValue } }
     }
 
+    private var storedIPCStarted = false
+    private var storedActiveTunFD: Int32 = -1
+    private var storedActiveMTU: Int = 0
+    private var storedActiveIPv6 = false
     private var activeConfigContent: String?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var lastNetworkResetAt: CFAbsoluteTime = 0
     private var lastWarningPressureAt: CFAbsoluteTime = 0
     private var lastCriticalPressureAt: CFAbsoluteTime = 0
+    private var isSleeping = false
+    private var pendingWakeNetworkReset = false
 
     override public init() {
-        LibboxPrepareCrashSignalHandlers()
-        LibboxReinstallCrashSignalHandlers()
         super.init()
     }
 
     deinit {
         cancelMemoryPressureMonitor()
     }
+
+    private func withStateLock<T>(_ body: () -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body()
+    }
+
+    // MARK: - Tunnel Lifecycle
 
     override public func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let providedConfig = options?["configContent"] as? String
@@ -129,91 +120,337 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             ipcSecret = nil
         }
 
+        let (desiredMTU, desiredIPv6) = extractTunnelParameters(from: configContent)
+
         try await runOnServiceQueue { [self] () -> Void in
             store.clearLastTunnelError()
             cancelMemoryPressureMonitor()
 
-            if let previousServer = commandServer {
-                try? previousServer.closeService()
-                previousServer.close()
-                commandServer = nil
-                platformInterface.reset()
+            stopEngineLocked()
+            if withStateLock({ storedIPCStarted }) {
+                LibXrayStopIPCServer()
+                withStateLock { storedIPCStarted = false }
             }
 
             isServiceStopped = false
 
-            let setupOptions = LibboxSetupOptions()
+            let setupOptions = LibXraySetupOptions()
             setupOptions.basePath = store.baseDirectory.path
             setupOptions.workingPath = store.workingDirectory.path
             setupOptions.tempPath = store.tempDirectory.path
-            setupOptions.logMaxLines = 300
-            // In sing-box v1.14.10, oomKillerEnabled = true with oomMemoryLimit = 0 automatically
-            // enforces the iOS Network Extension 50 MiB limit (40 MiB Go soft limit + GCPercent 50).
-            setupOptions.oomKillerEnabled = true
-            setupOptions.oomMemoryLimit = 0
+            setupOptions.assetPath = store.workingDirectory.path
+            setupOptions.ipcSocketPath = useLoopback ? "" : store.ipcSocketURL.path
+            setupOptions.ipcListenPort = useLoopback ? SharedContainerStore.loopbackCommandPort : 0
+            setupOptions.ipcSecret = useLoopback ? (ipcSecret ?? "") : ""
+            setupOptions.logMaxLines = 350
+            // 38 MiB Go soft limit leaves ~12 MiB headroom inside iOS Network Extension's 50 MiB Jetsam budget.
+            setupOptions.memoryLimitMB = 38
+            setupOptions.gcPercent = 50
             setupOptions.crashReportSource = "tunnel"
-            setupOptions.debug = false
-            setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "15"
-            setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.6"
-            let tunnelMeta: [String: Any] = [
-                "source": "tunnel",
-                "ios": ProcessInfo.processInfo.operatingSystemVersionString,
-                "ram_mb": Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024)),
-                "cores": ProcessInfo.processInfo.activeProcessorCount,
-            ]
-            if let metaData = try? JSONSerialization.data(withJSONObject: tunnelMeta, options: [.sortedKeys]),
-               let metaJSON = String(data: metaData, encoding: .utf8)
-            {
-                setupOptions.platformMetadata = metaJSON
-            }
-
-            if useLoopback, let ipcSecret {
-                setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
-                setupOptions.commandServerSecret = ipcSecret
-            }
 
             var setupError: NSError?
-            LibboxSetup(setupOptions, &setupError)
-            if let setupError {
+            let setupOK = LibXraySetup(setupOptions, &setupError)
+            if !setupOK || setupError != nil {
                 isServiceStopped = true
-                throw makeError("Libbox setup failed: \(setupError.localizedDescription)")
+                let reason = setupError?.localizedDescription ?? "unknown error"
+                throw makeError("LibXray setup failed: \(reason)")
             }
-            LibboxPromoteOOMDraft()
-            LibboxDiscardPowerReportDraft()
+
+            var ipcError: NSError?
+            let ipcOK = LibXrayStartIPCServer(&ipcError)
+            if !ipcOK || ipcError != nil {
+                isServiceStopped = true
+                let reason = ipcError?.localizedDescription ?? "unknown error"
+                throw makeError("Failed to start Xray IPC server: \(reason)")
+            }
+            withStateLock { storedIPCStarted = true }
 
             let iface = platformInterface
-            var serverError: NSError?
-            guard let server = LibboxNewCommandServer(iface, iface, &serverError) else {
-                isServiceStopped = true
-                let reason = serverError?.localizedDescription ?? "unknown error"
-                throw makeError("Failed to create command server: \(reason)")
-            }
-            commandServer = server
-
+            let tunFD: Int32
             do {
-                try server.start()
+                tunFD = try runBlocking(timeout: 8.0) {
+                    try await iface.configureTunnelNetworkSettings(mtu: desiredMTU, enableIPv6: desiredIPv6)
+                }
             } catch {
-                commandServer = nil
-                isServiceStopped = true
-                throw makeError("Failed to start command server: \(error.localizedDescription)")
-            }
-
-            do {
-                activeConfigContent = configContent
-                try startServiceLocked(configContent: configContent)
-            } catch {
-                server.close()
-                commandServer = nil
-                isServiceStopped = true
+                LibXrayStopIPCServer()
+                withStateLock {
+                    storedIPCStarted = false
+                    storedServiceStopped = true
+                }
                 iface.reset()
-                throw error
+                throw makeError("Failed to configure tunnel network settings: \(error.localizedDescription)")
             }
 
+            var startError: NSError?
+            let startOK = LibXrayStart(configContent, tunFD, &startError)
+            if !startOK || startError != nil {
+                LibXrayStopIPCServer()
+                withStateLock {
+                    storedIPCStarted = false
+                    storedServiceStopped = true
+                    storedActiveTunFD = -1
+                    storedActiveMTU = 0
+                    storedActiveIPv6 = false
+                }
+                iface.reset()
+                let reason = startError?.localizedDescription ?? "unknown error"
+                throw makeError("Failed to start Xray-core service: \(reason)")
+            }
+
+            withStateLock {
+                activeConfigContent = configContent
+                storedActiveTunFD = tunFD
+                storedActiveMTU = desiredMTU
+                storedActiveIPv6 = desiredIPv6
+                isSleeping = false
+                pendingWakeNetworkReset = false
+            }
+
+            iface.startNetworkPathMonitor()
             installMemoryPressureMonitor()
-            writeMessage("(XenZVPN) Tunnel started with sing-box \(LibboxVersion()) [IPC: \(useLoopback ? "TCP" : "Unix")]")
+            writeMessage(
+                "(XenZVPN) Tunnel started with Xray-core \(LibXrayVersion()) (\(LibXrayGoVersion())) [MTU: \(desiredMTU), IPv6: \(desiredIPv6 ? "on" : "off"), IPC: \(useLoopback ? "TCP" : "Unix")]"
+            )
             persistWidgetStatus(isConnected: true, statusText: "Connected")
         }
     }
+
+    override public func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        let completionBox = UncheckedSendable(completionHandler)
+        Task { [self] in
+            writeMessage("(XenZVPN) stopping tunnel, reason: \(reason.rawValue)")
+            let hadIPCServer = (try? await runOnServiceQueue { [self] () -> Bool in
+                isServiceStopped = true
+                cancelMemoryPressureMonitor()
+                stopEngineLocked()
+                persistWidgetStatus(isConnected: false, statusText: "Disconnected")
+                return withStateLock { storedIPCStarted }
+            }) ?? false
+
+            if hadIPCServer {
+                try? await Task.sleep(nanoseconds: 100 * NSEC_PER_MSEC)
+                _ = try? await runOnServiceQueue { [self] () -> Void in
+                    let shouldStop = withStateLock { () -> Bool in
+                        guard storedServiceStopped, storedIPCStarted else { return false }
+                        storedIPCStarted = false
+                        return true
+                    }
+                    if shouldStop {
+                        LibXrayStopIPCServer()
+                    }
+                }
+            }
+            completionBox.value()
+        }
+    }
+
+    // MARK: - App Messages & Zero-Teardown Hot-Reload
+
+    override public func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        let completionBox = UncheckedSendable(completionHandler)
+        Task { [self] in
+            do {
+                guard let rawPayload = String(data: messageData, encoding: .utf8) else {
+                    completionBox.value?("Invalid UTF-8 payload".data(using: .utf8))
+                    return
+                }
+                let trimmed = rawPayload.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    completionBox.value?("Empty configuration payload".data(using: .utf8))
+                    return
+                }
+
+                if matchesControlCommand(trimmed, expected: Self.clearDNSCacheCommand) {
+                    guard !isServiceStopped else {
+                        completionBox.value?("Tunnel service is already stopped.".data(using: .utf8))
+                        return
+                    }
+                    writeMessage("(XenZVPN) Clearing DNS cache on app request")
+                    platformInterface.clearDNSCache()
+                    _ = await resetNetworkOnMaintenanceQueue()
+                    completionBox.value?(nil)
+                    return
+                }
+
+                if matchesControlCommand(trimmed, expected: Self.resetNetworkCommand) {
+                    guard !isServiceStopped else {
+                        completionBox.value?("Tunnel service is already stopped.".data(using: .utf8))
+                        return
+                    }
+                    writeMessage("(XenZVPN) Resetting network sockets on app request")
+                    if let errorMessage = await resetNetworkOnMaintenanceQueue() {
+                        completionBox.value?(errorMessage.data(using: .utf8))
+                    } else {
+                        completionBox.value?(nil)
+                    }
+                    return
+                }
+
+                try await reloadService(newConfig: rawPayload)
+                completionBox.value?(nil)
+            } catch {
+                completionBox.value?(error.localizedDescription.data(using: .utf8))
+            }
+        }
+    }
+
+    func reloadService(newConfig: String? = nil) async throws {
+        try await runOnServiceQueue { [self] () -> Void in
+            guard !isServiceStopped else {
+                throw makeError("Service is already stopped.")
+            }
+            if let newConfig {
+                withStateLock { activeConfigContent = newConfig }
+                try? store.saveActiveConfig(newConfig)
+            }
+            guard let configContent = withStateLock({ activeConfigContent }) ?? store.loadActiveConfig() else {
+                throw makeError("Missing configuration for reload.")
+            }
+
+            let (desiredMTU, desiredIPv6) = extractTunnelParameters(from: configContent)
+            let current = withStateLock {
+                (tunFD: storedActiveTunFD, mtu: storedActiveMTU, ipv6: storedActiveIPv6)
+            }
+            let needsNetworkSettingsUpdate = current.tunFD < 0
+                || current.mtu != desiredMTU
+                || current.ipv6 != desiredIPv6
+
+            let targetTunFD: Int32
+            if needsNetworkSettingsUpdate {
+                reasserting = true
+                defer { reasserting = false }
+                let iface = platformInterface
+                targetTunFD = try runBlocking(timeout: 8.0) {
+                    try await iface.configureTunnelNetworkSettings(mtu: desiredMTU, enableIPv6: desiredIPv6)
+                }
+            } else {
+                // Fast zero-teardown hot-reload: Xray duplicates tunFD via F_DUPFD_CLOEXEC,
+                // so utun remains intact and reloads in ~35ms without dropping system routes.
+                let liveFD = platformInterface.resolveTunnelFileDescriptor()
+                targetTunFD = liveFD >= 0 ? liveFD : current.tunFD
+            }
+
+            var reloadError: NSError?
+            let reloadOK = LibXrayReload(configContent, targetTunFD, &reloadError)
+            if !reloadOK || reloadError != nil {
+                let reason = reloadError?.localizedDescription ?? "unknown error"
+                throw makeError("Failed to reload Xray-core service: \(reason)")
+            }
+
+            withStateLock {
+                storedActiveTunFD = targetTunFD
+                storedActiveMTU = desiredMTU
+                storedActiveIPv6 = desiredIPv6
+            }
+            writeMessage(
+                "(XenZVPN) Xray-core reloaded [mode: \(needsNetworkSettingsUpdate ? "network-reconfigure" : "fast-hot-reload"), MTU: \(desiredMTU), IPv6: \(desiredIPv6 ? "on" : "off")]"
+            )
+        }
+    }
+
+    func stopService() {
+        serviceQueue.sync {
+            isServiceStopped = true
+            cancelMemoryPressureMonitor()
+            stopEngineLocked()
+        }
+    }
+
+    private func stopEngineLocked() {
+        if LibXrayIsRunning() {
+            var stopError: NSError?
+            let stopped = LibXrayStop(&stopError)
+            if !stopped, let stopError {
+                writeMessage("(XenZVPN) stop service warning: \(stopError.localizedDescription)", level: 3)
+            }
+        }
+        withStateLock {
+            storedActiveTunFD = -1
+            storedActiveMTU = 0
+            storedActiveIPv6 = false
+            isSleeping = false
+            pendingWakeNetworkReset = false
+        }
+        platformInterface.reset()
+    }
+
+    // MARK: - Sleep / Wake & Network Path Changes
+
+    override public func sleep(completionHandler: @escaping () -> Void) {
+        withStateLock {
+            isSleeping = true
+            pendingWakeNetworkReset = false
+        }
+        let completionBox = UncheckedSendable(completionHandler)
+        maintenanceQueue.async { [self] in
+            if !isServiceStopped {
+                LibXrayFreeMemory()
+            }
+            completionBox.value()
+        }
+    }
+
+    override public func wake() {
+        let shouldReset = withStateLock { () -> Bool in
+            isSleeping = false
+            let pending = pendingWakeNetworkReset
+            pendingWakeNetworkReset = false
+            return pending && !storedServiceStopped
+        }
+        if shouldReset {
+            resetNetworkDebounced(reason: "wake after network change")
+        }
+    }
+
+    func handleNetworkPathChange(reason: String) {
+        let sleeping = withStateLock { () -> Bool in
+            guard !storedServiceStopped else { return true }
+            if isSleeping {
+                pendingWakeNetworkReset = true
+                return true
+            }
+            return false
+        }
+        if !sleeping {
+            resetNetworkDebounced(reason: reason)
+        }
+    }
+
+    func resetNetworkDebounced(reason: String = "network path change") {
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldReset = withStateLock { () -> Bool in
+            guard !storedServiceStopped,
+                  now - lastNetworkResetAt >= 1.5
+            else {
+                return false
+            }
+            lastNetworkResetAt = now
+            return true
+        }
+        guard shouldReset else { return }
+
+        maintenanceQueue.async { [self] in
+            guard !isServiceStopped else { return }
+            writeMessage("(XenZVPN) Resetting outbound sockets (\(reason))")
+            _ = LibXrayResetNetwork(nil)
+        }
+    }
+
+    private func resetNetworkOnMaintenanceQueue() async -> String? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+            maintenanceQueue.async {
+                var resetError: NSError?
+                let ok = LibXrayResetNetwork(&resetError)
+                if !ok || resetError != nil {
+                    continuation.resume(returning: resetError?.localizedDescription ?? "Failed to reset network sockets.")
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    // MARK: - Memory Pressure Guard (50 MiB Jetsam Budget)
 
     private static func currentMemoryFootprintBytes() -> UInt64? {
         var info = task_vm_info_data_t()
@@ -235,30 +472,32 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         source.setEventHandler { [weak self] in
             self?.handleMemoryPressureEvent()
         }
-        stateLock.lock()
-        let previous = memoryPressureSource
-        memoryPressureSource = source
-        stateLock.unlock()
+        let previous = withStateLock { () -> DispatchSourceMemoryPressure? in
+            let old = memoryPressureSource
+            memoryPressureSource = source
+            return old
+        }
         previous?.cancel()
         source.resume()
     }
 
     private func cancelMemoryPressureMonitor() {
-        stateLock.lock()
-        let source = memoryPressureSource
-        memoryPressureSource = nil
-        stateLock.unlock()
+        let source = withStateLock { () -> DispatchSourceMemoryPressure? in
+            let existing = memoryPressureSource
+            memoryPressureSource = nil
+            return existing
+        }
         source?.cancel()
     }
 
     private func handleMemoryPressureEvent() {
-        stateLock.lock()
-        guard !storedServiceStopped, let source = memoryPressureSource else {
-            stateLock.unlock()
-            return
+        let event = withStateLock { () -> DispatchSource.MemoryPressureEvent? in
+            guard !storedServiceStopped, let source = memoryPressureSource else {
+                return nil
+            }
+            return source.data
         }
-        let event = source.data
-        stateLock.unlock()
+        guard let event else { return }
         handleMemoryPressure(event)
     }
 
@@ -269,52 +508,128 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let footprintLabel = footprint.map { String(format: "%.1f MB", Double($0) / (1024 * 1024)) } ?? "unknown"
 
         if event.contains(.critical) {
+            guard !isServiceStopped else { return }
+
+            // Always reclaim idle Go heap pages on critical pressure (non-destructive).
+            LibXrayFreeMemory()
+
             if let footprint, footprint >= criticalFootprintThreshold {
-                stateLock.lock()
-                guard !storedServiceStopped,
-                      let server = storedCommandServer,
-                      now - lastCriticalPressureAt >= 15.0
-                else {
-                    stateLock.unlock()
-                    return
+                let shouldReset = withStateLock { () -> Bool in
+                    guard !storedServiceStopped,
+                          now - lastCriticalPressureAt >= 15.0
+                    else {
+                        return false
+                    }
+                    lastCriticalPressureAt = now
+                    return true
                 }
-                lastCriticalPressureAt = now
-                stateLock.unlock()
+                guard shouldReset else { return }
 
                 let message = "High tunnel memory footprint (\(footprintLabel)); preemptively reset tunnel sockets to prevent iOS Jetsam termination."
                 Self.logger.error("\(message, privacy: .public)")
                 store.saveLastTunnelError(message)
                 writeMessage("(XenZVPN) Critical tunnel memory pressure (\(footprintLabel)) — resetting network sockets to preempt iOS Jetsam OOM", level: 2)
-                server.resetNetwork()
+                _ = LibXrayResetNetwork(nil)
+                LibXrayFreeMemory()
                 return
             }
 
-            // System-wide iOS critical pressure while the tunnel itself has headroom (e.g. heavy foreground app like Speedtest).
-            stateLock.lock()
-            guard !storedServiceStopped, now - lastWarningPressureAt >= 10.0 else {
-                stateLock.unlock()
-                return
+            // System-wide iOS critical pressure while the tunnel itself has headroom (< 43 MiB, e.g. foreground Speedtest).
+            let shouldLog = withStateLock { () -> Bool in
+                guard !storedServiceStopped, now - lastWarningPressureAt >= 10.0 else {
+                    return false
+                }
+                lastWarningPressureAt = now
+                return true
             }
-            lastWarningPressureAt = now
-            stateLock.unlock()
+            guard shouldLog else { return }
 
-            Self.logger.warning("System critical memory pressure received, but tunnel footprint is \(footprintLabel, privacy: .public) (< 43 MB); keeping active sockets alive.")
-            writeMessage("(XenZVPN) System memory pressure (tunnel \(footprintLabel)) — keeping active sockets alive", level: 3)
+            Self.logger.warning("System critical memory pressure received, but tunnel footprint is \(footprintLabel, privacy: .public) (< 43 MB); freed Go memory and kept active sockets alive.")
+            writeMessage("(XenZVPN) System memory pressure (tunnel \(footprintLabel)) — freed Go memory, keeping active sockets alive", level: 3)
             return
         }
 
         if event.contains(.warning) {
-            stateLock.lock()
-            guard !storedServiceStopped, now - lastWarningPressureAt >= 10.0 else {
-                stateLock.unlock()
-                return
+            let shouldFree = withStateLock { () -> Bool in
+                guard !storedServiceStopped, now - lastWarningPressureAt >= 10.0 else {
+                    return false
+                }
+                lastWarningPressureAt = now
+                return true
             }
-            lastWarningPressureAt = now
-            stateLock.unlock()
+            guard shouldFree else { return }
 
-            Self.logger.warning("Memory pressure warning received (tunnel \(footprintLabel, privacy: .public)); sing-box 40 MiB soft limit / OOM guard active.")
-            writeMessage("(XenZVPN) Memory pressure warning (tunnel \(footprintLabel)) — sing-box 40 MiB soft limit / OOM guard active", level: 3)
+            LibXrayFreeMemory()
+            Self.logger.warning("Memory pressure warning received (tunnel \(footprintLabel, privacy: .public)); triggered Xray-core FreeMemory (38 MiB soft limit active).")
+            writeMessage("(XenZVPN) Memory pressure warning (tunnel \(footprintLabel)) — freed Go memory (38 MiB soft limit active)", level: 3)
         }
+    }
+
+    // MARK: - Config Parsing & Helpers
+
+    private func extractTunnelParameters(from configContent: String) -> (mtu: Int, enableIPv6: Bool) {
+        let settings = store.loadSettings()
+        var resolvedMTU = XrayConfigGenerator.effectiveTUNMTU(for: settings)
+        var resolvedIPv6 = settings.enableIPv6
+
+        guard let data = configContent.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return (resolvedMTU, resolvedIPv6)
+        }
+
+        if let inbounds = root["inbounds"] as? [[String: Any]] {
+            let tunInbound = inbounds.first(where: { ($0["protocol"] as? String)?.lowercased() == "tun" })
+                ?? inbounds.first(where: { ($0["tag"] as? String) == "tun-in" })
+            if let tunSettings = tunInbound?["settings"] as? [String: Any],
+               let rawMTU = (tunSettings["mtu"] as? NSNumber)?.intValue,
+               rawMTU > 0
+            {
+                resolvedMTU = max(1280, min(9000, rawMTU))
+            }
+        }
+
+        if let dns = root["dns"] as? [String: Any],
+           let queryStrategy = (dns["queryStrategy"] as? String)?
+               .trimmingCharacters(in: .whitespacesAndNewlines)
+               .lowercased(),
+           !queryStrategy.isEmpty
+        {
+            switch queryStrategy {
+            case "useipv4", "useip4":
+                resolvedIPv6 = false
+            case "useip", "useipv6", "useip6":
+                resolvedIPv6 = true
+            default:
+                break
+            }
+        } else if let fakeDnsList = (root["fakeDns"] as? [[String: Any]]) ?? (root["fakedns"] as? [[String: Any]]) {
+            if fakeDnsList.contains(where: { ($0["ipPool"] as? String)?.contains(":") == true }) {
+                resolvedIPv6 = true
+            }
+        }
+
+        return (resolvedMTU, resolvedIPv6)
+    }
+
+    private func matchesControlCommand(_ trimmed: String, expected: String) -> Bool {
+        if trimmed == expected {
+            return true
+        }
+        guard trimmed.hasPrefix("{"),
+              let data = trimmed.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return false
+        }
+        let command = (object["cmd"] as? String)
+            ?? (object["command"] as? String)
+            ?? (object["action"] as? String)
+        return command == expected
+    }
+
+    func writeMessage(_ message: String, level: Int32 = 4) {
+        LibXrayWriteLog(level, message)
     }
 
     private func persistWidgetStatus(isConnected: Bool, statusText: String) {
@@ -359,156 +674,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             quotaSummary: quotaSummary,
             updatedAt: Date()
         ))
-    }
-
-    private func startServiceLocked(configContent: String) throws {
-        guard let server = commandServer else {
-            throw makeError("Command server is not running.")
-        }
-        let overrideOptions = LibboxOverrideOptions()
-        do {
-            try server.startOrReloadService(configContent, options: overrideOptions)
-        } catch {
-            throw makeError("Failed to start sing-box service: \(error.localizedDescription)")
-        }
-    }
-
-    private func stopServiceLocked() {
-        do {
-            try commandServer?.closeService()
-        } catch {
-            writeMessage("(XenZVPN) stop service warning: \(error.localizedDescription)", level: 3)
-        }
-        platformInterface.reset()
-    }
-
-    func stopService() {
-        serviceQueue.sync {
-            isServiceStopped = true
-            cancelMemoryPressureMonitor()
-            stopServiceLocked()
-        }
-    }
-
-    func reloadService(newConfig: String? = nil) async throws {
-        try await runOnServiceQueue { [self] () -> Void in
-            guard !isServiceStopped else {
-                throw makeError("Service is already stopped.")
-            }
-            if let newConfig {
-                activeConfigContent = newConfig
-                try? store.saveActiveConfig(newConfig)
-            }
-            guard let configContent = activeConfigContent ?? store.loadActiveConfig() else {
-                throw makeError("Missing configuration for reload.")
-            }
-            reasserting = true
-            defer { reasserting = false }
-            try startServiceLocked(configContent: configContent)
-        }
-    }
-
-    func writeMessage(_ message: String, level: Int32 = 4) {
-        commandServer?.writeMessage(level, message: message)
-    }
-
-    override public func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
-        let completionBox = UncheckedSendable(completionHandler)
-        Task { [self] in
-            writeMessage("(XenZVPN) stopping tunnel, reason: \(reason.rawValue)")
-            let detachedServerBox = (try? await runOnServiceQueue { [self] () -> UncheckedSendable<LibboxCommandServer?> in
-                isServiceStopped = true
-                cancelMemoryPressureMonitor()
-                stopServiceLocked()
-                let server = commandServer
-                commandServer = nil
-                persistWidgetStatus(isConnected: false, statusText: "Disconnected")
-                return UncheckedSendable(server)
-            }) ?? UncheckedSendable<LibboxCommandServer?>(nil)
-
-            if let server = detachedServerBox.value {
-                try? await Task.sleep(nanoseconds: 100 * NSEC_PER_MSEC)
-                server.close()
-            }
-            completionBox.value()
-        }
-    }
-
-    override public func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-        let completionBox = UncheckedSendable(completionHandler)
-        Task { [self] in
-            do {
-                guard let rawPayload = String(data: messageData, encoding: .utf8) else {
-                    completionBox.value?("Invalid UTF-8 payload".data(using: .utf8))
-                    return
-                }
-                let trimmed = rawPayload.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else {
-                    completionBox.value?("Empty configuration payload".data(using: .utf8))
-                    return
-                }
-
-                if isClearDNSCacheCommand(trimmed) {
-                    guard !isServiceStopped else {
-                        completionBox.value?("Tunnel service is already stopped.".data(using: .utf8))
-                        return
-                    }
-                    writeMessage("(XenZVPN) Clearing DNS cache on app request")
-                    platformInterface.clearDNSCache()
-                    completionBox.value?(nil)
-                    return
-                }
-
-                try await reloadService(newConfig: rawPayload)
-                completionBox.value?(nil)
-            } catch {
-                completionBox.value?(error.localizedDescription.data(using: .utf8))
-            }
-        }
-    }
-
-    private func isClearDNSCacheCommand(_ trimmed: String) -> Bool {
-        if trimmed == Self.clearDNSCacheCommand {
-            return true
-        }
-        guard trimmed.hasPrefix("{"),
-              let data = trimmed.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return false
-        }
-        let command = (object["cmd"] as? String)
-            ?? (object["command"] as? String)
-            ?? (object["action"] as? String)
-        return command == Self.clearDNSCacheCommand
-    }
-
-    override public func sleep(completionHandler: @escaping () -> Void) {
-        commandServer?.pause()
-        completionHandler()
-    }
-
-    override public func wake() {
-        commandServer?.wake()
-        commandServer?.wakeNow()
-    }
-
-    func resetNetworkDebounced() {
-        let now = CFAbsoluteTimeGetCurrent()
-        stateLock.lock()
-        guard !storedServiceStopped,
-              now - lastNetworkResetAt >= 1.5,
-              let server = storedCommandServer
-        else {
-            stateLock.unlock()
-            return
-        }
-        lastNetworkResetAt = now
-        stateLock.unlock()
-        let serverBox = UncheckedSendable(server)
-        maintenanceQueue.async {
-            serverBox.value.resetNetwork()
-        }
     }
 
     private func runOnServiceQueue<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {

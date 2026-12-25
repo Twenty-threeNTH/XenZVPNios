@@ -49,14 +49,69 @@ public enum VPNProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
         case .ssh: return "SSH"
         }
     }
+
+    public var isXraySupported: Bool {
+        switch self {
+        case .vless, .vmess, .trojan, .shadowsocks, .hysteria2, .wireguard, .socks, .http:
+            return true
+        case .tuic, .anytls, .shadowtls, .ssh:
+            return false
+        }
+    }
 }
 
 public enum VPNTransportType: String, Codable, CaseIterable, Sendable {
     case tcp
+    case xhttp
     case ws
-    case grpc
-    case http
     case httpupgrade
+    case grpc
+    case kcp
+    case http
+
+    public var displayName: String {
+        switch self {
+        case .tcp: return "TCP (RAW)"
+        case .xhttp: return "XHTTP (SplitHTTP)"
+        case .ws: return "WebSocket"
+        case .httpupgrade: return "HTTPUpgrade"
+        case .grpc: return "gRPC"
+        case .kcp: return "mKCP"
+        case .http: return "HTTP/2 (Legacy)"
+        }
+    }
+
+    public var isXraySupported: Bool {
+        self != .http
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        switch raw {
+        case "tcp", "raw", "":
+            self = .tcp
+        case "xhttp", "splithttp":
+            self = .xhttp
+        case "ws", "websocket":
+            self = .ws
+        case "httpupgrade":
+            self = .httpupgrade
+        case "grpc":
+            self = .grpc
+        case "kcp", "mkcp":
+            self = .kcp
+        case "http", "h2":
+            self = .http
+        default:
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown VPNTransportType value: \(raw)"
+            )
+        }
+    }
 }
 
 public struct VPNTransportConfig: Codable, Hashable, Sendable {
@@ -67,6 +122,11 @@ public struct VPNTransportConfig: Codable, Hashable, Sendable {
     public var headers: [String: String]?
     public var maxEarlyData: Int?
     public var earlyDataHeaderName: String?
+    public var xhttpMode: String?
+    public var xhttpExtra: String?
+    public var kcpSeed: String?
+    public var kcpHeaderType: String?
+    public var tcpHeaderType: String?
 
     public init(
         type: VPNTransportType = .tcp,
@@ -75,7 +135,12 @@ public struct VPNTransportConfig: Codable, Hashable, Sendable {
         serviceName: String? = nil,
         headers: [String: String]? = nil,
         maxEarlyData: Int? = nil,
-        earlyDataHeaderName: String? = nil
+        earlyDataHeaderName: String? = nil,
+        xhttpMode: String? = nil,
+        xhttpExtra: String? = nil,
+        kcpSeed: String? = nil,
+        kcpHeaderType: String? = nil,
+        tcpHeaderType: String? = nil
     ) {
         self.type = type
         self.path = path
@@ -84,6 +149,11 @@ public struct VPNTransportConfig: Codable, Hashable, Sendable {
         self.headers = headers
         self.maxEarlyData = maxEarlyData
         self.earlyDataHeaderName = earlyDataHeaderName
+        self.xhttpMode = xhttpMode
+        self.xhttpExtra = xhttpExtra
+        self.kcpSeed = kcpSeed
+        self.kcpHeaderType = kcpHeaderType
+        self.tcpHeaderType = tcpHeaderType
     }
 }
 
@@ -95,6 +165,10 @@ public struct VPNTLSConfig: Codable, Hashable, Sendable {
     public var fingerprint: String?
     public var realityPublicKey: String?
     public var realityShortId: String?
+    public var pinnedPeerCertSha256: String?
+    public var verifyPeerCertByName: String?
+    public var realitySpiderX: String?
+    public var realityMldsa65Verify: String?
 
     public init(
         enabled: Bool = false,
@@ -103,7 +177,11 @@ public struct VPNTLSConfig: Codable, Hashable, Sendable {
         alpn: [String] = [],
         fingerprint: String? = nil,
         realityPublicKey: String? = nil,
-        realityShortId: String? = nil
+        realityShortId: String? = nil,
+        pinnedPeerCertSha256: String? = nil,
+        verifyPeerCertByName: String? = nil,
+        realitySpiderX: String? = nil,
+        realityMldsa65Verify: String? = nil
     ) {
         self.enabled = enabled
         self.serverName = serverName
@@ -112,6 +190,25 @@ public struct VPNTLSConfig: Codable, Hashable, Sendable {
         self.fingerprint = fingerprint
         self.realityPublicKey = realityPublicKey
         self.realityShortId = realityShortId
+        self.pinnedPeerCertSha256 = pinnedPeerCertSha256
+        self.verifyPeerCertByName = verifyPeerCertByName
+        self.realitySpiderX = realitySpiderX
+        self.realityMldsa65Verify = realityMldsa65Verify
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        serverName = try c.decodeIfPresent(String.self, forKey: .serverName)
+        insecure = try c.decodeIfPresent(Bool.self, forKey: .insecure) ?? false
+        alpn = try c.decodeIfPresent([String].self, forKey: .alpn) ?? []
+        fingerprint = try c.decodeIfPresent(String.self, forKey: .fingerprint)
+        realityPublicKey = try c.decodeIfPresent(String.self, forKey: .realityPublicKey)
+        realityShortId = try c.decodeIfPresent(String.self, forKey: .realityShortId)
+        pinnedPeerCertSha256 = try c.decodeIfPresent(String.self, forKey: .pinnedPeerCertSha256)
+        verifyPeerCertByName = try c.decodeIfPresent(String.self, forKey: .verifyPeerCertByName)
+        realitySpiderX = try c.decodeIfPresent(String.self, forKey: .realitySpiderX)
+        realityMldsa65Verify = try c.decodeIfPresent(String.self, forKey: .realityMldsa65Verify)
     }
 }
 
@@ -125,6 +222,7 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
     // VLESS / VMess
     public var uuid: String?
     public var flow: String?
+    public var vlessEncryption: String?
     public var security: String?
     public var alterId: Int?
     public var packetEncoding: String?
@@ -146,7 +244,7 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
     public var reserved: [Int]?
     public var allowedIPs: [String]?
 
-    // SOCKS5 / HTTP / TUIC / AnyTLS / ShadowTLS
+    // SOCKS5 / HTTP / Legacy (TUIC / AnyTLS / ShadowTLS / SSH)
     public var username: String?
     public var congestionControl: String?
     public var udpRelayMode: String?
@@ -177,6 +275,7 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         port: Int,
         uuid: String? = nil,
         flow: String? = nil,
+        vlessEncryption: String? = nil,
         security: String? = nil,
         alterId: Int? = nil,
         packetEncoding: String? = nil,
@@ -216,6 +315,7 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         self.port = port
         self.uuid = uuid
         self.flow = flow
+        self.vlessEncryption = vlessEncryption
         self.security = security
         self.alterId = alterId
         self.packetEncoding = packetEncoding
@@ -256,37 +356,142 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         return "\(server):\(port)"
     }
 
-    public var singBoxCompatibilityWarning: String? {
-        guard let originalURI, !originalURI.isEmpty else { return nil }
-        let trimmed = originalURI.trimmingCharacters(in: .whitespacesAndNewlines)
-        let basePart = trimmed.split(separator: "#", maxSplits: 1).first.map(String.init) ?? trimmed
-        guard let components = URLComponents(string: basePart)
-            ?? URLComponents(string: basePart.replacingOccurrences(of: " ", with: "%20")),
-              let items = components.queryItems
-        else {
+    private static let supportedXrayShadowsocksCiphers: Set<String> = [
+        "aes-128-gcm",
+        "aead_aes_128_gcm",
+        "aes-256-gcm",
+        "aead_aes_256_gcm",
+        "chacha20-ietf-poly1305",
+        "chacha20-poly1305",
+        "aead_chacha20_poly1305",
+        "xchacha20-ietf-poly1305",
+        "xchacha20-poly1305",
+        "aead_xchacha20_poly1305",
+        "2022-blake3-aes-128-gcm",
+        "2022-blake3-aes-256-gcm",
+        "2022-blake3-chacha20-poly1305",
+        "none",
+        "plain",
+    ]
+
+    private var xrayBlockingReason: String? {
+        switch `protocol` {
+        case .tuic:
+            return "TUIC is not supported by Xray-core v26. Use VLESS (XHTTP/REALITY), Hysteria2, WireGuard, Trojan, VMess, or Shadowsocks instead."
+        case .anytls:
+            return "AnyTLS is not supported by Xray-core v26. Use VLESS (XHTTP/REALITY), Hysteria2, Trojan, or WireGuard instead."
+        case .shadowtls:
+            return "ShadowTLS is not supported by Xray-core v26. Use VLESS REALITY, XHTTP, or TLS instead."
+        case .ssh:
+            return "SSH tunnels are not supported by Xray-core v26. Use VLESS, Trojan, Hysteria2, WireGuard, SOCKS5, or HTTP proxy instead."
+        case .vless:
+            if transport?.type == .http {
+                return "Legacy HTTP/2 ('h2'/'http') transport was removed in Xray-core v26. Switch to XHTTP (SplitHTTP), WebSocket, HTTPUpgrade, gRPC, or TCP."
+            }
+            let hasTLS = tls?.enabled == true
+            let enc = vlessEncryption?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let hasVLESSEncryption = !enc.isEmpty && enc != "none"
+            if !hasTLS && !hasVLESSEncryption && !Self.isPrivateAddressOrDomain(server) {
+                return "Plaintext VLESS without TLS, REALITY, or VLESS Encryption to a public server is prohibited by Xray-core v26."
+            }
+            return nil
+        case .vmess:
+            if transport?.type == .http {
+                return "Legacy HTTP/2 ('h2'/'http') transport was removed in Xray-core v26. Switch to XHTTP (SplitHTTP), WebSocket, HTTPUpgrade, gRPC, or TCP."
+            }
+            return nil
+        case .trojan:
+            if transport?.type == .http {
+                return "Legacy HTTP/2 ('h2'/'http') transport was removed in Xray-core v26. Switch to XHTTP (SplitHTTP), WebSocket, HTTPUpgrade, gRPC, or TCP."
+            }
+            if tls?.enabled != true && !Self.isPrivateAddressOrDomain(server) {
+                return "Plaintext Trojan without TLS or REALITY to a public server is prohibited by Xray-core v26."
+            }
+            return nil
+        case .shadowsocks:
+            let cipher = (method ?? "aes-256-gcm").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !cipher.isEmpty && !Self.supportedXrayShadowsocksCiphers.contains(cipher) {
+                return "Shadowsocks cipher '\(method ?? cipher)' is not supported by Xray-core v26. Use AEAD (aes-256-gcm, chacha20-ietf-poly1305) or Shadowsocks-2022 ciphers."
+            }
+            return nil
+        case .hysteria2, .wireguard, .socks, .http:
             return nil
         }
+    }
 
-        var params: [String: String] = [:]
-        for item in items {
-            params[item.name.lowercased()] = item.value ?? ""
+    public var isXraySupported: Bool {
+        xrayBlockingReason == nil
+    }
+
+    public var xrayCompatibilityWarning: String? {
+        if let blocking = xrayBlockingReason {
+            return blocking
         }
-
-        if let transportType = params["type"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           ["xhttp", "splithttp", "kcp", "mkcp"].contains(transportType)
+        if let tls, tls.enabled, tls.insecure,
+           (tls.realityPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+           (tls.pinnedPeerCertSha256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         {
-            return "Uses '\(transportType)' transport (Xray-core only). sing-box supports TCP, WebSocket, gRPC, HTTP, and HTTPUpgrade."
+            return "allowInsecure was removed in Xray-core v26 and is ignored. Add a SHA-256 certificate pin (pcs) if this server uses a self-signed certificate."
         }
-
-        if `protocol` == .vless,
-           let encryption = params["encryption"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           !encryption.isEmpty,
-           encryption != "none"
-        {
-            return "Uses Xray VLESS Encryption (encryption != none), which is not supported by sing-box."
+        if `protocol` == .socks {
+            let ver = method?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            if ver == "4" || ver == "4a" {
+                return "Xray-core's SOCKS outbound uses SOCKS5 (SOCKS4/4a version flag is ignored)."
+            }
         }
-
         return nil
+    }
+
+    internal static func isPrivateAddressOrDomain(_ raw: String) -> Bool {
+        var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else { return false }
+
+        if host == "localhost"
+            || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local")
+            || host.hasSuffix(".lan")
+        {
+            return true
+        }
+
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, host, &ipv4) == 1 {
+            let bytes = withUnsafeBytes(of: &ipv4.s_addr) { Array($0) }
+            if bytes.count == 4 {
+                if bytes[0] == 10 || bytes[0] == 127 {
+                    return true
+                }
+                if bytes[0] == 172 && (16...31).contains(bytes[1]) {
+                    return true
+                }
+                if bytes[0] == 192 && bytes[1] == 168 {
+                    return true
+                }
+                if bytes[0] == 169 && bytes[1] == 254 {
+                    return true
+                }
+            }
+            return false
+        }
+
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, host, &ipv6) == 1 {
+            let bytes = withUnsafeBytes(of: &ipv6) { Array($0) }
+            if bytes.count == 16 {
+                let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+                let isULA = (bytes[0] & 0xFE) == 0xFC // fc00::/7
+                let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 // fe80::/10
+                return isLoopback || isULA || isLinkLocal
+            }
+        }
+
+        return false
     }
 }
 
@@ -363,11 +568,30 @@ public struct SubscriptionProfile: Codable, Identifiable, Hashable, Sendable {
     public var lastUpdated: Date?
     public var userInfo: SubscriptionUserInfo?
     public var nodes: [VPNNode]
-    public var rawSingBoxConfig: String?
+    public var rawXrayConfig: String?
     public var useRawConfig: Bool
     public var webPageURL: String?
     public var supportURL: String?
     public var lastError: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case url
+        case autoUpdateIntervalHours
+        case lastUpdated
+        case userInfo
+        case nodes
+        case rawXrayConfig
+        case useRawConfig
+        case webPageURL
+        case supportURL
+        case lastError
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case rawSingBoxConfig
+    }
 
     public init(
         id: UUID = UUID(),
@@ -377,7 +601,7 @@ public struct SubscriptionProfile: Codable, Identifiable, Hashable, Sendable {
         lastUpdated: Date? = Date(),
         userInfo: SubscriptionUserInfo? = nil,
         nodes: [VPNNode] = [],
-        rawSingBoxConfig: String? = nil,
+        rawXrayConfig: String? = nil,
         useRawConfig: Bool = false,
         webPageURL: String? = nil,
         supportURL: String? = nil,
@@ -390,11 +614,32 @@ public struct SubscriptionProfile: Codable, Identifiable, Hashable, Sendable {
         self.lastUpdated = lastUpdated
         self.userInfo = userInfo
         self.nodes = nodes
-        self.rawSingBoxConfig = rawSingBoxConfig
+        self.rawXrayConfig = rawXrayConfig
         self.useRawConfig = useRawConfig
         self.webPageURL = webPageURL
         self.supportURL = supportURL
         self.lastError = lastError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        url = try c.decodeIfPresent(String.self, forKey: .url)
+        autoUpdateIntervalHours = try c.decodeIfPresent(Int.self, forKey: .autoUpdateIntervalHours)
+        lastUpdated = try c.decodeIfPresent(Date.self, forKey: .lastUpdated)
+        userInfo = try c.decodeIfPresent(SubscriptionUserInfo.self, forKey: .userInfo)
+        nodes = try c.decodeIfPresent([VPNNode].self, forKey: .nodes) ?? []
+        // Silently ignore legacy v1.4.x rawSingBoxConfig so upgrading users never feed sing-box JSON to Xray.
+        _ = try? legacy.decodeIfPresent(String.self, forKey: .rawSingBoxConfig)
+        let decodedRawXray = try c.decodeIfPresent(String.self, forKey: .rawXrayConfig)
+        rawXrayConfig = decodedRawXray
+        let decodedUseRaw = try c.decodeIfPresent(Bool.self, forKey: .useRawConfig) ?? false
+        useRawConfig = (decodedRawXray?.isEmpty == false) ? decodedUseRaw : false
+        webPageURL = try c.decodeIfPresent(String.self, forKey: .webPageURL)
+        supportURL = try c.decodeIfPresent(String.self, forKey: .supportURL)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
     }
 
     public var isRemote: Bool {
@@ -507,14 +752,14 @@ public enum RegionalBypassCountry: String, Codable, CaseIterable, Identifiable, 
         flag.isEmpty ? displayName : "\(flag) \(displayName)"
     }
 
-    public var geoIPRuleSetURL: String? {
+    public var xrayGeoIPTag: String? {
         guard self != .none else { return nil }
-        return "https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-\(rawValue).srs"
+        return "geoip:\(rawValue)"
     }
 
-    public var geoSiteRuleSetURL: String? {
+    public var xrayGeoSiteTag: String? {
         guard self == .cn else { return nil }
-        return "https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs"
+        return "geosite:cn"
     }
 
     public var countryTLDSuffix: String? {
@@ -966,6 +1211,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
 }
 
 public enum SubscriptionFormat: String, Codable, Sendable {
+    case xrayJSON
     case singBoxJSON
     case clashYAML
     case wireGuardConf
@@ -1000,12 +1246,12 @@ public struct SubscriptionHeaderMetadata: Codable, Hashable, Sendable {
 public struct ImportResult: Sendable {
     public var format: SubscriptionFormat
     public var nodes: [VPNNode]
-    public var rawSingBoxConfig: String?
+    public var rawXrayConfig: String?
 
-    public init(format: SubscriptionFormat, nodes: [VPNNode], rawSingBoxConfig: String? = nil) {
+    public init(format: SubscriptionFormat, nodes: [VPNNode], rawXrayConfig: String? = nil) {
         self.format = format
         self.nodes = nodes
-        self.rawSingBoxConfig = rawSingBoxConfig
+        self.rawXrayConfig = rawXrayConfig
     }
 }
 

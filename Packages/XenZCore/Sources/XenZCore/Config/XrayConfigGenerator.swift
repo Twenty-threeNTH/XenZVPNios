@@ -1,25 +1,62 @@
 import Foundation
 
-/// Generates strict sing-box v1.14.10 JSON configurations.
-/// Avoids deprecated/removed fields from <= 1.12 (legacy DNS address/fakeip, dns outbound,
-/// inbound sniff flag, legacy tun inet4_address/inet6_address, and wireguard outbounds).
-public enum SingBoxConfigGenerator {
-    public enum GeneratorError: LocalizedError, Sendable {
+/// Generates strict XTLS/Xray-core v26.12.22 JSON configurations for iOS.
+/// Emits flat outbound settings, native TUN inbound (without macOS auto-route keys),
+/// freedom-firewall block outbound, rule-based DNS outbound, and zero deprecated/removed fields.
+public enum XrayConfigGenerator {
+    public struct GeoAssetAvailability: Equatable, Hashable, Sendable {
+        public var hasGeoIP: Bool
+        public var hasGeoSite: Bool
+        /// Optional lowercase country code allowlist scanned from `geoip.dat`.
+        /// When `nil`, any country code is assumed present when `hasGeoIP == true`.
+        public var geoIPCountryCodes: Set<String>?
+
+        public init(
+            hasGeoIP: Bool = false,
+            hasGeoSite: Bool = false,
+            geoIPCountryCodes: Set<String>? = nil
+        ) {
+            self.hasGeoIP = hasGeoIP
+            self.hasGeoSite = hasGeoSite
+            self.geoIPCountryCodes = geoIPCountryCodes
+        }
+
+        public func supportsGeoIP(countryCode: String) -> Bool {
+            guard hasGeoIP else { return false }
+            let lower = countryCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !lower.isEmpty else { return false }
+            guard let codes = geoIPCountryCodes else { return true }
+            return codes.contains(lower)
+        }
+
+        public static let none = GeoAssetAvailability(hasGeoIP: false, hasGeoSite: false)
+        public static let both = GeoAssetAvailability(hasGeoIP: true, hasGeoSite: true)
+    }
+
+    public enum GeneratorError: LocalizedError, Equatable, Sendable {
         case noNodes
+        case noSupportedNodes(String)
         case serializationFailed
 
         public var errorDescription: String? {
             switch self {
             case .noNodes:
                 return "Add at least one VPN server node before connecting."
+            case .noSupportedNodes(let detail):
+                return detail
             case .serializationFailed:
-                return "Failed to serialize sing-box configuration to JSON."
+                return "Failed to serialize Xray configuration to JSON."
             }
         }
     }
 
+    internal static let builtInOutboundTags: [String] = [
+        "direct", "block", "dns-out",
+    ]
+
     internal static let reservedTags: Set<String> = [
-        "direct", "proxy", "auto", "tun-in", "block", "remote", "local", "system-bootstrap", "bootstrap-hosts", "geosite-ads", "fakeip",
+        "direct", "block", "dns-out", "proxy", "auto", "tun-in",
+        "dns-remote", "dns-direct", "dns-bootstrap", "dns-internal",
     ]
 
     internal static let validUTLSFingerprints: Set<String> = [
@@ -27,7 +64,7 @@ public enum SingBoxConfigGenerator {
     ]
 
     /// Apple Software Update, System Services, OCSP, Captive Portal, and APNs domains
-    /// that must bypass the VPN tunnel and resolve via local DNS to keep iOS OTA updates and push notifications reliable.
+    /// that must bypass the VPN tunnel and resolve via direct DNS to keep iOS OTA updates and push notifications reliable.
     public static let appleSystemBypassDomains: [String] = [
         "mesu.apple.com",
         "gdmf.apple.com",
@@ -48,7 +85,7 @@ public enum SingBoxConfigGenerator {
         "push-apple.com.akadns.net",
     ]
 
-    /// Speedtest and Apple Mensura domains protected from AdBlock false positives and FakeIP bogons.
+    /// Speedtest and Apple Mensura domains protected from AdBlock false positives and FakeDNS bogons.
     public static let speedtestAllowDomains: [String] = [
         "speedtest.net",
         "ooklaserver.net",
@@ -56,7 +93,22 @@ public enum SingBoxConfigGenerator {
         "mensura.cdn-apple.com",
     ]
 
-    /// Deterministic bootstrap IPs for well-known remote DoH/DoT/DoQ hostnames to prevent DNS chicken-and-egg stalls.
+    /// Explicit private/LAN CIDRs for 100% offline LAN bypass without requiring `geoip.dat`.
+    public static let privateNetworkCIDRs: [String] = [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "127.0.0.0/8",
+        "224.0.0.0/4",
+        "fc00::/7",
+        "fe80::/10",
+        "::1/128",
+        "ff00::/8",
+    ]
+
+    /// Deterministic bootstrap IPs for well-known remote DoH hostnames to prevent DNS chicken-and-egg stalls.
     internal static let wellKnownDNSBootstrapHosts: [String: [String]] = [
         "dns.google": ["8.8.8.8", "8.8.4.4"],
         "cloudflare-dns.com": ["1.1.1.1", "1.0.0.1"],
@@ -91,7 +143,9 @@ public enum SingBoxConfigGenerator {
     private static let ansiRegex = try? NSRegularExpression(pattern: "(?:\\x1B\\[[0-9;]*[A-Za-z]|\\[[0-9;]+m)")
     private static let goDurationRegex = try? NSRegularExpression(pattern: "^(?:[0-9]+(?:\\.[0-9]+)?(?:ns|us|µs|ms|s|m|h))+$")
 
-    /// Computes deterministic sing-box outbound/endpoint tags matching `generate(...)` 1:1.
+    /// Computes deterministic Xray outbound tags matching `generate(...)` 1:1.
+    /// Avoids built-in reserved tags and prefixes of `direct`/`block`/`dns-out` so Xray's prefix-based
+    /// balancer/observatory selectors never match built-in outbounds.
     public static func outboundTagMap(for nodes: [VPNNode]) -> [UUID: String] {
         var usedTags: Set<String> = reservedTags
         var map: [UUID: String] = [:]
@@ -105,17 +159,41 @@ public enum SingBoxConfigGenerator {
         nodes: [VPNNode],
         activeNodeID: UUID?,
         settings: VPNSettings,
-        preResolvedHosts: [String: [String]] = [:]
+        preResolvedHosts: [String: [String]] = [:],
+        geoAssets: GeoAssetAvailability = .none
     ) throws -> String {
         guard !nodes.isEmpty else {
             throw GeneratorError.noNodes
         }
 
+        let allNodesByID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let supportedNodes = nodes.filter(\.isXraySupported)
+        guard !supportedNodes.isEmpty else {
+            let reason = nodes.compactMap(\.xrayCompatibilityWarning).first
+                ?? "None of the configured nodes are supported by Xray-core v26."
+            throw GeneratorError.noSupportedNodes(reason)
+        }
+
+        if !settings.autoSelectFastest,
+           let activeNodeID,
+           let requestedActive = allNodesByID[activeNodeID],
+           !requestedActive.isXraySupported
+        {
+            let reason = requestedActive.xrayCompatibilityWarning
+                ?? "The selected node '\(requestedActive.name)' is not supported by Xray-core v26."
+            throw GeneratorError.noSupportedNodes(reason)
+        }
+
         // Build deterministic bootstrap hosts for sslip.io/nip.io/xip.io and pre-resolved servers
         var bootstrapHosts: [String: [String]] = [:]
-        for node in nodes {
-            let key = node.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !key.isEmpty, !isIPAddress(key), bootstrapHosts[key] == nil else { continue }
+        var proxyServerHostnames: [String] = []
+        for node in supportedNodes {
+            let key = cleanHost(node.server).lowercased()
+            guard !key.isEmpty, !isIPAddress(key) else { continue }
+            if !proxyServerHostnames.contains(key) {
+                proxyServerHostnames.append(key)
+            }
+            guard bootstrapHosts[key] == nil else { continue }
             if let embeddedIP = extractEmbeddedIP(from: key) {
                 bootstrapHosts[key] = [embeddedIP]
             } else if let resolved = preResolvedHosts[key] ?? preResolvedHosts[node.server] {
@@ -125,83 +203,33 @@ public enum SingBoxConfigGenerator {
                     return settings.enableIPv6 || !trimmed.contains(":")
                 }
                 if !filtered.isEmpty {
-                    var unique: [String] = []
-                    for ip in filtered where !unique.contains(ip) {
-                        unique.append(ip)
-                    }
-                    bootstrapHosts[key] = unique
+                    bootstrapHosts[key] = deduplicated(filtered)
                 }
             }
         }
 
         let nodeTagsByID = outboundTagMap(for: nodes)
-        let nodesByID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
-        var allNodeTags: [String] = []
-        var endpoints: [[String: Any]] = []
+        let supportedNodesByID = Dictionary(supportedNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var supportedNodeTags: [String] = []
         var outbounds: [[String: Any]] = []
 
-        for node in nodes {
+        for node in supportedNodes {
             guard let tag = nodeTagsByID[node.id] else { continue }
-            allNodeTags.append(tag)
-            let detourTag = resolveDetourTag(for: node, nodesByID: nodesByID, tagsByID: nodeTagsByID)
-            let serverKey = node.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let domainResolver = (detourTag == nil && bootstrapHosts[serverKey] != nil) ? "bootstrap-hosts" : nil
-
-            if node.protocol == .wireguard {
-                endpoints.append(buildWireGuardEndpoint(node: node, tag: tag, domainResolver: domainResolver, detour: detourTag))
-            } else {
-                outbounds.append(buildOutbound(node: node, tag: tag, domainResolver: domainResolver, detour: detourTag, settings: settings))
-            }
+            supportedNodeTags.append(tag)
+            let detourTag = resolveDetourTag(for: node, nodesByID: supportedNodesByID, tagsByID: nodeTagsByID)
+            outbounds.append(buildOutbound(node: node, tag: tag, detour: detourTag, settings: settings))
         }
 
-        let selectedTag: String
-        if settings.autoSelectFastest {
-            selectedTag = "auto"
-        } else if let activeNodeID, let tag = nodeTagsByID[activeNodeID] {
-            selectedTag = tag
+        let activeNodeTag: String
+        if let activeNodeID, supportedNodesByID[activeNodeID] != nil, let tag = nodeTagsByID[activeNodeID] {
+            activeNodeTag = tag
         } else {
-            selectedTag = allNodeTags[0]
+            activeNodeTag = supportedNodeTags[0]
         }
 
-        var selectorMembers: [String] = ["auto"]
-        selectorMembers.append(contentsOf: allNodeTags)
-
-        let clampedInterval = max(60, min(3600, settings.urlTestIntervalSeconds))
-        let clampedTolerance = max(10, min(1000, settings.urlTestToleranceMs))
-
-        let urlTestOutbound: [String: Any] = [
-            "type": "urltest",
-            "tag": "auto",
-            "outbounds": allNodeTags,
-            "url": validatedHTTPURL(settings.urlTestURL),
-            "interval": "\(clampedInterval)s",
-            "tolerance": clampedTolerance,
-            "idle_timeout": "30m",
-            "interrupt_exist_connections": false,
-        ]
-
-        let selectorOutbound: [String: Any] = [
-            "type": "selector",
-            "tag": "proxy",
-            "outbounds": selectorMembers,
-            "default": selectedTag,
-        ]
-
-        let directOutbound: [String: Any] = [
-            "type": "direct",
-            "tag": "direct",
-            "connect_timeout": "5s",
-            "tcp_keep_alive": "1m",
-            "tcp_keep_alive_interval": "15s",
-            "udp_fragment": true,
-        ]
-
-        outbounds.append(urlTestOutbound)
-        outbounds.append(selectorOutbound)
-        outbounds.append(directOutbound)
-
-        let useFakeIP = settings.enableFakeIP && endpoints.isEmpty
-        let (ruleSets, regionalRuleSetTags, regionalDNSSiteTags) = buildRuleSets(settings: settings)
+        let hasWireGuard = supportedNodes.contains { $0.protocol == .wireguard }
+        let useFakeIP = settings.enableFakeIP && !hasWireGuard && settings.routingMode != .direct
+        let useBalancer = settings.autoSelectFastest && settings.routingMode != .direct
 
         let bypassDomains = settings.customBypassDomains
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -209,53 +237,93 @@ public enum SingBoxConfigGenerator {
         let enabledCustomRules = settings.customRules.filter {
             $0.enabled && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
+        let speedtestDomains = effectiveSpeedtestAllowDomains(
+            bypassDomains: bypassDomains,
+            enabledCustomRules: enabledCustomRules
+        )
+
+        outbounds.append(buildDirectOutbound(settings: settings))
+        outbounds.append(buildBlockOutbound())
+        outbounds.append(buildDNSOutbound(
+            settings: settings,
+            speedtestDomains: speedtestDomains,
+            enabledCustomRules: enabledCustomRules,
+            useFakeIP: useFakeIP,
+            geoAssets: geoAssets
+        ))
 
         let dnsConfig = buildDNSConfig(
             settings: settings,
             bootstrapHosts: bootstrapHosts,
-            regionalDNSSiteTags: regionalDNSSiteTags,
+            proxyServerHostnames: proxyServerHostnames,
             bypassDomains: bypassDomains,
             enabledCustomRules: enabledCustomRules,
-            useFakeIP: useFakeIP
+            speedtestDomains: speedtestDomains,
+            useFakeIP: useFakeIP,
+            geoAssets: geoAssets
         )
 
-        let tunInbound = buildTUNInbound(settings: settings)
+        let tunInbound = buildTUNInbound(settings: settings, useFakeIP: useFakeIP)
 
-        let routeConfig = buildRouteConfig(
+        let routingConfig = buildRoutingConfig(
             settings: settings,
+            activeNodeTag: activeNodeTag,
+            supportedNodeTags: supportedNodeTags,
+            useBalancer: useBalancer,
+            useFakeIP: useFakeIP,
             bypassDomains: bypassDomains,
             enabledCustomRules: enabledCustomRules,
-            ruleSets: ruleSets,
-            regionalRuleSetTags: regionalRuleSetTags
+            speedtestDomains: speedtestDomains,
+            geoAssets: geoAssets
         )
 
-        let validLogLevel = ["trace", "debug", "info", "warn", "error", "fatal", "panic"].contains(settings.logLevel.lowercased())
-            ? settings.logLevel.lowercased()
-            : "info"
+        let logLevel = normalizeXrayLogLevel(settings.logLevel)
 
         var root: [String: Any] = [
             "log": [
-                "level": validLogLevel,
-                "timestamp": true,
+                "loglevel": logLevel,
+                "access": "none",
             ],
+            "stats": [:] as [String: Any],
+            "policy": [
+                "levels": [
+                    "0": [
+                        "handshake": 5,
+                        "connIdle": 300,
+                        "uplinkOnly": 2,
+                        "downlinkOnly": 5,
+                        "bufferSize": 128,
+                    ] as [String: Any],
+                ],
+                "system": [
+                    "statsInboundUplink": true,
+                    "statsInboundDownlink": true,
+                    "statsOutboundUplink": true,
+                    "statsOutboundDownlink": true,
+                ],
+            ] as [String: Any],
             "dns": dnsConfig,
             "inbounds": [tunInbound],
             "outbounds": outbounds,
-            "route": routeConfig,
-            "experimental": [
-                "cache_file": [
-                    "enabled": true,
-                    "store_dns": true,
-                    "store_fakeip": useFakeIP,
-                ],
-                "clash_api": [
-                    "default_mode": settings.routingMode.rawValue,
-                ],
-            ],
+            "routing": routingConfig,
         ]
 
-        if !endpoints.isEmpty {
-            root["endpoints"] = endpoints
+        if let fakeDNS = buildFakeDNS(settings: settings, useFakeIP: useFakeIP) {
+            root["fakeDns"] = fakeDNS
+        }
+
+        if useBalancer {
+            let clampedInterval = max(60, min(3600, settings.urlTestIntervalSeconds))
+            root["burstObservatory"] = [
+                "subjectSelector": supportedNodeTags,
+                "pingConfig": [
+                    "destination": validatedHTTPURL(settings.urlTestURL),
+                    "interval": "\(clampedInterval)s",
+                    "sampling": 2,
+                    "timeout": "5s",
+                    "httpMethod": "HEAD",
+                ] as [String: Any],
+            ] as [String: Any]
         }
 
         return try serialize(root)
@@ -277,32 +345,223 @@ public enum SingBoxConfigGenerator {
         return false
     }
 
-    /// Normalizes a raw sing-box JSON subscription payload so it includes a TUN inbound
-    /// and matches the user's selected clash_api default_mode.
-    public static func normalizeRawSingBoxConfig(_ rawJSON: String, settings: VPNSettings) throws -> String {
+    /// Normalizes a raw Xray JSON payload for iOS `NEPacketTunnelProvider` and Xray-core v26.12.22 compatibility:
+    /// ensures `tun-in` (without macOS auto-route keys), enables stats/policy telemetry, upgrades legacy
+    /// `vnext`/`servers`/`blackhole`/`proxySettings`/`allowInsecure`/`wsSettings.headers.Host`, and replaces
+    /// `geoip:private` with explicit CIDRs when `geoip.dat` is unavailable.
+    public static func normalizeRawXrayConfig(
+        _ rawJSON: String,
+        settings: VPNSettings,
+        geoAssets: GeoAssetAvailability = .none
+    ) throws -> String {
         guard let data = rawJSON.data(using: .utf8),
               var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else {
             throw GeneratorError.serializationFailed
         }
 
-        var inbounds = (root["inbounds"] as? [[String: Any]]) ?? []
-        let hasTun = inbounds.contains { ($0["type"] as? String)?.lowercased() == "tun" }
-        if !hasTun {
-            inbounds.insert(buildTUNInbound(settings: settings), at: 0)
-            root["inbounds"] = inbounds
+        // 1. Log & stats/policy telemetry
+        var logDict = (root["log"] as? [String: Any]) ?? [:]
+        let existingLevel = (logDict["loglevel"] as? String) ?? settings.logLevel
+        logDict["loglevel"] = normalizeXrayLogLevel(existingLevel)
+        if logDict["access"] == nil {
+            logDict["access"] = "none"
+        }
+        root["log"] = logDict
+
+        if root["stats"] == nil {
+            root["stats"] = [:] as [String: Any]
         }
 
-        var experimental = (root["experimental"] as? [String: Any]) ?? [:]
-        var clashAPI = (experimental["clash_api"] as? [String: Any]) ?? [:]
-        clashAPI["default_mode"] = settings.routingMode.rawValue
-        experimental["clash_api"] = clashAPI
-        if experimental["cache_file"] == nil {
-            experimental["cache_file"] = ["enabled": true]
+        var policy = (root["policy"] as? [String: Any]) ?? [:]
+        var systemPolicy = (policy["system"] as? [String: Any]) ?? [:]
+        systemPolicy["statsInboundUplink"] = true
+        systemPolicy["statsInboundDownlink"] = true
+        systemPolicy["statsOutboundUplink"] = true
+        systemPolicy["statsOutboundDownlink"] = true
+        policy["system"] = systemPolicy
+        root["policy"] = policy
+
+        // 2. TUN inbound normalization for iOS
+        let hasFakeDNS = root["fakeDns"] != nil || root["fakedns"] != nil
+        var inbounds = (root["inbounds"] as? [[String: Any]]) ?? []
+        if let tunIndex = inbounds.firstIndex(where: { ($0["protocol"] as? String)?.lowercased() == "tun" }) {
+            var tun = inbounds[tunIndex]
+            if (tun["tag"] as? String)?.isEmpty ?? true {
+                tun["tag"] = "tun-in"
+            }
+            var tunSettings = (tun["settings"] as? [String: Any]) ?? [:]
+            tunSettings["name"] = "utun0"
+            tunSettings["mtu"] = effectiveTUNMTU(for: settings)
+            tunSettings["userLevel"] = 0
+            tunSettings.removeValue(forKey: "autoOutboundsInterface")
+            tunSettings.removeValue(forKey: "autoSystemRoutingTable")
+            tun["settings"] = tunSettings
+            inbounds[tunIndex] = tun
+        } else {
+            inbounds.insert(buildTUNInbound(settings: settings, useFakeIP: hasFakeDNS), at: 0)
         }
-        root["experimental"] = experimental
+        root["inbounds"] = inbounds
+
+        // 3. Upgrade legacy Xray outbounds to v26.12.22 schema
+        if let rawOutbounds = root["outbounds"] as? [[String: Any]] {
+            root["outbounds"] = rawOutbounds.map { normalizeRawOutbound($0) }
+        }
+
+        // 4. Replace geoip:private in routing rules when geoip.dat is absent
+        if !geoAssets.hasGeoIP,
+           var routing = root["routing"] as? [String: Any],
+           var rules = routing["rules"] as? [[String: Any]]
+        {
+            for idx in rules.indices {
+                if let ipList = rules[idx]["ip"] as? [String],
+                   ipList.contains(where: { $0.lowercased() == "geoip:private" })
+                {
+                    var expanded: [String] = []
+                    for entry in ipList {
+                        if entry.lowercased() == "geoip:private" {
+                            expanded.append(contentsOf: privateNetworkCIDRs)
+                        } else {
+                            expanded.append(entry)
+                        }
+                    }
+                    rules[idx]["ip"] = deduplicated(expanded)
+                }
+            }
+            routing["rules"] = rules
+            root["routing"] = routing
+        }
 
         return try serialize(root)
+    }
+
+    private static func normalizeRawOutbound(_ outbound: [String: Any]) -> [String: Any] {
+        var copy = outbound
+        let proto = (copy["protocol"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+
+        if proto == "blackhole" {
+            copy["protocol"] = "freedom"
+            copy["settings"] = [
+                "firewall": [["action": "block"]],
+            ]
+            copy.removeValue(forKey: "streamSettings")
+            copy.removeValue(forKey: "proxySettings")
+            return copy
+        }
+
+        var settings = (copy["settings"] as? [String: Any]) ?? [:]
+        var stream = (copy["streamSettings"] as? [String: Any]) ?? [:]
+        var sockopt = (stream["sockopt"] as? [String: Any]) ?? [:]
+
+        // Migrate removed proxySettings.tag -> streamSettings.sockopt.dialerProxy
+        if let proxySettings = copy["proxySettings"] as? [String: Any],
+           let detourTag = proxySettings["tag"] as? String,
+           !detourTag.isEmpty
+        {
+            if sockopt["dialerProxy"] == nil {
+                sockopt["dialerProxy"] = detourTag
+            }
+        }
+        copy.removeValue(forKey: "proxySettings")
+
+        // Flatten removed vnext / servers arrays
+        switch proto {
+        case "vless", "vmess":
+            if let vnext = (settings["vnext"] as? [[String: Any]])?.first {
+                var flat: [String: Any] = [:]
+                if let addr = vnext["address"] { flat["address"] = addr }
+                if let port = vnext["port"] { flat["port"] = port }
+                if let user = (vnext["users"] as? [[String: Any]])?.first {
+                    if let id = user["id"] { flat["id"] = id }
+                    if proto == "vless" {
+                        flat["encryption"] = (user["encryption"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "none"
+                        if let flow = user["flow"] as? String, !flow.isEmpty { flat["flow"] = flow }
+                    } else {
+                        flat["security"] = (user["security"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "auto"
+                    }
+                }
+                settings = flat
+            }
+        case "trojan":
+            if let srv = (settings["servers"] as? [[String: Any]])?.first {
+                var flat: [String: Any] = [:]
+                if let addr = srv["address"] { flat["address"] = addr }
+                if let port = srv["port"] { flat["port"] = port }
+                if let pw = srv["password"] { flat["password"] = pw }
+                settings = flat
+            }
+        case "shadowsocks":
+            if let srv = (settings["servers"] as? [[String: Any]])?.first {
+                var flat: [String: Any] = [:]
+                if let addr = srv["address"] { flat["address"] = addr }
+                if let port = srv["port"] { flat["port"] = port }
+                if let method = srv["method"] { flat["method"] = method }
+                if let pw = srv["password"] { flat["password"] = pw }
+                settings = flat
+            }
+        case "socks", "http":
+            if let srv = (settings["servers"] as? [[String: Any]])?.first {
+                var flat: [String: Any] = [:]
+                if let addr = srv["address"] { flat["address"] = addr }
+                if let port = srv["port"] { flat["port"] = port }
+                if let user = (srv["users"] as? [[String: Any]])?.first {
+                    if let u = user["user"] as? String, !u.isEmpty { flat["user"] = u }
+                    if let p = user["pass"] as? String, !p.isEmpty { flat["pass"] = p }
+                }
+                settings = flat
+            }
+        case "wireguard":
+            settings["noKernelTun"] = true
+        case "freedom":
+            if let ds = settings["domainStrategy"] as? String, !ds.isEmpty {
+                settings.removeValue(forKey: "domainStrategy")
+                if sockopt["domainStrategy"] == nil {
+                    sockopt["domainStrategy"] = ds
+                }
+            }
+        default:
+            break
+        }
+        copy["settings"] = settings
+
+        // Strip removed allowInsecure from tlsSettings
+        if var tlsSettings = stream["tlsSettings"] as? [String: Any] {
+            tlsSettings.removeValue(forKey: "allowInsecure")
+            stream["tlsSettings"] = tlsSettings
+        }
+
+        // Hoist Host out of wsSettings.headers / httpupgradeSettings.headers
+        for key in ["wsSettings", "httpupgradeSettings"] {
+            if var transportDict = stream[key] as? [String: Any],
+               var headers = transportDict["headers"] as? [String: Any]
+            {
+                if let hostKey = headers.keys.first(where: { $0.caseInsensitiveCompare("Host") == .orderedSame }) {
+                    if (transportDict["host"] as? String)?.isEmpty ?? true,
+                       let hostVal = headers[hostKey] as? String, !hostVal.isEmpty
+                    {
+                        transportDict["host"] = hostVal
+                    }
+                    headers.removeValue(forKey: hostKey)
+                    if headers.isEmpty {
+                        transportDict.removeValue(forKey: "headers")
+                    } else {
+                        transportDict["headers"] = headers
+                    }
+                    stream[key] = transportDict
+                }
+            }
+        }
+
+        if !sockopt.isEmpty {
+            stream["sockopt"] = sockopt
+        }
+        if !stream.isEmpty {
+            copy["streamSettings"] = stream
+        }
+
+        // Remove legacy ignored top-level mux block
+        copy.removeValue(forKey: "mux")
+        return copy
     }
 
     // MARK: - Validation & Normalization Helpers
@@ -425,11 +684,47 @@ public enum SingBoxConfigGenerator {
     }
 
     internal static func isIPAddress(_ value: String) -> Bool {
+        let cleaned = cleanHost(value)
         var ipv4 = in_addr()
-        if inet_pton(AF_INET, value, &ipv4) == 1 { return true }
+        if inet_pton(AF_INET, cleaned, &ipv4) == 1 { return true }
         var ipv6 = in6_addr()
-        if inet_pton(AF_INET6, value, &ipv6) == 1 { return true }
+        if inet_pton(AF_INET6, cleaned, &ipv6) == 1 { return true }
         return false
+    }
+
+    internal static func cleanHost(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    }
+
+    internal static func deduplicated(_ items: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for item in items where !item.isEmpty && seen.insert(item).inserted {
+            result.append(item)
+        }
+        return result
+    }
+
+    internal static func normalizeXrayLogLevel(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "trace", "debug":
+            return "debug"
+        case "info":
+            return "info"
+        case "warn", "warning":
+            return "warning"
+        case "error", "fatal", "panic":
+            return "error"
+        case "none", "off":
+            return "none"
+        default:
+            return "info"
+        }
+    }
+
+    private static func isBuiltInTagPrefix(_ candidate: String) -> Bool {
+        builtInOutboundTags.contains { $0.hasPrefix(candidate) }
     }
 
     private static func makeUniqueTag(from name: String, fallback: String, used: inout Set<String>) -> String {
@@ -437,7 +732,7 @@ public enum SingBoxConfigGenerator {
         let base = trimmed.isEmpty ? fallback : trimmed
         var candidate = base
         var counter = 2
-        while used.contains(candidate) {
+        while used.contains(candidate) || isBuiltInTagPrefix(candidate) {
             candidate = "\(base) (\(counter))"
             counter += 1
         }
@@ -474,7 +769,8 @@ public enum SingBoxConfigGenerator {
             comps.user = node.uuid ?? ""
             comps.host = node.server
             comps.port = node.port
-            var items: [URLQueryItem] = [URLQueryItem(name: "encryption", value: "none")]
+            let encryptionVal = (node.vlessEncryption?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "none"
+            var items: [URLQueryItem] = [URLQueryItem(name: "encryption", value: encryptionVal)]
             if let flow = node.flow, !flow.isEmpty {
                 items.append(URLQueryItem(name: "flow", value: flow))
             }
@@ -485,8 +781,20 @@ public enum SingBoxConfigGenerator {
                     if let sid = tls.realityShortId, !sid.isEmpty {
                         items.append(URLQueryItem(name: "sid", value: sid))
                     }
+                    if let spx = tls.realitySpiderX, !spx.isEmpty {
+                        items.append(URLQueryItem(name: "spx", value: spx))
+                    }
+                    if let pqv = tls.realityMldsa65Verify, !pqv.isEmpty {
+                        items.append(URLQueryItem(name: "pqv", value: pqv))
+                    }
                 } else {
                     items.append(URLQueryItem(name: "security", value: "tls"))
+                    if let pcs = tls.pinnedPeerCertSha256, !pcs.isEmpty {
+                        items.append(URLQueryItem(name: "pcs", value: pcs))
+                    }
+                    if let vcn = tls.verifyPeerCertByName, !vcn.isEmpty {
+                        items.append(URLQueryItem(name: "vcn", value: vcn))
+                    }
                 }
                 if let sni = tls.serverName, !sni.isEmpty {
                     items.append(URLQueryItem(name: "sni", value: sni))
@@ -522,6 +830,9 @@ public enum SingBoxConfigGenerator {
             if let fp = node.tls?.fingerprint, !fp.isEmpty { dict["fp"] = fp }
             if let hostHeader = node.transport?.host, !hostHeader.isEmpty { dict["host"] = hostHeader }
             if let path = node.transport?.path ?? node.transport?.serviceName, !path.isEmpty { dict["path"] = path }
+            if let headerType = node.transport?.kcpHeaderType ?? node.transport?.tcpHeaderType, !headerType.isEmpty {
+                dict["type"] = headerType
+            }
             if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) {
                 return "vmess://\(data.base64EncodedString())"
             }
@@ -535,7 +846,27 @@ public enum SingBoxConfigGenerator {
             comps.port = node.port
             var items: [URLQueryItem] = []
             if let tls = node.tls, tls.enabled {
-                items.append(URLQueryItem(name: "security", value: "tls"))
+                if let pbk = tls.realityPublicKey, !pbk.isEmpty {
+                    items.append(URLQueryItem(name: "security", value: "reality"))
+                    items.append(URLQueryItem(name: "pbk", value: pbk))
+                    if let sid = tls.realityShortId, !sid.isEmpty {
+                        items.append(URLQueryItem(name: "sid", value: sid))
+                    }
+                    if let spx = tls.realitySpiderX, !spx.isEmpty {
+                        items.append(URLQueryItem(name: "spx", value: spx))
+                    }
+                    if let pqv = tls.realityMldsa65Verify, !pqv.isEmpty {
+                        items.append(URLQueryItem(name: "pqv", value: pqv))
+                    }
+                } else {
+                    items.append(URLQueryItem(name: "security", value: "tls"))
+                    if let pcs = tls.pinnedPeerCertSha256, !pcs.isEmpty {
+                        items.append(URLQueryItem(name: "pcs", value: pcs))
+                    }
+                    if let vcn = tls.verifyPeerCertByName, !vcn.isEmpty {
+                        items.append(URLQueryItem(name: "vcn", value: vcn))
+                    }
+                }
                 if let sni = tls.serverName, !sni.isEmpty {
                     items.append(URLQueryItem(name: "sni", value: sni))
                 }
@@ -568,6 +899,12 @@ public enum SingBoxConfigGenerator {
             var items: [URLQueryItem] = []
             if let sni = node.tls?.serverName, !sni.isEmpty {
                 items.append(URLQueryItem(name: "sni", value: sni))
+            }
+            if let pcs = node.tls?.pinnedPeerCertSha256, !pcs.isEmpty {
+                items.append(URLQueryItem(name: "pcs", value: pcs))
+            }
+            if let vcn = node.tls?.verifyPeerCertByName, !vcn.isEmpty {
+                items.append(URLQueryItem(name: "vcn", value: vcn))
             }
             if node.tls?.insecure == true {
                 items.append(URLQueryItem(name: "insecure", value: "1"))
@@ -750,10 +1087,24 @@ public enum SingBoxConfigGenerator {
     }
 
     private static func appendTransportItems(_ transport: VPNTransportConfig?, into items: inout [URLQueryItem]) {
-        guard let transport, transport.type != .tcp else {
+        guard let transport else {
             items.append(URLQueryItem(name: "type", value: "tcp"))
             return
         }
+        if transport.type == .tcp {
+            items.append(URLQueryItem(name: "type", value: "tcp"))
+            if let hdr = transport.tcpHeaderType, !hdr.isEmpty, hdr.lowercased() != "none" {
+                items.append(URLQueryItem(name: "headerType", value: hdr))
+                if let host = transport.host, !host.isEmpty {
+                    items.append(URLQueryItem(name: "host", value: host))
+                }
+                if let path = transport.path, !path.isEmpty {
+                    items.append(URLQueryItem(name: "path", value: path))
+                }
+            }
+            return
+        }
+
         items.append(URLQueryItem(name: "type", value: transport.type.rawValue))
         if let host = transport.host, !host.isEmpty {
             items.append(URLQueryItem(name: "host", value: host))
@@ -767,22 +1118,48 @@ public enum SingBoxConfigGenerator {
         if let svc = transport.serviceName, !svc.isEmpty {
             items.append(URLQueryItem(name: "serviceName", value: svc))
         }
+        if transport.type == .xhttp {
+            if let mode = transport.xhttpMode, !mode.isEmpty {
+                items.append(URLQueryItem(name: "mode", value: mode))
+            }
+            if let extra = transport.xhttpExtra, !extra.isEmpty {
+                items.append(URLQueryItem(name: "extra", value: extra))
+            }
+        }
+        if transport.type == .kcp {
+            if let seed = transport.kcpSeed, !seed.isEmpty {
+                items.append(URLQueryItem(name: "seed", value: seed))
+            }
+            if let hdr = transport.kcpHeaderType, !hdr.isEmpty, hdr.lowercased() != "none" {
+                items.append(URLQueryItem(name: "headerType", value: hdr))
+            }
+        }
     }
 
     // MARK: - Secret Redaction
 
     private static let sensitiveJSONKeys: Set<String> = [
+        "id",
         "uuid",
         "password",
+        "pass",
+        "auth",
+        "secretkey",
+        "privatekey",
         "private_key",
-        "pre_shared_key",
+        "publickey",
         "public_key",
+        "presharedkey",
+        "pre_shared_key",
+        "shortid",
         "short_id",
         "token",
         "access_token",
         "license",
         "license_key",
         "client_id",
+        "seed",
+        "mldsa65verify",
     ]
 
     /// Replaces sensitive credential fields with bullet masks for safe UI preview or sharing.
@@ -803,9 +1180,23 @@ public enum SingBoxConfigGenerator {
 
     private static func redactValue(_ value: Any) -> Any {
         if let dict = value as? [String: Any] {
+            let isMKCPLegacy = (dict["type"] as? String)?.lowercased() == "mkcp-legacy"
             var copy: [String: Any] = [:]
             for (k, v) in dict {
-                if sensitiveJSONKeys.contains(k.lowercased()), let str = v as? String, !str.isEmpty {
+                let lowerKey = k.lowercased()
+                if isMKCPLegacy, lowerKey == "settings", var maskSettings = v as? [String: Any] {
+                    if let seedVal = maskSettings["value"] as? String, !seedVal.isEmpty {
+                        maskSettings["value"] = "••••••••"
+                    }
+                    copy[k] = redactValue(maskSettings)
+                } else if lowerKey == "encryption", let str = v as? String {
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty && trimmed.lowercased() != "none" {
+                        copy[k] = "••••••••"
+                    } else {
+                        copy[k] = v
+                    }
+                } else if sensitiveJSONKeys.contains(lowerKey), let str = v as? String, !str.isEmpty {
                     copy[k] = "••••••••"
                 } else {
                     copy[k] = redactValue(v)

@@ -1,0 +1,486 @@
+package xray
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	ipcMaxRequestBodyBytes = 1 << 20 // 1 MiB
+	ipcDefaultClientTimout = 5 * time.Second
+	ipcLongClientTimeout   = 30 * time.Second
+)
+
+type ipcServer struct {
+	mu         sync.Mutex
+	opts       SetupOptions
+	listener   net.Listener
+	server     *http.Server
+	socketPath string
+
+	clientMu         sync.Mutex
+	cachedSocketPath string
+	cachedPort       int32
+	cachedTransport  *http.Transport
+}
+
+var globalIPC = &ipcServer{}
+
+func (s *ipcServer) configure(opts SetupOptions) {
+	s.mu.Lock()
+	s.opts = opts
+	s.mu.Unlock()
+
+	s.clientMu.Lock()
+	if s.cachedTransport != nil && (s.cachedSocketPath != opts.IPCSocketPath || s.cachedPort != opts.IPCListenPort) {
+		s.cachedTransport.CloseIdleConnections()
+		s.cachedTransport = nil
+	}
+	s.clientMu.Unlock()
+}
+
+func (s *ipcServer) start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.server != nil {
+		s.stopLocked()
+	}
+
+	opts := s.opts
+	var (
+		ln          net.Listener
+		err         error
+		sockPath    string
+		requireAuth bool
+	)
+
+	if strings.TrimSpace(opts.IPCSocketPath) != "" {
+		sockPath = opts.IPCSocketPath
+		if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+			return fmt.Errorf("ipc start: mkdir: %w", err)
+		}
+		_ = os.Remove(sockPath)
+		ln, err = net.Listen("unix", sockPath)
+		if err != nil {
+			return fmt.Errorf("ipc start: listen unix %q: %w", sockPath, err)
+		}
+		if chmodErr := os.Chmod(sockPath, 0o600); chmodErr != nil {
+			_ = ln.Close()
+			_ = os.Remove(sockPath)
+			return fmt.Errorf("ipc start: chmod socket: %w", chmodErr)
+		}
+		requireAuth = strings.TrimSpace(opts.IPCSecret) != ""
+	} else if opts.IPCListenPort > 0 {
+		if strings.TrimSpace(opts.IPCSecret) == "" {
+			return fmt.Errorf("ipc start: loopback TCP requires non-empty ipcSecret")
+		}
+		addr := fmt.Sprintf("127.0.0.1:%d", opts.IPCListenPort)
+		ln, err = net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("ipc start: listen tcp %s: %w", addr, err)
+		}
+		requireAuth = true
+	} else {
+		return fmt.Errorf("ipc start: neither ipcSocketPath nor ipcListenPort is configured")
+	}
+
+	secret := opts.IPCSecret
+	mux := s.buildMux()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requireAuth && !authorizeBearer(r.Header.Get("Authorization"), secret) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      35 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+
+	s.listener = ln
+	s.server = srv
+	s.socketPath = sockPath
+
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+
+	return nil
+}
+
+func (s *ipcServer) stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopLocked()
+}
+
+func (s *ipcServer) stopLocked() {
+	if s.server != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.server.Shutdown(ctx)
+		cancel()
+		s.server = nil
+	}
+	if s.listener != nil {
+		_ = s.listener.Close()
+		s.listener = nil
+	}
+	if s.socketPath != "" {
+		_ = os.Remove(s.socketPath)
+		s.socketPath = ""
+	}
+}
+
+func (s *ipcServer) buildMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/status", s.handleStatus)
+	mux.HandleFunc("/v1/logs", s.handleLogs)
+	mux.HandleFunc("/v1/logs/clear", s.handleLogsClear)
+	mux.HandleFunc("/v1/connections", s.handleConnections)
+	mux.HandleFunc("/v1/connections/close", s.handleConnectionsClose)
+	mux.HandleFunc("/v1/connections/close-all", s.handleConnectionsCloseAll)
+	mux.HandleFunc("/v1/select", s.handleSelect)
+	mux.HandleFunc("/v1/mode", s.handleMode)
+	mux.HandleFunc("/v1/urltest", s.handleURLTest)
+	mux.HandleFunc("/v1/stun", s.handleSTUN)
+	return mux
+}
+
+func (s *ipcServer) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, globalEngine.status())
+}
+
+func (s *ipcServer) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w)
+		return
+	}
+	var since int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("since")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed >= 0 {
+			since = parsed
+		}
+	}
+	entries, lastSeq := globalLogBuffer.Since(since)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries": entries,
+		"lastSeq": lastSeq,
+	})
+}
+
+func (s *ipcServer) handleLogsClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w)
+		return
+	}
+	globalLogBuffer.Clear()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *ipcServer) handleConnections(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w)
+		return
+	}
+	conns, activeCount := globalEngine.connections()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"connections": conns,
+		"activeCount": activeCount,
+	})
+}
+
+func (s *ipcServer) handleConnectionsClose(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w)
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.ID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "id is required"})
+		return
+	}
+	ok := globalEngine.closeConnection(req.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": ok})
+}
+
+func (s *ipcServer) handleConnectionsCloseAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w)
+		return
+	}
+	closed, canceled := globalEngine.closeAllConnections()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"closed":   closed,
+		"canceled": canceled,
+	})
+}
+
+func (s *ipcServer) handleSelect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w)
+		return
+	}
+	var req struct {
+		Tag string `json:"tag"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	selected, err := globalEngine.selectOutbound(req.Tag)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"selectedTag": selected,
+	})
+}
+
+func (s *ipcServer) handleMode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w)
+		return
+	}
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	active, err := globalEngine.setMode(req.Mode)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"activeMode": active,
+	})
+}
+
+func (s *ipcServer) handleURLTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w)
+		return
+	}
+	var req struct {
+		URL       string   `json:"url"`
+		TimeoutMs int      `json:"timeoutMs"`
+		Tags      []string `json:"tags"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil && err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	delays, err := runInTunnelURLTest(r.Context(), req.URL, req.TimeoutMs, req.Tags)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"delays":     map[string]int{},
+			"testedAtMs": time.Now().UnixMilli(),
+			"error":      err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"delays":     delays,
+		"testedAtMs": time.Now().UnixMilli(),
+	})
+}
+
+func (s *ipcServer) handleSTUN(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w)
+		return
+	}
+	var req struct {
+		Server      string `json:"server"`
+		OutboundTag string `json:"outboundTag"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil && err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	res := runInTunnelSTUNTest(r.Context(), req.Server, req.OutboundTag)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *ipcServer) getTransport(opts SetupOptions) (*http.Transport, string, error) {
+	s.clientMu.Lock()
+	defer s.clientMu.Unlock()
+
+	sockPath := strings.TrimSpace(opts.IPCSocketPath)
+	var baseURL string
+	if sockPath != "" {
+		baseURL = "http://unix"
+	} else if opts.IPCListenPort > 0 {
+		baseURL = fmt.Sprintf("http://127.0.0.1:%d", opts.IPCListenPort)
+	} else {
+		return nil, "", fmt.Errorf("ipc request: no IPC socket or loopback port configured")
+	}
+
+	if s.cachedTransport != nil && s.cachedSocketPath == sockPath && s.cachedPort == opts.IPCListenPort {
+		return s.cachedTransport, baseURL, nil
+	}
+
+	var tr *http.Transport
+	if sockPath != "" {
+		capturedPath := sockPath
+		tr = &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", capturedPath)
+			},
+			MaxIdleConns:        4,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     30 * time.Second,
+		}
+	} else {
+		tr = &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout: 3 * time.Second,
+			}).DialContext,
+			MaxIdleConns:        4,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     30 * time.Second,
+		}
+	}
+
+	if s.cachedTransport != nil {
+		s.cachedTransport.CloseIdleConnections()
+	}
+	s.cachedTransport = tr
+	s.cachedSocketPath = sockPath
+	s.cachedPort = opts.IPCListenPort
+	return tr, baseURL, nil
+}
+
+func (s *ipcServer) request(method, path, bodyJSON string) ([]byte, error) {
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	path = strings.TrimSpace(path)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+
+	s.mu.Lock()
+	opts := s.opts
+	s.mu.Unlock()
+
+	tr, baseURL, err := s.getTransport(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	timeout := ipcDefaultClientTimout
+	if strings.HasPrefix(path, "/v1/urltest") || strings.HasPrefix(path, "/v1/stun") {
+		timeout = ipcLongClientTimeout
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	var bodyReader io.Reader
+	if bodyJSON != "" {
+		bodyReader = bytes.NewBufferString(bodyJSON)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, bodyReader)
+	if err != nil {
+		return nil, fmt.Errorf("ipc request: %w", err)
+	}
+	if bodyJSON != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if strings.TrimSpace(opts.IPCSecret) != "" {
+		req.Header.Set("Authorization", "Bearer "+opts.IPCSecret)
+	}
+
+	client := &http.Client{Transport: tr}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("ipc %s %s: %w", method, path, err)
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("ipc %s %s: read body: %w", method, path, err)
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("ipc %s %s: HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	return data, nil
+}
+
+func authorizeBearer(headerVal, expectedSecret string) bool {
+	if expectedSecret == "" {
+		return false
+	}
+	const prefix = "Bearer "
+	if !strings.HasPrefix(headerVal, prefix) {
+		return false
+	}
+	provided := headerVal[len(prefix):]
+	if len(provided) != len(expectedSecret) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expectedSecret)) == 1
+}
+
+func decodeJSONBody(r *http.Request, dst any) error {
+	if r.Body == nil {
+		return io.EOF
+	}
+	limited := io.LimitReader(r.Body, ipcMaxRequestBodyBytes)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return io.EOF
+	}
+	return json.Unmarshal(trimmed, dst)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeMethodNotAllowed(w http.ResponseWriter) {
+	writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+}

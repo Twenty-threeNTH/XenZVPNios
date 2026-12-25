@@ -146,7 +146,7 @@ enum DeviceHardwareInfo {
                 tunMTU: mtu,
                 urlTestIntervalSeconds: 600,
                 liveActivityEnabled: false,
-                summary: "Tuned for lower memory & power usage: System stack, MTU \(mtuLabel), 10m urltest, Live Activity off."
+                summary: "Tuned for lower memory & power usage: Xray-core v26.12.22 lightweight TUN stack, MTU \(mtuLabel), 10m urltest, Live Activity off."
             )
         }
         return HardwareTuningRecommendation(
@@ -154,7 +154,7 @@ enum DeviceHardwareInfo {
             tunMTU: mtu,
             urlTestIntervalSeconds: 300,
             liveActivityEnabled: true,
-            summary: "Tuned for Apple Silicon performance: System stack, MTU \(mtuLabel), 5m urltest."
+            summary: "Tuned for Apple Silicon performance: Xray-core v26.12.22 lightweight TUN stack, MTU \(mtuLabel), 5m urltest."
         )
     }
 

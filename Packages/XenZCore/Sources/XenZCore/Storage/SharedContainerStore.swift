@@ -151,6 +151,31 @@ public final class SharedContainerStore: @unchecked Sendable {
         baseDirectory.appendingPathComponent("command.sock")
     }
 
+    public var ipcSocketURL: URL {
+        commandSocketURL
+    }
+
+    public var geoIPURL: URL {
+        workingDirectory.appendingPathComponent("geoip.dat")
+    }
+
+    public var geoSiteURL: URL {
+        workingDirectory.appendingPathComponent("geosite.dat")
+    }
+
+    public var geoAssetAvailability: XrayConfigGenerator.GeoAssetAvailability {
+        lock.lock()
+        defer { lock.unlock() }
+        let hasGeoIP = Self.nonEmptyFileExists(at: geoIPURL, fileManager: fileManager)
+        let hasGeoSite = Self.nonEmptyFileExists(at: geoSiteURL, fileManager: fileManager)
+        let codes = hasGeoIP ? Self.scanGeoIPCountryCodes(at: geoIPURL) : nil
+        return XrayConfigGenerator.GeoAssetAvailability(
+            hasGeoIP: hasGeoIP,
+            hasGeoSite: hasGeoSite,
+            geoIPCountryCodes: codes
+        )
+    }
+
     /// Uses loopback TCP when App Group container is unavailable or Unix socket path approaches the 104-byte limit.
     public var usesLoopbackIPC: Bool {
         !isUsingAppGroup || commandSocketURL.path.utf8.count >= 100
@@ -513,5 +538,116 @@ public final class SharedContainerStore: @unchecked Sendable {
         }
 
         return ("\(fallbackMainID).tunnel", false)
+    }
+
+    // MARK: - Geo Asset Inspection
+
+    private static func nonEmptyFileExists(at url: URL, fileManager: FileManager) -> Bool {
+        guard fileManager.fileExists(atPath: url.path),
+              let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber
+        else {
+            return false
+        }
+        return size.int64Value > 0
+    }
+
+    /// Scans Xray `geoip.dat` (`GeoIPList`) protobuf entries for available country/category codes.
+    /// Returns `nil` when the file is not a valid `GeoIPList` protobuf (e.g. unit test fixtures).
+    private static func scanGeoIPCountryCodes(at url: URL) -> Set<String>? {
+        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]), !data.isEmpty else {
+            return nil
+        }
+        return data.withUnsafeBytes { rawBuffer -> Set<String>? in
+            guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            let count = rawBuffer.count
+
+            func readVarint(_ idx: inout Int, limit: Int) -> UInt64? {
+                var value: UInt64 = 0
+                var shift: UInt64 = 0
+                while idx < limit {
+                    let byte = base[idx]
+                    idx += 1
+                    value |= UInt64(byte & 0x7F) << shift
+                    if (byte & 0x80) == 0 {
+                        return value
+                    }
+                    shift += 7
+                    if shift >= 64 {
+                        return nil
+                    }
+                }
+                return nil
+            }
+
+            func skipField(wireType: UInt64, idx: inout Int, limit: Int) -> Bool {
+                switch wireType {
+                case 0:
+                    return readVarint(&idx, limit: limit) != nil
+                case 1:
+                    guard limit - idx >= 8 else { return false }
+                    idx += 8
+                    return true
+                case 2:
+                    guard let len = readVarint(&idx, limit: limit),
+                          len <= UInt64(limit - idx)
+                    else {
+                        return false
+                    }
+                    idx += Int(len)
+                    return true
+                case 5:
+                    guard limit - idx >= 4 else { return false }
+                    idx += 4
+                    return true
+                default:
+                    return false
+                }
+            }
+
+            var codes: Set<String> = []
+            var offset = 0
+            while offset < count {
+                guard let tag = readVarint(&offset, limit: count) else { return nil }
+                let fieldNumber = tag >> 3
+                let wireType = tag & 0x07
+                if fieldNumber == 1 && wireType == 2 {
+                    guard let entryLen = readVarint(&offset, limit: count),
+                          entryLen <= UInt64(count - offset)
+                    else {
+                        return nil
+                    }
+                    let entryEnd = offset + Int(entryLen)
+                    var sub = offset
+                    while sub < entryEnd {
+                        guard let subTag = readVarint(&sub, limit: entryEnd) else { break }
+                        let subField = subTag >> 3
+                        let subWire = subTag & 0x07
+                        if subField == 1 && subWire == 2 {
+                            guard let strLen = readVarint(&sub, limit: entryEnd),
+                                  strLen <= UInt64(entryEnd - sub)
+                            else {
+                                break
+                            }
+                            let len = Int(strLen)
+                            if (1...32).contains(len) {
+                                let slice = UnsafeBufferPointer(start: base.advanced(by: sub), count: len)
+                                if slice.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A) || $0 == 0x2D || $0 == 0x5F || $0 == 0x40 }) {
+                                    let code = String(decoding: slice, as: UTF8.self).lowercased()
+                                    codes.insert(code)
+                                }
+                            }
+                            break
+                        } else if !skipField(wireType: subWire, idx: &sub, limit: entryEnd) {
+                            break
+                        }
+                    }
+                    offset = entryEnd
+                } else if !skipField(wireType: wireType, idx: &offset, limit: count) {
+                    return nil
+                }
+            }
+            return codes.isEmpty ? nil : codes
+        }
     }
 }

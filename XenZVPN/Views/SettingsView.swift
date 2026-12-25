@@ -1,5 +1,5 @@
 import AppIntents
-import Libbox
+import LibXray
 import SwiftUI
 import UIKit
 import UserNotifications
@@ -32,8 +32,7 @@ struct SettingsView: View {
 
     private var activeSpeedPreset: SpeedPreset? {
         let s = subscriptionService.settings
-        if s.tunStack == .system &&
-            s.tunMTU == 1360 &&
+        if s.tunMTU == 1360 &&
             s.blockQUIC == true &&
             s.enableFakeIP == true &&
             s.enableTCPFastOpen == false &&
@@ -43,8 +42,7 @@ struct SettingsView: View {
         {
             return .lowLatency
         }
-        if s.tunStack == .system &&
-            s.tunMTU == 0 &&
+        if s.tunMTU == 0 &&
             s.blockQUIC == true &&
             s.enableFakeIP == false &&
             s.enableTCPFastOpen == false &&
@@ -54,8 +52,7 @@ struct SettingsView: View {
         {
             return .balanced
         }
-        if s.tunStack == .mixed &&
-            s.tunMTU == 1280 &&
+        if s.tunMTU == 1280 &&
             s.blockQUIC == false &&
             s.enableFakeIP == false &&
             s.enableTCPFastOpen == false &&
@@ -162,11 +159,7 @@ struct SettingsView: View {
                         }
                     }
 
-                    Picker("TUN Stack", selection: binding(\.tunStack)) {
-                        ForEach(TUNStack.allCases) { stack in
-                            Text(stack.displayName).tag(stack)
-                        }
-                    }
+                    infoRow("TUN Stack", "Xray Lightweight (kqueue)")
 
                     Toggle("Auto TUN MTU (4064)", isOn: Binding(
                         get: { subscriptionService.settings.tunMTU == 0 },
@@ -223,14 +216,13 @@ struct SettingsView: View {
                 } header: {
                     Text("Routing & Tunnel")
                 } footer: {
-                    Text("Auto MTU uses 4064 bytes for optimal iOS utun throughput. Bypass Apple Push & System Services keeps APNs, iCloud/push, and iOS Software Updates direct.")
+                    Text("Auto MTU uses 4064 bytes for optimal iOS utun throughput on Xray-core's native lightweight kqueue TUN stack. Bypass Apple Push & System Services keeps APNs, iCloud/push, and iOS Software Updates direct.")
                 }
                 .listRowBackground(XenZTheme.card)
 
                 Section {
                     HStack(spacing: 8) {
                         speedProfileButton("Low Latency", preset: .lowLatency) { s in
-                            s.tunStack = .system
                             s.tunMTU = 1360
                             s.blockQUIC = true
                             s.enableFakeIP = true
@@ -240,7 +232,6 @@ struct SettingsView: View {
                             s.urlTestURL = "https://www.gstatic.com/generate_204"
                         }
                         speedProfileButton("Balanced", preset: .balanced) { s in
-                            s.tunStack = .system
                             s.tunMTU = 0
                             s.blockQUIC = true
                             s.enableFakeIP = false
@@ -250,7 +241,6 @@ struct SettingsView: View {
                             s.urlTestURL = "https://www.gstatic.com/generate_204"
                         }
                         speedProfileButton("Compat", preset: .compat) { s in
-                            s.tunStack = .mixed
                             s.tunMTU = 1280
                             s.blockQUIC = false
                             s.enableFakeIP = false
@@ -265,11 +255,11 @@ struct SettingsView: View {
                     Toggle("Block QUIC (Force Fast TCP)", isOn: binding(\.blockQUIC))
                     Toggle("FakeIP Instant DNS", isOn: dnsSettingBinding(\.enableFakeIP))
                     Toggle("TCP Fast Open", isOn: binding(\.enableTCPFastOpen))
-                    Toggle("Multiplex (h2mux — sing-box only)", isOn: binding(\.enableMultiplex))
+                    Toggle("Multiplex (Xray Mux)", isOn: binding(\.enableMultiplex))
                 } header: {
                     Text("Speed & Protocol Tuning")
                 } footer: {
-                    Text("Low Latency / Gaming uses System stack, FakeIP (0ms DNS), MTU 1360, Block QUIC, and TCP 8.8.8.8 without TFO/h2mux. Balanced uses System stack, Auto MTU (4064), Block QUIC, and Google DoH. Compat uses Mixed stack, MTU 1280, and allows QUIC for restrictive networks.")
+                    Text("Low Latency / Gaming uses FakeIP (0ms DNS), MTU 1360, Block QUIC, and TCP 8.8.8.8 without TFO/Mux. Balanced uses Auto MTU (4064), Block QUIC, and Google DoH. Compat uses MTU 1280 and allows QUIC for restrictive networks.")
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -364,7 +354,7 @@ struct SettingsView: View {
                 } header: {
                     Text("DNS")
                 } footer: {
-                    Text("Google DoH (https://dns.google/dns-query) works reliably across Cloudflare Workers and standard nodes. Use tcp://8.8.8.8 for Low Latency / Gaming.")
+                    Text("Google DoH (https://dns.google/dns-query) works reliably across Cloudflare Workers and standard nodes. Use tcp://8.8.8.8 for Low Latency / Gaming. Note: tls:// (DoT) and h3:// (DoH3) addresses are automatically normalized to HTTPS DoH on Xray-core.")
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -489,7 +479,8 @@ struct SettingsView: View {
                     } label: {
                         Label("Reset Network Settings to Defaults", systemImage: "arrow.counterclockwise")
                     }
-                    infoRow("Core Engine", "sing-box \(LibboxVersion())")
+                    infoRow("Core Engine", "Xray-core \(LibXrayVersion())")
+                    infoRow("Go Runtime", LibXrayGoVersion())
                     infoRow("Bundle ID", SharedContainerStore.shared.baseBundleIdentifier)
                     infoRow("Tunnel ID", SharedContainerStore.shared.tunnelBundleIdentifier)
                     infoRow("App Group", SharedContainerStore.shared.appGroupIdentifier)
@@ -545,7 +536,7 @@ struct SettingsView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Resets TUN stack, Auto MTU (4064), DNS, Speed Tuning, and URLTest defaults. Keeps subscriptions, Kill Switch, On-Demand, custom rules, App Lock, and HWID preference intact.")
+                Text("Resets Auto MTU (4064), DNS, Speed Tuning, and URLTest defaults. Keeps subscriptions, Kill Switch, On-Demand, custom rules, App Lock, and HWID preference intact.")
             }
         }
     }

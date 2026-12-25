@@ -1,6 +1,6 @@
 import Combine
 import Foundation
-import Libbox
+import LibXray
 import NetworkExtension
 import WidgetKit
 import XenZCore
@@ -76,6 +76,7 @@ final class VPNConnectionManager: ObservableObject {
     private var consecutiveFailures = 0
     private var loadedSubscriptionID: UUID?
     private var loadedNodeTagMap: [UUID: String] = [:]
+    private var loadedAutoSelectFastest: Bool?
 
     private var isApplyingTunnelUpdate = false
     private var pendingTunnelUpdate: PendingTunnelUpdate?
@@ -155,21 +156,22 @@ final class VPNConnectionManager: ObservableObject {
         settings: VPNSettings,
         preResolvedHosts: [String: [String]] = [:]
     ) throws -> String {
-        if let activeSubscription, activeSubscription.useRawConfig, let raw = activeSubscription.rawSingBoxConfig, !raw.isEmpty {
-            return try SingBoxConfigGenerator.normalizeRawSingBoxConfig(raw, settings: settings)
+        if let activeSubscription, activeSubscription.useRawConfig, let raw = activeSubscription.rawXrayConfig, !raw.isEmpty {
+            return try XrayConfigGenerator.normalizeRawXrayConfig(raw, settings: settings, geoAssets: store.geoAssetAvailability)
         }
-        return try SingBoxConfigGenerator.generate(
+        return try XrayConfigGenerator.generate(
             nodes: nodes,
             activeNodeID: activeNodeID,
             settings: settings,
-            preResolvedHosts: preResolvedHosts
+            preResolvedHosts: preResolvedHosts,
+            geoAssets: store.geoAssetAvailability
         )
     }
 
     func validateConfigAsync(_ json: String) async throws {
         try await Task.detached(priority: .userInitiated) {
             var error: NSError?
-            let ok = LibboxCheckConfig(json, &error)
+            let ok = LibXrayCheckConfig(json, &error)
             if !ok || error != nil {
                 throw NSError(domain: "XenZVPNConfig", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: error?.localizedDescription ?? "Configuration validation failed.",
@@ -253,9 +255,10 @@ final class VPNConnectionManager: ObservableObject {
                 try? self.store.saveActiveConfig(configJSON)
                 self.activeConfigJSON = configJSON
                 self.loadedSubscriptionID = activeSubscription?.id
-                self.loadedNodeTagMap = SingBoxConfigGenerator.outboundTagMap(for: nodes)
+                self.loadedNodeTagMap = XrayConfigGenerator.outboundTagMap(for: nodes)
+                self.loadedAutoSelectFastest = settings.autoSelectFastest
 
-                // Preserve cached .srs rule-sets when DNS settings haven't changed; unlink stale cache.db only when safe/needed.
+                // Clean up any stale pre-v2.0 cache.db files safely while stopped when DNS settings change.
                 let fingerprint = self.dnsSettingsFingerprint(for: settings)
                 let previousFingerprint = UserDefaults.standard.string(forKey: Self.lastDNSFingerprintKey)
                 if (!settings.adBlockEnabled && settings.regionalBypass == .none) || previousFingerprint != fingerprint {
@@ -268,20 +271,20 @@ final class VPNConnectionManager: ObservableObject {
                 if self.store.usesLoopbackIPC {
                     let freshSecret = SharedContainerStore.generateRandomSecret()
                     self.store.saveIPCSecret(freshSecret)
-                    let setupOptions = LibboxSetupOptions()
+                    let setupOptions = LibXraySetupOptions()
                     setupOptions.basePath = self.store.baseDirectory.path
                     setupOptions.workingPath = self.store.workingDirectory.path
                     setupOptions.tempPath = self.store.tempDirectory.path
-                    setupOptions.logMaxLines = 300
+                    setupOptions.assetPath = self.store.workingDirectory.path
+                    setupOptions.logMaxLines = 350
+                    setupOptions.memoryLimitMB = 0
+                    setupOptions.gcPercent = 50
                     setupOptions.crashReportSource = "app"
-                    setupOptions.debug = false
-                    setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "15"
-                    setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.6"
-                    setupOptions.platformMetadata = DeviceHardwareInfo.platformMetadataJSON()
-                    setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
-                    setupOptions.commandServerSecret = freshSecret
+                    setupOptions.ipcSocketPath = ""
+                    setupOptions.ipcListenPort = SharedContainerStore.loopbackCommandPort
+                    setupOptions.ipcSecret = freshSecret
                     var setupErr: NSError?
-                    LibboxSetup(setupOptions, &setupErr)
+                    _ = LibXraySetup(setupOptions, &setupErr)
                     sessionSecret = freshSecret
                 } else {
                     sessionSecret = nil
@@ -327,6 +330,7 @@ final class VPNConnectionManager: ObservableObject {
         ipInfo = nil
         loadedSubscriptionID = nil
         loadedNodeTagMap.removeAll()
+        loadedAutoSelectFastest = nil
         manager?.connection.stopVPNTunnel()
     }
 
@@ -347,8 +351,8 @@ final class VPNConnectionManager: ObservableObject {
         )
     }
 
-    /// Switches outbound in-place via Libbox without dropping active connections when possible;
-    /// falls back to hotReload when changing subscriptions or using raw sing-box JSON.
+    /// Switches outbound in-place via Xray-core without dropping active connections when possible;
+    /// falls back to hotReload when changing subscriptions, toggling Auto-Select, or using raw Xray JSON.
     func switchNodeOrReload(
         targetNode: VPNNode?,
         nodes: [VPNNode],
@@ -447,9 +451,10 @@ final class VPNConnectionManager: ObservableObject {
 
         case .switchNode(let targetNode, let nodes, let activeNodeID, let activeSubscription, let settings, let commandClient, let quotaSummary):
             if activeSubscription?.useRawConfig != true,
-               loadedSubscriptionID == activeSubscription?.id
+               loadedSubscriptionID == activeSubscription?.id,
+               loadedAutoSelectFastest == settings.autoSelectFastest
             {
-                let tagMap = loadedNodeTagMap.isEmpty ? SingBoxConfigGenerator.outboundTagMap(for: nodes) : loadedNodeTagMap
+                let tagMap = loadedNodeTagMap.isEmpty ? XrayConfigGenerator.outboundTagMap(for: nodes) : loadedNodeTagMap
                 let desiredTag: String? = settings.autoSelectFastest
                     ? "auto"
                     : targetNode.flatMap { tagMap[$0.id] }
@@ -520,7 +525,8 @@ final class VPNConnectionManager: ObservableObject {
             try? store.saveActiveConfig(configJSON)
             activeConfigJSON = configJSON
             loadedSubscriptionID = activeSubscription?.id
-            loadedNodeTagMap = SingBoxConfigGenerator.outboundTagMap(for: nodes)
+            loadedNodeTagMap = XrayConfigGenerator.outboundTagMap(for: nodes)
+            loadedAutoSelectFastest = settings.autoSelectFastest
             ipInfo = nil
             scheduleAutoVerifyIP(enabled: settings.autoVerifyIP, delayMs: 800, force: true)
             return true
@@ -590,7 +596,7 @@ final class VPNConnectionManager: ObservableObject {
 
     // MARK: - Safe Auto-Flush DNS Cache
 
-    /// Safely unlinks sing-box SQLite cache files ONLY while the tunnel is stopped/pre-start.
+    /// Safely unlinks legacy SQLite cache files ONLY while the tunnel is stopped/pre-start.
     @discardableResult
     func clearStaleDNSCacheFilesIfStopped() -> Bool {
         let liveStatus = manager?.connection.status ?? status
@@ -610,7 +616,7 @@ final class VPNConnectionManager: ObservableObject {
         return removedAny
     }
 
-    /// Triggers an in-process async DNS cache flush inside the live tunnel without deleting open SQLite files.
+    /// Triggers an in-process async DNS cache flush inside the live tunnel.
     @discardableResult
     func flushLiveDNSCache() async -> Bool {
         guard status == .connected,
@@ -697,10 +703,10 @@ final class VPNConnectionManager: ObservableObject {
                     continue
                 }
 
-                let tagMap = self.loadedNodeTagMap.isEmpty ? SingBoxConfigGenerator.outboundTagMap(for: nodes) : self.loadedNodeTagMap
+                let tagMap = self.loadedNodeTagMap.isEmpty ? XrayConfigGenerator.outboundTagMap(for: nodes) : self.loadedNodeTagMap
                 guard let activeTag = tagMap[activeID] else { continue }
 
-                let probeURL = SingBoxConfigGenerator.validatedHTTPURL(settings.urlTestURL)
+                let probeURL = XrayConfigGenerator.validatedHTTPURL(settings.urlTestURL)
                 let isHealthy = await Self.probeActiveTunnel(urlString: probeURL)
                 guard !Task.isCancelled, self.status == .connected else { break }
 
@@ -713,7 +719,7 @@ final class VPNConnectionManager: ObservableObject {
                 self.consecutiveFailures += 1
                 guard self.consecutiveFailures >= max(1, settings.failoverThreshold) else { continue }
 
-                let delays = await commandClient.runURLTest(groupTag: "auto")
+                let delays = await commandClient.runURLTest(groupTag: "auto", url: probeURL)
                 guard !Task.isCancelled, self.status == .connected else { break }
 
                 if let activeDelay = delays[activeTag],
@@ -887,6 +893,7 @@ final class VPNConnectionManager: ObservableObject {
         } else if liveStatus == .disconnected || liveStatus == .invalid {
             loadedSubscriptionID = nil
             loadedNodeTagMap.removeAll()
+            loadedAutoSelectFastest = nil
         }
     }
 
@@ -958,6 +965,7 @@ final class VPNConnectionManager: ObservableObject {
             lastDisconnectDetail = nil
             loadedSubscriptionID = nil
             loadedNodeTagMap.removeAll()
+            loadedAutoSelectFastest = nil
         } catch {
             lastError = describeError(error, context: "Failed to remove VPN profile")
         }
@@ -1058,7 +1066,8 @@ final class VPNConnectionManager: ObservableObject {
             ? activeSub!.nodes
             : appState.subscriptions.flatMap(\.nodes)
         loadedSubscriptionID = activeSub?.id
-        loadedNodeTagMap = SingBoxConfigGenerator.outboundTagMap(for: activeNodes)
+        loadedNodeTagMap = XrayConfigGenerator.outboundTagMap(for: activeNodes)
+        loadedAutoSelectFastest = appState.settings.autoSelectFastest
     }
 
     private func preResolveNodes(
@@ -1098,10 +1107,11 @@ final class VPNConnectionManager: ObservableObject {
         var uniqueHosts: [String] = []
         for node in orderedTargets {
             if uniqueHosts.count >= maxHosts { break }
+            guard node.isXraySupported else { continue }
             let trimmed = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = trimmed.lowercased()
             guard !key.isEmpty,
-                  SingBoxConfigGenerator.extractEmbeddedIP(from: key) == nil,
+                  XrayConfigGenerator.extractEmbeddedIP(from: key) == nil,
                   !uniqueHosts.contains(key)
             else {
                 continue
@@ -1270,6 +1280,7 @@ final class VPNConnectionManager: ObservableObject {
                     self.stopFailoverMonitor()
                     self.loadedSubscriptionID = nil
                     self.loadedNodeTagMap.removeAll()
+                    self.loadedAutoSelectFastest = nil
                     if !self.userInitiatedStop,
                        (oldStatus == .connecting || oldStatus == .reasserting || oldStatus == .connected),
                        let liveConnection = self.manager?.connection

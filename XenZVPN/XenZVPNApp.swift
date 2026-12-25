@@ -1,4 +1,4 @@
-import Libbox
+import LibXray
 import SwiftUI
 import XenZCore
 
@@ -14,22 +14,26 @@ struct XenZVPNApp: App {
     init() {
         let store = SharedContainerStore.shared
         store.ensureDirectories()
-        let setupOptions = LibboxSetupOptions()
+        let setupOptions = LibXraySetupOptions()
         setupOptions.basePath = store.baseDirectory.path
         setupOptions.workingPath = store.workingDirectory.path
         setupOptions.tempPath = store.tempDirectory.path
-        setupOptions.logMaxLines = 1000
+        setupOptions.assetPath = store.workingDirectory.path
+        setupOptions.logMaxLines = 350
+        setupOptions.memoryLimitMB = 0
+        setupOptions.gcPercent = 50
         setupOptions.crashReportSource = "app"
-        setupOptions.debug = false
-        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "15"
-        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.6"
-        setupOptions.platformMetadata = DeviceHardwareInfo.platformMetadataJSON()
         if store.usesLoopbackIPC {
-            setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
-            setupOptions.commandServerSecret = store.loadOrCreateIPCSecret()
+            setupOptions.ipcSocketPath = ""
+            setupOptions.ipcListenPort = SharedContainerStore.loopbackCommandPort
+            setupOptions.ipcSecret = store.loadOrCreateIPCSecret()
+        } else {
+            setupOptions.ipcSocketPath = store.commandSocketURL.path
+            setupOptions.ipcListenPort = 0
+            setupOptions.ipcSecret = ""
         }
         var setupError: NSError?
-        LibboxSetup(setupOptions, &setupError)
+        _ = LibXraySetup(setupOptions, &setupError)
         SubscriptionAlertService.shared.configureForegroundPresentation()
     }
 

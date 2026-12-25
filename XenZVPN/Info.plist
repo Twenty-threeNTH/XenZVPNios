@@ -50,6 +50,7 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>xenzvpn</string>
+				<string>xray</string>
 				<string>sing-box</string>
 				<string>v2box</string>
 				<string>happ</string>

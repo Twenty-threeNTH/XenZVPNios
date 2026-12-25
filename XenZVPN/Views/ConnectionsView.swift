@@ -134,10 +134,10 @@ struct ConnectionsContentView: View {
             }
         }
         .onAppear {
-            commandClient.beginConnectionsObserving()
+            commandClient.beginObservingConnections()
         }
         .onDisappear {
-            commandClient.endConnectionsObserving()
+            commandClient.endObservingConnections()
         }
     }
 

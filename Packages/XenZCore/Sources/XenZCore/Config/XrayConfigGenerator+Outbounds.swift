@@ -1,0 +1,621 @@
+import Foundation
+
+extension XrayConfigGenerator {
+    // MARK: - Built-in Outbounds
+
+    internal static func buildDirectOutbound(settings: VPNSettings) -> [String: Any] {
+        [
+            "tag": "direct",
+            "protocol": "freedom",
+            "settings": [:] as [String: Any],
+            "streamSettings": [
+                "sockopt": [
+                    "domainStrategy": settings.enableIPv6 ? "UseIP" : "UseIPv4",
+                    "tcpKeepAliveIdle": 60,
+                    "tcpKeepAliveInterval": 15,
+                ] as [String: Any],
+            ] as [String: Any],
+        ]
+    }
+
+    internal static func buildBlockOutbound() -> [String: Any] {
+        [
+            "tag": "block",
+            "protocol": "freedom",
+            "settings": [
+                "firewall": [
+                    ["action": "block"],
+                ],
+            ] as [String: Any],
+        ]
+    }
+
+    // MARK: - Proxy Outbound Builders (Xray-core v26.12.22 Flat Settings)
+
+    internal static func buildOutbound(
+        node: VPNNode,
+        tag: String,
+        detour: String? = nil,
+        settings: VPNSettings = VPNSettings()
+    ) -> [String: Any] {
+        let fallbackHost: String? = {
+            guard let sni = node.tls?.serverName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !sni.isEmpty,
+                  sni.lowercased() != cleanHost(node.server).lowercased()
+            else {
+                return nil
+            }
+            return sni
+        }()
+
+        switch node.protocol {
+        case .vless:
+            var protoSettings: [String: Any] = [
+                "address": cleanHost(node.server),
+                "port": node.port,
+                "id": node.uuid ?? "",
+                "encryption": nonEmpty(node.vlessEncryption) ?? "none",
+            ]
+            let isPlainRawTCP = (node.transport == nil || node.transport?.type == .tcp)
+                && nonEmpty(node.transport?.tcpHeaderType) == nil
+            let flowActive: Bool
+            if let flow = nonEmpty(node.flow), node.tls?.enabled == true, isPlainRawTCP {
+                protoSettings["flow"] = flow
+                flowActive = true
+            } else {
+                flowActive = false
+            }
+            if settings.enableMultiplex, !flowActive, node.transport?.type != .xhttp {
+                protoSettings["multiplex"] = [
+                    "maxInnerConns": 8,
+                    "xudpMaxInnerConns": 8,
+                    "xudpProxyUDP443": "reject",
+                ] as [String: Any]
+            }
+
+            let stream = buildStreamSettings(
+                node: node,
+                fallbackHost: fallbackHost,
+                detour: detour,
+                settings: settings,
+                supportsTCPKeepAlive: node.transport?.type != .kcp
+            )
+            return [
+                "tag": tag,
+                "protocol": "vless",
+                "settings": protoSettings,
+                "streamSettings": stream,
+            ]
+
+        case .vmess:
+            var protoSettings: [String: Any] = [
+                "address": cleanHost(node.server),
+                "port": node.port,
+                "id": node.uuid ?? "",
+                "security": nonEmpty(node.security) ?? "auto",
+            ]
+            if settings.enableMultiplex, node.transport?.type != .xhttp {
+                protoSettings["multiplex"] = [
+                    "maxInnerConns": 8,
+                    "xudpMaxInnerConns": 8,
+                    "xudpProxyUDP443": "reject",
+                ] as [String: Any]
+            }
+
+            let stream = buildStreamSettings(
+                node: node,
+                fallbackHost: fallbackHost,
+                detour: detour,
+                settings: settings,
+                supportsTCPKeepAlive: node.transport?.type != .kcp
+            )
+            return [
+                "tag": tag,
+                "protocol": "vmess",
+                "settings": protoSettings,
+                "streamSettings": stream,
+            ]
+
+        case .trojan:
+            let protoSettings: [String: Any] = [
+                "address": cleanHost(node.server),
+                "port": node.port,
+                "password": node.password ?? "",
+            ]
+            let stream = buildStreamSettings(
+                node: node,
+                fallbackHost: fallbackHost,
+                detour: detour,
+                settings: settings,
+                supportsTCPKeepAlive: node.transport?.type != .kcp
+            )
+            return [
+                "tag": tag,
+                "protocol": "trojan",
+                "settings": protoSettings,
+                "streamSettings": stream,
+            ]
+
+        case .shadowsocks:
+            let protoSettings: [String: Any] = [
+                "address": cleanHost(node.server),
+                "port": node.port,
+                "method": nonEmpty(node.method) ?? "aes-256-gcm",
+                "password": node.password ?? "",
+            ]
+            var outbound: [String: Any] = [
+                "tag": tag,
+                "protocol": "shadowsocks",
+                "settings": protoSettings,
+            ]
+            if let sockopt = buildSockopt(detour: detour, settings: settings, supportsTCPKeepAlive: true) {
+                outbound["streamSettings"] = ["sockopt": sockopt]
+            }
+            return outbound
+
+        case .hysteria2:
+            let protoSettings: [String: Any] = [
+                "version": 2,
+                "address": cleanHost(node.server),
+                "port": node.port,
+            ]
+
+            var tlsConfig = node.tls ?? VPNTLSConfig(enabled: true, serverName: cleanHost(node.server), alpn: ["h3"])
+            tlsConfig.enabled = true
+            if tlsConfig.alpn.isEmpty {
+                tlsConfig.alpn = ["h3"]
+            }
+            var stream: [String: Any] = [
+                "network": "hysteria",
+                "security": "tls",
+                "tlsSettings": buildTLSSettings(tlsConfig, defaultServerName: cleanHost(node.server), transportType: nil),
+                "hysteriaSettings": [
+                    "version": 2,
+                    "auth": node.password ?? "",
+                    "udpIdleTimeout": 60,
+                ] as [String: Any],
+            ]
+
+            var finalmask: [String: Any] = [:]
+            if let obfsType = nonEmpty(node.obfsType)?.lowercased(),
+               obfsType == "salamander",
+               let obfsPassword = nonEmpty(node.obfsPassword)
+            {
+                finalmask["udp"] = [
+                    [
+                        "type": "salamander",
+                        "settings": [
+                            "password": obfsPassword,
+                        ],
+                    ] as [String: Any],
+                ]
+            }
+            let upMbps = node.upMbps ?? 0
+            let downMbps = node.downMbps ?? 0
+            if upMbps > 0 || downMbps > 0 {
+                var quicParams: [String: Any] = [
+                    "congestion": "brutal",
+                ]
+                if upMbps > 0 {
+                    quicParams["brutalUp"] = "\(upMbps) mbps"
+                }
+                if downMbps > 0 {
+                    quicParams["brutalDown"] = "\(downMbps) mbps"
+                }
+                finalmask["quicParams"] = quicParams
+            }
+            if !finalmask.isEmpty {
+                stream["finalmask"] = finalmask
+            }
+
+            if let detour = nonEmpty(detour) {
+                stream["sockopt"] = ["dialerProxy": detour]
+            }
+
+            return [
+                "tag": tag,
+                "protocol": "hysteria",
+                "settings": protoSettings,
+                "streamSettings": stream,
+            ]
+
+        case .wireguard:
+            let allowed = ((node.allowedIPs?.isEmpty == false) ? node.allowedIPs! : ["0.0.0.0/0", "::/0"]).map { normalizeCIDR($0) }
+            let cleanServer = cleanHost(node.server)
+            let endpoint = cleanServer.contains(":") ? "[\(cleanServer)]:\(node.port)" : "\(cleanServer):\(node.port)"
+            var peer: [String: Any] = [
+                "publicKey": node.publicKey ?? "",
+                "endpoint": endpoint,
+                "keepAlive": 25,
+                "allowedIPs": allowed,
+            ]
+            if let psk = nonEmpty(node.preSharedKey) {
+                peer["preSharedKey"] = psk
+            }
+
+            let addresses = ((node.localAddresses?.isEmpty == false) ? node.localAddresses! : ["10.0.0.2/32"]).map { normalizeCIDR($0) }
+            let effectiveMTU = node.mtu.flatMap { $0 > 0 ? $0 : nil } ?? 1280
+            var wgSettings: [String: Any] = [
+                "noKernelTun": true,
+                "secretKey": node.privateKey ?? "",
+                "address": addresses,
+                "mtu": effectiveMTU,
+                "peers": [peer],
+                "remoteDNS": ["1.1.1.1", "8.8.8.8"],
+            ]
+            if let reserved = node.reserved, reserved.count == 3 {
+                wgSettings["reserved"] = reserved
+            }
+
+            var outbound: [String: Any] = [
+                "tag": tag,
+                "protocol": "wireguard",
+                "settings": wgSettings,
+            ]
+            if let detour = nonEmpty(detour) {
+                outbound["streamSettings"] = [
+                    "sockopt": [
+                        "dialerProxy": detour,
+                    ],
+                ]
+            }
+            return outbound
+
+        case .socks:
+            var protoSettings: [String: Any] = [
+                "address": cleanHost(node.server),
+                "port": node.port,
+            ]
+            if let user = nonEmpty(node.username) {
+                protoSettings["user"] = user
+            }
+            if let pass = nonEmpty(node.password) {
+                protoSettings["pass"] = pass
+            }
+            var outbound: [String: Any] = [
+                "tag": tag,
+                "protocol": "socks",
+                "settings": protoSettings,
+            ]
+            if let sockopt = buildSockopt(detour: detour, settings: settings, supportsTCPKeepAlive: true) {
+                outbound["streamSettings"] = ["sockopt": sockopt]
+            }
+            return outbound
+
+        case .http:
+            var protoSettings: [String: Any] = [
+                "address": cleanHost(node.server),
+                "port": node.port,
+            ]
+            if let user = nonEmpty(node.username) {
+                protoSettings["user"] = user
+            }
+            if let pass = nonEmpty(node.password) {
+                protoSettings["pass"] = pass
+            }
+            var outbound: [String: Any] = [
+                "tag": tag,
+                "protocol": "http",
+                "settings": protoSettings,
+            ]
+            var stream: [String: Any] = [:]
+            if let tls = node.tls, tls.enabled {
+                stream["network"] = "raw"
+                stream["security"] = "tls"
+                stream["tlsSettings"] = buildTLSSettings(tls, defaultServerName: cleanHost(node.server), transportType: .tcp)
+            }
+            if let sockopt = buildSockopt(detour: detour, settings: settings, supportsTCPKeepAlive: true) {
+                stream["sockopt"] = sockopt
+            }
+            if !stream.isEmpty {
+                outbound["streamSettings"] = stream
+            }
+            return outbound
+
+        case .tuic, .anytls, .shadowtls, .ssh:
+            // Unsupported legacy protocols are filtered out before buildOutbound is called.
+            return [
+                "tag": tag,
+                "protocol": "freedom",
+                "settings": [
+                    "firewall": [["action": "block"]],
+                ],
+            ]
+        }
+    }
+
+    // MARK: - Stream, Transport & TLS Builders
+
+    internal static func buildStreamSettings(
+        node: VPNNode,
+        fallbackHost: String?,
+        detour: String?,
+        settings: VPNSettings,
+        supportsTCPKeepAlive: Bool
+    ) -> [String: Any] {
+        var stream: [String: Any] = [:]
+        let transportType = node.transport?.type ?? .tcp
+
+        switch transportType {
+        case .tcp, .http:
+            stream["network"] = "raw"
+            if let transport = node.transport,
+               transport.tcpHeaderType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "http"
+            {
+                let path = nonEmpty(transport.path) ?? "/"
+                var request: [String: Any] = [
+                    "path": [path],
+                ]
+                if let host = nonEmpty(transport.host) ?? fallbackHost {
+                    request["headers"] = [
+                        "Host": [host],
+                    ]
+                }
+                stream["rawSettings"] = [
+                    "header": [
+                        "type": "http",
+                        "request": request,
+                    ] as [String: Any],
+                ]
+            }
+
+        case .xhttp:
+            stream["network"] = "xhttp"
+            let transport = node.transport
+            var xhttp: [String: Any] = [
+                "path": nonEmpty(transport?.path) ?? "/",
+                "mode": nonEmpty(transport?.xhttpMode) ?? "auto",
+            ]
+            if let host = nonEmpty(transport?.host) ?? fallbackHost {
+                xhttp["host"] = host
+            }
+            if let extraRaw = nonEmpty(transport?.xhttpExtra),
+               let extraData = extraRaw.data(using: .utf8),
+               let extraObj = (try? JSONSerialization.jsonObject(with: extraData)) as? [String: Any],
+               !extraObj.isEmpty
+            {
+                xhttp["extra"] = extraObj
+            }
+            stream["xhttpSettings"] = xhttp
+
+        case .ws:
+            stream["network"] = "ws"
+            let transport = node.transport
+            let rawPath = nonEmpty(transport?.path) ?? "/"
+            let finalPath: String
+            if let ed = transport?.maxEarlyData, ed > 0, !rawPath.contains("ed=") {
+                finalPath = rawPath + (rawPath.contains("?") ? "&" : "?") + "ed=\(ed)"
+            } else {
+                finalPath = rawPath
+            }
+            var ws: [String: Any] = [
+                "path": finalPath,
+            ]
+            // Xray v26: NEVER emit Host inside wsSettings.headers; always emit top-level host.
+            let rawHeaders = transport?.headers ?? [:]
+            let headerHost = rawHeaders.first(where: { $0.key.caseInsensitiveCompare("Host") == .orderedSame })?.value
+            if let host = nonEmpty(transport?.host) ?? nonEmpty(headerHost) ?? fallbackHost {
+                ws["host"] = host
+            }
+            let filteredHeaders = rawHeaders.filter { $0.key.caseInsensitiveCompare("Host") != .orderedSame }
+            if !filteredHeaders.isEmpty {
+                ws["headers"] = filteredHeaders
+            }
+            stream["wsSettings"] = ws
+
+        case .httpupgrade:
+            stream["network"] = "httpupgrade"
+            let transport = node.transport
+            var hu: [String: Any] = [
+                "path": nonEmpty(transport?.path) ?? "/",
+            ]
+            // Xray v26: Host inside httpupgradeSettings.headers is an error; always emit top-level host.
+            let rawHeaders = transport?.headers ?? [:]
+            let headerHost = rawHeaders.first(where: { $0.key.caseInsensitiveCompare("Host") == .orderedSame })?.value
+            if let host = nonEmpty(transport?.host) ?? nonEmpty(headerHost) ?? fallbackHost {
+                hu["host"] = host
+            }
+            let filteredHeaders = rawHeaders.filter { $0.key.caseInsensitiveCompare("Host") != .orderedSame }
+            if !filteredHeaders.isEmpty {
+                hu["headers"] = filteredHeaders
+            }
+            stream["httpupgradeSettings"] = hu
+
+        case .grpc:
+            stream["network"] = "grpc"
+            var grpc: [String: Any] = [
+                "serviceName": node.transport?.serviceName ?? "",
+            ]
+            if let authority = nonEmpty(node.transport?.host) {
+                grpc["authority"] = authority
+            }
+            stream["grpcSettings"] = grpc
+
+        case .kcp:
+            stream["network"] = "kcp"
+            stream["kcpSettings"] = [
+                "mtu": 1350,
+                "tti": 20,
+                "uplinkCapacity": 12,
+                "downlinkCapacity": 100,
+            ] as [String: Any]
+
+            let seed = nonEmpty(node.transport?.kcpSeed)
+            let normalizedHeader = normalizeKCPHeaderType(node.transport?.kcpHeaderType)
+            var udpMasks: [[String: Any]] = []
+            if let seed {
+                udpMasks.append([
+                    "type": "mkcp-legacy",
+                    "settings": ["value": seed],
+                ])
+            }
+            if let normalizedHeader {
+                if seed == nil {
+                    udpMasks.append(["type": "mkcp-legacy"])
+                }
+                udpMasks.append([
+                    "type": "mkcp-legacy",
+                    "settings": ["header": normalizedHeader],
+                ])
+            }
+            if !udpMasks.isEmpty {
+                stream["finalmask"] = ["udp": udpMasks]
+            }
+        }
+
+        // Security: REALITY / TLS / none
+        if let tls = node.tls, tls.enabled {
+            if let pbk = nonEmpty(tls.realityPublicKey) {
+                stream["security"] = "reality"
+                var reality: [String: Any] = [
+                    "serverName": nonEmpty(tls.serverName) ?? cleanHost(node.server),
+                    "fingerprint": normalizeUTLSFingerprint(tls.fingerprint ?? "chrome"),
+                    "publicKey": pbk,
+                    "shortId": tls.realityShortId ?? "",
+                ]
+                if let spx = nonEmpty(tls.realitySpiderX) {
+                    reality["spiderX"] = spx
+                }
+                if let pqv = nonEmpty(tls.realityMldsa65Verify) {
+                    reality["mldsa65Verify"] = pqv
+                }
+                stream["realitySettings"] = reality
+            } else {
+                stream["security"] = "tls"
+                stream["tlsSettings"] = buildTLSSettings(
+                    tls,
+                    defaultServerName: cleanHost(node.server),
+                    transportType: transportType
+                )
+            }
+        } else {
+            stream["security"] = "none"
+        }
+
+        if let sockopt = buildSockopt(
+            detour: detour,
+            settings: settings,
+            supportsTCPKeepAlive: supportsTCPKeepAlive
+        ) {
+            stream["sockopt"] = sockopt
+        }
+
+        return stream
+    }
+
+    /// Builds Xray v26.12.22 `tlsSettings`. NEVER emits removed `allowInsecure: true`.
+    internal static func buildTLSSettings(
+        _ config: VPNTLSConfig,
+        defaultServerName: String,
+        transportType: VPNTransportType?
+    ) -> [String: Any] {
+        var tls: [String: Any] = [:]
+        if let sni = nonEmpty(config.serverName) {
+            tls["serverName"] = sni
+        } else if !defaultServerName.isEmpty, !isIPAddress(defaultServerName) {
+            tls["serverName"] = defaultServerName
+        }
+
+        if let fp = nonEmpty(config.fingerprint) {
+            tls["fingerprint"] = normalizeUTLSFingerprint(fp)
+        }
+
+        var alpn = config.alpn
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if transportType == .ws || transportType == .httpupgrade {
+            let hasH2OrH3 = alpn.contains { value in
+                let lower = value.lowercased()
+                return lower == "h2" || lower == "h3"
+            }
+            if alpn.isEmpty || hasH2OrH3 {
+                alpn = ["http/1.1"]
+            }
+        }
+        if !alpn.isEmpty {
+            tls["alpn"] = alpn
+        }
+
+        if let pcs = nonEmpty(config.pinnedPeerCertSha256) {
+            tls["pinnedPeerCertSha256"] = pcs
+        }
+        if let vcn = nonEmpty(config.verifyPeerCertByName) {
+            tls["verifyPeerCertByName"] = vcn
+        }
+
+        return tls
+    }
+
+    internal static func buildSockopt(
+        detour: String?,
+        settings: VPNSettings,
+        supportsTCPKeepAlive: Bool
+    ) -> [String: Any]? {
+        var sockopt: [String: Any] = [:]
+        if let detour = nonEmpty(detour) {
+            sockopt["dialerProxy"] = detour
+            return sockopt
+        }
+        if supportsTCPKeepAlive {
+            sockopt["tcpKeepAliveIdle"] = 60
+            sockopt["tcpKeepAliveInterval"] = 15
+            if settings.enableTCPFastOpen {
+                sockopt["tcpFastOpen"] = true
+            }
+        }
+        return sockopt.isEmpty ? nil : sockopt
+    }
+
+    internal static func resolveDetourTag(
+        for node: VPNNode,
+        nodesByID: [UUID: VPNNode],
+        tagsByID: [UUID: String]
+    ) -> String? {
+        guard let targetID = node.detourNodeID,
+              targetID != node.id,
+              nodesByID[targetID] != nil,
+              let targetTag = tagsByID[targetID]
+        else {
+            return nil
+        }
+
+        var visited: Set<UUID> = [node.id]
+        var cursor: UUID? = targetID
+        while let currentID = cursor {
+            if visited.contains(currentID) {
+                return nil
+            }
+            visited.insert(currentID)
+            cursor = nodesByID[currentID]?.detourNodeID
+        }
+        return targetTag
+    }
+
+    internal static func normalizeCIDR(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/") else { return trimmed }
+        return trimmed.contains(":") ? "\(trimmed)/128" : "\(trimmed)/32"
+    }
+
+    internal static func normalizeUTLSFingerprint(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "randomizednoalpn" {
+            return "randomized"
+        }
+        return validUTLSFingerprints.contains(lower) ? lower : "chrome"
+    }
+
+    internal static func normalizeKCPHeaderType(_ raw: String?) -> String? {
+        guard let lower = nonEmpty(raw)?.lowercased() else { return nil }
+        let mapped = (lower == "wechat-video") ? "wechat" : lower
+        let allowed: Set<String> = ["dns", "dtls", "srtp", "utp", "wechat", "wireguard"]
+        return allowed.contains(mapped) ? mapped : nil
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+}

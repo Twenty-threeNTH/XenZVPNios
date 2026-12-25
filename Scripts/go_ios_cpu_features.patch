@@ -1,0 +1,32 @@
+diff -ruN a/src/internal/cpu/cpu_arm64_ios.go b/src/internal/cpu/cpu_arm64_ios.go
+--- a/src/internal/cpu/cpu_arm64_ios.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/internal/cpu/cpu_arm64_ios.go	2026-12-25 07:58:33.573665461 +0000
+@@ -0,0 +1,16 @@
++// Copyright 2024 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build arm64 && ios
++
++package cpu
++
++func osInit() {
++	// All 64-bit Apple Silicon iOS devices (A7+) implement ARMv8-A AES, PMULL,
++	// SHA1, and SHA2 instructions in hardware.
++	ARM64.HasAES = true
++	ARM64.HasPMULL = true
++	ARM64.HasSHA1 = true
++	ARM64.HasSHA2 = true
++}
+diff -ruN a/src/internal/cpu/cpu_arm64_other.go b/src/internal/cpu/cpu_arm64_other.go
+--- a/src/internal/cpu/cpu_arm64_other.go	2026-12-25 07:58:33.573470970 +0000
++++ b/src/internal/cpu/cpu_arm64_other.go	2026-12-25 07:58:33.573581646 +0000
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build arm64 && !linux && !freebsd && !android && (!darwin || ios) && !openbsd && !windows
++//go:build arm64 && !linux && !freebsd && !android && !darwin && !openbsd && !windows
+ 
+ package cpu
+ 

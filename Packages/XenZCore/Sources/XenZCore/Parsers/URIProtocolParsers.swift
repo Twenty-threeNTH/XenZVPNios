@@ -305,15 +305,25 @@ public enum URIProtocolParsers {
             alpn: parseCSV(params["alpn"]),
             fingerprint: nonEmpty(params["fp"]),
             realityPublicKey: realityPubKey,
-            realityShortId: nonEmpty(params["sid"])
+            realityShortId: nonEmpty(params["sid"]),
+            pinnedPeerCertSha256: nonEmpty(params["pcs"] ?? params["pinnedpeercertsha256"]),
+            verifyPeerCertByName: nonEmpty(params["vcn"] ?? params["verifypeercertbyname"]),
+            realitySpiderX: nonEmpty(params["spx"] ?? params["spiderx"]),
+            realityMldsa65Verify: nonEmpty(params["pqv"] ?? params["mldsa65verify"])
         ) : nil
+
+        let rawEncryption = nonEmpty(params["encryption"])
+        let vlessEncryption = (rawEncryption?.lowercased() == "none") ? nil : rawEncryption
 
         let transport = parseTransport(
             typeString: params["type"] ?? "tcp",
             path: params["path"],
-            host: params["host"],
+            host: params["host"] ?? params["authority"],
             serviceName: params["servicename"],
             headerType: params["headertype"],
+            xhttpMode: params["mode"],
+            xhttpExtra: params["extra"],
+            kcpSeed: params["seed"],
             sniFallback: params["sni"]
         )
 
@@ -324,6 +334,7 @@ public enum URIProtocolParsers {
             port: port,
             uuid: uuid,
             flow: nonEmpty(params["flow"]),
+            vlessEncryption: vlessEncryption,
             packetEncoding: nonEmpty(params["packetencoding"]),
             transport: transport,
             tls: tls,
@@ -356,7 +367,9 @@ public enum URIProtocolParsers {
                 serverName: sni,
                 insecure: parseBool(stringValue(dict["allowInsecure"]) ?? stringValue(dict["insecure"])),
                 alpn: parseCSV(stringValue(dict["alpn"])),
-                fingerprint: nonEmpty(stringValue(dict["fp"]))
+                fingerprint: nonEmpty(stringValue(dict["fp"])),
+                pinnedPeerCertSha256: nonEmpty(stringValue(dict["pcs"]) ?? stringValue(dict["pinnedPeerCertSha256"])),
+                verifyPeerCertByName: nonEmpty(stringValue(dict["vcn"]) ?? stringValue(dict["verifyPeerCertByName"]))
             ) : nil
 
             let net = stringValue(dict["net"]) ?? "tcp"
@@ -366,6 +379,9 @@ public enum URIProtocolParsers {
                 host: stringValue(dict["host"]),
                 serviceName: stringValue(dict["path"]),
                 headerType: stringValue(dict["type"]),
+                xhttpMode: stringValue(dict["mode"]),
+                xhttpExtra: stringValue(dict["extra"]),
+                kcpSeed: stringValue(dict["seed"]) ?? stringValue(dict["path"]),
                 sniFallback: nonEmpty(stringValue(dict["sni"]))
             )
 
@@ -426,7 +442,9 @@ public enum URIProtocolParsers {
                         serverName: sni,
                         insecure: parseBool(params["allowinsecure"] ?? params["insecure"]),
                         alpn: parseCSV(params["alpn"]),
-                        fingerprint: nonEmpty(params["fp"])
+                        fingerprint: nonEmpty(params["fp"]),
+                        pinnedPeerCertSha256: nonEmpty(params["pcs"] ?? params["pinnedpeercertsha256"]),
+                        verifyPeerCertByName: nonEmpty(params["vcn"] ?? params["verifypeercertbyname"])
                     ) : nil
 
                     let transportTypeStr = nonEmpty(params["obfs"])
@@ -439,6 +457,9 @@ public enum URIProtocolParsers {
                         host: hostHeader,
                         serviceName: params["servicename"] ?? params["path"],
                         headerType: params["headertype"],
+                        xhttpMode: params["mode"],
+                        xhttpExtra: params["extra"],
+                        kcpSeed: params["seed"],
                         sniFallback: nonEmpty(params["peer"]) ?? nonEmpty(params["sni"])
                     )
 
@@ -488,7 +509,9 @@ public enum URIProtocolParsers {
             serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? hostHeader ?? host,
             insecure: parseBool(params["allowinsecure"] ?? params["insecure"]),
             alpn: parseCSV(params["alpn"]),
-            fingerprint: nonEmpty(params["fp"])
+            fingerprint: nonEmpty(params["fp"]),
+            pinnedPeerCertSha256: nonEmpty(params["pcs"] ?? params["pinnedpeercertsha256"]),
+            verifyPeerCertByName: nonEmpty(params["vcn"] ?? params["verifypeercertbyname"])
         ) : nil
         let transport = parseTransport(
             typeString: params["obfs"] ?? params["type"] ?? params["net"] ?? "tcp",
@@ -496,6 +519,9 @@ public enum URIProtocolParsers {
             host: hostHeader,
             serviceName: params["servicename"],
             headerType: params["headertype"],
+            xhttpMode: params["mode"],
+            xhttpExtra: params["extra"],
+            kcpSeed: params["seed"],
             sniFallback: params["sni"] ?? params["peer"]
         )
 
@@ -536,15 +562,22 @@ public enum URIProtocolParsers {
             alpn: parseCSV(params["alpn"]),
             fingerprint: nonEmpty(params["fp"]),
             realityPublicKey: nonEmpty(params["pbk"]),
-            realityShortId: nonEmpty(params["sid"])
+            realityShortId: nonEmpty(params["sid"]),
+            pinnedPeerCertSha256: nonEmpty(params["pcs"] ?? params["pinnedpeercertsha256"]),
+            verifyPeerCertByName: nonEmpty(params["vcn"] ?? params["verifypeercertbyname"]),
+            realitySpiderX: nonEmpty(params["spx"] ?? params["spiderx"]),
+            realityMldsa65Verify: nonEmpty(params["pqv"] ?? params["mldsa65verify"])
         ) : nil
 
         let transport = parseTransport(
             typeString: params["type"] ?? "tcp",
             path: params["path"],
-            host: params["host"],
+            host: params["host"] ?? params["authority"],
             serviceName: params["servicename"],
             headerType: params["headertype"],
+            xhttpMode: params["mode"],
+            xhttpExtra: params["extra"],
+            kcpSeed: params["seed"],
             sniFallback: params["sni"]
         )
 
@@ -670,7 +703,9 @@ public enum URIProtocolParsers {
             enabled: true,
             serverName: nonEmpty(params["sni"]) ?? host,
             insecure: parseBool(params["insecure"] ?? params["allowinsecure"]),
-            alpn: parseCSV(params["alpn"])
+            alpn: parseCSV(params["alpn"]),
+            pinnedPeerCertSha256: nonEmpty(params["pcs"] ?? params["pinsha256"] ?? params["pinnedpeercertsha256"]),
+            verifyPeerCertByName: nonEmpty(params["vcn"] ?? params["verifypeercertbyname"])
         )
 
         let obfsType = nonEmpty(params["obfs"])?.lowercased()
@@ -1124,20 +1159,40 @@ public enum URIProtocolParsers {
         host: String?,
         serviceName: String?,
         headerType: String? = nil,
+        xhttpMode: String? = nil,
+        xhttpExtra: String? = nil,
+        kcpSeed: String? = nil,
         sniFallback: String? = nil
     ) -> VPNTransportConfig? {
         let lower = typeString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let resolvedHost = nonEmpty(host) ?? nonEmpty(sniFallback)
+        let decodedPath = nonEmpty(path?.removingPercentEncoding ?? path)
         switch lower {
         case "", "tcp", "raw", "none":
             if headerType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "http" {
                 return VPNTransportConfig(
-                    type: .http,
-                    path: nonEmpty(path?.removingPercentEncoding ?? path) ?? "/",
-                    host: resolvedHost
+                    type: .tcp,
+                    path: decodedPath ?? "/",
+                    host: resolvedHost,
+                    tcpHeaderType: "http"
                 )
             }
             return nil
+        case "xhttp", "splithttp":
+            return VPNTransportConfig(
+                type: .xhttp,
+                path: decodedPath ?? "/",
+                host: resolvedHost,
+                xhttpMode: nonEmpty(xhttpMode),
+                xhttpExtra: nonEmpty(xhttpExtra?.removingPercentEncoding ?? xhttpExtra)
+            )
+        case "kcp", "mkcp":
+            let cleanedHeader = nonEmpty(headerType)
+            return VPNTransportConfig(
+                type: .kcp,
+                kcpSeed: nonEmpty(kcpSeed),
+                kcpHeaderType: (cleanedHeader?.lowercased() == "none") ? nil : cleanedHeader
+            )
         case "ws", "websocket":
             let extracted = extractWebSocketEarlyData(from: path)
             return VPNTransportConfig(
@@ -1150,18 +1205,19 @@ public enum URIProtocolParsers {
         case "grpc":
             return VPNTransportConfig(
                 type: .grpc,
+                host: nonEmpty(host),
                 serviceName: nonEmpty(serviceName) ?? nonEmpty(path) ?? ""
             )
         case "http", "h2":
             return VPNTransportConfig(
                 type: .http,
-                path: nonEmpty(path?.removingPercentEncoding ?? path) ?? "/",
+                path: decodedPath ?? "/",
                 host: resolvedHost
             )
         case "httpupgrade":
             return VPNTransportConfig(
                 type: .httpupgrade,
-                path: nonEmpty(path?.removingPercentEncoding ?? path) ?? "/",
+                path: decodedPath ?? "/",
                 host: resolvedHost
             )
         default:

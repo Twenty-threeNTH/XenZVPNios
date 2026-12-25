@@ -19,6 +19,7 @@ struct NodeEditorSheet: View {
     @State private var username = ""
     @State private var password = ""
     @State private var flow = "xtls-rprx-vision"
+    @State private var vlessEncryption = ""
     @State private var vmessSecurity = "auto"
     @State private var vmessAlterId = "0"
     @State private var method = "aes-256-gcm"
@@ -26,7 +27,7 @@ struct NodeEditorSheet: View {
     @State private var upMbps = ""
     @State private var downMbps = ""
 
-    // TUIC / AnyTLS / ShadowTLS
+    // Legacy TUIC / AnyTLS / ShadowTLS
     @State private var congestionControl = "bbr"
     @State private var udpRelayMode = "native"
     @State private var zeroRTTHandshake = false
@@ -36,14 +37,18 @@ struct NodeEditorSheet: View {
     @State private var minIdleSession = ""
     @State private var shadowTLSVersion = 3
 
-    // TLS / Reality
+    // TLS / Reality / Certificate Pinning
     @State private var tlsEnabled = true
     @State private var sni = ""
     @State private var insecure = false
+    @State private var pinnedPeerCertSha256 = ""
+    @State private var verifyPeerCertByName = ""
     @State private var alpnText = ""
     @State private var fingerprint = "chrome"
     @State private var realityPublicKey = ""
     @State private var realityShortId = ""
+    @State private var realitySpiderX = ""
+    @State private var realityMldsa65Verify = ""
 
     // Transport
     @State private var transportType: VPNTransportType = .tcp
@@ -51,6 +56,10 @@ struct NodeEditorSheet: View {
     @State private var transportHost = ""
     @State private var grpcServiceName = ""
     @State private var wsEarlyData = ""
+    @State private var xhttpMode = "auto"
+    @State private var xhttpExtra = ""
+    @State private var kcpSeed = ""
+    @State private var kcpHeaderType = "none"
 
     // WireGuard / SSH key
     @State private var wgPrivateKey = ""
@@ -82,12 +91,20 @@ struct NodeEditorSheet: View {
         }
         return pool.filter { candidate in
             guard let currentID = editingNode?.id else { return true }
-            return !SingBoxConfigGenerator.wouldCreateDetourCycle(
+            return !XrayConfigGenerator.wouldCreateDetourCycle(
                 nodeID: currentID,
                 proposedDetourID: candidate.id,
                 in: pool
             )
         }
+    }
+
+    private var isUnsupportedLegacyProtocol: Bool {
+        selectedProtocol == .tuic || selectedProtocol == .anytls || selectedProtocol == .shadowtls || selectedProtocol == .ssh
+    }
+
+    private var isUnsupportedLegacyTransport: Bool {
+        supportsTransport && transportType == .http
     }
 
     private var supportsTLS: Bool {
@@ -103,14 +120,54 @@ struct NodeEditorSheet: View {
         selectedProtocol == .vless || selectedProtocol == .vmess || selectedProtocol == .trojan
     }
 
+    private var supportsReality: Bool {
+        selectedProtocol == .vless || selectedProtocol == .trojan
+    }
+
+    private func transportLabel(_ type: VPNTransportType) -> String {
+        switch type {
+        case .tcp: return "TCP (RAW)"
+        case .xhttp: return "XHTTP (SplitHTTP)"
+        case .ws: return "WebSocket (WS)"
+        case .httpupgrade: return "HTTPUpgrade"
+        case .grpc: return "gRPC"
+        case .kcp: return "mKCP"
+        case .http: return "HTTP/2 (Legacy • Unsupported)"
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
+                if isUnsupportedLegacyProtocol || isUnsupportedLegacyTransport {
+                    Section {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(XenZTheme.rose)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(isUnsupportedLegacyProtocol ? "Legacy Protocol Unsupported by Xray-core" : "Legacy HTTP Transport Removed in Xray-core v26")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(XenZTheme.rose)
+                                Text(
+                                    isUnsupportedLegacyProtocol
+                                        ? "\(selectedProtocol.displayName) is kept for profile compatibility only and is skipped by Xray-core v26.12.22. Use VLESS, VMess, Trojan, Shadowsocks, Hysteria2, WireGuard, SOCKS5, or HTTP instead."
+                                        : "Legacy HTTP/2 (http/h2) transport was removed in Xray-core v26. Switch Transport to XHTTP (SplitHTTP), WebSocket, HTTPUpgrade, gRPC, or TCP (RAW)."
+                                )
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.9))
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .listRowBackground(XenZTheme.rose.opacity(0.14))
+                }
+
                 Section("Server") {
                     TextField("Name (e.g. Singapore 01)", text: $name)
                     Picker("Protocol", selection: $selectedProtocol) {
                         ForEach(VPNProtocol.allCases) { proto in
-                            Text(proto.displayName).tag(proto)
+                            let legacy = proto == .tuic || proto == .anytls || proto == .shadowtls || proto == .ssh
+                            Text(legacy ? "\(proto.displayName) (Legacy)" : proto.displayName).tag(proto)
                         }
                     }
                     TextField("Server Host / IP", text: $server)
@@ -166,7 +223,7 @@ struct NodeEditorSheet: View {
                     } header: {
                         Text("Proxy Chaining")
                     } footer: {
-                        Text("Route this node through another entry node for multi-hop connections (e.g. entry relay → exit server).")
+                        Text("Route this node through another entry node via Xray dialerProxy for multi-hop connections (e.g. entry relay → exit server).")
                     }
                     .listRowBackground(XenZTheme.card)
                 }
@@ -215,6 +272,13 @@ struct NodeEditorSheet: View {
                 TextField("Flow (optional, e.g. xtls-rprx-vision)", text: $flow)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                TextField("VLESS Encryption (optional, default none)", text: $vlessEncryption)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption.monospaced())
+                Text("Leave VLESS Encryption blank for \"none\", or paste Xray PQ encryption string (e.g. mlkem768x25519plus.*).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
             if selectedProtocol == .vmess {
                 Picker("Cipher", selection: $vmessSecurity) {
@@ -246,7 +310,7 @@ struct NodeEditorSheet: View {
                     .font(.caption.monospaced())
             }
             if selectedProtocol == .shadowsocks {
-                TextField("Cipher Method (aes-256-gcm)", text: $method)
+                TextField("Cipher Method (aes-256-gcm or 2022-blake3-*)", text: $method)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
@@ -296,7 +360,7 @@ struct NodeEditorSheet: View {
     }
 
     private var tlsSection: some View {
-        Section("TLS / Reality") {
+        Section {
             if !requiresTLS {
                 Toggle("Enable TLS", isOn: $tlsEnabled)
             }
@@ -307,21 +371,53 @@ struct NodeEditorSheet: View {
                 TextField("ALPN (comma-separated, e.g. h2,http/1.1)", text: $alpnText)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Toggle("Allow Insecure Certificate", isOn: $insecure)
+                TextField("Pinned Cert SHA-256 (pcs, optional)", text: $pinnedPeerCertSha256)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption.monospaced())
+                TextField("Verify Cert Name (vcn, optional)", text: $verifyPeerCertByName)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption.monospaced())
+                if insecure {
+                    Toggle("Legacy Allow Insecure (Removed in Xray v26)", isOn: $insecure)
+                    if pinnedPeerCertSha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Label(
+                            "Xray-core v26 removed allowInsecure=true. Set Pinned Cert SHA-256 (pcs) or Verify Cert Name (vcn) for self-signed certificates.",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(XenZTheme.amber)
+                    }
+                }
                 if selectedProtocol == .vless || selectedProtocol == .vmess || selectedProtocol == .anytls || selectedProtocol == .shadowtls || selectedProtocol == .trojan {
                     TextField("uTLS Fingerprint (chrome)", text: $fingerprint)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
-                if selectedProtocol == .vless {
-                    TextField("Reality Public Key (optional)", text: $realityPublicKey)
+                if supportsReality {
+                    TextField("REALITY Public Key (pbk, optional)", text: $realityPublicKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField("Reality Short ID (optional)", text: $realityShortId)
+                        .font(.caption.monospaced())
+                    TextField("REALITY Short ID (sid, optional)", text: $realityShortId)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .font(.caption.monospaced())
+                    TextField("REALITY SpiderX (spx, optional, e.g. /)", text: $realitySpiderX)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.caption.monospaced())
+                    TextField("REALITY ML-DSA-65 Verify (pqv, optional)", text: $realityMldsa65Verify)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.caption.monospaced())
                 }
             }
+        } header: {
+            Text("TLS / REALITY & Certificate Pinning")
+        } footer: {
+            Text("For self-signed certificates on Xray-core v26, pin the leaf certificate SHA-256 (pcs) instead of legacy allowInsecure.")
         }
         .listRowBackground(XenZTheme.card)
     }
@@ -330,10 +426,27 @@ struct NodeEditorSheet: View {
         Section("Transport") {
             Picker("Type", selection: $transportType) {
                 ForEach(VPNTransportType.allCases, id: \.self) { t in
-                    Text(t.rawValue.uppercased()).tag(t)
+                    Text(transportLabel(t)).tag(t)
                 }
             }
-            if transportType == .ws || transportType == .http || transportType == .httpupgrade {
+            if transportType == .xhttp {
+                Picker("XHTTP Mode", selection: $xhttpMode) {
+                    Text("Auto").tag("auto")
+                    Text("Packet Up").tag("packet-up")
+                    Text("Stream Up").tag("stream-up")
+                    Text("Stream One").tag("stream-one")
+                }
+                TextField("Path (/)", text: $transportPath)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("Host Header (optional)", text: $transportHost)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("XHTTP Extra JSON (optional)", text: $xhttpExtra)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption.monospaced())
+            } else if transportType == .ws || transportType == .http || transportType == .httpupgrade {
                 TextField("Path (/)", text: $transportPath)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -346,6 +459,19 @@ struct NodeEditorSheet: View {
                 }
             } else if transportType == .grpc {
                 TextField("gRPC Service Name", text: $grpcServiceName)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            } else if transportType == .kcp {
+                Picker("mKCP Header", selection: $kcpHeaderType) {
+                    Text("None").tag("none")
+                    Text("SRTP").tag("srtp")
+                    Text("uTP").tag("utp")
+                    Text("WeChat Video").tag("wechat-video")
+                    Text("DTLS").tag("dtls")
+                    Text("WireGuard").tag("wireguard")
+                    Text("DNS").tag("dns")
+                }
+                TextField("mKCP Seed (optional)", text: $kcpSeed)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
@@ -363,6 +489,7 @@ struct NodeEditorSheet: View {
         username = node.username ?? ""
         password = node.password ?? ""
         flow = node.flow ?? ""
+        vlessEncryption = node.vlessEncryption ?? ""
         vmessSecurity = node.security ?? "auto"
         vmessAlterId = String(node.alterId ?? 0)
         method = node.method ?? "aes-256-gcm"
@@ -381,16 +508,24 @@ struct NodeEditorSheet: View {
         tlsEnabled = node.tls?.enabled ?? requiresTLS
         sni = node.tls?.serverName ?? ""
         insecure = node.tls?.insecure ?? false
+        pinnedPeerCertSha256 = node.tls?.pinnedPeerCertSha256 ?? ""
+        verifyPeerCertByName = node.tls?.verifyPeerCertByName ?? ""
         alpnText = node.tls?.alpn.joined(separator: ", ") ?? ""
         fingerprint = node.tls?.fingerprint ?? ""
         realityPublicKey = node.tls?.realityPublicKey ?? ""
         realityShortId = node.tls?.realityShortId ?? ""
+        realitySpiderX = node.tls?.realitySpiderX ?? ""
+        realityMldsa65Verify = node.tls?.realityMldsa65Verify ?? ""
 
         transportType = node.transport?.type ?? .tcp
         transportPath = node.transport?.path ?? "/"
         transportHost = node.transport?.host ?? ""
         grpcServiceName = node.transport?.serviceName ?? ""
         wsEarlyData = node.transport?.maxEarlyData.map(String.init) ?? ""
+        xhttpMode = node.transport?.xhttpMode ?? "auto"
+        xhttpExtra = node.transport?.xhttpExtra ?? ""
+        kcpSeed = node.transport?.kcpSeed ?? ""
+        kcpHeaderType = node.transport?.kcpHeaderType ?? "none"
 
         wgPrivateKey = node.protocol == .wireguard ? (node.privateKey ?? "") : ""
         sshPrivateKey = node.protocol == .ssh ? (node.privateKey ?? "") : ""
@@ -421,6 +556,10 @@ struct NodeEditorSheet: View {
         let cleanTransportPath = transportPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTransportHost = transportHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanGRPCService = grpcServiceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanXHTTPMode = xhttpMode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanXHTTPExtra = xhttpExtra.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanKCPSeed = kcpSeed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanKCPHeader = kcpHeaderType.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let alpnList = alpnText
             .split(separator: ",")
@@ -429,23 +568,32 @@ struct NodeEditorSheet: View {
 
         let cleanSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanFP = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPCS = pinnedPeerCertSha256.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanVCN = verifyPeerCertByName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRealityPub = realityPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRealitySid = realityShortId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRealitySpx = realitySpiderX.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRealityPQV = realityMldsa65Verify.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let tls: VPNTLSConfig?
         if !supportsTLS {
             tls = nil
         } else if tlsEnabled || requiresTLS {
             let finalALPN = (selectedProtocol == .tuic && alpnList.isEmpty) ? ["h3"] : alpnList
-            tls = VPNTLSConfig(
+            var builtTLS = VPNTLSConfig(
                 enabled: true,
                 serverName: cleanSNI.isEmpty ? host : cleanSNI,
                 insecure: insecure,
                 alpn: finalALPN,
                 fingerprint: cleanFP.isEmpty ? nil : cleanFP,
-                realityPublicKey: (selectedProtocol == .vless && !cleanRealityPub.isEmpty) ? cleanRealityPub : nil,
-                realityShortId: (selectedProtocol == .vless && !cleanRealitySid.isEmpty) ? cleanRealitySid : nil
+                realityPublicKey: (supportsReality && !cleanRealityPub.isEmpty) ? cleanRealityPub : nil,
+                realityShortId: (supportsReality && !cleanRealitySid.isEmpty) ? cleanRealitySid : nil
             )
+            builtTLS.pinnedPeerCertSha256 = cleanPCS.isEmpty ? nil : cleanPCS
+            builtTLS.verifyPeerCertByName = cleanVCN.isEmpty ? nil : cleanVCN
+            builtTLS.realitySpiderX = (supportsReality && !cleanRealitySpx.isEmpty) ? cleanRealitySpx : nil
+            builtTLS.realityMldsa65Verify = (supportsReality && !cleanRealityPQV.isEmpty) ? cleanRealityPQV : nil
+            tls = builtTLS
         } else {
             tls = nil
         }
@@ -458,6 +606,7 @@ struct NodeEditorSheet: View {
             return
         }
         let cleanUUID = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanVLESSEncryption = vlessEncryption.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanMethod = method.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanObfsPassword = obfsPassword.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -470,15 +619,39 @@ struct NodeEditorSheet: View {
         let preservedEarlyDataHeader: String? = (transportType == .ws && (earlyDataInt ?? 0) > 0)
             ? (editingNode?.transport?.earlyDataHeaderName ?? "Sec-WebSocket-Protocol")
             : nil
-        let finalTransport: VPNTransportConfig? = (!supportsTransport || transportType == .tcp) ? nil : VPNTransportConfig(
-            type: transportType,
-            path: transportType == .grpc ? nil : (cleanTransportPath.isEmpty ? "/" : cleanTransportPath),
-            host: cleanTransportHost.isEmpty ? nil : cleanTransportHost,
-            serviceName: transportType == .grpc ? cleanGRPCService : nil,
-            headers: preservedHeaders,
-            maxEarlyData: (transportType == .ws && (earlyDataInt ?? 0) > 0) ? earlyDataInt : nil,
-            earlyDataHeaderName: preservedEarlyDataHeader
-        )
+        let finalTransport: VPNTransportConfig?
+        if !supportsTransport {
+            finalTransport = nil
+        } else if transportType == .tcp {
+            if editingNode?.transport?.type == .tcp,
+               let tcpHeader = editingNode?.transport?.tcpHeaderType,
+               !tcpHeader.isEmpty
+            {
+                finalTransport = editingNode?.transport
+            } else {
+                finalTransport = nil
+            }
+        } else {
+            let needsPath = transportType == .ws || transportType == .http || transportType == .httpupgrade || transportType == .xhttp
+            let needsHost = needsPath
+            var builtTransport = VPNTransportConfig(
+                type: transportType,
+                path: needsPath ? (cleanTransportPath.isEmpty ? "/" : cleanTransportPath) : nil,
+                host: needsHost ? (cleanTransportHost.isEmpty ? nil : cleanTransportHost) : nil,
+                serviceName: transportType == .grpc ? cleanGRPCService : nil,
+                headers: preservedHeaders,
+                maxEarlyData: (transportType == .ws && (earlyDataInt ?? 0) > 0) ? earlyDataInt : nil,
+                earlyDataHeaderName: preservedEarlyDataHeader
+            )
+            if transportType == .xhttp {
+                builtTransport.xhttpMode = cleanXHTTPMode.isEmpty ? "auto" : cleanXHTTPMode
+                builtTransport.xhttpExtra = cleanXHTTPExtra.isEmpty ? nil : cleanXHTTPExtra
+            } else if transportType == .kcp {
+                builtTransport.kcpSeed = cleanKCPSeed.isEmpty ? nil : cleanKCPSeed
+                builtTransport.kcpHeaderType = (cleanKCPHeader.isEmpty || cleanKCPHeader == "none") ? nil : cleanKCPHeader
+            }
+            finalTransport = builtTransport
+        }
 
         let endpointChanged: Bool = {
             guard let existing = editingNode else { return false }
@@ -505,7 +678,7 @@ struct NodeEditorSheet: View {
             return nil
         }()
 
-        let node = VPNNode(
+        var node = VPNNode(
             id: editingNode?.id ?? UUID(),
             name: displayName,
             protocol: selectedProtocol,
@@ -545,6 +718,11 @@ struct NodeEditorSheet: View {
             latencyMs: endpointChanged ? nil : editingNode?.latencyMs,
             originalURI: nil
         )
+        if selectedProtocol == .vless, !cleanVLESSEncryption.isEmpty, cleanVLESSEncryption.lowercased() != "none" {
+            node.vlessEncryption = cleanVLESSEncryption
+        } else {
+            node.vlessEncryption = nil
+        }
 
         if let existing = editingNode, let targetSubID = subscriptionID ?? existing.subscriptionID {
             subscriptionService.updateNode(node, in: targetSubID)

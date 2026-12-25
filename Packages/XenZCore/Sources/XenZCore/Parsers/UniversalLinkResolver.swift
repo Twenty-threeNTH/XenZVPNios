@@ -33,6 +33,7 @@ public enum UniversalLinkResolver {
 
     private static let clientWrapperSchemes: [String] = [
         "xenzvpn://",
+        "xray://",
         "sing-box://",
         "happ://",
         "v2box://",
@@ -197,7 +198,7 @@ public enum UniversalLinkResolver {
 
         // OpenVPN config text detection (multi-line or single-line)
         if looksLikeOpenVPNConfig(trimmed) {
-            return .unsupported(message: "OpenVPN (.ovpn) configs are not supported by sing-box. Please import a VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC, AnyTLS, or WireGuard config instead.")
+            return .unsupported(message: "OpenVPN (.ovpn) configs are not supported by Xray-core. Please import a VLESS, VMess, Trojan, Shadowsocks, Hysteria2, or WireGuard config instead.")
         }
 
         // Multi-line inputs: JSON, Clash YAML, WireGuard .conf, or mixed URI pastes
@@ -213,7 +214,7 @@ public enum UniversalLinkResolver {
         let singleLine = nonEmptyLines.first ?? trimmed
         let lower = singleLine.lowercased()
 
-        // Single-line JSON object or JSON array (sing-box, Xray, V2Box/Happ JSON array)
+        // Single-line JSON object or JSON array (Xray JSON, V2Box/Happ JSON array, legacy JSON)
         if singleLine.hasPrefix("{") || singleLine.hasPrefix("[") {
             if isJSONConfigPayload(singleLine) {
                 return .directPayload(payload: singleLine, name: explicitName)
@@ -253,6 +254,7 @@ public enum UniversalLinkResolver {
         // 7. All other client wrapper deep links
         for scheme in [
             "xenzvpn://",
+            "xray://",
             "sing-box://",
             "hiddify://",
             "v2ray://",
@@ -281,11 +283,8 @@ public enum UniversalLinkResolver {
             return resolveHTTPOrHTTPS(singleLine, explicitName: explicitName, enforceSSRFGuard: enforceSSRFGuard)
         }
 
-        // 9. Direct VPN protocol URIs
+        // 9. Direct VPN protocol URIs (including XHTTP/SplitHTTP and mKCP natively supported by Xray-core)
         if hasProtocolSchemePrefix(lower) {
-            if let unsupportedMsg = detectUnsupportedProtocolURI(singleLine) {
-                return .unsupported(message: unsupportedMsg)
-            }
             let (_, fragment) = splitFragment(singleLine)
             let name = explicitName ?? decodeName(fragment)
             return .directPayload(payload: singleLine, name: name)
@@ -310,12 +309,9 @@ public enum UniversalLinkResolver {
                     }
                 }
                 if looksLikeOpenVPNConfig(decodedTrimmed) {
-                    return .unsupported(message: "OpenVPN (.ovpn) configs are not supported by sing-box. Please import a VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC, AnyTLS, or WireGuard config instead.")
+                    return .unsupported(message: "OpenVPN (.ovpn) configs are not supported by Xray-core. Please import a VLESS, VMess, Trojan, Shadowsocks, Hysteria2, or WireGuard config instead.")
                 }
                 if looksLikeSupportedConfigPayload(decodedTrimmed) {
-                    if let unsupportedMsg = detectAllUnsupportedURIs(in: decodedTrimmed) {
-                        return .unsupported(message: unsupportedMsg)
-                    }
                     return .directPayload(payload: decodedTrimmed, name: explicitName)
                 }
             }
@@ -324,9 +320,6 @@ public enum UniversalLinkResolver {
         // 11. Messy single-line paste containing an embedded protocol URI or client/http link
         let extractedURIs = URIProtocolParsers.extractCandidateURIs(from: singleLine)
         if !extractedURIs.isEmpty {
-            if let unsupportedMsg = detectAllUnsupportedURIs(in: extractedURIs) {
-                return .unsupported(message: unsupportedMsg)
-            }
             let firstFragment = extractedURIs.count == 1 ? decodeName(splitFragment(extractedURIs[0]).1) : nil
             return .directPayload(payload: singleLine, name: explicitName ?? firstFragment)
         }
@@ -355,7 +348,7 @@ public enum UniversalLinkResolver {
         let bodyTitle = SubscriptionHeaderParser.parseBodyMetadata(from: payload).title
         let resolvedName = explicitName ?? bodyTitle
 
-        // sing-box JSON / Xray JSON / V2Box/Happ JSON array
+        // Xray JSON / V2Box/Happ JSON array / legacy JSON
         if (payload.hasPrefix("{") || payload.hasPrefix("[")) && isJSONConfigPayload(payload) {
             return .directPayload(payload: payload, name: resolvedName)
         }
@@ -375,7 +368,7 @@ public enum UniversalLinkResolver {
             let decodedTrimmed = stripBOM(decoded).trimmingCharacters(in: .whitespacesAndNewlines)
             if !decodedTrimmed.isEmpty && decodedTrimmed != payload {
                 if looksLikeOpenVPNConfig(decodedTrimmed) {
-                    return .unsupported(message: "OpenVPN (.ovpn) configs are not supported by sing-box. Please import a VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC, AnyTLS, or WireGuard config instead.")
+                    return .unsupported(message: "OpenVPN (.ovpn) configs are not supported by Xray-core. Please import a VLESS, VMess, Trojan, Shadowsocks, Hysteria2, or WireGuard config instead.")
                 }
                 if !decodedTrimmed.contains("\n") && !decodedTrimmed.contains("\r") {
                     let decLower = decodedTrimmed.lowercased()
@@ -392,9 +385,6 @@ public enum UniversalLinkResolver {
                     }
                 }
                 if looksLikeSupportedConfigPayload(decodedTrimmed) {
-                    if let unsupportedMsg = detectAllUnsupportedURIs(in: decodedTrimmed) {
-                        return .unsupported(message: unsupportedMsg)
-                    }
                     let decodedTitle = SubscriptionHeaderParser.parseBodyMetadata(from: decodedTrimmed).title
                     return .directPayload(payload: decodedTrimmed, name: resolvedName ?? decodedTitle)
                 }
@@ -404,9 +394,6 @@ public enum UniversalLinkResolver {
         // Messy multi-line Telegram/chat pastes or URI lists
         let extractedURIs = URIProtocolParsers.extractCandidateURIs(from: payload)
         if !extractedURIs.isEmpty {
-            if let unsupportedMsg = detectAllUnsupportedURIs(in: extractedURIs) {
-                return .unsupported(message: unsupportedMsg)
-            }
             return .directPayload(payload: payload, name: resolvedName)
         }
 
@@ -868,7 +855,7 @@ public enum UniversalLinkResolver {
 
         // Detect OpenVPN .ovpn URL
         if components.path.lowercased().hasSuffix(".ovpn") {
-            return .unsupported(message: "OpenVPN (.ovpn) files are not supported by sing-box. Please use a sing-box, Clash, WireGuard, or V2Ray/Xray subscription link.")
+            return .unsupported(message: "OpenVPN (.ovpn) files are not supported by Xray-core. Please use an Xray, Clash, WireGuard, or V2Ray subscription link.")
         }
 
         // Smart http(s):// — with user credentials -> HTTP/HTTPS proxy node; without credentials -> remote subscription
@@ -909,7 +896,7 @@ public enum UniversalLinkResolver {
         guard !cleaned.isEmpty else { return nil }
 
         if looksLikeOpenVPNConfig(cleaned) {
-            return .unsupported(message: "OpenVPN (.ovpn) configs are not supported by sing-box. Please import a VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC, AnyTLS, or WireGuard config instead.")
+            return .unsupported(message: "OpenVPN (.ovpn) configs are not supported by Xray-core. Please import a VLESS, VMess, Trojan, Shadowsocks, Hysteria2, or WireGuard config instead.")
         }
 
         // Single-line decoded URL or wrapper link
@@ -927,9 +914,6 @@ public enum UniversalLinkResolver {
                 )
             }
             if hasProtocolSchemePrefix(lower) {
-                if let unsupportedMsg = detectUnsupportedProtocolURI(cleaned) {
-                    return .unsupported(message: unsupportedMsg)
-                }
                 let innerFrag = decodeName(splitFragment(cleaned).1)
                 return .directPayload(payload: cleaned, name: resolvedName ?? innerFrag)
             }
@@ -947,11 +931,8 @@ public enum UniversalLinkResolver {
             return .directPayload(payload: "vmess://\(candidate)", name: resolvedName ?? psName)
         }
 
-        // Supported config payload (protocol URIs, sing-box JSON, Xray JSON, JSON array, Clash YAML, WireGuard conf)
+        // Supported config payload (protocol URIs, Xray JSON, JSON array, Clash YAML, WireGuard conf)
         if looksLikeSupportedConfigPayload(cleaned) {
-            if let unsupportedMsg = detectAllUnsupportedURIs(in: cleaned) {
-                return .unsupported(message: unsupportedMsg)
-            }
             let bodyTitle = SubscriptionHeaderParser.parseBodyMetadata(from: cleaned).title
             return .directPayload(payload: cleaned, name: resolvedName ?? bodyTitle)
         }
@@ -1030,41 +1011,6 @@ public enum UniversalLinkResolver {
         let hasInlineCert = lower.contains("<ca>") || lower.contains("<tls-auth>") || lower.contains("<tls-crypt>")
         return (hasRemote && (hasClient || hasDevTun || hasProto || hasInlineCert))
             || (hasDevTun && hasInlineCert)
-    }
-
-    private static func detectUnsupportedProtocolURI(_ uri: String) -> String? {
-        let (beforeHash, _) = splitFragment(uri)
-        let (_, rawQuery) = splitQuery(beforeHash)
-        guard !rawQuery.isEmpty else { return nil }
-        let params = parseSimpleQuery(rawQuery)
-        let transport = (params["type"] ?? params["net"])?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if transport == "xhttp" || transport == "splithttp" {
-            return "Uses '\(transport ?? "xhttp")' transport (Xray-core only), which is not supported by sing-box. Please request TCP, WebSocket, gRPC, HTTP, or HTTPUpgrade from your provider."
-        }
-        return nil
-    }
-
-    private static func detectAllUnsupportedURIs(in text: String) -> String? {
-        let uris = URIProtocolParsers.extractCandidateURIs(from: text)
-        return detectAllUnsupportedURIs(in: uris)
-    }
-
-    private static func detectAllUnsupportedURIs(in uris: [String]) -> String? {
-        guard !uris.isEmpty else { return nil }
-        var firstWarning: String?
-        for uri in uris {
-            if let warning = detectUnsupportedProtocolURI(uri) {
-                if firstWarning == nil {
-                    firstWarning = warning
-                }
-            } else {
-                // At least one URI in the list is supported
-                return nil
-            }
-        }
-        return firstWarning
     }
 
     private static func isHappEncryptedPath(_ lowerAfterScheme: String) -> Bool {

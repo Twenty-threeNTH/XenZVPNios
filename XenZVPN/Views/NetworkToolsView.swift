@@ -48,7 +48,7 @@ struct NetworkToolsView: View {
                     .font(.headline)
                     .foregroundStyle(.white)
                 Spacer()
-                Text("sing-box")
+                Text("Apple RPM")
                     .font(.caption2.monospaced())
                     .foregroundStyle(XenZTheme.cyan)
             }
@@ -126,7 +126,7 @@ struct NetworkToolsView: View {
                     .font(.headline)
                     .foregroundStyle(.white)
                 Spacer()
-                Text("sing-box")
+                Text("Xray-core")
                     .font(.caption2.monospaced())
                     .foregroundStyle(XenZTheme.amber)
             }

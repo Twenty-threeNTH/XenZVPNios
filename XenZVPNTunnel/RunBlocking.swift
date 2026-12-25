@@ -35,7 +35,7 @@ private final class ResultBox<T>: @unchecked Sendable {
 
 /// Bridges a non-throwing async closure onto a synchronous thread with a bounded timeout.
 /// Returns `nil` if the operation does not complete within `timeout` seconds.
-func runBlocking<T>(
+func runBlocking<T: Sendable>(
     timeout: TimeInterval = 8.0,
     _ block: @escaping @Sendable () async -> T
 ) -> T? {
@@ -63,7 +63,7 @@ func runBlocking<T>(
 
 /// Bridges a throwing async closure onto a synchronous thread with a bounded timeout.
 /// Throws `RunBlockingTimeoutError` if the operation does not complete within `timeout` seconds.
-func runBlocking<T>(
+func runBlocking<T: Sendable>(
     timeout: TimeInterval = 8.0,
     _ block: @escaping @Sendable () async throws -> T
 ) throws -> T {

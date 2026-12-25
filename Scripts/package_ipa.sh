@@ -20,8 +20,8 @@ fi
 RESOLVED_BUNDLE_ID="$(grep '^BASE_BUNDLE_IDENTIFIER' Config/Base.xcconfig | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
 echo "==> Using BASE_BUNDLE_IDENTIFIER=${RESOLVED_BUNDLE_ID}"
 
-if [[ ! -d "Frameworks/Libbox.xcframework" ]]; then
-  echo "ERROR: Frameworks/Libbox.xcframework is missing. Run Scripts/build_libbox.sh first." >&2
+if [[ ! -d "Frameworks/LibXray.xcframework" ]]; then
+  echo "ERROR: Frameworks/LibXray.xcframework is missing. Run Scripts/build_libxray.sh first." >&2
   exit 1
 fi
 

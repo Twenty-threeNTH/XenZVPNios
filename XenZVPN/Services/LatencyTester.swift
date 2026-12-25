@@ -133,6 +133,9 @@ enum LatencyTester {
         case .tuic:
             return .quic
         default:
+            if node.transport?.type == .kcp {
+                return .silentUDP
+            }
             return .tcp
         }
     }
@@ -151,7 +154,7 @@ enum LatencyTester {
         if ipLiteralFamily(trimmed) != nil {
             return trimmed
         }
-        if let embedded = SingBoxConfigGenerator.extractEmbeddedIP(from: trimmed) {
+        if let embedded = XrayConfigGenerator.extractEmbeddedIP(from: trimmed) {
             return embedded
         }
         let resolved = await resolveHost(trimmed, ipv4Only: ipv4Only, timeout: min(1.5, timeout))
@@ -277,7 +280,7 @@ enum LatencyTester {
         if inet_pton(AF_INET6, trimmed, &ipv6) == 1 {
             return ipv4Only ? [] : [trimmed]
         }
-        if let embedded = SingBoxConfigGenerator.extractEmbeddedIP(from: trimmed) {
+        if let embedded = XrayConfigGenerator.extractEmbeddedIP(from: trimmed) {
             return [embedded]
         }
 
@@ -517,7 +520,7 @@ enum LatencyTester {
         }
     }
 
-    /// Pre-resolves hostnames, skips silent UDP protocols (WG / obfs Hysteria2),
+    /// Pre-resolves hostnames, skips unsupported legacy nodes and silent UDP protocols (WG / obfs Hysteria2 / mKCP),
     /// deduplicates by probe:ip:port, and fans out real RTT results to matching nodes.
     static func measureAll(
         nodes: [VPNNode],
@@ -530,6 +533,7 @@ enum LatencyTester {
         var hostnameSet = Set<String>()
 
         for node in nodes {
+            guard node.isXraySupported else { continue }
             let kind = offlineProbeKind(for: node)
             guard kind != .silentUDP else { continue }
             probedIDs.insert(node.id)
@@ -537,7 +541,7 @@ enum LatencyTester {
             let key = trimmed.lowercased()
             guard !key.isEmpty,
                   ipLiteralFamily(trimmed) == nil,
-                  SingBoxConfigGenerator.extractEmbeddedIP(from: key) == nil,
+                  XrayConfigGenerator.extractEmbeddedIP(from: key) == nil,
                   hostnameSet.insert(key).inserted
             else {
                 continue
@@ -578,6 +582,7 @@ enum LatencyTester {
 
         var groups: [String: (ip: String, port: Int, kind: OfflineProbeKind, nodeIDs: [UUID])] = [:]
         for node in nodes {
+            guard node.isXraySupported else { continue }
             let kind = offlineProbeKind(for: node)
             guard kind != .silentUDP else { continue }
             let trimmed = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -585,7 +590,7 @@ enum LatencyTester {
             let resolvedIP: String?
             if ipLiteralFamily(trimmed) != nil {
                 resolvedIP = trimmed
-            } else if let embedded = SingBoxConfigGenerator.extractEmbeddedIP(from: key) {
+            } else if let embedded = XrayConfigGenerator.extractEmbeddedIP(from: key) {
                 resolvedIP = embedded
             } else {
                 resolvedIP = resolvedHosts[key]

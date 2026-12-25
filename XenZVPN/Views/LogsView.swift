@@ -65,7 +65,7 @@ struct LogsView: View {
                             .accessibilityLabel(autoScroll ? "Pause Auto-Scroll" : "Resume Auto-Scroll")
 
                             Button {
-                                let dump = filteredLogs.map { "[\($0.levelLabel)] \($0.message)" }.joined(separator: "\n")
+                                let dump = filteredLogs.map { "[\($0.levelLabel)] \(XrayConfigGenerator.stripANSICodes($0.message))" }.joined(separator: "\n")
                                 UIPasteboard.general.string = dump
                                 subscriptionService.showToast("Logs copied to clipboard")
                             } label: {
@@ -107,7 +107,7 @@ struct LogsView: View {
                 Image(systemName: "terminal")
                     .font(.system(size: 36))
                     .foregroundStyle(.secondary)
-                Text(commandClient.isConnected ? "No matching log entries" : "Connect VPN to stream live sing-box logs")
+                Text(commandClient.isConnected ? "No matching log entries" : "Connect VPN to stream live Xray-core logs")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -122,7 +122,7 @@ struct LogsView: View {
                                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                                     .foregroundStyle(levelColor(item.level))
                                     .frame(width: 34, alignment: .leading)
-                                Text(item.message)
+                                Text(XrayConfigGenerator.stripANSICodes(item.message))
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(.white.opacity(0.9))
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -207,7 +207,7 @@ private struct ConfigPreviewSheet: View {
                     settings: subscriptionService.settings
                 )
                 cachedRawConfig = raw
-                cachedRedactedConfig = SingBoxConfigGenerator.redactSecrets(in: raw)
+                cachedRedactedConfig = XrayConfigGenerator.redactSecrets(in: raw)
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

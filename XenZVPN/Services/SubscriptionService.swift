@@ -1,5 +1,5 @@
 import Foundation
-import Libbox
+import LibXray
 import Security
 import XenZCore
 
@@ -114,6 +114,8 @@ private struct SubscriptionFetchAttemptError: Error, LocalizedError {
 @MainActor
 final class SubscriptionService: ObservableObject {
     private static let maxPayloadBytes = 10 * 1024 * 1024 // 10 MB hard safety cap
+    private static let maxGeoAssetBytes = 25 * 1024 * 1024 // 25 MB hard safety cap per .dat file
+    private static let minGeoAssetBytes = 64 * 1024 // Reject tiny HTML/error pages
     private static let hwidKeychainService = "com.xenzvpn.ios.hwid"
     private static let hwidKeychainAccount = "device_hwid_v1"
     private static let fallbackURLDefaultsPrefix = "xenz.sub.fallback."
@@ -128,6 +130,8 @@ final class SubscriptionService: ObservableObject {
     @Published var settings: VPNSettings = VPNSettings()
     @Published var isRefreshing = false
     @Published var isTestingLatency = false
+    @Published private(set) var isDownloadingGeoAssets = false
+    @Published private(set) var geoAssetsUpdatedAt: Date?
     @Published var toastMessage: String?
     @Published var pendingBackupImportData: Data?
     private(set) var activeOutboundTagMap: [UUID: String] = [:]
@@ -141,7 +145,7 @@ final class SubscriptionService: ObservableObject {
     private var debouncedSaveTask: Task<Void, Never>?
 
     init() {
-        let resolvedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.6"
+        let resolvedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.0"
         self.appVersion = resolvedVersion
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
@@ -152,10 +156,15 @@ final class SubscriptionService: ObservableObject {
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 35
         config.httpAdditionalHeaders = [
-            "User-Agent": "XenZVPN/\(resolvedVersion) (iOS; sing-box \(LibboxVersion()))",
+            "User-Agent": "XenZVPN/\(resolvedVersion) (iOS; Xray \(Self.xrayCoreVersionString()))",
         ]
         session = URLSession(configuration: config, delegate: sessionDelegate, delegateQueue: nil)
         load()
+    }
+
+    nonisolated private static func xrayCoreVersionString() -> String {
+        let version = LibXrayVersion().trimmingCharacters(in: .whitespacesAndNewlines)
+        return version.isEmpty ? "2.0.0" : version
     }
 
     var allNodes: [VPNNode] {
@@ -196,7 +205,7 @@ final class SubscriptionService: ObservableObject {
     }
 
     private func recomputeActiveTagMap() {
-        activeOutboundTagMap = SingBoxConfigGenerator.outboundTagMap(for: activeNodesForConfig)
+        activeOutboundTagMap = XrayConfigGenerator.outboundTagMap(for: activeNodesForConfig)
     }
 
     func load() {
@@ -354,7 +363,7 @@ final class SubscriptionService: ObservableObject {
             lastUpdated: Date(),
             userInfo: outcome.metadata.userInfo,
             nodes: outcome.parsed.nodes,
-            rawSingBoxConfig: outcome.parsed.rawSingBoxConfig,
+            rawXrayConfig: outcome.parsed.rawXrayConfig,
             useRawConfig: false,
             webPageURL: outcome.metadata.webPageURL,
             supportURL: outcome.metadata.supportURL
@@ -408,7 +417,7 @@ final class SubscriptionService: ObservableObject {
 
             let previousActiveKey = activeNode.map { "\($0.server):\($0.port):\($0.name)" }
             subscriptions[idx].nodes = updatedNodes
-            subscriptions[idx].rawSingBoxConfig = outcome.parsed.rawSingBoxConfig
+            subscriptions[idx].rawXrayConfig = outcome.parsed.rawXrayConfig
             subscriptions[idx].lastUpdated = Date()
             subscriptions[idx].lastError = nil
             if let permanentRedirect = outcome.permanentRedirectURL {
@@ -496,7 +505,7 @@ final class SubscriptionService: ObservableObject {
             lastUpdated: Date(),
             userInfo: bodyMeta.userInfo,
             nodes: parsed.nodes,
-            rawSingBoxConfig: parsed.rawSingBoxConfig,
+            rawXrayConfig: parsed.rawXrayConfig,
             webPageURL: bodyMeta.webPageURL,
             supportURL: bodyMeta.supportURL
         )
@@ -549,7 +558,7 @@ final class SubscriptionService: ObservableObject {
         }
         if UniversalLinkResolver.isEncryptedV2BoxFile(url: url, data: data) {
             throw makeError(
-                "Encrypted .v2box backups cannot be decrypted by third-party apps. Export as a standard subscription URL, URI list, or sing-box JSON instead.",
+                "Encrypted .v2box backups cannot be decrypted by third-party apps. Export as a standard subscription URL, URI list, or Xray JSON instead.",
                 code: 422
             )
         }
@@ -731,7 +740,7 @@ final class SubscriptionService: ObservableObject {
         }
         guard !targetNodes.isEmpty else { return }
 
-        // Prefer real in-tunnel sing-box URLTest for the active subscription when connected.
+        // Prefer real in-tunnel Xray-core URLTest for the active subscription when connected.
         var usedInTunnelURLTest = false
         if vpnConnected,
            let commandClient,
@@ -740,7 +749,8 @@ final class SubscriptionService: ObservableObject {
            (subscriptionID == nil || subscriptionID == activeSub.id)
         {
             let tagMap = activeOutboundTagMap
-            let delays = await commandClient.runURLTest(groupTag: "auto")
+            let testURL = XrayConfigGenerator.validatedHTTPURL(settings.urlTestURL)
+            let delays = await commandClient.runURLTest(groupTag: "auto", url: testURL)
             if !delays.isEmpty {
                 usedInTunnelURLTest = true
                 var updated = subscriptions
@@ -817,13 +827,163 @@ final class SubscriptionService: ObservableObject {
         } else {
             candidates = allNodes
         }
-        let reachable = candidates.filter { ($0.latencyMs ?? -1) > 0 }
+        let reachable = candidates.filter { $0.isXraySupported && ($0.latencyMs ?? -1) > 0 }
         guard let fastest = reachable.min(by: { ($0.latencyMs ?? .max) < ($1.latencyMs ?? .max) }) else {
             return nil
         }
         selectNode(fastest)
         showToast("Fastest: \(fastest.name) (\(fastest.latencyMs ?? 0) ms)")
         return fastest
+    }
+
+    // MARK: - GeoIP / GeoSite Asset Downloader
+
+    @discardableResult
+    func downloadGeoAssets() async -> Result<String, Error> {
+        guard !isDownloadingGeoAssets else {
+            return .failure(makeError("Geo database download is already in progress.", code: 409))
+        }
+        isDownloadingGeoAssets = true
+        defer { isDownloadingGeoAssets = false }
+
+        store.ensureDirectories()
+        let geoIPDest = store.geoIPURL
+        let geoSiteDest = store.geoSiteURL
+        let userAgent = "XenZVPN/\(appVersion) (iOS; Xray \(Self.xrayCoreVersionString()))"
+
+        let geoIPMirrors = [
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat",
+            "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat",
+            "https://github.com/v2fly/geoip/releases/latest/download/geoip.dat",
+        ]
+        let geoSiteMirrors = [
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat",
+            "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat",
+            "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat",
+        ]
+
+        do {
+            let ipBytes = try await Self.downloadGeoFileAtomically(
+                fileName: "geoip.dat",
+                mirrors: geoIPMirrors,
+                destinationURL: geoIPDest,
+                userAgent: userAgent
+            )
+            let siteBytes = try await Self.downloadGeoFileAtomically(
+                fileName: "geosite.dat",
+                mirrors: geoSiteMirrors,
+                destinationURL: geoSiteDest,
+                userAgent: userAgent
+            )
+            geoAssetsUpdatedAt = Date()
+            let ipMB = String(format: "%.1f", Double(ipBytes) / (1024.0 * 1024.0))
+            let siteMB = String(format: "%.1f", Double(siteBytes) / (1024.0 * 1024.0))
+            let summary = "Updated geoip.dat (\(ipMB) MB) & geosite.dat (\(siteMB) MB)"
+            showToast(summary)
+            return .success(summary)
+        } catch {
+            showToast("Geo update failed: \(error.localizedDescription)")
+            return .failure(error)
+        }
+    }
+
+    nonisolated private static func downloadGeoFileAtomically(
+        fileName: String,
+        mirrors: [String],
+        destinationURL: URL,
+        userAgent: String
+    ) async throws -> Int64 {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 120
+
+        let delegate = SubscriptionSessionDelegate()
+        let downloadSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { downloadSession.finishTasksAndInvalidate() }
+
+        var lastError: Error = NSError(domain: "GeoAssetDownloader", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "Failed to download \(fileName) from all mirrors.",
+        ])
+
+        for mirror in mirrors {
+            guard let url = URL(string: mirror) else { continue }
+            var request = URLRequest(url: url, timeoutInterval: 45)
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+
+            do {
+                let (tempURL, response) = try await downloadSession.download(for: request)
+                let fm = FileManager.default
+                defer { try? fm.removeItem(at: tempURL) }
+
+                guard let http = response as? HTTPURLResponse else {
+                    lastError = NSError(domain: "GeoAssetDownloader", code: 2, userInfo: [
+                        NSLocalizedDescriptionKey: "\(fileName): invalid HTTP response.",
+                    ])
+                    continue
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    lastError = NSError(domain: "GeoAssetDownloader", code: http.statusCode, userInfo: [
+                        NSLocalizedDescriptionKey: "\(fileName): mirror returned HTTP \(http.statusCode).",
+                    ])
+                    continue
+                }
+
+                if response.expectedContentLength > Int64(maxGeoAssetBytes) {
+                    lastError = NSError(domain: "GeoAssetDownloader", code: 413, userInfo: [
+                        NSLocalizedDescriptionKey: "\(fileName) exceeds the 25 MB safety limit.",
+                    ])
+                    continue
+                }
+
+                let attrs = try fm.attributesOfItem(atPath: tempURL.path)
+                let byteSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                guard byteSize >= Int64(minGeoAssetBytes), byteSize <= Int64(maxGeoAssetBytes) else {
+                    lastError = NSError(domain: "GeoAssetDownloader", code: 422, userInfo: [
+                        NSLocalizedDescriptionKey: "\(fileName) size (\(byteSize) B) is outside valid range.",
+                    ])
+                    continue
+                }
+
+                // Reject HTML error pages mistakenly returned with HTTP 200.
+                if let handle = try? FileHandle(forReadingFrom: tempURL) {
+                    let prefixData = (try? handle.read(upToCount: 64)) ?? Data()
+                    try? handle.close()
+                    if let prefixText = String(data: prefixData, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased(),
+                        prefixText.hasPrefix("<!doctype") || prefixText.hasPrefix("<html") || prefixText.hasPrefix("<?xml")
+                    {
+                        lastError = NSError(domain: "GeoAssetDownloader", code: 422, userInfo: [
+                            NSLocalizedDescriptionKey: "\(fileName) mirror returned HTML instead of binary database.",
+                        ])
+                        continue
+                    }
+                }
+
+                let parentDir = destinationURL.deletingLastPathComponent()
+                try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+                let stagedURL = parentDir.appendingPathComponent(".\(fileName).tmp.\(UUID().uuidString)")
+                defer { try? fm.removeItem(at: stagedURL) }
+                try fm.copyItem(at: tempURL, to: stagedURL)
+
+                if fm.fileExists(atPath: destinationURL.path) {
+                    _ = try fm.replaceItemAt(destinationURL, withItemAt: stagedURL)
+                } else {
+                    try fm.moveItem(at: stagedURL, to: destinationURL)
+                }
+                return byteSize
+            } catch {
+                lastError = error
+            }
+        }
+
+        throw lastError
     }
 
     func handleDeepLink(_ url: URL) async {
@@ -846,7 +1006,7 @@ final class SubscriptionService: ObservableObject {
 
     private func userAgentFallbackChain() -> [String] {
         [
-            "XenZVPN/\(appVersion) (iOS; sing-box \(LibboxVersion()))",
+            "XenZVPN/\(appVersion) (iOS; Xray \(Self.xrayCoreVersionString()))",
             "Happ/3.0",
             "V2Box/10.2.0",
             "v2rayNG/1.9.0",
@@ -1000,7 +1160,7 @@ final class SubscriptionService: ObservableObject {
                     try SubscriptionParser.parse(rawPayload: payload, fallbackName: parseName, subscriptionID: subscriptionID)
                 }.value
 
-                if !parsed.nodes.isEmpty || parsed.rawSingBoxConfig != nil {
+                if !parsed.nodes.isEmpty || parsed.rawXrayConfig != nil {
                     return SubscriptionFetchOutcome(
                         payload: payload,
                         parsed: parsed,

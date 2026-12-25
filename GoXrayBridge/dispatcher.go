@@ -1,0 +1,692 @@
+package xray
+
+import (
+	"context"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+)
+
+const (
+	maxTrackedConnections     = 250
+	closedConnectionRetention = 60 * time.Second
+)
+
+type outboundMeta struct {
+	protocol    string
+	dialerProxy string
+}
+
+type connectionDTO struct {
+	ID            string   `json:"id"`
+	Inbound       string   `json:"inbound"`
+	Network       string   `json:"network"`
+	Source        string   `json:"source"`
+	Destination   string   `json:"destination"`
+	Domain        string   `json:"domain"`
+	ProtocolName  string   `json:"protocolName"`
+	Rule          string   `json:"rule"`
+	Outbound      string   `json:"outbound"`
+	OutboundType  string   `json:"outboundType"`
+	Chain         []string `json:"chain"`
+	CreatedAtMs   int64    `json:"createdAtMs"`
+	ClosedAtMs    int64    `json:"closedAtMs"`
+	UplinkBps     int64    `json:"uplinkBps"`
+	DownlinkBps   int64    `json:"downlinkBps"`
+	UplinkTotal   int64    `json:"uplinkTotal"`
+	DownlinkTotal int64    `json:"downlinkTotal"`
+}
+
+type trackedConnection struct {
+	id          string
+	inbound     string
+	network     string
+	source      string
+	destination string
+	createdAtMs int64
+
+	mu            sync.Mutex
+	domain        string
+	protocolName  string
+	rule          string
+	outbound      string
+	outboundType  string
+	chain         []string
+	closedAtMs    int64
+	cancel        context.CancelFunc
+	interruptFn   func()
+	lastSampleAt  time.Time
+	lastUpBytes   int64
+	lastDownBytes int64
+	lastUpBps     int64
+	lastDownBps   int64
+
+	uplinkBytes   atomic.Int64
+	downlinkBytes atomic.Int64
+}
+
+func (c *trackedConnection) isActive() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closedAtMs == 0
+}
+
+func (c *trackedConnection) markClosed() {
+	c.mu.Lock()
+	if c.closedAtMs == 0 {
+		c.closedAtMs = time.Now().UnixMilli()
+		c.lastUpBps = 0
+		c.lastDownBps = 0
+	}
+	c.cancel = nil
+	c.interruptFn = nil
+	c.mu.Unlock()
+}
+
+func (c *trackedConnection) forceClose() bool {
+	c.mu.Lock()
+	wasActive := c.closedAtMs == 0
+	cancel := c.cancel
+	interrupt := c.interruptFn
+	c.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if interrupt != nil {
+		interrupt()
+	}
+	return wasActive
+}
+
+func (c *trackedConnection) snapshot(now time.Time) connectionDTO {
+	upTotal := c.uplinkBytes.Load()
+	downTotal := c.downlinkBytes.Load()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closedAtMs == 0 {
+		if !c.lastSampleAt.IsZero() {
+			dt := now.Sub(c.lastSampleAt).Seconds()
+			if dt >= 0.1 {
+				dUp := upTotal - c.lastUpBytes
+				dDown := downTotal - c.lastDownBytes
+				if dUp < 0 {
+					dUp = 0
+				}
+				if dDown < 0 {
+					dDown = 0
+				}
+				c.lastUpBps = int64(float64(dUp) / dt)
+				c.lastDownBps = int64(float64(dDown) / dt)
+				c.lastUpBytes = upTotal
+				c.lastDownBytes = downTotal
+				c.lastSampleAt = now
+			}
+		} else {
+			c.lastSampleAt = now
+			c.lastUpBytes = upTotal
+			c.lastDownBytes = downTotal
+		}
+	} else {
+		c.lastUpBps = 0
+		c.lastDownBps = 0
+	}
+
+	chainCopy := make([]string, len(c.chain))
+	copy(chainCopy, c.chain)
+
+	return connectionDTO{
+		ID:            c.id,
+		Inbound:       c.inbound,
+		Network:       c.network,
+		Source:        c.source,
+		Destination:   c.destination,
+		Domain:        c.domain,
+		ProtocolName:  c.protocolName,
+		Rule:          c.rule,
+		Outbound:      c.outbound,
+		OutboundType:  c.outboundType,
+		Chain:         chainCopy,
+		CreatedAtMs:   c.createdAtMs,
+		ClosedAtMs:    c.closedAtMs,
+		UplinkBps:     c.lastUpBps,
+		DownlinkBps:   c.lastDownBps,
+		UplinkTotal:   upTotal,
+		DownlinkTotal: downTotal,
+	}
+}
+
+type connectionTable struct {
+	mu            sync.RWMutex
+	entries       map[string]*trackedConnection
+	nextID        atomic.Uint64
+	totalUplink   atomic.Int64
+	totalDownlink atomic.Int64
+}
+
+func newConnectionTable() *connectionTable {
+	return &connectionTable{
+		entries: make(map[string]*trackedConnection),
+	}
+}
+
+func (t *connectionTable) add(entry *trackedConnection) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.entries[entry.id] = entry
+	if len(t.entries) > maxTrackedConnections {
+		t.pruneLocked(time.Now().UnixMilli())
+	}
+}
+
+func (t *connectionTable) pruneLocked(nowMs int64) {
+	cutoff := nowMs - closedConnectionRetention.Milliseconds()
+	for id, entry := range t.entries {
+		entry.mu.Lock()
+		closedAt := entry.closedAtMs
+		entry.mu.Unlock()
+		if closedAt > 0 && closedAt < cutoff {
+			delete(t.entries, id)
+		}
+	}
+	if len(t.entries) <= maxTrackedConnections {
+		return
+	}
+	type closedRec struct {
+		id       string
+		closedAt int64
+	}
+	var closed []closedRec
+	for id, entry := range t.entries {
+		entry.mu.Lock()
+		closedAt := entry.closedAtMs
+		entry.mu.Unlock()
+		if closedAt > 0 {
+			closed = append(closed, closedRec{id: id, closedAt: closedAt})
+		}
+	}
+	sort.Slice(closed, func(i, j int) bool { return closed[i].closedAt < closed[j].closedAt })
+	for i := 0; i < len(closed) && len(t.entries) > maxTrackedConnections; i++ {
+		delete(t.entries, closed[i].id)
+	}
+}
+
+func (t *connectionTable) snapshot() ([]connectionDTO, int) {
+	now := time.Now()
+	nowMs := now.UnixMilli()
+
+	t.mu.Lock()
+	t.pruneLocked(nowMs)
+	list := make([]*trackedConnection, 0, len(t.entries))
+	for _, entry := range t.entries {
+		list = append(list, entry)
+	}
+	t.mu.Unlock()
+
+	out := make([]connectionDTO, 0, len(list))
+	activeCount := 0
+	for _, entry := range list {
+		dto := entry.snapshot(now)
+		if dto.ClosedAtMs == 0 {
+			activeCount++
+		}
+		out = append(out, dto)
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		iActive := out[i].ClosedAtMs == 0
+		jActive := out[j].ClosedAtMs == 0
+		if iActive != jActive {
+			return iActive
+		}
+		return out[i].CreatedAtMs > out[j].CreatedAtMs
+	})
+	return out, activeCount
+}
+
+func (t *connectionTable) activeCount() int {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	count := 0
+	for _, entry := range t.entries {
+		if entry.isActive() {
+			count++
+		}
+	}
+	return count
+}
+
+func (t *connectionTable) closeByID(id string) bool {
+	t.mu.RLock()
+	entry := t.entries[id]
+	t.mu.RUnlock()
+	if entry == nil {
+		return false
+	}
+	return entry.forceClose()
+}
+
+func (t *connectionTable) closeAll() (closed int, canceled int) {
+	t.mu.RLock()
+	list := make([]*trackedConnection, 0, len(t.entries))
+	for _, entry := range t.entries {
+		list = append(list, entry)
+	}
+	t.mu.RUnlock()
+
+	for _, entry := range list {
+		if entry.forceClose() {
+			closed++
+			canceled++
+		}
+	}
+	return closed, canceled
+}
+
+func (t *connectionTable) totals() (uplink int64, downlink int64) {
+	return t.totalUplink.Load(), t.totalDownlink.Load()
+}
+
+// trackingDispatcher wraps Xray's DefaultDispatcher to:
+//  1. Disable content sniffing on UDP/TCP port 53 (DNS) and 123 (NTP) for 0ms DNS latency.
+//  2. Track active/closed tunnel connections with atomic byte counters and per-flow cancel().
+type trackingDispatcher struct {
+	inner        routing.Dispatcher
+	table        *connectionTable
+	xrayRouter   *router.Router
+	outboundMeta map[string]outboundMeta
+}
+
+func newTrackingDispatcher(
+	inner routing.Dispatcher,
+	table *connectionTable,
+	xrayRouter *router.Router,
+	meta map[string]outboundMeta,
+) *trackingDispatcher {
+	metaCopy := make(map[string]outboundMeta, len(meta))
+	for k, v := range meta {
+		metaCopy[k] = v
+	}
+	return &trackingDispatcher{
+		inner:        inner,
+		table:        table,
+		xrayRouter:   xrayRouter,
+		outboundMeta: metaCopy,
+	}
+}
+
+func (d *trackingDispatcher) disableDNSNTPSniff(ctx context.Context, dest xnet.Destination) context.Context {
+	if dest.Port != 53 && dest.Port != 123 {
+		return ctx
+	}
+	content := session.ContentFromContext(ctx)
+	if content == nil || !content.SniffingRequest.Enabled {
+		return ctx
+	}
+	cloned := *content
+	cloned.SniffingRequest.Enabled = false
+	return session.ContextWithContent(ctx, &cloned)
+}
+
+func (d *trackingDispatcher) shouldTrack(ctx context.Context) bool {
+	if session.GetForcedOutboundTagFromContext(ctx) != "" {
+		return false
+	}
+	inb := session.InboundFromContext(ctx)
+	return inb != nil && inb.Tag != ""
+}
+
+func (d *trackingDispatcher) newEntry(ctx context.Context, dest xnet.Destination, cancel context.CancelFunc) *trackedConnection {
+	inb := session.InboundFromContext(ctx)
+	inboundTag := ""
+	source := ""
+	if inb != nil {
+		inboundTag = inb.Tag
+		if inb.Source.IsValid() {
+			source = inb.Source.NetAddr()
+		}
+	}
+	domain := ""
+	if dest.Address != nil && dest.Address.Family().IsDomain() {
+		domain = dest.Address.Domain()
+	}
+	network := strings.ToLower(dest.Network.SystemString())
+	if network == "" {
+		network = "tcp"
+	}
+
+	id := strconv.FormatUint(d.table.nextID.Add(1), 10)
+	return &trackedConnection{
+		id:          id,
+		inbound:     inboundTag,
+		network:     network,
+		source:      source,
+		destination: dest.NetAddr(),
+		domain:      domain,
+		createdAtMs: time.Now().UnixMilli(),
+		cancel:      cancel,
+	}
+}
+
+func (d *trackingDispatcher) buildChain(tag string) []string {
+	if tag == "" {
+		return nil
+	}
+	chain := make([]string, 0, 2)
+	visited := make(map[string]bool, 4)
+	cur := tag
+	for cur != "" && !visited[cur] && len(chain) < 8 {
+		visited[cur] = true
+		chain = append(chain, cur)
+		meta, ok := d.outboundMeta[cur]
+		if !ok {
+			break
+		}
+		cur = meta.dialerProxy
+	}
+	return chain
+}
+
+func (d *trackingDispatcher) syncEntryMetadata(entry *trackedConnection, flowCtx context.Context, ob *session.Outbound, content *session.Content) {
+	if entry == nil {
+		return
+	}
+	var domain, protoName, outTag, outType, ruleTag string
+	var chain []string
+
+	if ob != nil {
+		outTag = ob.Tag
+		if ob.RouteTarget.IsValid() && ob.RouteTarget.Address.Family().IsDomain() {
+			domain = ob.RouteTarget.Address.Domain()
+		} else if ob.Target.IsValid() && ob.Target.Address.Family().IsDomain() {
+			domain = ob.Target.Address.Domain()
+		}
+	}
+	if content != nil {
+		protoName = content.Protocol
+	}
+	if outTag != "" {
+		if meta, ok := d.outboundMeta[outTag]; ok {
+			outType = meta.protocol
+		}
+		chain = d.buildChain(outTag)
+	}
+	if d.xrayRouter != nil {
+		if r, err := d.xrayRouter.PickRoute(routing_session.AsRoutingContext(flowCtx)); err == nil && r != nil {
+			ruleTag = r.GetRuleTag()
+			if outTag == "" {
+				outTag = r.GetOutboundTag()
+				if meta, ok := d.outboundMeta[outTag]; ok {
+					outType = meta.protocol
+				}
+				chain = d.buildChain(outTag)
+			}
+		}
+	}
+
+	entry.mu.Lock()
+	if domain != "" {
+		entry.domain = domain
+	}
+	if protoName != "" {
+		entry.protocolName = protoName
+	}
+	if outTag != "" {
+		entry.outbound = outTag
+		entry.outboundType = outType
+		entry.chain = chain
+	}
+	if ruleTag != "" {
+		entry.rule = ruleTag
+	}
+	entry.mu.Unlock()
+}
+
+func ensureSessionContainers(ctx context.Context) (context.Context, *session.Outbound, *session.Content) {
+	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 {
+		outbounds = []*session.Outbound{{}}
+		ctx = session.ContextWithOutbounds(ctx, outbounds)
+	}
+	ob := outbounds[len(outbounds)-1]
+
+	content := session.ContentFromContext(ctx)
+	if content == nil {
+		content = new(session.Content)
+		ctx = session.ContextWithContent(ctx, content)
+	}
+	return ctx, ob, content
+}
+
+// Dispatch implements routing.Dispatcher (async link returned to caller).
+func (d *trackingDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*buf.Link, error) {
+	ctx = d.disableDNSNTPSniff(ctx, dest)
+	if !d.shouldTrack(ctx) {
+		return d.inner.Dispatch(ctx, dest)
+	}
+
+	flowCtx, cancel := context.WithCancel(ctx)
+	flowCtx, ob, content := ensureSessionContainers(flowCtx)
+
+	entry := d.newEntry(flowCtx, dest, cancel)
+	link, err := d.inner.Dispatch(flowCtx, dest)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+
+	var syncOnce sync.Once
+	onDownlinkActivity := func() {
+		syncOnce.Do(func() {
+			d.syncEntryMetadata(entry, flowCtx, ob, content)
+		})
+	}
+
+	// For Dispatch(), returned inboundLink.Writer is uplink (client->outbound)
+	// and inboundLink.Reader is downlink (outbound->client).
+	upWriter := &countingWriter{
+		inner:   link.Writer,
+		entry:   entry,
+		table:   d.table,
+		isUp:    true,
+		onClose: entry.markClosed,
+	}
+	downReader := &countingReader{
+		inner:      link.Reader,
+		entry:      entry,
+		table:      d.table,
+		isUp:       false,
+		onActivity: onDownlinkActivity,
+		onEOF:      entry.markClosed,
+	}
+
+	entry.mu.Lock()
+	entry.interruptFn = func() {
+		common.Interrupt(link.Reader)
+		_ = common.Close(link.Writer)
+	}
+	entry.mu.Unlock()
+
+	d.table.add(entry)
+	context.AfterFunc(flowCtx, func() {
+		entry.markClosed()
+	})
+
+	return &buf.Link{
+		Reader: downReader,
+		Writer: upWriter,
+	}, nil
+}
+
+// DispatchLink implements routing.Dispatcher (synchronous; used by proxy/tun).
+func (d *trackingDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *buf.Link) error {
+	ctx = d.disableDNSNTPSniff(ctx, dest)
+	if !d.shouldTrack(ctx) || link == nil {
+		return d.inner.DispatchLink(ctx, dest, link)
+	}
+
+	flowCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	flowCtx, ob, content := ensureSessionContainers(flowCtx)
+
+	entry := d.newEntry(flowCtx, dest, cancel)
+
+	var syncOnce sync.Once
+	onDownlinkActivity := func() {
+		syncOnce.Do(func() {
+			d.syncEntryMetadata(entry, flowCtx, ob, content)
+		})
+	}
+
+	// For DispatchLink(), link.Reader is uplink (TUN->outbound) and
+	// link.Writer is downlink (outbound->TUN).
+	upReader := &countingReader{
+		inner: link.Reader,
+		entry: entry,
+		table: d.table,
+		isUp:  true,
+	}
+	downWriter := &countingWriter{
+		inner:      link.Writer,
+		entry:      entry,
+		table:      d.table,
+		isUp:       false,
+		onActivity: onDownlinkActivity,
+	}
+
+	entry.mu.Lock()
+	entry.interruptFn = func() {
+		common.Interrupt(link.Reader)
+		_ = common.Close(link.Writer)
+	}
+	entry.mu.Unlock()
+
+	d.table.add(entry)
+	wrappedLink := &buf.Link{
+		Reader: upReader,
+		Writer: downWriter,
+	}
+
+	err := d.inner.DispatchLink(flowCtx, dest, wrappedLink)
+	// DispatchLink has completed, so DefaultDispatcher will no longer mutate ob/content.
+	d.syncEntryMetadata(entry, flowCtx, ob, content)
+	entry.markClosed()
+	return err
+}
+
+type countingReader struct {
+	inner      buf.Reader
+	entry      *trackedConnection
+	table      *connectionTable
+	isUp       bool
+	onActivity func()
+	onEOF      func()
+
+	fallbackMu sync.Mutex
+	fallbackTR *buf.TimeoutWrapperReader
+}
+
+func (r *countingReader) record(mb buf.MultiBuffer) {
+	if r.onActivity != nil {
+		r.onActivity()
+	}
+	n := int64(mb.Len())
+	if n <= 0 {
+		return
+	}
+	if r.isUp {
+		r.entry.uplinkBytes.Add(n)
+		r.table.totalUplink.Add(n)
+	} else {
+		r.entry.downlinkBytes.Add(n)
+		r.table.totalDownlink.Add(n)
+	}
+}
+
+func (r *countingReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	mb, err := r.inner.ReadMultiBuffer()
+	if !mb.IsEmpty() {
+		r.record(mb)
+	}
+	if err != nil && r.onEOF != nil {
+		r.onEOF()
+	}
+	return mb, err
+}
+
+func (r *countingReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
+	var (
+		mb  buf.MultiBuffer
+		err error
+	)
+	if tr, ok := r.inner.(buf.TimeoutReader); ok {
+		mb, err = tr.ReadMultiBufferTimeout(d)
+	} else {
+		r.fallbackMu.Lock()
+		if r.fallbackTR == nil {
+			r.fallbackTR = &buf.TimeoutWrapperReader{Reader: r.inner}
+		}
+		tr := r.fallbackTR
+		r.fallbackMu.Unlock()
+		mb, err = tr.ReadMultiBufferTimeout(d)
+	}
+	if !mb.IsEmpty() {
+		r.record(mb)
+	}
+	if err != nil && err != buf.ErrReadTimeout && r.onEOF != nil {
+		r.onEOF()
+	}
+	return mb, err
+}
+
+func (r *countingReader) Interrupt() {
+	common.Interrupt(r.inner)
+}
+
+type countingWriter struct {
+	inner      buf.Writer
+	entry      *trackedConnection
+	table      *connectionTable
+	isUp       bool
+	onActivity func()
+	onClose    func()
+}
+
+func (w *countingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	if w.onActivity != nil {
+		w.onActivity()
+	}
+	n := int64(mb.Len())
+	err := w.inner.WriteMultiBuffer(mb)
+	if err == nil && n > 0 {
+		if w.isUp {
+			w.entry.uplinkBytes.Add(n)
+			w.table.totalUplink.Add(n)
+		} else {
+			w.entry.downlinkBytes.Add(n)
+			w.table.totalDownlink.Add(n)
+		}
+	}
+	return err
+}
+
+func (w *countingWriter) Close() error {
+	err := common.Close(w.inner)
+	if w.onClose != nil {
+		w.onClose()
+	}
+	return err
+}

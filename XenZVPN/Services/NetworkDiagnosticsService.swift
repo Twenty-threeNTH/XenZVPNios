@@ -1,5 +1,5 @@
 import Foundation
-import Libbox
+import LibXray
 import Network
 import XenZCore
 
@@ -43,15 +43,32 @@ struct ReachabilityCheckItem: Identifiable, Sendable {
 
 @MainActor
 final class NetworkDiagnosticsService: ObservableObject {
+    // MARK: - Constants
+
+    static let defaultNQConfigURL = "https://mensura.cdn-apple.com/api/v1/gm/config"
+    static let defaultSTUNServer = "stun.l.google.com:19302"
+
+    private static let nqPhaseIdle: Int32 = 0
+    private static let nqPhaseDownload: Int32 = 1
+    private static let nqPhaseUpload: Int32 = 2
+    private static let nqPhaseDone: Int32 = 3
+
+    private static let nqAccuracyLow: Int32 = 0
+    private static let nqAccuracyMedium: Int32 = 1
+    private static let nqAccuracyHigh: Int32 = 2
+
+    private static let stunPhaseBinding: Int32 = 0
+    private static let stunPhaseNATMapping: Int32 = 1
+    private static let stunPhaseNATFiltering: Int32 = 2
+    private static let stunPhaseDone: Int32 = 3
+
     // MARK: - Leak Test & Reachability State
     @Published private(set) var isRunningLeakTest = false
     @Published private(set) var leakResult: LeakTestResult?
     @Published private(set) var isCheckingReachability = false
     @Published private(set) var reachabilityResults: [ReachabilityCheckItem] = []
 
-    // MARK: - Libbox Apple-style Network Quality Test (RPM)
-    static let defaultNQConfigURL = LibboxNetworkQualityDefaultConfigURL
-
+    // MARK: - Pure Swift Apple-style Network Quality Test (RPM)
     @Published var nqConfigURL: String = NetworkDiagnosticsService.defaultNQConfigURL
     @Published var nqSerial: Bool = false
     @Published var nqHTTP3: Bool = false
@@ -68,17 +85,12 @@ final class NetworkDiagnosticsService: ObservableObject {
     @Published private(set) var nqUploadAccuracy: Int32 = 0
     @Published private(set) var nqError: String?
 
-    private var nqStandaloneTest: LibboxNetworkQualityTest?
-    private var nqSession: LibboxNetworkQualityTestSession?
+    private var nqTask: Task<Void, Never>?
+    private var nqSessionRegistry: NQSessionRegistry?
     private var nqRunToken: UInt64 = 0
-    private var nqFallbackAttempted = false
-    private var activeNQConfigURL: String = NetworkDiagnosticsService.defaultNQConfigURL
-    private var activeNQSerial = false
-    private var activeNQHTTP3 = false
-    private var activeNQMaxRuntime: Int32 = 20
 
-    // MARK: - Libbox STUN / NAT Type Test
-    @Published var stunServer: String = LibboxSTUNDefaultServer
+    // MARK: - LibXray STUN / NAT Type Test
+    @Published var stunServer: String = NetworkDiagnosticsService.defaultSTUNServer
     @Published private(set) var isRunningSTUN = false
     @Published private(set) var stunPhase: Int32 = -1
     @Published private(set) var stunExternalAddr: String?
@@ -88,11 +100,10 @@ final class NetworkDiagnosticsService: ObservableObject {
     @Published private(set) var stunNATTypeSupported = false
     @Published private(set) var stunError: String?
 
-    private var stunStandaloneTest: LibboxSTUNTest?
-    private var stunSession: LibboxSTUNTestSession?
+    private var stunTask: Task<Void, Never>?
     private var stunRunToken: UInt64 = 0
 
-    // MARK: - Quick Cloudflare Fallback Speed Test
+    // MARK: - Quick Multi-Mirror Throughput Test
     @Published private(set) var isRunningQuickSpeed = false
     @Published private(set) var quickDownloadMbps: Double = 0
     @Published private(set) var quickPeakMbps: Double = 0
@@ -106,28 +117,28 @@ final class NetworkDiagnosticsService: ObservableObject {
 
     var nqPhaseLabel: String {
         switch nqPhase {
-        case LibboxNetworkQualityPhaseIdle: return "Measuring idle latency…"
-        case LibboxNetworkQualityPhaseDownload: return "Testing download capacity & RPM…"
-        case LibboxNetworkQualityPhaseUpload: return "Testing upload capacity & RPM…"
-        case LibboxNetworkQualityPhaseDone: return "Complete"
+        case Self.nqPhaseIdle: return "Measuring idle latency…"
+        case Self.nqPhaseDownload: return "Testing download capacity & RPM…"
+        case Self.nqPhaseUpload: return "Testing upload capacity & RPM…"
+        case Self.nqPhaseDone: return "Complete"
         default: return "Ready"
         }
     }
 
     var stunPhaseLabel: String {
         switch stunPhase {
-        case LibboxSTUNPhaseBinding: return "Checking external UDP address…"
-        case LibboxSTUNPhaseNATMapping: return "Detecting NAT mapping behavior…"
-        case LibboxSTUNPhaseNATFiltering: return "Detecting NAT filtering behavior…"
-        case LibboxSTUNPhaseDone: return "Complete"
+        case Self.stunPhaseBinding: return "Checking external UDP address…"
+        case Self.stunPhaseNATMapping: return "Detecting NAT mapping behavior…"
+        case Self.stunPhaseNATFiltering: return "Detecting NAT filtering behavior…"
+        case Self.stunPhaseDone: return "Complete"
         default: return "Ready"
         }
     }
 
     static func accuracyLabel(_ value: Int32) -> String {
         switch value {
-        case LibboxNetworkQualityAccuracyHigh: return "High"
-        case LibboxNetworkQualityAccuracyMedium: return "Medium"
+        case nqAccuracyHigh: return "High"
+        case nqAccuracyMedium: return "Medium"
         default: return "Low"
         }
     }
@@ -192,17 +203,21 @@ final class NetworkDiagnosticsService: ObservableObject {
 
     private func describeDNSProtocol(_ remoteDNS: String) -> String {
         let lower = remoteDNS.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.hasPrefix("https://") || lower.hasPrefix("doh://") { return "DoH (HTTPS)" }
-        if lower.hasPrefix("h3://") { return "DoH3 (HTTP/3)" }
-        if lower.hasPrefix("tls://") || lower.hasPrefix("dot://") { return "DoT (TLS)" }
-        if lower.hasPrefix("quic://") || lower.hasPrefix("doq://") { return "DoQ (QUIC)" }
-        if lower.hasPrefix("tcp://") { return "DNS over TCP" }
-        if lower.hasPrefix("udp://") { return "DNS over UDP" }
-        if lower == "local" { return "System DNS" }
+        if lower.hasPrefix("https://") || lower.hasPrefix("https+local://") || lower.hasPrefix("doh://") {
+            return "DoH (HTTPS)"
+        }
+        if lower.hasPrefix("h3://") { return "DoH (normalized from H3)" }
+        if lower.hasPrefix("tls://") || lower.hasPrefix("dot://") { return "DoH (normalized from DoT)" }
+        if lower.hasPrefix("quic://") || lower.hasPrefix("quic+local://") || lower.hasPrefix("doq://") {
+            return "DoQ (QUIC)"
+        }
+        if lower.hasPrefix("tcp://") || lower.hasPrefix("tcp+local://") { return "DNS over TCP" }
+        if lower.hasPrefix("udp://") || lower.hasPrefix("udp+local://") { return "DNS over UDP" }
+        if lower == "local" || lower == "localhost" { return "System DNS" }
         return "UDP / DoH Default"
     }
 
-    private func makeEphemeralSession(timeout: TimeInterval = 7) -> URLSession {
+    private nonisolated func makeEphemeralSession(timeout: TimeInterval = 7) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -410,18 +425,249 @@ final class NetworkDiagnosticsService: ObservableObject {
         }
     }
 
-    // MARK: - Libbox Apple-style Network Quality Test (RPM)
+    // MARK: - Pure Swift Apple-style Network Quality Test (RPM)
 
-    private struct UncheckedBox<T>: @unchecked Sendable {
-        let value: T
+    private struct NQConfigPayload: Decodable, Sendable {
+        struct Endpoints: Decodable, Sendable {
+            let smallHTTPSDownloadURL: String?
+            let largeHTTPSDownloadURL: String?
+            let httpsUploadURL: String?
+
+            enum CodingKeys: String, CodingKey {
+                case smallHTTPSDownloadURL = "small_https_download_url"
+                case largeHTTPSDownloadURL = "large_https_download_url"
+                case httpsUploadURL = "https_upload_url"
+            }
+        }
+
+        let version: Int?
+        let urls: Endpoints?
     }
 
-    func startNetworkQualityTest(vpnConnected: Bool, outboundTag: String = "proxy") {
+    private struct NQResolvedEndpoints: Sendable {
+        let smallURL: URL
+        let largeURL: URL
+        let uploadURL: URL
+    }
+
+    private final class NQSessionRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var sessions: [URLSession] = []
+        private var cancelled = false
+
+        func register(_ session: URLSession) {
+            var shouldCancelNow = false
+            lock.lock()
+            if cancelled {
+                shouldCancelNow = true
+            } else {
+                sessions.append(session)
+            }
+            lock.unlock()
+            if shouldCancelNow {
+                session.invalidateAndCancel()
+            }
+        }
+
+        func cancelAll() {
+            lock.lock()
+            cancelled = true
+            let list = sessions
+            sessions.removeAll()
+            lock.unlock()
+            for session in list {
+                session.invalidateAndCancel()
+            }
+        }
+    }
+
+    private final class NQLoadStreamDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var nextOpID: Int = 1
+        private var downloadBytes: Int64 = 0
+        private var uploadBytes: Int64 = 0
+        private var activeTasks: [Int: URLSessionTask] = [:]
+        private var activeContinuations: [Int: CheckedContinuation<Void, Never>] = [:]
+        private var taskIDToOpID: [Int: Int] = [:]
+        private var cancelledOpIDs: Set<Int> = []
+        private var cancelled = false
+
+        func snapshotBytes() -> (download: Int64, upload: Int64) {
+            lock.lock()
+            let result = (downloadBytes, uploadBytes)
+            lock.unlock()
+            return result
+        }
+
+        private func allocateOperationID() -> Int {
+            lock.lock()
+            let id = nextOpID
+            nextOpID &+= 1
+            lock.unlock()
+            return id
+        }
+
+        func runDataTask(session: URLSession, request: URLRequest) async {
+            let opID = allocateOperationID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    self.startTask(opID: opID, continuation: continuation) {
+                        session.dataTask(with: request)
+                    }
+                }
+            } onCancel: {
+                self.cancelOperation(opID)
+            }
+        }
+
+        func runUploadTask(session: URLSession, request: URLRequest, body: Data) async {
+            let opID = allocateOperationID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    self.startTask(opID: opID, continuation: continuation) {
+                        session.uploadTask(with: request, from: body)
+                    }
+                }
+            } onCancel: {
+                self.cancelOperation(opID)
+            }
+        }
+
+        private func startTask(
+            opID: Int,
+            continuation: CheckedContinuation<Void, Never>,
+            makeTask: () -> URLSessionTask
+        ) {
+            lock.lock()
+            if cancelled || cancelledOpIDs.remove(opID) != nil || Task.isCancelled {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            let task = makeTask()
+            activeTasks[opID] = task
+            activeContinuations[opID] = continuation
+            taskIDToOpID[task.taskIdentifier] = opID
+            lock.unlock()
+            task.resume()
+        }
+
+        private func cancelOperation(_ opID: Int) {
+            lock.lock()
+            let task = activeTasks.removeValue(forKey: opID)
+            let cont = activeContinuations.removeValue(forKey: opID)
+            if let task {
+                taskIDToOpID.removeValue(forKey: task.taskIdentifier)
+            } else if cont == nil && !cancelled {
+                cancelledOpIDs.insert(opID)
+            }
+            lock.unlock()
+            task?.cancel()
+            cont?.resume()
+        }
+
+        func cancelAll() {
+            lock.lock()
+            cancelled = true
+            let tasks = Array(activeTasks.values)
+            let pending = Array(activeContinuations.values)
+            activeTasks.removeAll()
+            activeContinuations.removeAll()
+            taskIDToOpID.removeAll()
+            cancelledOpIDs.removeAll()
+            lock.unlock()
+            for task in tasks {
+                task.cancel()
+            }
+            for cont in pending {
+                cont.resume()
+            }
+        }
+
+        func urlSession(
+            _: URLSession,
+            dataTask _: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                completionHandler(.allow)
+            } else {
+                completionHandler(.cancel)
+            }
+        }
+
+        func urlSession(_: URLSession, dataTask _: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            downloadBytes += Int64(data.count)
+            lock.unlock()
+        }
+
+        func urlSession(
+            _: URLSession,
+            task _: URLSessionTask,
+            didSendBodyData bytesSent: Int64,
+            totalBytesSent _: Int64,
+            totalBytesExpectedToSend _: Int64
+        ) {
+            guard bytesSent > 0 else { return }
+            lock.lock()
+            uploadBytes += bytesSent
+            lock.unlock()
+        }
+
+        func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError _: Error?) {
+            lock.lock()
+            let cont: CheckedContinuation<Void, Never>?
+            if let opID = taskIDToOpID.removeValue(forKey: task.taskIdentifier) {
+                activeTasks.removeValue(forKey: opID)
+                cont = activeContinuations.removeValue(forKey: opID)
+            } else {
+                cont = nil
+            }
+            lock.unlock()
+            cont?.resume()
+        }
+    }
+
+    private final class NQProbeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var samplesMs: [Double] = []
+
+        func append(_ rttMs: Double) {
+            lock.lock()
+            samplesMs.append(rttMs)
+            lock.unlock()
+        }
+
+        func computeMetrics() -> (rpm: Int32, accuracy: Int32, count: Int) {
+            lock.lock()
+            let copy = samplesMs
+            lock.unlock()
+            guard !copy.isEmpty else { return (0, 0, 0) }
+            let sorted = copy.sorted()
+            let trimCount = sorted.count >= 10 ? max(1, sorted.count / 20) : 0
+            let trimmed = sorted.dropLast(trimCount)
+            let meanMs = trimmed.reduce(0.0, +) / Double(max(1, trimmed.count))
+            let rpmVal = Int32(max(1, min(99_999, (60_000.0 / max(1.0, meanMs)).rounded())))
+            let accuracy: Int32
+            if copy.count >= 8 {
+                accuracy = 2
+            } else if copy.count >= 4 {
+                accuracy = 1
+            } else {
+                accuracy = 0
+            }
+            return (rpmVal, accuracy, copy.count)
+        }
+    }
+
+    func startNetworkQualityTest(vpnConnected _: Bool, outboundTag _: String = "proxy") {
         cancelNetworkQualityTest()
         nqRunToken &+= 1
         let token = nqRunToken
         isRunningNQ = true
-        nqPhase = 0
+        nqPhase = Self.nqPhaseIdle
         nqDownloadMbps = 0
         nqUploadMbps = 0
         nqDownloadRPM = 0
@@ -431,192 +677,427 @@ final class NetworkDiagnosticsService: ObservableObject {
         nqUploadAccuracy = 0
         nqError = nil
 
-        let configURL = SingBoxConfigGenerator.validatedHTTPURL(nqConfigURL, fallback: Self.defaultNQConfigURL)
+        let configURLString = XrayConfigGenerator.validatedHTTPURL(nqConfigURL, fallback: Self.defaultNQConfigURL)
         let serial = nqSerial
         let http3 = nqHTTP3
         let maxRuntime = max(10, min(60, nqMaxRuntimeSeconds))
-        nqFallbackAttempted = !vpnConnected
-        activeNQConfigURL = configURL
-        activeNQSerial = serial
-        activeNQHTTP3 = http3
-        activeNQMaxRuntime = maxRuntime
-        let handler = NQHandler(owner: self, token: token)
 
-        if vpnConnected {
-            Task.detached(priority: .userInitiated) { [weak self] in
-                guard let standalone = LibboxNewStandaloneCommandClient() else {
-                    await self?.handleNQStartupFailure("Failed to create tunnel command client.", token: token)
-                    return
-                }
-                do {
-                    let session = try standalone.startNetworkQualityTest(
-                        configURL,
-                        outboundTag: outboundTag,
-                        serial: serial,
-                        maxRuntimeSeconds: maxRuntime,
-                        http3: http3,
-                        handler: handler
-                    )
-                    let boxed = UncheckedBox<LibboxNetworkQualityTestSession?>(value: session)
-                    await self?.storeNQSession(boxed, token: token)
-                } catch {
-                    try? standalone.disconnect()
-                    await self?.handleNQStartupFailure(error.localizedDescription, token: token)
+        let registry = NQSessionRegistry()
+        nqSessionRegistry = registry
+
+        nqTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                registry.cancelAll()
+                if self.nqRunToken == token {
+                    self.isRunningNQ = false
+                    self.nqTask = nil
+                    self.nqSessionRegistry = nil
                 }
             }
-        } else {
-            startStandaloneNQTest(
-                configURL: configURL,
-                serial: serial,
-                maxRuntime: maxRuntime,
-                http3: http3,
-                token: token
-            )
-        }
-    }
 
-    private func startStandaloneNQTest(
-        configURL: String,
-        serial: Bool,
-        maxRuntime: Int32,
-        http3: Bool,
-        token: UInt64
-    ) {
-        guard let test = LibboxNewNetworkQualityTest() else {
-            finishNQError("Network quality test is unavailable.", token: token)
-            return
-        }
-        let handler = NQHandler(owner: self, token: token)
-        nqStandaloneTest = test
-        test.start(configURL, serial: serial, maxRuntimeSeconds: maxRuntime, http3: http3, handler: handler)
-    }
+            do {
+                let endpoints = try await Self.fetchNQEndpoints(
+                    configURLString: configURLString,
+                    http3: http3,
+                    registry: registry
+                )
+                guard !Task.isCancelled, self.nqRunToken == token else { return }
 
-    private func handleNQStartupFailure(_ message: String, token: UInt64) {
-        guard nqRunToken == token else { return }
-        if nqPhase <= 0 && !nqFallbackAttempted {
-            nqFallbackAttempted = true
-            nqSession = nil
-            startStandaloneNQTest(
-                configURL: activeNQConfigURL,
-                serial: activeNQSerial,
-                maxRuntime: activeNQMaxRuntime,
-                http3: activeNQHTTP3,
-                token: token
-            )
-            return
+                // Phase 0: Idle Latency
+                let idleMs = await Self.measureIdleLatencyMs(
+                    smallURL: endpoints.smallURL,
+                    http3: http3,
+                    registry: registry
+                )
+                guard !Task.isCancelled, self.nqRunToken == token else { return }
+                guard let idleMs else {
+                    let hint = http3 ? " (HTTP/3 requires QUIC — try turning HTTP/3 off or disabling Block QUIC)" : ""
+                    self.nqError = "Could not reach responsiveness server\(hint)."
+                    return
+                }
+                self.nqIdleLatencyMs = idleMs
+
+                if serial {
+                    let phaseDuration = min(8.0, max(4.0, Double(maxRuntime) * 0.45))
+
+                    // Phase 1: Download Capacity + Download RPM
+                    self.nqPhase = Self.nqPhaseDownload
+                    let dlResult = await Self.runLoadPhase(
+                        mode: .downloadOnly,
+                        endpoints: endpoints,
+                        duration: phaseDuration,
+                        http3: http3,
+                        registry: registry
+                    ) { [weak self] dlMbps, _, dlRPM, _, dlAcc, _ in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.nqRunToken == token, self.isRunningNQ else { return }
+                            self.nqDownloadMbps = dlMbps
+                            self.nqDownloadRPM = dlRPM
+                            self.nqDownloadAccuracy = dlAcc
+                        }
+                    }
+                    guard !Task.isCancelled, self.nqRunToken == token else { return }
+                    self.nqDownloadMbps = dlResult.downloadMbps
+                    self.nqDownloadRPM = dlResult.downloadRPM
+                    self.nqDownloadAccuracy = dlResult.downloadAccuracy
+
+                    // Phase 2: Upload Capacity + Upload RPM
+                    self.nqPhase = Self.nqPhaseUpload
+                    let ulResult = await Self.runLoadPhase(
+                        mode: .uploadOnly,
+                        endpoints: endpoints,
+                        duration: phaseDuration,
+                        http3: http3,
+                        registry: registry
+                    ) { [weak self] _, ulMbps, _, ulRPM, _, ulAcc in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.nqRunToken == token, self.isRunningNQ else { return }
+                            self.nqUploadMbps = ulMbps
+                            self.nqUploadRPM = ulRPM
+                            self.nqUploadAccuracy = ulAcc
+                        }
+                    }
+                    guard !Task.isCancelled, self.nqRunToken == token else { return }
+                    self.nqUploadMbps = ulResult.uploadMbps
+                    self.nqUploadRPM = ulResult.uploadRPM
+                    self.nqUploadAccuracy = ulResult.uploadAccuracy
+                } else {
+                    let totalDuration = min(12.0, max(6.0, Double(maxRuntime) * 0.65))
+                    self.nqPhase = Self.nqPhaseDownload
+
+                    let biResult = await Self.runLoadPhase(
+                        mode: .bidirectional,
+                        endpoints: endpoints,
+                        duration: totalDuration,
+                        http3: http3,
+                        registry: registry
+                    ) { [weak self] dlMbps, ulMbps, dlRPM, ulRPM, dlAcc, ulAcc in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.nqRunToken == token, self.isRunningNQ else { return }
+                            self.nqDownloadMbps = dlMbps
+                            self.nqUploadMbps = ulMbps
+                            self.nqDownloadRPM = dlRPM
+                            self.nqUploadRPM = ulRPM
+                            self.nqDownloadAccuracy = dlAcc
+                            self.nqUploadAccuracy = ulAcc
+                        }
+                    }
+                    guard !Task.isCancelled, self.nqRunToken == token else { return }
+                    self.nqDownloadMbps = biResult.downloadMbps
+                    self.nqUploadMbps = biResult.uploadMbps
+                    self.nqDownloadRPM = biResult.downloadRPM
+                    self.nqUploadRPM = biResult.uploadRPM
+                    self.nqDownloadAccuracy = biResult.downloadAccuracy
+                    self.nqUploadAccuracy = biResult.uploadAccuracy
+                }
+
+                guard !Task.isCancelled, self.nqRunToken == token else { return }
+                if self.nqDownloadMbps <= 0 && self.nqUploadMbps <= 0 {
+                    self.nqError = "No throughput data measured. Verify tunnel connectivity and try again."
+                    return
+                }
+                self.nqPhase = Self.nqPhaseDone
+            } catch {
+                if !Task.isCancelled && self.nqRunToken == token {
+                    self.nqError = error.localizedDescription
+                }
+            }
         }
-        finishNQError(message, token: token)
     }
 
     func cancelNetworkQualityTest() {
         nqRunToken &+= 1
-        let test = nqStandaloneTest
-        nqStandaloneTest = nil
-        let session = nqSession
-        nqSession = nil
+        nqSessionRegistry?.cancelAll()
+        nqSessionRegistry = nil
+        nqTask?.cancel()
+        nqTask = nil
         isRunningNQ = false
-        test?.cancel()
-        if let session {
-            let boxed = UncheckedBox(value: session)
-            Task.detached(priority: .utility) {
-                try? boxed.value.close()
+    }
+
+    private enum NQLoadMode: Sendable {
+        case downloadOnly
+        case uploadOnly
+        case bidirectional
+    }
+
+    private struct NQPhaseResult: Sendable {
+        let downloadMbps: Double
+        let uploadMbps: Double
+        let downloadRPM: Int32
+        let uploadRPM: Int32
+        let downloadAccuracy: Int32
+        let uploadAccuracy: Int32
+    }
+
+    nonisolated private static func fetchNQEndpoints(
+        configURLString: String,
+        http3: Bool,
+        registry: NQSessionRegistry
+    ) async throws -> NQResolvedEndpoints {
+        let fallbackSmall = URL(string: "https://mensura.cdn-apple.com/api/v1/gm/small")!
+        let fallbackLarge = URL(string: "https://mensura.cdn-apple.com/api/v1/gm/large")!
+        let fallbackUpload = URL(string: "https://mensura.cdn-apple.com/api/v1/gm/slurp")!
+
+        guard let configURL = URL(string: configURLString) else {
+            return NQResolvedEndpoints(smallURL: fallbackSmall, largeURL: fallbackLarge, uploadURL: fallbackUpload)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 8
+        let session = URLSession(configuration: config)
+        registry.register(session)
+        defer { session.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: configURL, timeoutInterval: 6)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.assumesHTTP3Capable = http3
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                if configURLString == defaultNQConfigURL {
+                    return NQResolvedEndpoints(smallURL: fallbackSmall, largeURL: fallbackLarge, uploadURL: fallbackUpload)
+                }
+                throw NSError(domain: "NetworkQuality", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "Network Quality config server returned HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1).",
+                ])
             }
+            let decoded = try JSONDecoder().decode(NQConfigPayload.self, from: data)
+            let small = decoded.urls?.smallHTTPSDownloadURL.flatMap(URL.init(string:)) ?? fallbackSmall
+            let large = decoded.urls?.largeHTTPSDownloadURL.flatMap(URL.init(string:)) ?? fallbackLarge
+            let upload = decoded.urls?.httpsUploadURL.flatMap(URL.init(string:)) ?? fallbackUpload
+            return NQResolvedEndpoints(smallURL: small, largeURL: large, uploadURL: upload)
+        } catch {
+            if Task.isCancelled { throw error }
+            if configURLString == defaultNQConfigURL {
+                return NQResolvedEndpoints(smallURL: fallbackSmall, largeURL: fallbackLarge, uploadURL: fallbackUpload)
+            }
+            throw error
         }
     }
 
-    private func storeNQSession(_ boxed: UncheckedBox<LibboxNetworkQualityTestSession?>, token: UInt64) {
-        guard nqRunToken == token, isRunningNQ else {
-            if boxed.value != nil {
-                Task.detached(priority: .utility) {
-                    try? boxed.value?.close()
+    nonisolated private static func measureIdleLatencyMs(
+        smallURL: URL,
+        http3: Bool,
+        registry: NQSessionRegistry
+    ) async -> Int32? {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 5
+        let session = URLSession(configuration: config)
+        registry.register(session)
+        defer { session.finishTasksAndInvalidate() }
+
+        var samples: [Double] = []
+        for _ in 0..<4 {
+            if Task.isCancelled { return nil }
+            var request = URLRequest(url: smallURL, timeoutInterval: 4)
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            request.assumesHTTP3Capable = http3
+            let started = CFAbsoluteTimeGetCurrent()
+            if let (_, response) = try? await session.data(for: request),
+               let http = response as? HTTPURLResponse,
+               (200...299).contains(http.statusCode)
+            {
+                let ms = max(1.0, (CFAbsoluteTimeGetCurrent() - started) * 1000.0)
+                samples.append(ms)
+            }
+        }
+        guard !samples.isEmpty else { return nil }
+        // Discard initial connection handshake warm-up if we have multiple samples.
+        let steady = samples.count >= 2 ? Array(samples.dropFirst()) : samples
+        let sorted = steady.sorted()
+        let median = sorted[sorted.count / 2]
+        return Int32(max(1, median.rounded()))
+    }
+
+    nonisolated private static func runLoadPhase(
+        mode: NQLoadMode,
+        endpoints: NQResolvedEndpoints,
+        duration: TimeInterval,
+        http3: Bool,
+        registry: NQSessionRegistry,
+        onTick: @escaping @Sendable (Double, Double, Int32, Int32, Int32, Int32) -> Void
+    ) async -> NQPhaseResult {
+        let loadQueue = OperationQueue()
+        loadQueue.maxConcurrentOperationCount = 4
+        loadQueue.qualityOfService = .userInitiated
+
+        let loadConfig = URLSessionConfiguration.ephemeral
+        loadConfig.urlCache = nil
+        loadConfig.httpCookieStorage = nil
+        loadConfig.httpShouldSetCookies = false
+        loadConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        loadConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
+        loadConfig.httpMaximumConnectionsPerHost = 8
+        loadConfig.timeoutIntervalForRequest = max(8, duration + 2)
+        loadConfig.timeoutIntervalForResource = max(10, duration + 4)
+
+        let loadDelegate = NQLoadStreamDelegate()
+        let loadSession = URLSession(configuration: loadConfig, delegate: loadDelegate, delegateQueue: loadQueue)
+        registry.register(loadSession)
+
+        let probeConfig = URLSessionConfiguration.ephemeral
+        probeConfig.urlCache = nil
+        probeConfig.httpCookieStorage = nil
+        probeConfig.httpShouldSetCookies = false
+        probeConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        probeConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
+        probeConfig.httpMaximumConnectionsPerHost = 2
+        probeConfig.timeoutIntervalForRequest = 3
+        probeConfig.timeoutIntervalForResource = 3.5
+        let probeSession = URLSession(configuration: probeConfig)
+        registry.register(probeSession)
+
+        let probeBox = NQProbeBox()
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let deadline = startTime + duration
+        let uploadPayload: Data = (mode == .downloadOnly) ? Data() : Data(repeating: 0x58, count: 2 * 1024 * 1024)
+
+        let downloadWorkers: Int
+        let uploadWorkers: Int
+        switch mode {
+        case .downloadOnly:
+            downloadWorkers = 4
+            uploadWorkers = 0
+        case .uploadOnly:
+            downloadWorkers = 0
+            uploadWorkers = 4
+        case .bidirectional:
+            downloadWorkers = 3
+            uploadWorkers = 3
+        }
+
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<downloadWorkers {
+                group.addTask {
+                    while !Task.isCancelled && CFAbsoluteTimeGetCurrent() < deadline {
+                        var request = URLRequest(url: endpoints.largeURL, timeoutInterval: max(5, duration))
+                        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                        request.assumesHTTP3Capable = http3
+                        await loadDelegate.runDataTask(session: loadSession, request: request)
+                        if CFAbsoluteTimeGetCurrent() >= deadline { break }
+                        try? await Task.sleep(nanoseconds: 25 * NSEC_PER_MSEC)
+                    }
                 }
             }
-            return
+
+            for _ in 0..<uploadWorkers {
+                group.addTask {
+                    while !Task.isCancelled && CFAbsoluteTimeGetCurrent() < deadline {
+                        var request = URLRequest(url: endpoints.uploadURL, timeoutInterval: max(5, duration))
+                        request.httpMethod = "PUT"
+                        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                        request.assumesHTTP3Capable = http3
+                        await loadDelegate.runUploadTask(session: loadSession, request: request, body: uploadPayload)
+                        if CFAbsoluteTimeGetCurrent() >= deadline { break }
+                        try? await Task.sleep(nanoseconds: 25 * NSEC_PER_MSEC)
+                    }
+                }
+            }
+
+            // Concurrent responsiveness probes under active load
+            group.addTask {
+                // Brief 200ms ramp-up so load streams engage before sampling loaded RTT.
+                try? await Task.sleep(nanoseconds: 200 * NSEC_PER_MSEC)
+                while !Task.isCancelled && CFAbsoluteTimeGetCurrent() < deadline {
+                    var req = URLRequest(url: endpoints.smallURL, timeoutInterval: 3)
+                    req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                    req.assumesHTTP3Capable = http3
+                    let t0 = CFAbsoluteTimeGetCurrent()
+                    if let (_, response) = try? await probeSession.data(for: req),
+                       let http = response as? HTTPURLResponse,
+                       (200...299).contains(http.statusCode)
+                    {
+                        let rttMs = max(1.0, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                        probeBox.append(rttMs)
+                    }
+                    if CFAbsoluteTimeGetCurrent() >= deadline { break }
+                    try? await Task.sleep(nanoseconds: 120 * NSEC_PER_MSEC)
+                }
+            }
+
+            // Timer & periodic UI tick driver; aborts all workers crisply at deadline
+            group.addTask {
+                while !Task.isCancelled {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    let elapsed = max(0.1, now - startTime)
+                    let bytes = loadDelegate.snapshotBytes()
+                    let dlMbps = (Double(bytes.download) * 8.0) / elapsed / 1_000_000.0
+                    let ulMbps = (Double(bytes.upload) * 8.0) / elapsed / 1_000_000.0
+                    let rpmMetrics = probeBox.computeMetrics()
+                    onTick(
+                        dlMbps,
+                        ulMbps,
+                        mode == .uploadOnly ? 0 : rpmMetrics.rpm,
+                        mode == .downloadOnly ? 0 : rpmMetrics.rpm,
+                        mode == .uploadOnly ? 0 : rpmMetrics.accuracy,
+                        mode == .downloadOnly ? 0 : rpmMetrics.accuracy
+                    )
+                    if now >= deadline {
+                        break
+                    }
+                    let remaining = deadline - now
+                    let step = min(0.25, max(0.05, remaining))
+                    try? await Task.sleep(nanoseconds: UInt64(step * Double(NSEC_PER_SEC)))
+                }
+                loadDelegate.cancelAll()
+                loadSession.invalidateAndCancel()
+                probeSession.invalidateAndCancel()
+            }
+
+            await group.waitForAll()
         }
-        nqSession = boxed.value
+
+        loadDelegate.cancelAll()
+        loadSession.invalidateAndCancel()
+        probeSession.invalidateAndCancel()
+
+        let finalElapsed = max(0.2, CFAbsoluteTimeGetCurrent() - startTime)
+        let finalBytes = loadDelegate.snapshotBytes()
+        let finalDownloadMbps = (Double(finalBytes.download) * 8.0) / finalElapsed / 1_000_000.0
+        let finalUploadMbps = (Double(finalBytes.upload) * 8.0) / finalElapsed / 1_000_000.0
+        let finalRPM = probeBox.computeMetrics()
+        return NQPhaseResult(
+            downloadMbps: finalDownloadMbps,
+            uploadMbps: finalUploadMbps,
+            downloadRPM: mode == .uploadOnly ? 0 : finalRPM.rpm,
+            uploadRPM: mode == .downloadOnly ? 0 : finalRPM.rpm,
+            downloadAccuracy: mode == .uploadOnly ? 0 : finalRPM.accuracy,
+            uploadAccuracy: mode == .downloadOnly ? 0 : finalRPM.accuracy
+        )
     }
 
-    private func finishNQError(_ message: String, token: UInt64) {
-        guard nqRunToken == token else { return }
-        nqError = message
-        isRunningNQ = false
-        nqStandaloneTest = nil
-        nqSession = nil
+    // MARK: - LibXray STUN / NAT Type Test
+
+    private struct STUNResultDTO: Decodable, Sendable {
+        let externalAddr: String?
+        let latencyMs: Int64?
+        let natMapping: String?
+        let natFiltering: String?
+        let natTypeSupported: Bool?
+        let error: String?
     }
-
-    private final class NQHandler: NSObject, LibboxNetworkQualityTestHandlerProtocol, @unchecked Sendable {
-        weak var owner: NetworkDiagnosticsService?
-        let token: UInt64
-
-        init(owner: NetworkDiagnosticsService, token: UInt64) {
-            self.owner = owner
-            self.token = token
-        }
-
-        func onProgress(_ progress: LibboxNetworkQualityProgress?) {
-            guard let progress else { return }
-            let phase = progress.phase
-            let down = progress.downloadCapacity
-            let up = progress.uploadCapacity
-            let downRPM = progress.downloadRPM
-            let upRPM = progress.uploadRPM
-            let idle = progress.idleLatencyMs
-            let downAcc = progress.downloadCapacityAccuracy
-            let upAcc = progress.uploadCapacityAccuracy
-            Task { @MainActor [weak owner, token] in
-                guard let owner, owner.nqRunToken == token else { return }
-                owner.nqPhase = phase
-                owner.nqDownloadMbps = Double(max(0, down)) / 1_000_000.0
-                owner.nqUploadMbps = Double(max(0, up)) / 1_000_000.0
-                owner.nqDownloadRPM = downRPM
-                owner.nqUploadRPM = upRPM
-                owner.nqIdleLatencyMs = idle
-                owner.nqDownloadAccuracy = downAcc
-                owner.nqUploadAccuracy = upAcc
-            }
-        }
-
-        func onResult(_ result: LibboxNetworkQualityResult?) {
-            guard let result else { return }
-            let down = result.downloadCapacity
-            let up = result.uploadCapacity
-            let downRPM = result.downloadRPM
-            let upRPM = result.uploadRPM
-            let idle = result.idleLatencyMs
-            let downAcc = result.downloadCapacityAccuracy
-            let upAcc = result.uploadCapacityAccuracy
-            Task { @MainActor [weak owner, token] in
-                guard let owner, owner.nqRunToken == token else { return }
-                owner.nqPhase = 3
-                owner.nqDownloadMbps = Double(max(0, down)) / 1_000_000.0
-                owner.nqUploadMbps = Double(max(0, up)) / 1_000_000.0
-                owner.nqDownloadRPM = downRPM
-                owner.nqUploadRPM = upRPM
-                owner.nqIdleLatencyMs = idle
-                owner.nqDownloadAccuracy = downAcc
-                owner.nqUploadAccuracy = upAcc
-                owner.isRunningNQ = false
-                owner.nqStandaloneTest = nil
-                owner.nqSession = nil
-            }
-        }
-
-        func onError(_ message: String?) {
-            let text = message ?? "Network quality test failed."
-            Task { @MainActor [weak owner, token] in
-                owner?.handleNQStartupFailure(text, token: token)
-            }
-        }
-    }
-
-    // MARK: - Libbox STUN / NAT Type Test
 
     func startSTUNTest(vpnConnected: Bool, outboundTag: String = "proxy") {
         cancelSTUNTest()
         stunRunToken &+= 1
         let token = stunRunToken
         isRunningSTUN = true
-        stunPhase = LibboxSTUNPhaseBinding
+        stunPhase = Self.stunPhaseBinding
         stunExternalAddr = nil
         stunLatencyMs = 0
         stunNATMapping = nil
@@ -625,128 +1106,111 @@ final class NetworkDiagnosticsService: ObservableObject {
         stunError = nil
 
         let trimmed = stunServer.trimmingCharacters(in: .whitespacesAndNewlines)
-        let targetServer = trimmed.isEmpty ? LibboxSTUNDefaultServer : trimmed
-        let handler = STUNHandler(owner: self, token: token)
+        let targetServer = trimmed.isEmpty ? Self.defaultSTUNServer : trimmed
 
-        if vpnConnected {
-            Task.detached(priority: .userInitiated) { [weak self] in
-                guard let standalone = LibboxNewStandaloneCommandClient() else {
-                    await self?.finishSTUNError("Failed to create tunnel command client.", token: token)
+        stunTask = Task { [weak self] in
+            guard let self else { return }
+            let outcome: Result<STUNResultDTO, Error> = await Task.detached(priority: .userInitiated) {
+                Self.executeSTUNSync(
+                    server: targetServer,
+                    vpnConnected: vpnConnected,
+                    outboundTag: outboundTag
+                )
+            }.value
+
+            guard !Task.isCancelled, self.stunRunToken == token else { return }
+            switch outcome {
+            case .success(let dto):
+                if let errMsg = dto.error, !errMsg.isEmpty, (dto.externalAddr ?? "").isEmpty {
+                    self.finishSTUNError(errMsg, token: token)
                     return
                 }
-                do {
-                    let session = try standalone.startSTUNTest(targetServer, outboundTag: outboundTag, handler: handler)
-                    let boxed = UncheckedBox<LibboxSTUNTestSession?>(value: session)
-                    await self?.storeSTUNSession(boxed, token: token)
-                } catch {
-                    try? standalone.disconnect()
-                    await self?.finishSTUNError(error.localizedDescription, token: token)
+                self.stunPhase = Self.stunPhaseDone
+                self.stunExternalAddr = (dto.externalAddr?.isEmpty == false) ? dto.externalAddr : nil
+                self.stunLatencyMs = Int32(clamping: max(0, dto.latencyMs ?? 0))
+                let supported = dto.natTypeSupported ?? false
+                self.stunNATTypeSupported = supported
+                if supported {
+                    self.stunNATMapping = (dto.natMapping?.isEmpty == false) ? dto.natMapping : nil
+                    self.stunNATFiltering = (dto.natFiltering?.isEmpty == false) ? dto.natFiltering : nil
+                } else {
+                    self.stunNATMapping = nil
+                    self.stunNATFiltering = nil
                 }
+                if let errMsg = dto.error, !errMsg.isEmpty {
+                    self.stunError = errMsg
+                }
+                self.isRunningSTUN = false
+                self.stunTask = nil
+
+            case .failure(let error):
+                self.finishSTUNError(error.localizedDescription, token: token)
             }
-        } else {
-            guard let test = LibboxNewSTUNTest() else {
-                finishSTUNError("STUN test is unavailable.", token: token)
-                return
-            }
-            stunStandaloneTest = test
-            test.start(targetServer, handler: handler)
         }
     }
 
     func cancelSTUNTest() {
         stunRunToken &+= 1
-        let test = stunStandaloneTest
-        stunStandaloneTest = nil
-        let session = stunSession
-        stunSession = nil
+        stunTask?.cancel()
+        stunTask = nil
         isRunningSTUN = false
-        test?.cancel()
-        if let session {
-            let boxed = UncheckedBox(value: session)
-            Task.detached(priority: .utility) {
-                try? boxed.value.close()
-            }
-        }
-    }
-
-    private func storeSTUNSession(_ boxed: UncheckedBox<LibboxSTUNTestSession?>, token: UInt64) {
-        guard stunRunToken == token, isRunningSTUN else {
-            if boxed.value != nil {
-                Task.detached(priority: .utility) {
-                    try? boxed.value?.close()
-                }
-            }
-            return
-        }
-        stunSession = boxed.value
     }
 
     private func finishSTUNError(_ message: String, token: UInt64) {
         guard stunRunToken == token else { return }
         stunError = message
         isRunningSTUN = false
-        stunStandaloneTest = nil
-        stunSession = nil
+        stunTask = nil
     }
 
-    private final class STUNHandler: NSObject, LibboxSTUNTestHandlerProtocol, @unchecked Sendable {
-        weak var owner: NetworkDiagnosticsService?
-        let token: UInt64
+    nonisolated private static func executeSTUNSync(
+        server: String,
+        vpnConnected: Bool,
+        outboundTag: String
+    ) -> Result<STUNResultDTO, Error> {
+        let decoder = JSONDecoder()
 
-        init(owner: NetworkDiagnosticsService, token: UInt64) {
-            self.owner = owner
-            self.token = token
-        }
-
-        func onProgress(_ progress: LibboxSTUNTestProgress?) {
-            guard let progress else { return }
-            let phase = progress.phase
-            let addr = progress.externalAddr
-            let latency = progress.latencyMs
-            let mapping = progress.natMapping
-            let filtering = progress.natFiltering
-            Task { @MainActor [weak owner, token] in
-                guard let owner, owner.stunRunToken == token else { return }
-                owner.stunPhase = phase
-                if !addr.isEmpty { owner.stunExternalAddr = addr }
-                if latency > 0 { owner.stunLatencyMs = latency }
-                if mapping > 0 { owner.stunNATMapping = LibboxFormatNATMapping(mapping) }
-                if filtering > 0 { owner.stunNATFiltering = LibboxFormatNATFiltering(filtering) }
-            }
-        }
-
-        func onResult(_ result: LibboxSTUNTestResult?) {
-            guard let result else { return }
-            let addr = result.externalAddr
-            let latency = result.latencyMs
-            let mapping = result.natMapping
-            let filtering = result.natFiltering
-            let supported = result.natTypeSupported
-            Task { @MainActor [weak owner, token] in
-                guard let owner, owner.stunRunToken == token else { return }
-                owner.stunPhase = LibboxSTUNPhaseDone
-                owner.stunExternalAddr = addr.isEmpty ? nil : addr
-                owner.stunLatencyMs = latency
-                owner.stunNATTypeSupported = supported
-                if supported {
-                    owner.stunNATMapping = LibboxFormatNATMapping(mapping)
-                    owner.stunNATFiltering = LibboxFormatNATFiltering(filtering)
+        if vpnConnected {
+            let bodyDict: [String: Any] = [
+                "server": server,
+                "outboundTag": outboundTag,
+            ]
+            let bodyJSON: String = {
+                guard let data = try? JSONSerialization.data(withJSONObject: bodyDict),
+                      let str = String(data: data, encoding: .utf8)
+                else {
+                    return "{}"
                 }
-                owner.isRunningSTUN = false
-                owner.stunStandaloneTest = nil
-                owner.stunSession = nil
+                return str
+            }()
+            var ipcErr: NSError?
+            if let data = LibXrayIPCRequest("POST", "/v1/stun", bodyJSON, &ipcErr),
+               ipcErr == nil,
+               !data.isEmpty,
+               let decoded = try? decoder.decode(STUNResultDTO.self, from: data)
+            {
+                return .success(decoded)
             }
+            // Fall through to standalone LibXrayRunSTUNTest if IPC is unavailable.
         }
 
-        func onError(_ message: String?) {
-            let text = message ?? "STUN test failed."
-            Task { @MainActor [weak owner, token] in
-                owner?.finishSTUNError(text, token: token)
-            }
+        var stunErr: NSError?
+        let rawData = LibXrayRunSTUNTest(server, &stunErr)
+        if let stunErr {
+            return .failure(stunErr)
         }
+        guard let rawData,
+              !rawData.isEmpty,
+              let decoded = try? decoder.decode(STUNResultDTO.self, from: rawData)
+        else {
+            return .failure(NSError(domain: "XenZVPNSTUN", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "STUN test returned an unreadable response.",
+            ]))
+        }
+        return .success(decoded)
     }
 
-    // MARK: - Quick Cloudflare Speed Test Fallback (Chunked Delegate)
+    // MARK: - Quick Multi-Mirror Throughput Test (Chunked Delegate)
 
     private struct DownloadOutcome: Sendable {
         let receivedBytes: Int64
@@ -787,24 +1251,28 @@ final class NetworkDiagnosticsService: ObservableObject {
         func start(session: URLSession, url: URL) async throws -> DownloadOutcome {
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { cont in
-                    lock.lock()
-                    if finished || Task.isCancelled {
-                        finished = true
-                        lock.unlock()
-                        cont.resume(throwing: CancellationError())
-                        return
-                    }
-                    self.continuation = cont
-                    var request = URLRequest(url: url, timeoutInterval: 10)
-                    request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-                    let dataTask = session.dataTask(with: request)
-                    self.task = dataTask
-                    lock.unlock()
-                    dataTask.resume()
+                    self.attach(session: session, url: url, continuation: cont)
                 }
             } onCancel: {
                 self.cancel()
             }
+        }
+
+        private func attach(session: URLSession, url: URL, continuation cont: CheckedContinuation<DownloadOutcome, Error>) {
+            lock.lock()
+            if finished || Task.isCancelled {
+                finished = true
+                lock.unlock()
+                cont.resume(throwing: CancellationError())
+                return
+            }
+            self.continuation = cont
+            var request = URLRequest(url: url, timeoutInterval: 10)
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            let dataTask = session.dataTask(with: request)
+            self.task = dataTask
+            lock.unlock()
+            dataTask.resume()
         }
 
         func cancel() {
@@ -1006,7 +1474,6 @@ final class NetworkDiagnosticsService: ObservableObject {
                     downSession.invalidateAndCancel()
                     if Task.isCancelled || self.quickSpeedToken != token { return }
                     lastDownloadError = "\(downURL.host ?? "Mirror"): \(error.localizedDescription)"
-                    // Reset partial display metrics before trying next mirror
                     self.quickDownloadMbps = 0
                     self.quickPeakMbps = 0
                     self.quickTTFBMs = nil

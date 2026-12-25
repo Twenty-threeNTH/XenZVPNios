@@ -55,28 +55,33 @@ jobs:
         run: |
           brew install xcodegen ldid
 
-      - name: Run XenZCore unit tests
-        run: |
-          swift test --package-path Packages/XenZCore
-
       - name: Setup Go 1.27.5
         uses: actions/setup-go@v5
         with:
           go-version: '1.27.5'
           cache: false
 
-      - name: Cache Libbox.xcframework (sing-box v1.14.10)
-        id: cache-libbox
+      - name: Run GoXrayBridge unit tests
+        run: |
+          cd GoXrayBridge
+          go test -v -race ./...
+
+      - name: Run XenZCore unit tests
+        run: |
+          swift test --package-path Packages/XenZCore
+
+      - name: Cache LibXray.xcframework (Xray-core v26.12.22)
+        id: cache-libxray
         uses: actions/cache@v4
         with:
-          path: Frameworks/Libbox.xcframework
-          key: libbox-v1.14.10-ios-arm64-xcode263-go127-v3
+          path: Frameworks/LibXray.xcframework
+          key: libxray-v26.12.22-ios-arm64-xcode263-go127-${{ hashFiles('GoXrayBridge/**', 'Scripts/build_libxray.sh', 'Scripts/go_ios_cpu_features.patch') }}
 
-      - name: Build Libbox.xcframework
-        if: steps.cache-libbox.outputs.cache-hit != 'true'
+      - name: Build LibXray.xcframework
+        if: steps.cache-libxray.outputs.cache-hit != 'true'
         run: |
-          chmod +x Scripts/build_libbox.sh
-          ./Scripts/build_libbox.sh
+          chmod +x Scripts/build_libxray.sh
+          ./Scripts/build_libxray.sh
 
       - name: Package XenZVPN.ipa
         env:

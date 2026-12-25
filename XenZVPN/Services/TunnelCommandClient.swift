@@ -1,12 +1,27 @@
 import Foundation
-import Libbox
+import LibXray
 import XenZCore
 
-struct TunnelLogItem: Identifiable, Hashable {
-    let id = UUID()
+struct TunnelLogItem: Identifiable, Hashable, Sendable {
+    let id: UUID
+    let seq: Int64
     let level: Int32
     let message: String
-    let timestamp = Date()
+    let timestamp: Date
+
+    init(
+        id: UUID = UUID(),
+        seq: Int64 = 0,
+        level: Int32,
+        message: String,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.seq = seq
+        self.level = level
+        self.message = message
+        self.timestamp = timestamp
+    }
 
     var levelLabel: String {
         switch level {
@@ -19,7 +34,7 @@ struct TunnelLogItem: Identifiable, Hashable {
     }
 }
 
-struct TunnelTelemetry: Equatable {
+struct TunnelTelemetry: Equatable, Sendable {
     var uplinkBps: Int64 = 0
     var downlinkBps: Int64 = 0
     var uplinkTotal: Int64 = 0
@@ -88,10 +103,98 @@ struct ActiveConnectionItem: Identifiable, Hashable, Sendable {
     }
 }
 
-private enum ParsedConnectionEvent: Sendable {
-    case added(ActiveConnectionItem)
-    case updated(id: String, uplinkDelta: Int64, downlinkDelta: Int64)
-    case closed(id: String, closedAtMs: Int64, item: ActiveConnectionItem?)
+// MARK: - Xray IPC JSON DTOs
+
+private struct IPCStatusResponse: Decodable, Sendable {
+    let running: Bool?
+    let version: String?
+    let goVersion: String?
+    let memoryBytes: Int64?
+    let goroutines: Int32?
+    let uplinkBps: Int64?
+    let downlinkBps: Int64?
+    let uplinkTotal: Int64?
+    let downlinkTotal: Int64?
+    let connectionsIn: Int32?
+    let connectionsOut: Int32?
+    let activeMode: String?
+    let selectedTag: String?
+    let autoSelectedTag: String?
+    let groupDelays: [String: Int]?
+}
+
+private struct IPCLogEntryDTO: Decodable, Sendable {
+    let seq: Int64?
+    let level: Int32?
+    let timestampMs: Int64?
+    let message: String?
+}
+
+private struct IPCLogsResponse: Decodable, Sendable {
+    let entries: [IPCLogEntryDTO]?
+    let lastSeq: Int64?
+}
+
+private struct IPCConnectionDTO: Decodable, Sendable {
+    let id: String?
+    let inbound: String?
+    let network: String?
+    let source: String?
+    let destination: String?
+    let domain: String?
+    let protocolName: String?
+    let rule: String?
+    let outbound: String?
+    let outboundType: String?
+    let chain: [String]?
+    let createdAtMs: Int64?
+    let closedAtMs: Int64?
+    let uplinkBps: Int64?
+    let downlinkBps: Int64?
+    let uplinkTotal: Int64?
+    let downlinkTotal: Int64?
+
+    func toItem() -> ActiveConnectionItem {
+        ActiveConnectionItem(
+            id: id ?? UUID().uuidString,
+            inbound: inbound ?? "tun-in",
+            network: network ?? "tcp",
+            source: source ?? "",
+            destination: destination ?? "",
+            domain: domain ?? "",
+            protocolName: protocolName ?? "",
+            rule: rule ?? "",
+            outbound: outbound ?? "proxy",
+            outboundType: outboundType ?? "",
+            chain: chain ?? [],
+            createdAtMs: createdAtMs ?? 0,
+            closedAtMs: closedAtMs ?? 0,
+            uplinkBps: uplinkBps ?? 0,
+            downlinkBps: downlinkBps ?? 0,
+            uplinkTotal: uplinkTotal ?? 0,
+            downlinkTotal: downlinkTotal ?? 0
+        )
+    }
+}
+
+private struct IPCConnectionsResponse: Decodable, Sendable {
+    let connections: [IPCConnectionDTO]?
+    let activeCount: Int?
+}
+
+private struct IPCSelectResponse: Decodable, Sendable {
+    let ok: Bool?
+    let selectedTag: String?
+}
+
+private struct IPCModeResponse: Decodable, Sendable {
+    let ok: Bool?
+    let activeMode: String?
+}
+
+private struct IPCURLTestResponse: Decodable, Sendable {
+    let delays: [String: Int]?
+    let testedAtMs: Int64?
 }
 
 @MainActor
@@ -144,6 +247,10 @@ final class TunnelCommandClient: ObservableObject {
     /// Updated by the app lifecycle / RootTabView to reflect whether the VPN tunnel itself is connected.
     var shouldAutoReconnect = false
 
+    // Convenient aliases matching ARCH_CONTRACT naming
+    var selectedOutboundTag: String { selectedGroupTag }
+    var groupDelays: [String: Int] { groupItemDelays }
+
     // Backward-compatible computed getters backed by telemetryStore
     var telemetry: TunnelTelemetry { telemetryStore.telemetry }
     var uplinkBps: Int64 { telemetryStore.uplinkBps }
@@ -164,33 +271,23 @@ final class TunnelCommandClient: ObservableObject {
         return Int(max(0, telemetryStore.telemetry.connectionsOut))
     }
 
+    nonisolated static let maxValidDelayMs = 65_534
+
     private static let maxReconnectAttempts = 5
     private static let reconnectBackoffSeconds: [Double] = [0.5, 1.0, 2.0, 4.0, 4.0]
-    private static let maxConnectionsReconnectAttempts = 3
+    private static let maxConsecutivePollFailures = 3
 
-    private var client: LibboxCommandClient?
-    private var connectTask: Task<Void, Never>?
+    private var pollTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttempt = 0
     private var connectionToken: UInt64 = 0
 
-    private var connectionsClient: LibboxCommandClient?
-    private var connectionsConnectTask: Task<Void, Never>?
-    private var connectionsReconnectTask: Task<Void, Never>?
-    private var connectionsReconnectAttempt = 0
-    private var connectionsToken: UInt64 = 0
-    private var hasConnectionsSnapshot = false
-
-    private var pendingLogs: [TunnelLogItem] = []
-    private var logFlushTask: Task<Void, Never>?
     private var isPausedForBackground = false
+    private var lastLogSeq: Int64 = 0
     private let maxLogCount = 350
-    nonisolated static let maxValidDelayMs = 65_534
-    private var connectionMap: [String: ActiveConnectionItem] = [:]
     private var connectionObserversCount = 0
+    private var hasConnectionsSnapshot = false
     private let maxConnections = 250
-    private var latestURLTestTime: Int64 = 0
-    private var lastURLTestUpdateSeq: UInt64 = 0
     private var lastTelemetryPublishAt: Date = .distantPast
     private var powerObservers: [NSObjectProtocol] = []
 
@@ -212,6 +309,8 @@ final class TunnelCommandClient: ObservableObject {
     }
 
     deinit {
+        pollTask?.cancel()
+        reconnectTask?.cancel()
         for observer in powerObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -224,63 +323,185 @@ final class TunnelCommandClient: ObservableObject {
             thermal == .critical
     }
 
-    private struct UncheckedClientBox: @unchecked Sendable {
-        let client: LibboxCommandClient
+    // MARK: - Low-Level IPC Transport
+
+    nonisolated static func performIPCRequest(
+        method: String,
+        path: String,
+        bodyJSON: String = ""
+    ) throws -> Data {
+        var err: NSError?
+        let data = LibXrayIPCRequest(method, path, bodyJSON, &err)
+        if let err {
+            throw err
+        }
+        guard let data, !data.isEmpty else {
+            throw NSError(domain: "XenZVPNIPC", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "Empty response from tunnel IPC.",
+            ])
+        }
+        return data
     }
+
+    nonisolated private static func encodeJSONBody(_ dict: [String: Any]) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: dict),
+              let str = String(data: data, encoding: .utf8)
+        else {
+            return "{}"
+        }
+        return str
+    }
+
+    // MARK: - Lifecycle & Polling Loop
 
     func connect() {
         isPausedForBackground = false
         reconnectTask?.cancel()
         reconnectTask = nil
-        if isConnected || connectTask != nil { return }
+        if isConnected || pollTask != nil { return }
         connectionToken &+= 1
         let token = connectionToken
+        let initialLogSeq = lastLogSeq
 
-        connectTask = Task.detached { [weak self] in
+        pollTask = Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
-            let options = LibboxCommandClientOptions()
-            options.addCommand(LibboxCommandStatus)
-            options.addCommand(LibboxCommandLog)
-            options.addCommand(LibboxCommandClashMode)
-            options.addCommand(LibboxCommandGroup)
-            options.statusInterval = Int64(NSEC_PER_SEC)
+            let decoder = JSONDecoder()
 
-            let maxAttempts = 6
-            for attempt in 1...maxAttempts {
-                if Task.isCancelled { break }
+            // Initial handshake retries while tunnel extension finishes starting its IPC server.
+            var initialStatus: IPCStatusResponse?
+            for attempt in 1...6 {
+                if Task.isCancelled { return }
                 let stillActive = await MainActor.run { self.connectionToken == token }
-                if !stillActive { break }
+                if !stillActive { return }
 
-                let handler = ClientHandler(owner: self, token: token, role: .primary)
-                guard let newClient = LibboxNewCommandClient(handler, options) else {
+                if let data = try? Self.performIPCRequest(method: "GET", path: "/v1/status"),
+                   let decoded = try? decoder.decode(IPCStatusResponse.self, from: data)
+                {
+                    initialStatus = decoded
+                    break
+                }
+                if attempt < 6 {
+                    try? await Task.sleep(nanoseconds: 450 * NSEC_PER_MSEC)
+                }
+            }
+
+            guard let firstStatus = initialStatus else {
+                await MainActor.run {
+                    if self.connectionToken == token {
+                        self.isConnected = false
+                        self.pollTask = nil
+                        self.scheduleReconnectIfNeeded()
+                    }
+                }
+                return
+            }
+
+            await MainActor.run {
+                self.handleConnected(token: token)
+                self.applyStatus(firstStatus, token: token, forcePublish: true)
+            }
+
+            var currentLogSeq = initialLogSeq
+            var consecutiveFailures = 0
+
+            // Immediately hydrate initial logs and (if observed) connections.
+            if let logResult = Self.fetchLogsSync(since: currentLogSeq, decoder: decoder) {
+                currentLogSeq = logResult.lastSeq
+                await MainActor.run {
+                    self.applyLogs(logResult.items, lastSeq: logResult.lastSeq, token: token)
+                }
+            }
+            let observeConnsInitial = await MainActor.run {
+                self.connectionToken == token && self.connectionObserversCount > 0 && !self.isPausedForBackground
+            }
+            if observeConnsInitial,
+               let connResult = Self.fetchConnectionsSync(decoder: decoder)
+            {
+                await MainActor.run {
+                    self.applyConnections(connResult.items, activeCount: connResult.activeCount, token: token)
+                }
+            }
+
+            // Steady-state 1s (or 2s under Low Power / Serious Thermal) polling loop.
+            while !Task.isCancelled {
+                let (stillValid, paused, powerSaving) = await MainActor.run {
+                    (self.connectionToken == token, self.isPausedForBackground, self.isPowerSavingActive)
+                }
+                if !stillValid || paused {
                     break
                 }
 
-                do {
-                    try newClient.connect()
-                    let boxed = UncheckedClientBox(client: newClient)
+                let sleepNs: UInt64 = powerSaving ? 2_000_000_000 : 1_000_000_000
+                try? await Task.sleep(nanoseconds: sleepNs)
+                if Task.isCancelled { break }
+
+                let (validAfterSleep, pausedAfterSleep, shouldPollConns, syncedLogSeq) = await MainActor.run {
+                    (
+                        self.connectionToken == token,
+                        self.isPausedForBackground,
+                        self.connectionObserversCount > 0,
+                        self.lastLogSeq
+                    )
+                }
+                if !validAfterSleep || pausedAfterSleep {
+                    break
+                }
+                if syncedLogSeq < currentLogSeq {
+                    currentLogSeq = syncedLogSeq
+                }
+
+                // 1. Poll /v1/status
+                if let statusData = try? Self.performIPCRequest(method: "GET", path: "/v1/status"),
+                   let statusResp = try? decoder.decode(IPCStatusResponse.self, from: statusData)
+                {
+                    consecutiveFailures = 0
                     await MainActor.run {
-                        if self.connectionToken == token {
-                            self.client = boxed.client
-                            self.connectTask = nil
-                        } else {
-                            try? boxed.client.disconnect()
+                        self.applyStatus(statusResp, token: token, forcePublish: false)
+                    }
+                } else {
+                    consecutiveFailures += 1
+                    if consecutiveFailures >= Self.maxConsecutivePollFailures {
+                        await MainActor.run {
+                            self.handleDisconnected(token: token)
+                        }
+                        return
+                    }
+                    continue
+                }
+
+                if Task.isCancelled { break }
+
+                // 2. Poll /v1/logs?since=<seq>
+                if let logResult = Self.fetchLogsSync(since: currentLogSeq, decoder: decoder) {
+                    currentLogSeq = logResult.lastSeq
+                    if !logResult.items.isEmpty {
+                        await MainActor.run {
+                            self.applyLogs(logResult.items, lastSeq: logResult.lastSeq, token: token)
+                        }
+                    } else {
+                        await MainActor.run {
+                            if self.connectionToken == token {
+                                self.lastLogSeq = logResult.lastSeq
+                            }
                         }
                     }
-                    return
-                } catch {
-                    try? newClient.disconnect()
-                    if attempt < maxAttempts {
-                        try? await Task.sleep(nanoseconds: 450 * NSEC_PER_MSEC)
+                }
+
+                if Task.isCancelled { break }
+
+                // 3. Poll /v1/connections ONLY while an active UI view is observing connections
+                if shouldPollConns,
+                   let connResult = Self.fetchConnectionsSync(decoder: decoder)
+                {
+                    await MainActor.run {
+                        self.applyConnections(connResult.items, activeCount: connResult.activeCount, token: token)
                     }
                 }
             }
 
             await MainActor.run {
                 if self.connectionToken == token {
-                    self.isConnected = false
-                    self.connectTask = nil
-                    self.scheduleReconnectIfNeeded()
+                    self.pollTask = nil
                 }
             }
         }
@@ -299,12 +520,20 @@ final class TunnelCommandClient: ObservableObject {
         closeInternal(clearRuntimeState: true)
     }
 
+    func setPaused(_ paused: Bool) {
+        if paused {
+            pauseForBackground()
+        } else {
+            resumeFromBackground(vpnConnected: shouldAutoReconnect)
+        }
+    }
+
     func pauseForBackground() {
         isPausedForBackground = true
         reconnectTask?.cancel()
         reconnectTask = nil
         reconnectAttempt = 0
-        guard isConnected || connectTask != nil || connectionsClient != nil || connectionsConnectTask != nil else { return }
+        guard isConnected || pollTask != nil else { return }
         closeInternal(clearRuntimeState: false)
     }
 
@@ -316,35 +545,31 @@ final class TunnelCommandClient: ObservableObject {
         }
         isPausedForBackground = false
         reconnectAttempt = 0
-        if !isConnected && connectTask == nil {
+        if !isConnected && pollTask == nil {
             connect()
-        } else if isConnected {
-            startConnectionsStreamIfNeeded()
+        } else if isConnected && connectionObserversCount > 0 {
+            triggerImmediateConnectionsRefresh()
         }
     }
 
     private func closeInternal(clearRuntimeState: Bool) {
         connectionToken &+= 1
-        connectTask?.cancel()
-        connectTask = nil
+        pollTask?.cancel()
+        pollTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
-        logFlushTask?.cancel()
-        logFlushTask = nil
-        pendingLogs.removeAll()
-        try? client?.disconnect()
-        client = nil
         isConnected = false
-        stopConnectionsStream(clearData: clearRuntimeState)
+        hasConnectionsSnapshot = false
         if clearRuntimeState {
             telemetryStore.resetAll()
+            lastLogSeq = 0
             autoSelectedNodeTag = ""
             selectedGroupTag = ""
             groupItemDelays.removeAll()
-            latestURLTestTime = 0
-            lastURLTestUpdateSeq = 0
             lastTelemetryPublishAt = .distantPast
             isRunningURLTest = false
+            connections.removeAll()
+            activeConnectionCount = 0
         } else {
             telemetryStore.zeroRates()
         }
@@ -354,7 +579,7 @@ final class TunnelCommandClient: ObservableObject {
         guard shouldAutoReconnect,
               !isPausedForBackground,
               !isConnected,
-              connectTask == nil,
+              pollTask == nil,
               reconnectTask == nil,
               reconnectAttempt < Self.maxReconnectAttempts
         else {
@@ -372,215 +597,240 @@ final class TunnelCommandClient: ObservableObject {
         }
     }
 
-    // MARK: - On-Demand Secondary Connections Client
+    // MARK: - Sync Helpers (Detached Thread)
 
-    private func startConnectionsStreamIfNeeded() {
-        guard connectionObserversCount > 0,
-              isConnected,
-              !isPausedForBackground,
-              connectionsClient == nil,
-              connectionsConnectTask == nil
+    nonisolated private static func fetchLogsSync(
+        since seq: Int64,
+        decoder: JSONDecoder
+    ) -> (items: [TunnelLogItem], lastSeq: Int64)? {
+        guard let data = try? performIPCRequest(method: "GET", path: "/v1/logs?since=\(seq)"),
+              let resp = try? decoder.decode(IPCLogsResponse.self, from: data)
         else {
-            return
+            return nil
         }
-        connectionsReconnectTask?.cancel()
-        connectionsReconnectTask = nil
-        connectionsToken &+= 1
-        let token = connectionsToken
-
-        connectionsConnectTask = Task.detached { [weak self] in
-            guard let self else { return }
-            let options = LibboxCommandClientOptions()
-            options.addCommand(LibboxCommandConnections)
-            options.statusInterval = Int64(NSEC_PER_SEC)
-
-            let maxAttempts = 3
-            for attempt in 1...maxAttempts {
-                if Task.isCancelled { break }
-                let stillEligible = await MainActor.run {
-                    self.connectionsToken == token &&
-                        self.connectionObserversCount > 0 &&
-                        self.isConnected &&
-                        !self.isPausedForBackground
-                }
-                if !stillEligible { break }
-
-                let handler = ClientHandler(owner: self, token: token, role: .connections)
-                guard let newClient = LibboxNewCommandClient(handler, options) else {
-                    break
-                }
-
-                do {
-                    try newClient.connect()
-                    let boxed = UncheckedClientBox(client: newClient)
-                    await MainActor.run {
-                        if self.connectionsToken == token &&
-                            self.connectionObserversCount > 0 &&
-                            self.isConnected &&
-                            !self.isPausedForBackground
-                        {
-                            self.connectionsClient = boxed.client
-                            self.connectionsConnectTask = nil
-                        } else {
-                            try? boxed.client.disconnect()
-                        }
-                    }
-                    return
-                } catch {
-                    try? newClient.disconnect()
-                    if attempt < maxAttempts {
-                        try? await Task.sleep(nanoseconds: 350 * NSEC_PER_MSEC)
-                    }
-                }
+        let entries = resp.entries ?? []
+        var items: [TunnelLogItem] = []
+        items.reserveCapacity(entries.count)
+        var maxSeq = resp.lastSeq ?? seq
+        for entry in entries {
+            let entrySeq = entry.seq ?? 0
+            if entrySeq > maxSeq {
+                maxSeq = entrySeq
             }
-
-            await MainActor.run {
-                if self.connectionsToken == token {
-                    self.connectionsConnectTask = nil
-                    self.scheduleConnectionsReconnectIfNeeded()
-                }
+            let cleaned = XrayConfigGenerator.stripANSICodes(entry.message ?? "")
+            let date: Date
+            if let tsMs = entry.timestampMs, tsMs > 0 {
+                date = Date(timeIntervalSince1970: Double(tsMs) / 1000.0)
+            } else {
+                date = Date()
             }
+            items.append(TunnelLogItem(
+                seq: entrySeq,
+                level: entry.level ?? 4,
+                message: cleaned,
+                timestamp: date
+            ))
         }
+        // Handle tunnel restart / log buffer clear where server sequence resets below our cursor.
+        if let serverLastSeq = resp.lastSeq, serverLastSeq < seq {
+            maxSeq = serverLastSeq
+        }
+        return (items, maxSeq)
     }
 
-    private func stopConnectionsStream(clearData: Bool) {
-        connectionsToken &+= 1
-        connectionsConnectTask?.cancel()
-        connectionsConnectTask = nil
-        connectionsReconnectTask?.cancel()
-        connectionsReconnectTask = nil
-        connectionsReconnectAttempt = 0
-        try? connectionsClient?.disconnect()
-        connectionsClient = nil
-        hasConnectionsSnapshot = false
-        if clearData {
-            connectionMap.removeAll()
-            connections.removeAll()
-            activeConnectionCount = 0
-        }
-    }
-
-    private func scheduleConnectionsReconnectIfNeeded() {
-        guard connectionObserversCount > 0,
-              isConnected,
-              !isPausedForBackground,
-              connectionsClient == nil,
-              connectionsConnectTask == nil,
-              connectionsReconnectTask == nil,
-              connectionsReconnectAttempt < Self.maxConnectionsReconnectAttempts
+    nonisolated private static func fetchConnectionsSync(
+        decoder: JSONDecoder
+    ) -> (items: [ActiveConnectionItem], activeCount: Int)? {
+        guard let data = try? performIPCRequest(method: "GET", path: "/v1/connections"),
+              let resp = try? decoder.decode(IPCConnectionsResponse.self, from: data)
         else {
-            return
+            return nil
         }
-        let delaySeconds = Self.reconnectBackoffSeconds[min(connectionsReconnectAttempt, Self.reconnectBackoffSeconds.count - 1)]
-        connectionsReconnectAttempt += 1
-        let delayNs = UInt64(delaySeconds * Double(NSEC_PER_SEC))
-        connectionsReconnectTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: delayNs)
-            guard let self, !Task.isCancelled else { return }
-            self.connectionsReconnectTask = nil
-            self.startConnectionsStreamIfNeeded()
+        let rawItems = (resp.connections ?? []).map { $0.toItem() }
+        let sorted = rawItems.sorted { lhs, rhs in
+            if lhs.isActive != rhs.isActive {
+                return lhs.isActive && !rhs.isActive
+            }
+            return lhs.createdAtMs > rhs.createdAtMs
         }
+        let computedActive = resp.activeCount ?? sorted.reduce(0) { $0 + ($1.isActive ? 1 : 0) }
+        return (sorted, computedActive)
     }
 
-    private func handleConnectionsConnected(token: UInt64) {
-        guard connectionsToken == token else { return }
-        connectionsReconnectAttempt = 0
-        connectionsReconnectTask?.cancel()
-        connectionsReconnectTask = nil
-    }
-
-    private func handleConnectionsDisconnected(token: UInt64) {
-        guard connectionsToken == token else { return }
-        connectionsClient = nil
-        hasConnectionsSnapshot = false
-        scheduleConnectionsReconnectIfNeeded()
-    }
+    // MARK: - Commands
 
     func clearLogs() {
-        logFlushTask?.cancel()
-        logFlushTask = nil
-        pendingLogs.removeAll()
         logs.removeAll()
-        Task.detached {
-            guard let standalone = LibboxNewStandaloneCommandClient() else { return }
-            try? standalone.clearLogs()
-            try? standalone.disconnect()
+        lastLogSeq = 0
+        Task.detached(priority: .utility) {
+            _ = try? Self.performIPCRequest(method: "POST", path: "/v1/logs/clear", bodyJSON: "{}")
         }
     }
 
-    func setClashMode(_ mode: RoutingMode) {
+    func setRoutingMode(_ mode: RoutingMode) {
         activeMode = mode.rawValue
-        Task.detached {
-            guard let standalone = LibboxNewStandaloneCommandClient() else { return }
-            try? standalone.setClashMode(mode.rawValue)
-            try? standalone.disconnect()
+        let body = Self.encodeJSONBody(["mode": mode.rawValue])
+        Task.detached(priority: .userInitiated) { [weak self] in
+            if let data = try? Self.performIPCRequest(method: "POST", path: "/v1/mode", bodyJSON: body),
+               let resp = try? JSONDecoder().decode(IPCModeResponse.self, from: data),
+               let confirmed = resp.activeMode, !confirmed.isEmpty
+            {
+                await MainActor.run { [weak self] in
+                    self?.activeMode = confirmed
+                }
+            }
         }
+    }
+
+    /// Backward-compatible alias used by DashboardView.
+    func setClashMode(_ mode: RoutingMode) {
+        setRoutingMode(mode)
     }
 
     @discardableResult
     func selectOutbound(groupTag: String = "proxy", outboundTag: String) async -> Bool {
-        let ok = await Task.detached(priority: .userInitiated) {
-            guard let standalone = LibboxNewStandaloneCommandClient() else { return false }
-            defer { try? standalone.disconnect() }
-            do {
-                try standalone.selectOutbound(groupTag, outboundTag: outboundTag)
-                return true
-            } catch {
-                return false
+        let body = Self.encodeJSONBody(["tag": outboundTag])
+        let selected: String? = await Task.detached(priority: .userInitiated) {
+            guard let data = try? Self.performIPCRequest(method: "POST", path: "/v1/select", bodyJSON: body),
+                  let resp = try? JSONDecoder().decode(IPCSelectResponse.self, from: data),
+                  resp.ok != false
+            else {
+                return nil
             }
+            return resp.selectedTag?.isEmpty == false ? resp.selectedTag : outboundTag
         }.value
-        if ok, groupTag == "proxy" {
-            selectedGroupTag = outboundTag
+
+        if let selected {
+            if groupTag == "proxy" {
+                selectedGroupTag = selected
+            }
+            return true
         }
-        return ok
+        return false
     }
 
     @discardableResult
-    func runURLTest(groupTag: String = "auto") async -> [String: Int] {
+    func runURLTest(
+        groupTag _: String = "auto",
+        url: String? = nil,
+        timeoutMs: Int = 5000,
+        tags: [String]? = nil
+    ) async -> [String: Int] {
         guard isConnected else { return groupItemDelays }
         isRunningURLTest = true
         defer { isRunningURLTest = false }
 
-        let baselineSeq = lastURLTestUpdateSeq
-        let baselineTime = latestURLTestTime
-        let testSucceeded = await Task.detached(priority: .userInitiated) {
-            guard let standalone = LibboxNewStandaloneCommandClient() else { return false }
-            defer { try? standalone.disconnect() }
-            do {
-                try standalone.urlTest(groupTag)
-                return true
-            } catch {
-                return false
+        var payload: [String: Any] = [
+            "timeoutMs": max(1000, min(15_000, timeoutMs)),
+        ]
+        if let url, !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["url"] = XrayConfigGenerator.validatedHTTPURL(url)
+        }
+        if let tags, !tags.isEmpty {
+            payload["tags"] = tags
+        }
+        let body = Self.encodeJSONBody(payload)
+
+        let measured: [String: Int]? = await Task.detached(priority: .userInitiated) {
+            guard let data = try? Self.performIPCRequest(method: "POST", path: "/v1/urltest", bodyJSON: body),
+                  let resp = try? JSONDecoder().decode(IPCURLTestResponse.self, from: data)
+            else {
+                return nil
             }
+            return resp.delays
         }.value
 
-        if testSucceeded {
-            // Wait up to 8s (40 x 200ms) for the group stream to push updated delay measurements (including 0ms failures).
-            for _ in 0..<40 {
-                if latestURLTestTime > baselineTime || lastURLTestUpdateSeq != baselineSeq {
-                    break
+        if let measured, !measured.isEmpty {
+            var updated = groupItemDelays
+            for (tag, ms) in measured {
+                if ms > 0 && ms <= Self.maxValidDelayMs {
+                    updated[tag] = ms
+                } else {
+                    updated[tag] = -1
                 }
-                try? await Task.sleep(nanoseconds: 200 * NSEC_PER_MSEC)
             }
+            groupItemDelays = updated
         }
         return groupItemDelays
     }
 
     func closeConnection(id: String) {
-        Task.detached {
-            guard let standalone = LibboxNewStandaloneCommandClient() else { return }
-            defer { try? standalone.disconnect() }
-            try? standalone.closeConnection(id)
+        let body = Self.encodeJSONBody(["id": id])
+        Task.detached(priority: .userInitiated) { [weak self] in
+            _ = try? Self.performIPCRequest(method: "POST", path: "/v1/connections/close", bodyJSON: body)
+            await MainActor.run { [weak self] in
+                self?.triggerImmediateConnectionsRefresh()
+            }
         }
     }
 
     func closeAllConnections() {
-        Task.detached {
-            guard let standalone = LibboxNewStandaloneCommandClient() else { return }
-            defer { try? standalone.disconnect() }
-            try? standalone.closeConnections()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            _ = try? Self.performIPCRequest(method: "POST", path: "/v1/connections/close-all", bodyJSON: "{}")
+            await MainActor.run { [weak self] in
+                self?.triggerImmediateConnectionsRefresh()
+            }
         }
     }
+
+    func runTunnelSTUN(server: String, outboundTag: String = "proxy") async -> String? {
+        let body = Self.encodeJSONBody([
+            "server": server,
+            "outboundTag": outboundTag,
+        ])
+        return await Task.detached(priority: .userInitiated) {
+            var err: NSError?
+            guard let data = LibXrayIPCRequest("POST", "/v1/stun", body, &err),
+                  err == nil,
+                  !data.isEmpty,
+                  let text = String(data: data, encoding: .utf8)
+            else {
+                return nil
+            }
+            return text
+        }.value
+    }
+
+    // MARK: - On-Demand Connection Observing
+
+    func beginConnectionsObserving() {
+        connectionObserversCount += 1
+        if connectionObserversCount == 1 && isConnected && !isPausedForBackground {
+            triggerImmediateConnectionsRefresh()
+        }
+    }
+
+    func endConnectionsObserving() {
+        connectionObserversCount = max(0, connectionObserversCount - 1)
+        if connectionObserversCount == 0 {
+            hasConnectionsSnapshot = false
+            connections.removeAll()
+            activeConnectionCount = 0
+        }
+    }
+
+    /// Aliases matching ARCH_CONTRACT naming.
+    func beginObservingConnections() {
+        beginConnectionsObserving()
+    }
+
+    func endObservingConnections() {
+        endConnectionsObserving()
+    }
+
+    private func triggerImmediateConnectionsRefresh() {
+        guard connectionObserversCount > 0, isConnected, !isPausedForBackground else { return }
+        let token = connectionToken
+        Task.detached(priority: .utility) { [weak self] in
+            let decoder = JSONDecoder()
+            guard let result = Self.fetchConnectionsSync(decoder: decoder) else { return }
+            await MainActor.run { [weak self] in
+                self?.applyConnections(result.items, activeCount: result.activeCount, token: token)
+            }
+        }
+    }
+
+    // MARK: - MainActor State Application
 
     private func isCurrent(token: UInt64) -> Bool {
         connectionToken == token
@@ -592,72 +842,50 @@ final class TunnelCommandClient: ObservableObject {
         reconnectAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
-        startConnectionsStreamIfNeeded()
     }
 
     private func handleDisconnected(token: UInt64) {
         guard isCurrent(token: token) else { return }
         isConnected = false
-        client = nil
-        stopConnectionsStream(clearData: false)
+        pollTask = nil
+        hasConnectionsSnapshot = false
         telemetryStore.zeroRates()
         scheduleReconnectIfNeeded()
     }
 
-    private func appendLogs(_ entries: [TunnelLogItem], token: UInt64) {
-        guard isCurrent(token: token), !entries.isEmpty else { return }
-        pendingLogs.append(contentsOf: entries)
-        if logs.isEmpty {
-            // Paint initial backlog immediately on connect
-            flushPendingLogs(token: token)
-            return
-        }
-        guard logFlushTask == nil else { return }
-        logFlushTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 250 * NSEC_PER_MSEC)
-            self?.flushPendingLogs(token: token)
-        }
-    }
-
-    private func flushPendingLogs(token: UInt64) {
-        logFlushTask = nil
-        guard isCurrent(token: token), !pendingLogs.isEmpty else {
-            pendingLogs.removeAll()
-            return
-        }
-        var buffer = logs
-        buffer.append(contentsOf: pendingLogs)
-        pendingLogs.removeAll()
-        if buffer.count > maxLogCount {
-            buffer.removeFirst(buffer.count - maxLogCount)
-        }
-        logs = buffer
-    }
-
-    private func clearLogsLocal(token: UInt64) {
+    private func applyStatus(_ status: IPCStatusResponse, token: UInt64, forcePublish: Bool) {
         guard isCurrent(token: token) else { return }
-        logFlushTask?.cancel()
-        logFlushTask = nil
-        pendingLogs.removeAll()
-        logs.removeAll()
-    }
 
-    private func updateStatus(
-        uplink: Int64,
-        downlink: Int64,
-        uplinkTotal: Int64,
-        downlinkTotal: Int64,
-        memory: Int64,
-        goroutines: Int32,
-        connIn: Int32,
-        connOut: Int32,
-        trafficAvailable: Bool,
-        token: UInt64
-    ) {
-        guard isCurrent(token: token) else { return }
+        if let mode = status.activeMode, !mode.isEmpty, activeMode != mode {
+            activeMode = mode
+        }
+        if let selected = status.selectedTag, !selected.isEmpty, selectedGroupTag != selected {
+            selectedGroupTag = selected
+        }
+        if let autoSelected = status.autoSelectedTag, !autoSelected.isEmpty, autoSelectedNodeTag != autoSelected {
+            autoSelectedNodeTag = autoSelected
+        }
+        if let delays = status.groupDelays, !delays.isEmpty {
+            var merged = groupItemDelays
+            var changed = false
+            for (tag, ms) in delays {
+                let normalized = (ms > 0 && ms <= Self.maxValidDelayMs) ? ms : -1
+                if merged[tag] != normalized {
+                    merged[tag] = normalized
+                    changed = true
+                }
+            }
+            if changed {
+                groupItemDelays = merged
+            }
+        }
+
         let now = Date()
         let currentTelemetry = telemetryStore.telemetry
-        if isPowerSavingActive && lastTelemetryPublishAt != .distantPast && now.timeIntervalSince(lastTelemetryPublishAt) < 2.0 {
+        let connOut = status.connectionsOut ?? 0
+        if !forcePublish && isPowerSavingActive && lastTelemetryPublishAt != .distantPast &&
+            now.timeIntervalSince(lastTelemetryPublishAt) < 2.0
+        {
             let connEdge = (currentTelemetry.connectionsOut == 0) != (connOut == 0)
             if !connEdge {
                 return
@@ -665,386 +893,46 @@ final class TunnelCommandClient: ObservableObject {
         }
         lastTelemetryPublishAt = now
 
+        let upBps = max(0, status.uplinkBps ?? 0)
+        let downBps = max(0, status.downlinkBps ?? 0)
         var snapshot = currentTelemetry
-        snapshot.memoryBytes = memory
-        snapshot.goroutines = goroutines
-        snapshot.connectionsIn = connIn
-        snapshot.connectionsOut = connOut
-        if trafficAvailable {
-            snapshot.uplinkBps = uplink
-            snapshot.downlinkBps = downlink
-            snapshot.uplinkTotal = uplinkTotal
-            snapshot.downlinkTotal = downlinkTotal
-            snapshot.uplinkHistory.removeFirst()
-            snapshot.uplinkHistory.append(Double(uplink))
-            snapshot.downlinkHistory.removeFirst()
-            snapshot.downlinkHistory.append(Double(downlink))
-        }
+        snapshot.memoryBytes = max(0, status.memoryBytes ?? 0)
+        snapshot.goroutines = max(0, status.goroutines ?? 0)
+        snapshot.connectionsIn = max(0, status.connectionsIn ?? 0)
+        snapshot.connectionsOut = max(0, connOut)
+        snapshot.uplinkBps = upBps
+        snapshot.downlinkBps = downBps
+        snapshot.uplinkTotal = max(0, status.uplinkTotal ?? 0)
+        snapshot.downlinkTotal = max(0, status.downlinkTotal ?? 0)
+        snapshot.uplinkHistory.removeFirst()
+        snapshot.uplinkHistory.append(Double(upBps))
+        snapshot.downlinkHistory.removeFirst()
+        snapshot.downlinkHistory.append(Double(downBps))
         telemetryStore.update(snapshot)
     }
 
-    private func updateClashModes(list: [String], current: String, token: UInt64) {
+    private func applyLogs(_ entries: [TunnelLogItem], lastSeq: Int64, token: UInt64) {
         guard isCurrent(token: token) else { return }
-        if !list.isEmpty {
-            availableModes = list
+        if lastSeq < lastLogSeq {
+            // Log buffer reset on server (e.g., tunnel restarted or cleared)
+            logs.removeAll()
         }
-        activeMode = current
+        lastLogSeq = lastSeq
+        guard !entries.isEmpty else { return }
+
+        var buffer = logs
+        buffer.append(contentsOf: entries)
+        if buffer.count > maxLogCount {
+            buffer.removeFirst(buffer.count - maxLogCount)
+        }
+        logs = buffer
     }
 
-    private func updateClashMode(_ current: String, token: UInt64) {
-        guard isCurrent(token: token) else { return }
-        activeMode = current
-    }
-
-    private func updateGroups(
-        proxySelected: String,
-        autoSelected: String,
-        hasAutoGroup: Bool,
-        autoDelays: [String: Int],
-        proxyDelays: [String: Int],
-        maxURLTestTime: Int64,
-        token: UInt64
-    ) {
-        guard isCurrent(token: token) else { return }
-        if !proxySelected.isEmpty && selectedGroupTag != proxySelected {
-            selectedGroupTag = proxySelected
-        }
-        if !autoSelected.isEmpty && autoSelectedNodeTag != autoSelected {
-            autoSelectedNodeTag = autoSelected
-        }
-        if hasAutoGroup {
-            let delaysChanged = autoDelays != groupItemDelays
-            if delaysChanged {
-                groupItemDelays = autoDelays
-            }
-            if maxURLTestTime > latestURLTestTime || delaysChanged {
-                if maxURLTestTime > latestURLTestTime {
-                    latestURLTestTime = maxURLTestTime
-                }
-                lastURLTestUpdateSeq &+= 1
-            }
-        } else if !proxyDelays.isEmpty {
-            var merged = groupItemDelays
-            for (k, v) in proxyDelays where v > 0 {
-                merged[k] = v
-            }
-            if merged != groupItemDelays {
-                groupItemDelays = merged
-            }
-            if maxURLTestTime > latestURLTestTime {
-                latestURLTestTime = maxURLTestTime
-                lastURLTestUpdateSeq &+= 1
-            }
-        }
-    }
-
-    func beginConnectionsObserving() {
-        connectionObserversCount += 1
-        if connectionObserversCount == 1 {
-            publishConnectionsSnapshot()
-            startConnectionsStreamIfNeeded()
-        }
-    }
-
-    func endConnectionsObserving() {
-        connectionObserversCount = max(0, connectionObserversCount - 1)
-        if connectionObserversCount == 0 {
-            stopConnectionsStream(clearData: true)
-        }
-    }
-
-    private func publishConnectionsSnapshot() {
-        var sorted = Array(connectionMap.values).sorted { $0.createdAtMs > $1.createdAtMs }
-        if sorted.count > maxConnections {
-            for item in sorted[maxConnections...] {
-                connectionMap.removeValue(forKey: item.id)
-            }
-            sorted = Array(sorted.prefix(maxConnections))
-        }
-        connections = sorted
-    }
-
-    private func applyConnectionEvents(reset: Bool, events: [ParsedConnectionEvent], token: UInt64) {
-        guard connectionsToken == token, connectionObserversCount > 0 else { return }
+    private func applyConnections(_ items: [ActiveConnectionItem], activeCount: Int, token: UInt64) {
+        guard isCurrent(token: token), connectionObserversCount > 0 else { return }
         hasConnectionsSnapshot = true
-        if reset {
-            connectionMap.removeAll()
-        }
-
-        var mutated = reset
-        for event in events {
-            switch event {
-            case .added(let item):
-                connectionMap[item.id] = item
-                mutated = true
-            case .updated(let id, let upDelta, let downDelta):
-                if var existing = connectionMap[id] {
-                    existing.uplinkBps = upDelta
-                    existing.downlinkBps = downDelta
-                    existing.uplinkTotal += upDelta
-                    existing.downlinkTotal += downDelta
-                    connectionMap[id] = existing
-                    mutated = true
-                }
-            case .closed(let id, let closedAtMs, let snapshot):
-                if var item = snapshot ?? connectionMap[id] {
-                    item.closedAtMs = closedAtMs > 0 ? closedAtMs : Int64(Date().timeIntervalSince1970 * 1000)
-                    item.uplinkBps = 0
-                    item.downlinkBps = 0
-                    connectionMap[id] = item
-                    mutated = true
-                }
-            }
-        }
-
-        let cutoffMs = Int64(Date().timeIntervalSince1970 * 1000) - 120_000
-        let countBeforeEvict = connectionMap.count
-        connectionMap = connectionMap.filter { _, item in
-            item.closedAtMs == 0 || item.closedAtMs >= cutoffMs
-        }
-        let evicted = connectionMap.count != countBeforeEvict
-
-        guard mutated || evicted else { return }
-
-        publishConnectionsSnapshot()
-
-        let newActiveCount = connectionMap.values.reduce(0) { $0 + ($1.isActive ? 1 : 0) }
-        if activeConnectionCount != newActiveCount {
-            activeConnectionCount = newActiveCount
-        }
-    }
-
-    // MARK: - ObjC LibboxCommandClientHandlerProtocol Bridge
-
-    private enum StreamRole: Sendable {
-        case primary
-        case connections
-    }
-
-    private final class ClientHandler: NSObject, LibboxCommandClientHandlerProtocol, @unchecked Sendable {
-        weak var owner: TunnelCommandClient?
-        let token: UInt64
-        let role: StreamRole
-
-        init(owner: TunnelCommandClient, token: UInt64, role: StreamRole) {
-            self.owner = owner
-            self.token = token
-            self.role = role
-        }
-
-        func connected() {
-            let role = self.role
-            Task { @MainActor [weak owner, token] in
-                switch role {
-                case .primary:
-                    owner?.handleConnected(token: token)
-                case .connections:
-                    owner?.handleConnectionsConnected(token: token)
-                }
-            }
-        }
-
-        func disconnected(_: String?) {
-            let role = self.role
-            Task { @MainActor [weak owner, token] in
-                switch role {
-                case .primary:
-                    owner?.handleDisconnected(token: token)
-                case .connections:
-                    owner?.handleConnectionsDisconnected(token: token)
-                }
-            }
-        }
-
-        func setDefaultLogLevel(_: Int32) {}
-
-        func clearLogs() {
-            guard role == .primary else { return }
-            Task { @MainActor [weak owner, token] in
-                owner?.clearLogsLocal(token: token)
-            }
-        }
-
-        func writeLogs(_ messageList: (any LibboxLogIteratorProtocol)?) {
-            guard role == .primary, let messageList else { return }
-            var items: [TunnelLogItem] = []
-            while messageList.hasNext() {
-                if let entry = messageList.next() {
-                    let cleaned = SingBoxConfigGenerator.stripANSICodes(entry.message)
-                    items.append(TunnelLogItem(level: entry.level, message: cleaned))
-                }
-            }
-            guard !items.isEmpty else { return }
-            Task { @MainActor [weak owner, token] in
-                owner?.appendLogs(items, token: token)
-            }
-        }
-
-        func writeStatus(_ message: LibboxStatusMessage?) {
-            guard role == .primary, let message else { return }
-            let up = message.uplink
-            let down = message.downlink
-            let upTotal = message.uplinkTotal
-            let downTotal = message.downlinkTotal
-            let mem = message.memory
-            let goroutines = message.goroutines
-            let cIn = message.connectionsIn
-            let cOut = message.connectionsOut
-            let avail = message.trafficAvailable
-
-            Task { @MainActor [weak owner, token] in
-                owner?.updateStatus(
-                    uplink: up,
-                    downlink: down,
-                    uplinkTotal: upTotal,
-                    downlinkTotal: downTotal,
-                    memory: mem,
-                    goroutines: goroutines,
-                    connIn: cIn,
-                    connOut: cOut,
-                    trafficAvailable: avail,
-                    token: token
-                )
-            }
-        }
-
-        func writeGroups(_ groups: LibboxOutboundGroupIteratorProtocol?) {
-            guard role == .primary, let groups else { return }
-            var proxySelection = ""
-            var autoSelection = ""
-            var hasAutoGroup = false
-            var autoDelays: [String: Int] = [:]
-            var proxyDelays: [String: Int] = [:]
-            var maxURLTestTime: Int64 = 0
-
-            while groups.hasNext() {
-                guard let group = groups.next() else { continue }
-                if group.tag == "proxy" {
-                    proxySelection = group.selected
-                    if let items = group.getItems() {
-                        while items.hasNext() {
-                            guard let item = items.next() else { continue }
-                            if item.urlTestTime > maxURLTestTime {
-                                maxURLTestTime = item.urlTestTime
-                            }
-                            let raw = Int(item.urlTestDelay)
-                            if raw > 0 && raw <= TunnelCommandClient.maxValidDelayMs {
-                                proxyDelays[item.tag] = raw
-                            }
-                        }
-                    }
-                } else if group.tag == "auto" {
-                    hasAutoGroup = true
-                    autoSelection = group.selected
-                    if let items = group.getItems() {
-                        while items.hasNext() {
-                            guard let item = items.next() else { continue }
-                            if item.urlTestTime > maxURLTestTime {
-                                maxURLTestTime = item.urlTestTime
-                            }
-                            let raw = Int(item.urlTestDelay)
-                            if raw > 0 && raw <= TunnelCommandClient.maxValidDelayMs {
-                                autoDelays[item.tag] = raw
-                            } else if item.urlTestTime > 0 {
-                                autoDelays[item.tag] = -1
-                            }
-                        }
-                    }
-                }
-            }
-
-            guard !proxySelection.isEmpty || !autoSelection.isEmpty || hasAutoGroup || !proxyDelays.isEmpty else { return }
-            Task { @MainActor [weak owner, token] in
-                owner?.updateGroups(
-                    proxySelected: proxySelection,
-                    autoSelected: autoSelection,
-                    hasAutoGroup: hasAutoGroup,
-                    autoDelays: autoDelays,
-                    proxyDelays: proxyDelays,
-                    maxURLTestTime: maxURLTestTime,
-                    token: token
-                )
-            }
-        }
-
-        func writeOutbounds(_: (any LibboxOutboundGroupItemIteratorProtocol)?) {}
-
-        func initializeClashMode(_ modeList: LibboxStringIteratorProtocol?, currentMode: String?) {
-            guard role == .primary else { return }
-            var modes: [String] = []
-            if let modeList {
-                while modeList.hasNext() {
-                    modes.append(modeList.next())
-                }
-            }
-            let current = currentMode ?? "rule"
-            Task { @MainActor [weak owner, token] in
-                owner?.updateClashModes(list: modes, current: current, token: token)
-            }
-        }
-
-        func updateClashMode(_ newMode: String?) {
-            guard role == .primary, let newMode else { return }
-            Task { @MainActor [weak owner, token] in
-                owner?.updateClashMode(newMode, token: token)
-            }
-        }
-
-        func write(_ events: LibboxConnectionEvents?) {
-            guard role == .connections, let events, let iter = events.iterator() else { return }
-            let isReset = events.reset
-            var parsed: [ParsedConnectionEvent] = []
-
-            while iter.hasNext() {
-                guard let event = iter.next() else { continue }
-                switch Int64(event.type) {
-                case LibboxConnectionEventNew:
-                    if let c = event.connection {
-                        parsed.append(.added(Self.makeItem(from: c, fallbackID: event.id_)))
-                    }
-                case LibboxConnectionEventUpdate:
-                    parsed.append(.updated(id: event.id_, uplinkDelta: event.uplinkDelta, downlinkDelta: event.downlinkDelta))
-                case LibboxConnectionEventClosed:
-                    let snap = event.connection.map { Self.makeItem(from: $0, fallbackID: event.id_) }
-                    parsed.append(.closed(id: event.id_, closedAtMs: event.closedAt, item: snap))
-                default:
-                    continue
-                }
-            }
-
-            guard isReset || !parsed.isEmpty else { return }
-            Task { @MainActor [weak owner, token] in
-                owner?.applyConnectionEvents(reset: isReset, events: parsed, token: token)
-            }
-        }
-
-        private static func makeItem(from c: LibboxConnection, fallbackID: String) -> ActiveConnectionItem {
-            var chain: [String] = []
-            if let chainIter = c.chain() {
-                while chainIter.hasNext() {
-                    chain.append(chainIter.next())
-                }
-            }
-            let connID = c.id_.isEmpty ? fallbackID : c.id_
-            return ActiveConnectionItem(
-                id: connID,
-                inbound: c.inbound,
-                network: c.network,
-                source: c.source,
-                destination: c.destination,
-                domain: c.domain,
-                protocolName: c.`protocol`,
-                rule: c.rule,
-                outbound: c.outbound,
-                outboundType: c.outboundType,
-                chain: chain,
-                createdAtMs: c.createdAt,
-                closedAtMs: c.closedAt,
-                uplinkBps: c.uplink,
-                downlinkBps: c.downlink,
-                uplinkTotal: c.uplinkTotal,
-                downlinkTotal: c.downlinkTotal
-            )
-        }
+        let capped = items.count > maxConnections ? Array(items.prefix(maxConnections)) : items
+        connections = capped
+        activeConnectionCount = max(0, activeCount)
     }
 }

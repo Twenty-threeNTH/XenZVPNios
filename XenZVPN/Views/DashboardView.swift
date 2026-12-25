@@ -1,3 +1,4 @@
+import LibXray
 import NetworkExtension
 import SwiftUI
 import UIKit
@@ -40,19 +41,21 @@ struct DashboardView: View {
                     activeServerCard
 
                     if !subscriptionService.settings.autoSelectFastest,
-                       let compatWarning = subscriptionService.activeNode?.singBoxCompatibilityWarning
+                       let node = subscriptionService.activeNode,
+                       let compatWarning = node.xrayCompatibilityWarning
                     {
+                        let tint: Color = node.isXraySupported ? XenZTheme.amber : XenZTheme.rose
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(XenZTheme.amber)
+                                .foregroundStyle(tint)
                             Text(compatWarning)
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.9))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .padding(12)
-                        .background(XenZTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.amber.opacity(0.45), lineWidth: 1))
+                        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.45), lineWidth: 1))
                     }
 
                     routingModeCard
@@ -63,6 +66,15 @@ struct DashboardView: View {
                     if let sub = subscriptionService.activeSubscription, let userInfo = sub.userInfo {
                         subscriptionUsageCard(subName: sub.name, userInfo: userInfo)
                     }
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "cpu")
+                            .font(.caption2)
+                        Text("Xray-core \(LibXrayVersion())")
+                            .font(.caption2.monospaced())
+                    }
+                    .foregroundStyle(.secondary.opacity(0.75))
+                    .padding(.top, 2)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -371,7 +383,7 @@ struct DashboardView: View {
         let next = modes[(currentIdx + 1) % modes.count]
         subscriptionService.updateSettings { $0.routingMode = next }
         if vpnManager.isConnected {
-            commandClient.setClashMode(next)
+            commandClient.setRoutingMode(next)
         }
         subscriptionService.showToast("Mode: \(next.displayName)")
     }
@@ -559,7 +571,7 @@ struct DashboardView: View {
                 set: { mode in
                     subscriptionService.updateSettings { $0.routingMode = mode }
                     if vpnManager.isConnected {
-                        commandClient.setClashMode(mode)
+                        commandClient.setRoutingMode(mode)
                     }
                 }
             )) {
@@ -798,7 +810,7 @@ private struct QuickSetupSheet: View {
         NavigationStack {
             List {
                 Section("Quick Import Link or Subscription") {
-                    TextField("https://…, v2box://, happ://, ajk://, warp://", text: $subURL)
+                    TextField("https://…, xray://, v2box://, happ://, warp://", text: $subURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
@@ -824,7 +836,7 @@ private struct QuickSetupSheet: View {
                             .foregroundStyle(.white)
                     }
                     .disabled(isLoading)
-                    Text("Supports subscription URLs, Happ, V2Box, AJK, Shadowrocket, Hiddify, WARP, and direct node URIs. Open Subscriptions to scan a QR code, pick a QR photo, or generate Cloudflare WARP.")
+                    Text("Supports subscription URLs, Xray JSON, Happ, V2Box, AJK, Shadowrocket, Hiddify, WARP, and direct node URIs. Open Subscriptions to scan a QR code, pick a QR photo, or generate Cloudflare WARP.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1011,10 +1023,24 @@ private struct QuickNodePickerSheet: View {
                             } label: {
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(node.name)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            Text(node.name)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(node.isXraySupported ? .white : .secondary)
+                                                .lineLimit(1)
+                                            if !node.isXraySupported {
+                                                Text("UNSUPPORTED")
+                                                    .font(.system(size: 8, weight: .bold))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(XenZTheme.rose, in: Capsule())
+                                            } else if node.xrayCompatibilityWarning != nil {
+                                                Image(systemName: "exclamationmark.triangle.fill")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(XenZTheme.amber)
+                                            }
+                                        }
                                         HStack(spacing: 6) {
                                             Text(node.protocol.shortTag)
                                                 .font(.system(size: 10, weight: .bold))

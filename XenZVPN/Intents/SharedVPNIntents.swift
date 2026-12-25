@@ -59,8 +59,8 @@ public enum VPNIntentController {
         let activeSub = state.activeSubscriptionID.flatMap { id in
             state.subscriptions.first(where: { $0.id == id })
         } ?? state.subscriptions.first
-        if let activeSub, activeSub.useRawConfig, let raw = activeSub.rawSingBoxConfig, !raw.isEmpty {
-            return try SingBoxConfigGenerator.normalizeRawSingBoxConfig(raw, settings: state.settings)
+        if let activeSub, activeSub.useRawConfig, let raw = activeSub.rawXrayConfig, !raw.isEmpty {
+            return try XrayConfigGenerator.normalizeRawXrayConfig(raw, settings: state.settings, geoAssets: store.geoAssetAvailability)
         }
         let allNodes = state.subscriptions.flatMap(\.nodes)
         var nodes = (activeSub?.nodes.isEmpty == false) ? activeSub!.nodes : allNodes
@@ -80,16 +80,17 @@ public enum VPNIntentController {
             }
         }
         if !nodes.isEmpty {
-            return try SingBoxConfigGenerator.generate(
+            return try XrayConfigGenerator.generate(
                 nodes: nodes,
                 activeNodeID: state.activeNodeID,
-                settings: state.settings
+                settings: state.settings,
+                geoAssets: store.geoAssetAvailability
             )
         }
         if let saved = store.loadActiveConfig(), !saved.isEmpty {
             return saved
         }
-        throw SingBoxConfigGenerator.GeneratorError.noNodes
+        throw XrayConfigGenerator.GeneratorError.noNodes
     }
 
     private static func reloadSystemSurfaces() {
