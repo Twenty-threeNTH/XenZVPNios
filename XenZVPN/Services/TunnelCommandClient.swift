@@ -275,7 +275,7 @@ final class TunnelCommandClient: ObservableObject {
 
     private static let maxReconnectAttempts = 5
     private static let reconnectBackoffSeconds: [Double] = [0.5, 1.0, 2.0, 4.0, 4.0]
-    private static let maxConsecutivePollFailures = 3
+    nonisolated private static let maxConsecutivePollFailures = 3
 
     private var pollTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?

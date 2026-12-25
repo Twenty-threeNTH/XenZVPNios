@@ -45,8 +45,8 @@ struct ReachabilityCheckItem: Identifiable, Sendable {
 final class NetworkDiagnosticsService: ObservableObject {
     // MARK: - Constants
 
-    static let defaultNQConfigURL = "https://mensura.cdn-apple.com/api/v1/gm/config"
-    static let defaultSTUNServer = "stun.l.google.com:19302"
+    nonisolated static let defaultNQConfigURL = "https://mensura.cdn-apple.com/api/v1/gm/config"
+    nonisolated static let defaultSTUNServer = "stun.l.google.com:19302"
 
     private static let nqPhaseIdle: Int32 = 0
     private static let nqPhaseDownload: Int32 = 1

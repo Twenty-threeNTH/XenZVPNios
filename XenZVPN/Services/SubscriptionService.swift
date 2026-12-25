@@ -114,8 +114,8 @@ private struct SubscriptionFetchAttemptError: Error, LocalizedError {
 @MainActor
 final class SubscriptionService: ObservableObject {
     private static let maxPayloadBytes = 10 * 1024 * 1024 // 10 MB hard safety cap
-    private static let maxGeoAssetBytes = 25 * 1024 * 1024 // 25 MB hard safety cap per .dat file
-    private static let minGeoAssetBytes = 64 * 1024 // Reject tiny HTML/error pages
+    nonisolated private static let maxGeoAssetBytes = 25 * 1024 * 1024 // 25 MB hard safety cap per .dat file
+    nonisolated private static let minGeoAssetBytes = 64 * 1024 // Reject tiny HTML/error pages
     private static let hwidKeychainService = "com.xenzvpn.ios.hwid"
     private static let hwidKeychainAccount = "device_hwid_v1"
     private static let fallbackURLDefaultsPrefix = "xenz.sub.fallback."
