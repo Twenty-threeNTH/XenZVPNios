@@ -446,32 +446,38 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
         }
     }
 
+    private func withStateLock<T>(_ body: () -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body()
+    }
+
     private func drainDNSCacheClearQueue() async {
         while true {
-            stateLock.lock()
-            let hasSettings = networkSettings != nil
-            stateLock.unlock()
-
-            guard hasSettings, !tunnel.isServiceStopped else {
-                stateLock.lock()
-                pendingDNSCacheClear = false
-                isClearingDNSCache = false
-                stateLock.unlock()
-                return
+            let shouldProceed = withStateLock { () -> Bool in
+                guard networkSettings != nil, !tunnel.isServiceStopped else {
+                    pendingDNSCacheClear = false
+                    isClearingDNSCache = false
+                    return false
+                }
+                return true
             }
+            guard shouldProceed else { return }
 
             await performSingleDNSCacheFlush()
 
-            stateLock.lock()
-            if pendingDNSCacheClear, networkSettings != nil, !tunnel.isServiceStopped {
+            let shouldContinue = withStateLock { () -> Bool in
+                if pendingDNSCacheClear, networkSettings != nil, !tunnel.isServiceStopped {
+                    pendingDNSCacheClear = false
+                    return true
+                }
                 pendingDNSCacheClear = false
-                stateLock.unlock()
-                continue
+                isClearingDNSCache = false
+                return false
             }
-            pendingDNSCacheClear = false
-            isClearingDNSCache = false
-            stateLock.unlock()
-            return
+            if !shouldContinue {
+                return
+            }
         }
     }
 
@@ -485,10 +491,7 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
             }
         }
 
-        stateLock.lock()
-        let settingsToRestore = networkSettings
-        stateLock.unlock()
-
+        let settingsToRestore = withStateLock { networkSettings }
         guard let settingsToRestore, !tunnel.isServiceStopped else {
             return
         }

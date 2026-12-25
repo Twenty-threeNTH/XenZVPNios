@@ -94,6 +94,7 @@ targets:
         embed: false
       - sdk: NetworkExtension.framework
       - sdk: Network.framework
+      - sdk: UIKit.framework
       - sdk: UserNotifications.framework
       - sdk: libresolv.tbd
 
