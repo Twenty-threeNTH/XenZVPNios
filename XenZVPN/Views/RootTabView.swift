@@ -70,9 +70,14 @@ struct RootTabView: View {
             }
         }
         .onChange(of: vpnManager.status) { newStatus in
+            commandClient.shouldAutoReconnect = (newStatus == .connected)
             if newStatus == .connected {
                 commandClient.connect()
                 startFailover()
+                vpnManager.scheduleAutoVerifyIP(
+                    enabled: subscriptionService.settings.autoVerifyIP,
+                    delayMs: 800
+                )
                 liveActivityManager.start(
                     serverName: currentServerName,
                     protocolTag: currentProtocolTag,
@@ -87,7 +92,7 @@ struct RootTabView: View {
             }
             syncWidget()
         }
-        .onChange(of: commandClient.telemetry) { telemetry in
+        .onReceive(commandClient.telemetryStore.$telemetry) { telemetry in
             guard vpnManager.isConnected else { return }
             liveActivityManager.update(
                 serverName: currentServerName,
@@ -114,7 +119,15 @@ struct RootTabView: View {
         .onChange(of: subscriptionService.activeNodeID) { _ in syncWidget() }
         .onChange(of: subscriptionService.settings.routingMode) { _ in syncWidget() }
         .onChange(of: subscriptionService.settings.autoSelectFastest) { _ in syncWidget() }
-        .onChange(of: commandClient.autoSelectedNodeTag) { _ in syncWidget() }
+        .onChange(of: commandClient.autoSelectedNodeTag) { newTag in
+            syncWidget()
+            if vpnManager.isConnected && !newTag.isEmpty {
+                vpnManager.scheduleAutoVerifyIP(
+                    enabled: subscriptionService.settings.autoVerifyIP,
+                    delayMs: 800
+                )
+            }
+        }
         .onChange(of: authManager.isLocked) { locked in
             if locked {
                 hasAutoPromptedLock = false
@@ -140,10 +153,18 @@ struct RootTabView: View {
                 promptUnlockIfNeeded()
                 Task { @MainActor in
                     await vpnManager.refreshStatus()
+                    commandClient.shouldAutoReconnect = vpnManager.isConnected
                     if vpnManager.isConnected {
-                        commandClient.connect()
+                        commandClient.reconnect()
+                        if vpnManager.ipInfo == nil {
+                            vpnManager.scheduleAutoVerifyIP(
+                                enabled: subscriptionService.settings.autoVerifyIP,
+                                delayMs: 800
+                            )
+                        }
                     } else {
                         commandClient.disconnect()
+                        liveActivityManager.end()
                     }
                     syncWidget()
                 }
@@ -152,9 +173,16 @@ struct RootTabView: View {
             }
         }
         .onAppear {
+            commandClient.shouldAutoReconnect = (vpnManager.status == .connected)
             if vpnManager.status == .connected {
                 commandClient.connect()
                 startFailover()
+                if vpnManager.ipInfo == nil {
+                    vpnManager.scheduleAutoVerifyIP(
+                        enabled: subscriptionService.settings.autoVerifyIP,
+                        delayMs: 800
+                    )
+                }
                 liveActivityManager.start(
                     serverName: currentServerName,
                     protocolTag: currentProtocolTag,
@@ -162,6 +190,8 @@ struct RootTabView: View {
                     connectedDate: vpnManager.connectedDate ?? Date(),
                     enabled: subscriptionService.settings.liveActivityEnabled
                 )
+            } else {
+                liveActivityManager.end()
             }
             syncWidget()
             if authManager.isLocked {

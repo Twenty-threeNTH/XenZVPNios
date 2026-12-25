@@ -23,13 +23,11 @@ struct LogsView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("View", selection: $selectedSection) {
-                    Text("Logs").tag(0)
-                    Text("Connections (\(commandClient.activeConnectionCount))").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
+                LogsSectionPicker(
+                    commandClient: commandClient,
+                    telemetryStore: commandClient.telemetryStore,
+                    selectedSection: $selectedSection
+                )
 
                 if selectedSection == 1 {
                     ConnectionsContentView(searchText: $searchText)
@@ -55,7 +53,7 @@ struct LogsView: View {
                         } label: {
                             Image(systemName: "xmark.circle")
                         }
-                        .disabled(commandClient.activeConnectionCount == 0)
+                        .disabled(commandClient.displayedConnectionCount == 0)
                     } else {
                         HStack(spacing: 14) {
                             Button {
@@ -154,6 +152,23 @@ struct LogsView: View {
         case 4: return XenZTheme.cyan
         default: return .secondary
         }
+    }
+}
+
+private struct LogsSectionPicker: View {
+    @ObservedObject var commandClient: TunnelCommandClient
+    @ObservedObject var telemetryStore: TunnelTelemetryStore
+    @Binding var selectedSection: Int
+
+    var body: some View {
+        let _ = telemetryStore.connectionsOut
+        Picker("View", selection: $selectedSection) {
+            Text("Logs").tag(0)
+            Text("Connections (\(commandClient.displayedConnectionCount))").tag(1)
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
     }
 }
 

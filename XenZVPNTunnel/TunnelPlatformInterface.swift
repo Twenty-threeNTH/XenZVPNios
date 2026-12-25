@@ -3,10 +3,9 @@ import Libbox
 import Network
 import NetworkExtension
 import os.log
-import UIKit
 import UserNotifications
 
-public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandServerHandlerProtocol {
+public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandServerHandlerProtocol, @unchecked Sendable {
     private static let logger = Logger(subsystem: "com.xenzvpn.ios.tunnel", category: "TunnelPlatformInterface")
     private unowned let tunnel: PacketTunnelProvider
     private let stateLock = NSLock()
@@ -14,6 +13,10 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     private var networkSettings: NEPacketTunnelNetworkSettings?
     private var nwMonitor: NWPathMonitor?
     private var lastNetworkPath: String?
+    private var lastRouteSignature: String?
+    private var lastInterfaceIndex: Int32?
+    private var isClearingDNSCache = false
+    private var pendingDNSCacheClear = false
 
     init(_ tunnel: PacketTunnelProvider) {
         self.tunnel = tunnel
@@ -22,12 +25,6 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     // MARK: - TUN Setup
 
     public func openTun(_ options: LibboxTunOptionsProtocol?, ret0_: UnsafeMutablePointer<Int32>?) throws {
-        try runBlocking { [self] in
-            try await openTunAsync(options, ret0_)
-        }
-    }
-
-    private func openTunAsync(_ options: LibboxTunOptionsProtocol?, _ ret0_: UnsafeMutablePointer<Int32>?) async throws {
         guard let options else {
             throw NSError(domain: "TunnelPlatformInterface", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Nil LibboxTunOptions",
@@ -39,6 +36,15 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
             ])
         }
 
+        let settings = try buildNetworkSettings(from: options)
+        let settingsBox = UncheckedSendable(settings)
+        let tunFd = try runBlocking(timeout: 8.0) { [self] in
+            try await openTunAsync(settingsBox)
+        }
+        ret0_.pointee = tunFd
+    }
+
+    private func buildNetworkSettings(from options: LibboxTunOptionsProtocol) throws -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         let mtu = options.getMTU()
         if mtu > 0 {
@@ -209,22 +215,26 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
             settings.proxySettings = proxySettings
         }
 
-        setNetworkSettings(settings)
-        try await tunnel.setTunnelNetworkSettings(settings)
+        return settings
+    }
 
-        if let tunFd = tunnel.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, tunFd >= 0 {
-            ret0_.pointee = tunFd
-            return
-        }
+    private func openTunAsync(_ settingsBox: UncheckedSendable<NEPacketTunnelNetworkSettings>) async throws -> Int32 {
+        let settings = settingsBox.value
+        try await tunnel.setTunnelNetworkSettings(settings)
+        setNetworkSettings(settings)
 
         let fdFromLoop = LibboxGetTunnelFileDescriptor()
         if fdFromLoop != -1 {
-            ret0_.pointee = fdFromLoop
-        } else {
-            throw NSError(domain: "TunnelPlatformInterface", code: 3, userInfo: [
-                NSLocalizedDescriptionKey: "Missing TUN file descriptor",
-            ])
+            return fdFromLoop
         }
+
+        if let tunFd = tunnel.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, tunFd >= 0 {
+            return tunFd
+        }
+
+        throw NSError(domain: "TunnelPlatformInterface", code: 3, userInfo: [
+            NSLocalizedDescriptionKey: "Missing TUN file descriptor",
+        ])
     }
 
     private func setNetworkSettings(_ settings: NEPacketTunnelNetworkSettings?) {
@@ -241,26 +251,35 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
 
     public func autoDetectControl(_: Int32) throws {}
 
+    private final class OnceFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var triggered = false
+
+        func triggerOnce() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if triggered { return false }
+            triggered = true
+            return true
+        }
+    }
+
     public func startDefaultInterfaceMonitor(_ listener: LibboxInterfaceUpdateListenerProtocol?) throws {
         guard let listener else { return }
         let monitor = NWPathMonitor()
         stateLock.lock()
+        let previousMonitor = nwMonitor
         nwMonitor = monitor
         stateLock.unlock()
+        previousMonitor?.cancel()
 
         let semaphore = DispatchSemaphore(value: 0)
-        let signalLock = NSLock()
-        var hasSignaled = false
+        let initialSignal = OnceFlag()
+        let listenerBox = UncheckedSendable(listener)
 
         monitor.pathUpdateHandler = { [weak self] path in
-            self?.onUpdateDefaultInterface(listener, path)
-            signalLock.lock()
-            let shouldSignal = !hasSignaled
-            if shouldSignal {
-                hasSignaled = true
-            }
-            signalLock.unlock()
-            if shouldSignal {
+            self?.onUpdateDefaultInterface(listenerBox.value, path)
+            if initialSignal.triggerOnce() {
                 semaphore.signal()
             }
         }
@@ -271,25 +290,43 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     private func onUpdateDefaultInterface(_ listener: LibboxInterfaceUpdateListenerProtocol, _ path: Network.NWPath) {
         let description = describeNetworkPath(path)
         listener.updateNetworkPath(description)
+        let defaultInterface = (path.status != .unsatisfied) ? path.availableInterfaces.first : nil
+        let currentIndex: Int32 = defaultInterface.map { Int32($0.index) } ?? -1
+        let interfaces = path.availableInterfaces.map { "\($0.name)#\($0.index)" }.joined(separator: ",")
+        let gateways = path.gateways.map { "\($0)" }.sorted().joined(separator: ",")
+        let routeSignature = "\(path.status)|\(interfaces)|\(gateways)"
+
         stateLock.lock()
         if description == lastNetworkPath {
             stateLock.unlock()
             return
         }
+        let previousRouteSignature = lastRouteSignature
+        let previousInterfaceIndex = lastInterfaceIndex
         lastNetworkPath = description
+        lastRouteSignature = routeSignature
+        lastInterfaceIndex = currentIndex
         stateLock.unlock()
-        guard path.status != .unsatisfied,
-              let defaultInterface = path.availableInterfaces.first
-        else {
+
+        guard let defaultInterface else {
             listener.updateDefaultInterface("", interfaceIndex: -1, isExpensive: false, isConstrained: false)
             return
         }
         listener.updateDefaultInterface(
             defaultInterface.name,
-            interfaceIndex: Int32(defaultInterface.index),
+            interfaceIndex: currentIndex,
             isExpensive: path.isExpensive,
             isConstrained: path.isConstrained
         )
+        // Flush stale sockets on same-index gateway/CGNAT/tower rebinds where sing-box skips reset.
+        if path.status == .satisfied,
+           let previousRouteSignature,
+           routeSignature != previousRouteSignature,
+           previousInterfaceIndex == currentIndex,
+           currentIndex >= 0
+        {
+            tunnel.resetNetworkDebounced()
+        }
     }
 
     private func describeNetworkPath(_ path: Network.NWPath) -> String {
@@ -319,6 +356,8 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
         let monitor = nwMonitor
         nwMonitor = nil
         lastNetworkPath = nil
+        lastRouteSignature = nil
+        lastInterfaceIndex = nil
         stateLock.unlock()
         monitor?.cancel()
     }
@@ -376,7 +415,11 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     }
 
     public func underAppStore() -> Bool {
-        false
+        #if APP_STORE
+        return true
+        #else
+        return false
+        #endif
     }
 
     public func includeAllNetworks() -> Bool {
@@ -385,31 +428,90 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
 
     public func clearDNSCache() {
         stateLock.lock()
-        let currentSettings = networkSettings
+        guard networkSettings != nil, !tunnel.isServiceStopped else {
+            stateLock.unlock()
+            return
+        }
+        if isClearingDNSCache {
+            pendingDNSCacheClear = true
+            stateLock.unlock()
+            return
+        }
+        isClearingDNSCache = true
+        pendingDNSCacheClear = false
         stateLock.unlock()
-        guard let currentSettings else { return }
-        runBlocking { [self] in
-            tunnel.reasserting = true
-            defer { tunnel.reasserting = false }
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                tunnel.setTunnelNetworkSettings(nil) { _ in
-                    continuation.resume()
-                }
+
+        Task(priority: .utility) { [weak self] in
+            await self?.drainDNSCacheClearQueue()
+        }
+    }
+
+    private func drainDNSCacheClearQueue() async {
+        while true {
+            stateLock.lock()
+            let hasSettings = networkSettings != nil
+            stateLock.unlock()
+
+            guard hasSettings, !tunnel.isServiceStopped else {
+                stateLock.lock()
+                pendingDNSCacheClear = false
+                isClearingDNSCache = false
+                stateLock.unlock()
+                return
             }
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                tunnel.setTunnelNetworkSettings(currentSettings) { _ in
-                    continuation.resume()
+
+            await performSingleDNSCacheFlush()
+
+            stateLock.lock()
+            if pendingDNSCacheClear, networkSettings != nil, !tunnel.isServiceStopped {
+                pendingDNSCacheClear = false
+                stateLock.unlock()
+                continue
+            }
+            pendingDNSCacheClear = false
+            isClearingDNSCache = false
+            stateLock.unlock()
+            return
+        }
+    }
+
+    private func performSingleDNSCacheFlush() async {
+        tunnel.reasserting = true
+        defer { tunnel.reasserting = false }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            tunnel.setTunnelNetworkSettings(nil) { _ in
+                continuation.resume()
+            }
+        }
+
+        stateLock.lock()
+        let settingsToRestore = networkSettings
+        stateLock.unlock()
+
+        guard let settingsToRestore, !tunnel.isServiceStopped else {
+            return
+        }
+        let restoreBox = UncheckedSendable(settingsToRestore)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            tunnel.setTunnelNetworkSettings(restoreBox.value) { error in
+                if let error {
+                    Self.logger.error("Failed to restore tunnel network settings after DNS flush: \(error.localizedDescription, privacy: .public)")
                 }
+                continuation.resume()
             }
         }
     }
 
     public func readWIFIState() -> LibboxWIFIState? {
-        let network = runBlocking {
-            await NEHotspotNetwork.fetchCurrent()
+        let result: (ssid: String, bssid: String)?? = runBlocking(timeout: 1.5) { () -> (ssid: String, bssid: String)? in
+            guard let network = await NEHotspotNetwork.fetchCurrent() else {
+                return nil
+            }
+            return (ssid: network.ssid, bssid: network.bssid)
         }
-        guard let network else { return nil }
-        return LibboxWIFIState(network.ssid, wifiBSSID: network.bssid)
+        guard let wifiInfo = result ?? nil else { return nil }
+        return LibboxWIFIState(wifiInfo.ssid, wifiBSSID: wifiInfo.bssid)
     }
 
     public func localDNSTransport() -> (any LibboxLocalDNSTransportProtocol)? {
@@ -420,22 +522,32 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
 
     public func send(_ notification: LibboxNotification?) throws {
         guard let notification else { return }
-        let center = UNUserNotificationCenter.current()
-        let settings = runBlocking {
-            await center.notificationSettings()
-        }
-        let status = settings.authorizationStatus
-        guard status == .authorized || status == .provisional || status == .ephemeral else {
-            return
-        }
-        let content = UNMutableNotificationContent()
-        content.title = notification.title
-        content.subtitle = notification.subtitle
-        content.body = notification.body
-        content.interruptionLevel = .active
-        let request = UNNotificationRequest(identifier: notification.identifier, content: content, trigger: nil)
-        try runBlocking {
-            try await center.add(request)
+        let rawIdentifier = notification.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let identifier = rawIdentifier.isEmpty ? UUID().uuidString : rawIdentifier
+        let title = notification.title
+        let subtitle = notification.subtitle
+        let body = notification.body
+
+        Task(priority: .utility) {
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            let status = settings.authorizationStatus
+            guard status == .authorized || status == .provisional || status == .ephemeral else {
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.subtitle = subtitle
+            content.body = body
+            content.sound = .default
+            content.interruptionLevel = .active
+            content.relevanceScore = 1.0
+            let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+            do {
+                try await center.add(request)
+            } catch {
+                Self.logger.error("Failed to deliver tunnel notification: \(error.localizedDescription, privacy: .public)")
+            }
         }
     }
 
@@ -453,7 +565,7 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     }
 
     public func serviceReload() throws {
-        try runBlocking { [self] in
+        try runBlocking(timeout: 10.0) { [self] in
             try await tunnel.reloadService()
         }
     }
@@ -485,8 +597,9 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
         proxySettings.httpEnabled = isEnabled
         proxySettings.httpsEnabled = isEnabled
         currentSettings.proxySettings = proxySettings
-        try runBlocking { [self] in
-            try await tunnel.setTunnelNetworkSettings(currentSettings)
+        let settingsBox = UncheckedSendable(currentSettings)
+        try runBlocking(timeout: 8.0) { [self] in
+            try await tunnel.setTunnelNetworkSettings(settingsBox.value)
         }
     }
 
@@ -546,7 +659,7 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     }
 
     public func tailscaleHostname() -> String {
-        UIDevice.current.name
+        ProcessInfo.processInfo.hostName
     }
 
     public func usePlatformBridge() -> Bool {
@@ -560,9 +673,12 @@ public final class TunnelPlatformInterface: NSObject, LibboxPlatformInterfacePro
     func reset() {
         stateLock.lock()
         networkSettings = nil
+        pendingDNSCacheClear = false
         let monitor = nwMonitor
         nwMonitor = nil
         lastNetworkPath = nil
+        lastRouteSignature = nil
+        lastInterfaceIndex = nil
         stateLock.unlock()
         monitor?.cancel()
     }

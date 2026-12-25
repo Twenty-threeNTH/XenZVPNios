@@ -1,46 +1,46 @@
-# XenZVPN (`XenZVPN.ipa`) — v1.4.3
+# XenZVPN (`XenZVPN.ipa`) — v1.4.5
 
-Multi-protocol iOS VPN client (`iOS 16.0+`) with full subscription management, speed/protocol tuning, smart routing, real-time diagnostics, widgets/Live Activity, and Apple Silicon hardware optimization, powered by **`sing-box v1.14.10`** (`Libbox.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension.
+Multi-protocol iOS VPN client (`iOS 16.0+`) with full subscription management, universal link & QR photo import, native Cloudflare WARP / WARP+, speed/protocol tuning, smart routing, real-time diagnostics, widgets/Live Activity, and Apple Silicon hardware optimization, powered by **`sing-box v1.14.10`** (`Libbox.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension.
 
 ---
 
 ## Features
 
-- **11 Proxy Protocols (`sing-box v1.14.10`)**:
-  - **VLESS** (XTLS-Vision & Reality with TLS/TCP guard, WS + Early Data `?ed=`, gRPC, HTTP, HTTPUpgrade, `xudp` default)
-  - **VMess** (V2RayN Base64 JSON & URI)
+- **12 Proxy Protocols (`sing-box v1.14.10`)**:
+  - **VLESS** (XTLS-Vision & Reality with TLS/TCP guard, WS + Early Data `?ed=`, gRPC, HTTP, HTTPUpgrade with `http/1.1` ALPN normalization, `xudp` default)
+  - **VMess** (V2RayN Base64 JSON, URI, and Shadowrocket query-style links)
   - **Trojan** (TLS, uTLS fingerprint, WS/gRPC)
   - **Shadowsocks** (SIP002 & legacy Base64)
   - **Hysteria2** (Salamander obfs & bandwidth hints)
   - **TUIC v5** (BBR/Cubic/New Reno, Native/QUIC UDP relay, 0-RTT, heartbeat)
   - **AnyTLS** (idle session pool tuning)
   - **ShadowTLS** (v1 / v2 / v3)
-  - **WireGuard** (top-level `sing-box` `endpoints`, URI & `.conf` INI, `udp_fragment`)
-  - **SOCKS5** & **HTTP / HTTPS** proxies
+  - **WireGuard & Native Cloudflare WARP / WARP+** (top-level `sing-box` `endpoints`, URI & `.conf` INI, `udp_fragment`, `persistent_keepalive_interval: 25`, 3-byte `reserved` decoding, fallback MTU `1280`, on-device `CryptoKit` Curve25519 registration, WARP+ license binding, clean IP endpoint picker, and optional `detour` chaining)
+  - **SOCKS4 / SOCKS4a / SOCKS5**, **HTTP / HTTPS**, and **SSH** proxies
   - **Chained Proxies (`detour`)**: cycle-safe multi-hop entry → exit routing across any nodes
-- **Speed Profiles, DNS Cache & Protocol Tuning**:
-  - One-tap **Speed Profiles** (**Low Latency** / **Balanced** / **Compat**) plus individual toggles for **Block QUIC** (default on, evaluated before global routing), **FakeIP** instant DNS (auto-disabled with WireGuard), **TCP Fast Open** (safely excluded on AnyTLS, UDP protocols, and detoured hops), and **`h2mux` Multiplex** (VLESS without flow, VMess, Trojan, Shadowsocks).
-  - Optimized defaults: **TUN MTU 1400**, `udp_timeout: 5m`, `urltest.idle_timeout: 30m`, `sniff` timeout `150ms`, `udp_fragment: true`, DNS `cache_capacity: 4096` with **optimistic caching** enabled.
-  - **DNS Presets** (`8.8.8.8 TCP`, `1.1.1.1 TCP`, `1.1.1.1 DoH`, `8.8.8.8 DoH`, `Quad9 DoH`, `1.1.1.1 UDP`), persistent `cache_file`, and a **Flush DNS Cache** button.
-  - Top-level **Apply Changes to Active Tunnel** button with 12-second IPC timeout protection.
-- **Smart Routing & Subscriptions**:
-  - Remote subscription URLs (**Base64 / plaintext URI lists**, **Clash / Mihomo YAML via `Yams 6.4.1`**, **sing-box JSON**, and **WireGuard `.conf`**).
-  - HTTP header parsing (`Subscription-Userinfo`, `profile-title`, `profile-update-interval`, `profile-web-page-url`, `support-url`).
-  - Remote binary `.srs` rule sets (`geosite-ads` + regional direct bypass for KH/CN/VN/TH/SG/JP/KR/ID/US/RU/IR) paired with an **offline `AdBlockRules` fallback**, custom bypass domains in both DNS and route rules, and validated custom routing rules.
+- **Speed Profiles, Auto-Flush DNS & Protocol Tuning**:
+  - One-tap **Speed & Gaming Profiles**: **Low Latency / Gaming** (`system` stack, MTU `1360`, FakeIP, Block QUIC, `tcp://8.8.8.8`), **Balanced** (`system` stack, Auto MTU `4064`, Block QUIC, `https://dns.google/dns-query`), and **Compat** (`mixed` stack, MTU `1280`, `tcp://8.8.8.8`) — plus individual toggles for **Block QUIC**, **FakeIP** (auto-disabled with WireGuard), **TCP Fast Open**, and **`h2mux` Multiplex**.
+  - Optimized defaults: **TUN stack `system`**, **Auto TUN MTU (`4064`)** (Gaming `1360`, WireGuard fallback `1280`), `udp_timeout: 5m`, `urltest.idle_timeout: 30m`, `sniff` timeout `100ms` (with port 53 DNS hijack before sniff), `udp_fragment: true`, TCP keepalives (`1m` / `15s`), DNS `cache_capacity: 4096` with **optimistic** and **independent** caching enabled, and automatic **Apple Software Update (OTA), APNs (TCP `5223`), and NTP (`123`) bypass**.
+  - **DNS Presets** (`8.8.8.8 DoH`, `8.8.8.8 TCP`, `1.1.1.1 TCP`, `1.1.1.1 DoH`, `Quad9 DoH`, `1.1.1.1 UDP`), persistent `cache_file`, and **Auto-Flush DNS Cache** (clears stale `cache.db*` while stopped and dispatches coalesced async `CLEAR_DNS_CACHE` tunnel IPC while connected).
+  - **Auto-Verify Exit IP** with multi-endpoint fallback (`api.ip.sb`, `ipwho.is`, Cloudflare trace, `api4.ipify.org`) and serialized **Apply Changes to Active Tunnel** with 12-second IPC timeout protection.
+- **Universal Links, Smart Routing & Subscriptions**:
+  - **Universal Link & Client Import**: native unwrapping for **V2Box** (`v2box://`), **Happ** (`happ://`), **AJK** (`ajk://`), **Cloudflare WARP** (`warp://`), `xenzvpn://`, `sing-box://`, `hiddify://`, `shadowrocket://`, `sub://`, `clash://`, `clashmeta://`, `v2ray*://`, `streisand://`, `karing://`, `nekobox://`, direct protocol URIs, messy multi-line chat pastes, **XTLS / V2Box / Happ JSON arrays**, **Xray / V2Ray JSON**, **Clash / Mihomo YAML (`Yams 6.4.1`)**, **sing-box JSON**, and **WireGuard `.conf`** — with User-Agent fallback, permanent redirect persistence, fallback URL retry, SSRF loopback blocking on external deep links, and **QR scanning from both camera and Photo Library**.
+  - HTTP & inline `#`-prefixed body header metadata parsing (`Subscription-Userinfo`, `profile-title`, `profile-update-interval`, `profile-web-page-url`, `support-url`, `fallback-url`) and opt-in device HWID header support.
+  - Resilient jsDelivr CDN `.srs` rule sets (`geosite-ads` + regional direct bypass for KH/CN/VN/TH/SG/JP/KR/ID/US/RU/IR with curated local domains such as Cambodia `.kh` banking/telecom/commerce), paired with an **offline `AdBlockRules` fallback**, custom bypass domains in both DNS and route rules, and validated custom routing rules.
   - **Node Edit & Duplicate**, instant in-tunnel switching (`selectOutbound`), real in-tunnel `urltest` ping times (with UDP probes for WireGuard/Hysteria2/TUIC), **Auto-Failover** with notifications, and **80% quota / 3-day expiry alerts** (auto re-arm on quota reset).
   - **Encrypted Backup & iCloud Sync** (PBKDF2-SHA256 120k rounds + CryptoKit AES-256-GCM `.xenzbackup` with key-buffer zeroing and direct open-in support).
 - **Network Quality, Security & Live Monitoring**:
-  - **Live Connections Monitor** with per-connection host, outbound, speed, shared duration timer, unified search, close connection, and one-tap Direct/Proxy/Block rule creation.
-  - **Apple-style Network Quality Test (RPM)** via native `Libbox` (`mensura.cdn-apple.com`), plus **STUN / NAT Type Test** (RFC 5780 mapping & filtering), **DNS / IP / ASN / IPv6 Leak Test**, **Service Reachability**, and chunked **Cloudflare Throughput Test**.
+  - **Live Connections Monitor** with on-demand connection streaming, per-connection host, outbound, speed, shared duration timer, unified search, close connection, and one-tap Direct/Proxy/Block rule creation.
+  - **Apple-style Network Quality Test (RPM)** via native `Libbox` (`mensura.cdn-apple.com`), plus **STUN / NAT Type Test** (RFC 5780 mapping & filtering), **DNS / IP / ASN / IPv6 Leak Test**, **Service Reachability**, and multi-mirror **Quick Throughput Test**.
   - **Kill Switch** (`includeAllNetworks`) with trade-offs warning & **On-Demand Rules** (Always On, Untrusted Wi-Fi SSIDs, Wi-Fi Only, Cellular Only, Captive Portal Probe).
   - **Face ID / Touch ID / Optic ID** app lock & secrets/QR protection (auto-unlock prompt + auth required to toggle security settings).
 - **iOS System Integration**:
   - Home Screen & Lock Screen **Widgets** with quota display & one-tap toggle.
-  - **Live Activity / Dynamic Island** live throughput & server ticker (`iOS 16.1+`).
+  - **Live Activity / Dynamic Island** live throughput & server ticker with rolling stale dates (`iOS 16.1+`).
   - **Control Center Toggle** (`iOS 18.0+`) synced with `ControlCenter.shared.reloadAllControls()`.
   - **Siri Shortcuts / App Intents** (Toggle, Connect, Disconnect, Restart, Set Routing Mode).
 - **Hardware Engine & Optimization**:
-  - Apple Silicon SoC detection (`A15`–`A19 Pro`, `M1`–`M4`), `arm64e`, P/E core topology, hardware crypto ISA probes (`AES-GCM`, `PMULL`, `SHA-256`, `SHA-512`, `SHA-3`), thermal & Low Power Mode adaptive telemetry throttling, **50 MiB Jetsam memory budget gauge**, live Go goroutine count, and one-tap **Optimize for This Device** tuning.
+  - Apple Silicon SoC detection (`A15`–`A19 Pro`, `M1`–`M4`), `arm64e`, P/E core topology, hardware crypto ISA probes (`AES-GCM`, `PMULL`, `SHA-256`, `SHA-512`, `SHA-3`), thermal & Low Power Mode adaptive telemetry throttling, **50 MiB Jetsam memory budget gauge** with native iOS `DispatchSourceMemoryPressure` preemption, live Go goroutine count, and one-tap **Optimize for This Device** tuning.
 - **StoreKit 2 Scaffolding**:
   - Ready-to-test **XenZVPN Pro** paywall backed by `XenZVPN/Resources/Products.storekit`.
 
@@ -52,7 +52,7 @@ Every push, pull request, and manual dispatch runs `.github/workflows/build-ipa.
 
 1. Dynamically selects the newest stable Xcode installation.
 2. Runs `swift test --package-path Packages/XenZCore` (`Yams 6.4.1`).
-3. Builds (or restores from cache) `Frameworks/Libbox.xcframework` from pinned `SagerNet/sing-box v1.14.10` (`ios/arm64`).
+3. Builds (or restores from cache) `Frameworks/Libbox.xcframework` from pinned `SagerNet/sing-box v1.14.10` (`ios/arm64`) using **Go 1.27.5** (`-trimpath`, `-s -w`, `with_low_memory`, and the iOS ARM64 crypto patch).
 4. Generates `XenZVPN.xcodeproj` with `xcodegen`, archives `XenZVPN.app` + `PlugIns/XenZVPNTunnel.appex` + `PlugIns/XenZVPNWidget.appex` unsigned, embeds resolved TrollStore entitlements with `ldid`, verifies all three binaries, and outputs `dist/XenZVPN.ipa` + `dist/XenZVPN.ipa.sha256`.
 5. Download **`XenZVPN-ipa`** from **GitHub → Actions → latest run → Artifacts**.
 6. Pushing a `v*` tag automatically attaches `XenZVPN.ipa` to a GitHub Release.
@@ -70,7 +70,7 @@ Every push, pull request, and manual dispatch runs `.github/workflows/build-ipa.
 
 ## Building Locally on macOS
 
-Requirements: Xcode 16+ (or 26.x), Go 1.26, `xcodegen`, `ldid`.
+Requirements: Xcode 16+ (or 26.x), Go 1.27.5 (Go 1.27+), `xcodegen`, `ldid`.
 
 ```bash
 brew install xcodegen ldid
@@ -91,15 +91,24 @@ swift test --package-path Packages/XenZCore
 ## Repository Layout
 
 ```text
-Config/Base.xcconfig                     # Bundle ID, App Group, version (1.4.3), deployment target
+Config/Base.xcconfig                     # Bundle ID, App Group, version (1.4.5), SWIFT_STRICT_CONCURRENCY=targeted
 project.yml                              # XcodeGen project specification (App, Tunnel, Widget)
-Packages/XenZCore/                       # Shared Swift package (models, parsers, crypto, ad rules, sing-box v1.14 generator, tests)
-XenZVPN/                                 # Main SwiftUI iOS app, services, hardware engine, intents, views, StoreKit 2
+Packages/XenZCore/                       # Shared Swift package (models, universal links, parsers, crypto, ad rules, sing-box v1.14 generator, tests)
+XenZVPN/                                 # Main SwiftUI iOS app, services, WARP registration, hardware engine, intents, views, StoreKit 2
 XenZVPNTunnel/                           # NEPacketTunnelProvider Network Extension + Libbox platform bridge
 XenZVPNWidget/                           # Home/Lock Screen Widgets, Live Activity, iOS 18 Control Center toggle
 Scripts/                                 # build_libbox.sh, package_ipa.sh, TrollStore entitlement templates
 .github/workflows/build-ipa.yml          # Automated macOS CI building XenZVPN.ipa
 ```
+
+---
+
+## v1.4.5 Stability, Universal Links, WARP & Performance Release
+
+- **Tunnel resilience, memory guard & strict concurrency**: Enabled `SWIFT_STRICT_CONCURRENCY = targeted` across all targets; hardened `RunBlocking` with an `NSLock`-protected `ResultBox` and bounded timeouts; added `DispatchSourceMemoryPressure` monitoring (`.warning` logging + `.critical` Jetsam preemption via `resetNetwork()`) alongside sing-box v1.14.10's 40 MiB Go soft memory limit (`oomKillerEnabled = true`, `oomMemoryLimit = 0`); serialized tunnel start/reload/stop lifecycle; switched `send(_ notification:)` and coalesced `clearDNSCache()` off `runBlocking`; preferred `LibboxGetTunnelFileDescriptor()` first in `openTun`; added `CLEAR_DNS_CACHE` tunnel IPC; and upgraded CI to **Go 1.27.5** with Go 1.27 iOS ARM64 crypto patch support.
+- **Networking defaults, Apple OTA bypass & DNS**: Switched defaults to `system` TUN stack, **Auto MTU (`4064`)** (Gaming preset `1360`, WireGuard fallback `1280` with `persistent_keepalive_interval: 25`), `https://dns.google/dns-query`, `100ms` sniff timeout with port 53 hijack first, `independent_cache` + `optimistic` DNS caching, WS/HTTPUpgrade `http/1.1` ALPN normalization, TCP keepalives, jsDelivr `.srs` mirrors, curated `.kh` bypass domains, and full Apple Software Update (OTA) / APNs (`5223`) / NTP (`123`) bypass.
+- **Universal Links, QR Photo Import & Cloudflare WARP / WARP+**: Added `UniversalLinkResolver` supporting **V2Box**, **Happ**, **AJK**, **WARP** (`warp://`), `sing-box://`, `hiddify://`, `shadowrocket://`, `sub://`, `clash*://`, `v2ray*://`, XTLS/V2Box JSON arrays, Xray JSON, inline `#profile-*` / `#fallback-url` body headers, User-Agent fallback chain, SSRF loopback guards, **Photo Library QR import** (`PhotosPicker` + `CIDetector`), and native **Cloudflare WARP / WARP+** registration with Keychain storage and optional `detour` chaining.
+- **App UX & Telemetry**: Isolated 1-second telemetry updates into `TunnelTelemetryStore`, moved connection streaming on-demand, added bounded IPC auto-reconnect, serialized hot-reloads, replaced manual DNS flushing with Auto-Flush DNS, upgraded Auto-Verify Exit IP and multi-mirror Quick Speed Test, added rolling Live Activity stale dates, and coordinated multi-process container I/O with `NSFileCoordinator`.
 
 ---
 

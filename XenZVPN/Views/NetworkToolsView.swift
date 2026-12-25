@@ -298,14 +298,38 @@ struct NetworkToolsView: View {
     }
 
     private var quickSpeedCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Quick Throughput Test (Cloudflare)", systemImage: "speedometer")
-                .font(.headline)
-                .foregroundStyle(.white)
+        let uploadFailed = diagnostics.quickError != nil && diagnostics.quickUploadMbps == 0 && !diagnostics.isRunningQuickSpeed
+        let hasDownloadResult = diagnostics.quickDownloadMbps > 0
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Quick Throughput Test", systemImage: "speedometer")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Spacer()
+                Text(diagnostics.quickMirrorHost ?? "Multi-Mirror")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(XenZTheme.cyan)
+                    .lineLimit(1)
+            }
+
+            Text("Adaptive 5–10 MB download with automatic mirror fallback (OVH → CacheFly → Cloudflare) plus upload throughput check.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             HStack(spacing: 12) {
-                metricBox("Download", String(format: "%.1f Mbps", diagnostics.quickDownloadMbps), sub: String(format: "Peak %.1f", diagnostics.quickPeakMbps), color: XenZTheme.cyan)
-                metricBox("Upload", String(format: "%.1f Mbps", diagnostics.quickUploadMbps), sub: diagnostics.quickTTFBMs.map { "TTFB \($0) ms" } ?? "TTFB -", color: XenZTheme.emerald)
+                metricBox(
+                    "Download",
+                    String(format: "%.1f Mbps", diagnostics.quickDownloadMbps),
+                    sub: String(format: "Peak %.1f Mbps", diagnostics.quickPeakMbps),
+                    color: XenZTheme.cyan
+                )
+                metricBox(
+                    "Upload",
+                    uploadFailed ? "Failed" : String(format: "%.1f Mbps", diagnostics.quickUploadMbps),
+                    sub: uploadFailed ? "See notice below" : (diagnostics.quickTTFBMs.map { "TTFB \($0) ms" } ?? "TTFB -"),
+                    color: uploadFailed ? XenZTheme.amber : XenZTheme.emerald
+                )
             }
 
             if diagnostics.isRunningQuickSpeed {
@@ -314,9 +338,21 @@ struct NetworkToolsView: View {
             }
 
             if let err = diagnostics.quickError {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(XenZTheme.rose)
+                let tint: Color = hasDownloadResult ? XenZTheme.amber : XenZTheme.rose
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(tint)
+                        .padding(.top, 1)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.92))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(tint.opacity(0.45), lineWidth: 1))
             }
 
             Button {

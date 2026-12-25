@@ -20,21 +20,65 @@ public enum SubscriptionParser {
         fallbackName: String = "Imported",
         subscriptionID: UUID? = nil
     ) throws -> ImportResult {
-        let trimmed = rawPayload.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        let initialTrimmed = stripBOM(rawPayload).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !initialTrimmed.isEmpty else {
             throw ParserError.emptyPayload
         }
 
-        // 1. sing-box JSON
-        if trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
-           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-           (json["outbounds"] != nil || json["endpoints"] != nil)
+        // Unwrap full-payload Base64 (standard or URL-safe unpadded) early so Base64-encoded
+        // JSON, JSON arrays, Clash YAML, WireGuard .conf, and URI lists all parse uniformly.
+        let trimmed: String
+        if Base64Helper.looksLikeBase64Payload(initialTrimmed),
+           let decoded = Base64Helper.decodeString(initialTrimmed)
         {
-            let nodes = extractSingBoxNodes(from: json, subscriptionID: subscriptionID)
-            return ImportResult(format: .singBoxJSON, nodes: nodes, rawSingBoxConfig: trimmed)
+            let cleanedDecoded = stripBOM(decoded).trimmingCharacters(in: .whitespacesAndNewlines)
+            trimmed = cleanedDecoded.isEmpty ? initialTrimmed : cleanedDecoded
+        } else {
+            trimmed = initialTrimmed
         }
 
-        // 2. Clash / Mihomo YAML
+        // 1. XTLS / V2Box / Happ JSON array subscription: [{ "remarks": ..., "outbounds": [...] }, ...]
+        if trimmed.hasPrefix("["),
+           let data = trimmed.data(using: .utf8),
+           let array = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
+        {
+            let nodes = extractJSONArrayNodes(from: array, fallbackName: fallbackName, subscriptionID: subscriptionID)
+            guard !nodes.isEmpty else {
+                throw ParserError.noValidNodes
+            }
+            return ImportResult(format: .singBoxJSON, nodes: nodes, rawSingBoxConfig: nil)
+        }
+
+        // 2. Single JSON object: Xray / V2Ray JSON OR sing-box JSON
+        if trimmed.hasPrefix("{"),
+           let data = trimmed.data(using: .utf8),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        {
+            if isXrayStyleJSON(json) {
+                let remarks = nonEmpty(
+                    stringValue(json["remarks"])
+                        ?? stringValue(json["remark"])
+                        ?? stringValue(json["name"])
+                )
+                let nodes = extractXrayNodes(
+                    from: json,
+                    remarksOverride: remarks,
+                    fallbackName: fallbackName,
+                    subscriptionID: subscriptionID
+                )
+                guard !nodes.isEmpty else {
+                    throw ParserError.noValidNodes
+                }
+                return ImportResult(format: .singBoxJSON, nodes: nodes, rawSingBoxConfig: nil)
+            }
+
+            if json["outbounds"] != nil || json["endpoints"] != nil {
+                let nodes = extractSingBoxNodes(from: json, subscriptionID: subscriptionID)
+                return ImportResult(format: .singBoxJSON, nodes: nodes, rawSingBoxConfig: trimmed)
+            }
+        }
+
+        // 3. Clash / Mihomo YAML
         if trimmed.contains("proxies:") {
             let clashNodes = ClashYAMLParser.parse(yamlString: trimmed, subscriptionID: subscriptionID)
             if !clashNodes.isEmpty {
@@ -42,7 +86,7 @@ public enum SubscriptionParser {
             }
         }
 
-        // 3. WireGuard .conf INI
+        // 4. WireGuard .conf INI
         let lower = trimmed.lowercased()
         if lower.contains("[interface]") && lower.contains("[peer]") {
             let wgNodes = URIProtocolParsers.parseWireGuardConf(
@@ -55,23 +99,477 @@ public enum SubscriptionParser {
             }
         }
 
-        // 4. Base64 or plaintext URI list
-        let uriText: String
-        if Base64Helper.looksLikeBase64Payload(trimmed), let decoded = Base64Helper.decodeString(trimmed) {
-            uriText = decoded
-        } else {
-            uriText = trimmed
-        }
-
-        let nodes = uriText
-            .components(separatedBy: .newlines)
-            .compactMap { URIProtocolParsers.parseNode(from: $0, subscriptionID: subscriptionID) }
-
+        // 5. Plaintext or messy Telegram/chat URI list (strips #headers, happ://routing, ajk:// lines)
+        let nodes = URIProtocolParsers.extractNodes(from: trimmed, subscriptionID: subscriptionID)
         guard !nodes.isEmpty else {
             throw ParserError.noValidNodes
         }
         return ImportResult(format: .uriList, nodes: nodes)
     }
+
+    // MARK: - XTLS / V2Box / Happ JSON Array Subscriptions
+
+    private static func extractJSONArrayNodes(
+        from entries: [[String: Any]],
+        fallbackName: String,
+        subscriptionID: UUID?
+    ) -> [VPNNode] {
+        var allNodes: [VPNNode] = []
+
+        for (index, entry) in entries.enumerated() {
+            let remarks = nonEmpty(
+                stringValue(entry["remarks"])
+                    ?? stringValue(entry["remark"])
+                    ?? stringValue(entry["name"])
+                    ?? stringValue(entry["ps"])
+            )
+            let entryFallback = remarks ?? "\(fallbackName) #\(index + 1)"
+
+            if isXrayStyleJSON(entry) {
+                let extracted = extractXrayNodes(
+                    from: entry,
+                    remarksOverride: remarks,
+                    fallbackName: entryFallback,
+                    subscriptionID: subscriptionID
+                )
+                allNodes.append(contentsOf: extracted)
+            } else if entry["outbounds"] != nil || entry["endpoints"] != nil {
+                var extracted = extractSingBoxNodes(from: entry, subscriptionID: subscriptionID)
+                if let remarks, extracted.count == 1 {
+                    extracted[0].name = remarks
+                }
+                allNodes.append(contentsOf: extracted)
+            } else if entry["protocol"] is String {
+                let wrapped: [String: Any] = ["outbounds": [entry]]
+                let extracted = extractXrayNodes(
+                    from: wrapped,
+                    remarksOverride: remarks,
+                    fallbackName: entryFallback,
+                    subscriptionID: subscriptionID
+                )
+                allNodes.append(contentsOf: extracted)
+            } else if entry["type"] is String {
+                let wrapped: [String: Any] = ["outbounds": [entry]]
+                var extracted = extractSingBoxNodes(from: wrapped, subscriptionID: subscriptionID)
+                if let remarks, extracted.count == 1 {
+                    extracted[0].name = remarks
+                }
+                allNodes.append(contentsOf: extracted)
+            }
+        }
+
+        return allNodes
+    }
+
+    private static func isXrayStyleJSON(_ json: [String: Any]) -> Bool {
+        guard let outbounds = json["outbounds"] as? [[String: Any]] else { return false }
+        let hasProtocol = outbounds.contains { $0["protocol"] is String }
+        let hasType = outbounds.contains { $0["type"] is String }
+        return hasProtocol && !hasType
+    }
+
+    // MARK: - Xray / V2Ray JSON
+
+    private static func extractXrayNodes(
+        from json: [String: Any],
+        remarksOverride: String?,
+        fallbackName: String,
+        subscriptionID: UUID?
+    ) -> [VPNNode] {
+        guard let outbounds = json["outbounds"] as? [[String: Any]] else { return [] }
+
+        var nodes: [VPNNode] = []
+        var pendingDetours: [(nodeIndex: Int, detourTag: String)] = []
+        var idByTag: [String: UUID] = [:]
+
+        func appendNode(_ node: VPNNode, originalTag: String?, detourTag: String?) {
+            if let originalTag, !originalTag.isEmpty, idByTag[originalTag] == nil {
+                idByTag[originalTag] = node.id
+            }
+            if idByTag[node.name] == nil {
+                idByTag[node.name] = node.id
+            }
+            if let detourTag, !detourTag.isEmpty {
+                pendingDetours.append((nodes.count, detourTag))
+            }
+            nodes.append(node)
+        }
+
+        for outbound in outbounds {
+            guard let proto = (outbound["protocol"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !proto.isEmpty
+            else {
+                continue
+            }
+            // Skip built-in non-proxy Xray outbounds
+            if ["freedom", "blackhole", "dns", "loopback", "direct", "block"].contains(proto) {
+                continue
+            }
+
+            let rawTag = nonEmpty(stringValue(outbound["tag"]))
+            let settings = outbound["settings"] as? [String: Any] ?? [:]
+            let stream = outbound["streamSettings"] as? [String: Any]
+            let sockopt = stream?["sockopt"] as? [String: Any]
+            let proxySettings = outbound["proxySettings"] as? [String: Any]
+            let detourTag = nonEmpty(stringValue(sockopt?["dialerProxy"]) ?? stringValue(proxySettings?["tag"]))
+
+            switch proto {
+            case "vless":
+                let vnextList = settings["vnext"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
+                for vnext in vnextList {
+                    guard let server = nonEmpty(stringValue(vnext["address"])),
+                          let port = validatedPort(intValue(vnext["port"]))
+                    else {
+                        continue
+                    }
+                    let users = vnext["users"] as? [[String: Any]] ?? [vnext]
+                    guard let user = users.first,
+                          let uuid = nonEmpty(stringValue(user["id"]))
+                    else {
+                        continue
+                    }
+                    let transport = parseXrayTransport(stream)
+                    let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: transport?.host, forceTLS: false)
+                    let name = rawTag ?? "VLESS \(server)"
+                    appendNode(VPNNode(
+                        name: name,
+                        protocol: .vless,
+                        server: cleanIPv6Host(server),
+                        port: port,
+                        uuid: uuid,
+                        flow: nonEmpty(stringValue(user["flow"])),
+                        transport: transport,
+                        tls: tls,
+                        subscriptionID: subscriptionID
+                    ), originalTag: rawTag, detourTag: detourTag)
+                }
+
+            case "vmess":
+                let vnextList = settings["vnext"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
+                for vnext in vnextList {
+                    guard let server = nonEmpty(stringValue(vnext["address"])),
+                          let port = validatedPort(intValue(vnext["port"]))
+                    else {
+                        continue
+                    }
+                    let users = vnext["users"] as? [[String: Any]] ?? [vnext]
+                    guard let user = users.first,
+                          let uuid = nonEmpty(stringValue(user["id"]))
+                    else {
+                        continue
+                    }
+                    let transport = parseXrayTransport(stream)
+                    let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: transport?.host, forceTLS: false)
+                    let name = rawTag ?? "VMess \(server)"
+                    appendNode(VPNNode(
+                        name: name,
+                        protocol: .vmess,
+                        server: cleanIPv6Host(server),
+                        port: port,
+                        uuid: uuid,
+                        security: nonEmpty(stringValue(user["security"])) ?? "auto",
+                        alterId: intValue(user["alterId"]) ?? 0,
+                        transport: transport,
+                        tls: tls,
+                        subscriptionID: subscriptionID
+                    ), originalTag: rawTag, detourTag: detourTag)
+                }
+
+            case "trojan":
+                let servers = settings["servers"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
+                for srv in servers {
+                    guard let server = nonEmpty(stringValue(srv["address"])),
+                          let port = validatedPort(intValue(srv["port"])),
+                          let password = nonEmpty(stringValue(srv["password"]))
+                    else {
+                        continue
+                    }
+                    let transport = parseXrayTransport(stream)
+                    let secExplicit = (stream?["security"] as? String)?.lowercased()
+                    let tls = parseXrayTLS(
+                        stream,
+                        defaultServer: server,
+                        hostFallback: transport?.host,
+                        forceTLS: secExplicit != "none"
+                    )
+                    let name = rawTag ?? "Trojan \(server)"
+                    appendNode(VPNNode(
+                        name: name,
+                        protocol: .trojan,
+                        server: cleanIPv6Host(server),
+                        port: port,
+                        password: password,
+                        transport: transport,
+                        tls: tls,
+                        subscriptionID: subscriptionID
+                    ), originalTag: rawTag, detourTag: detourTag)
+                }
+
+            case "shadowsocks", "ss":
+                let servers = settings["servers"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
+                for srv in servers {
+                    guard let server = nonEmpty(stringValue(srv["address"])),
+                          let port = validatedPort(intValue(srv["port"])),
+                          let method = nonEmpty(stringValue(srv["method"])),
+                          let password = stringValue(srv["password"])
+                    else {
+                        continue
+                    }
+                    let name = rawTag ?? "SS \(server)"
+                    appendNode(VPNNode(
+                        name: name,
+                        protocol: .shadowsocks,
+                        server: cleanIPv6Host(server),
+                        port: port,
+                        password: password,
+                        method: method,
+                        subscriptionID: subscriptionID
+                    ), originalTag: rawTag, detourTag: detourTag)
+                }
+
+            case "socks", "socks5", "socks4", "socks4a", "socks5h":
+                let servers = settings["servers"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
+                let socksVersion: String?
+                switch proto {
+                case "socks4": socksVersion = "4"
+                case "socks4a": socksVersion = "4a"
+                default: socksVersion = nonEmpty(stringValue(settings["version"]))
+                }
+                for srv in servers {
+                    guard let server = nonEmpty(stringValue(srv["address"])),
+                          let port = validatedPort(intValue(srv["port"]))
+                    else {
+                        continue
+                    }
+                    let users = srv["users"] as? [[String: Any]]
+                    let user = users?.first
+                    let username = nonEmpty(stringValue(user?["user"]) ?? stringValue(srv["user"]) ?? stringValue(srv["username"]))
+                    let password = nonEmpty(stringValue(user?["pass"]) ?? stringValue(srv["pass"]) ?? stringValue(srv["password"]))
+                    let name = rawTag ?? "SOCKS \(server)"
+                    appendNode(VPNNode(
+                        name: name,
+                        protocol: .socks,
+                        server: cleanIPv6Host(server),
+                        port: port,
+                        password: password,
+                        method: socksVersion,
+                        username: username,
+                        subscriptionID: subscriptionID
+                    ), originalTag: rawTag, detourTag: detourTag)
+                }
+
+            case "http", "https":
+                let servers = settings["servers"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
+                for srv in servers {
+                    guard let server = nonEmpty(stringValue(srv["address"])),
+                          let port = validatedPort(intValue(srv["port"]))
+                    else {
+                        continue
+                    }
+                    let users = srv["users"] as? [[String: Any]]
+                    let user = users?.first
+                    let username = nonEmpty(stringValue(user?["user"]) ?? stringValue(srv["user"]) ?? stringValue(srv["username"]))
+                    let password = nonEmpty(stringValue(user?["pass"]) ?? stringValue(srv["pass"]) ?? stringValue(srv["password"]))
+                    let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: nil, forceTLS: proto == "https")
+                    let name = rawTag ?? "HTTP \(server)"
+                    appendNode(VPNNode(
+                        name: name,
+                        protocol: .http,
+                        server: cleanIPv6Host(server),
+                        port: port,
+                        password: password,
+                        username: username,
+                        tls: tls,
+                        subscriptionID: subscriptionID
+                    ), originalTag: rawTag, detourTag: detourTag)
+                }
+
+            case "wireguard", "wg":
+                guard let secretKey = nonEmpty(stringValue(settings["secretKey"]) ?? stringValue(settings["privateKey"]) ?? stringValue(settings["private_key"])),
+                      let peers = settings["peers"] as? [[String: Any]]
+                else {
+                    continue
+                }
+                let rawAddresses: [String]
+                if let arr = settings["address"] as? [Any] {
+                    rawAddresses = arr.compactMap { nonEmpty(stringValue($0)) }
+                } else if let single = nonEmpty(stringValue(settings["address"])) {
+                    rawAddresses = single.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                } else {
+                    rawAddresses = []
+                }
+                let normalizedAddrs = rawAddresses.map { normalizeCIDR($0) }
+                let localAddrs = normalizedAddrs.isEmpty ? ["10.0.0.2/32"] : normalizedAddrs
+                let mtu = intValue(settings["mtu"]) ?? 1280
+                let reserved = parseReserved(settings["reserved"])
+
+                for peer in peers {
+                    guard let publicKey = nonEmpty(stringValue(peer["publicKey"]) ?? stringValue(peer["public_key"])),
+                          let endpoint = nonEmpty(stringValue(peer["endpoint"])),
+                          let (server, port) = splitHostPort(endpoint)
+                    else {
+                        continue
+                    }
+                    let psk = nonEmpty(stringValue(peer["preSharedKey"]) ?? stringValue(peer["presharedKey"]) ?? stringValue(peer["pre_shared_key"]))
+                    let allowed = stringArray(peer["allowedIPs"] ?? peer["allowed_ips"])
+                    let peerReserved = parseReserved(peer["reserved"]) ?? reserved
+                    let name = rawTag ?? "WG \(server)"
+                    appendNode(VPNNode(
+                        name: name,
+                        protocol: .wireguard,
+                        server: cleanIPv6Host(server),
+                        port: port,
+                        privateKey: secretKey,
+                        publicKey: publicKey,
+                        preSharedKey: psk,
+                        localAddresses: localAddrs,
+                        mtu: mtu,
+                        reserved: peerReserved,
+                        allowedIPs: allowed.isEmpty ? ["0.0.0.0/0", "::/0"] : allowed,
+                        subscriptionID: subscriptionID
+                    ), originalTag: rawTag, detourTag: detourTag)
+                }
+
+            default:
+                break
+            }
+        }
+
+        // Apply entry-level remarks when present (V2Box / Happ JSON arrays use generic "proxy" tags)
+        if let remarks = nonEmpty(remarksOverride) {
+            if nodes.count == 1 {
+                nodes[0].name = remarks
+            } else {
+                let genericTags: Set<String> = ["proxy", "out", "outbound", "default", "main"]
+                for idx in nodes.indices where genericTags.contains(nodes[idx].name.lowercased()) {
+                    nodes[idx].name = "\(remarks) #\(idx + 1)"
+                }
+            }
+        } else if nodes.count == 1, ["proxy", "out", "outbound"].contains(nodes[0].name.lowercased()) {
+            nodes[0].name = fallbackName
+        }
+
+        // Second pass: resolve detour tag references to node UUIDs
+        for entry in pendingDetours {
+            if let targetID = idByTag[entry.detourTag], targetID != nodes[entry.nodeIndex].id {
+                nodes[entry.nodeIndex].detourNodeID = targetID
+            }
+        }
+
+        return nodes
+    }
+
+    private static func parseXrayTLS(
+        _ stream: [String: Any]?,
+        defaultServer: String,
+        hostFallback: String?,
+        forceTLS: Bool
+    ) -> VPNTLSConfig? {
+        let security = (stream?["security"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "none"
+        let realitySettings = stream?["realitySettings"] as? [String: Any]
+        let tlsSettings = stream?["tlsSettings"] as? [String: Any]
+        let realityPubKey = nonEmpty(stringValue(realitySettings?["publicKey"]) ?? stringValue(realitySettings?["pbk"]))
+
+        if security == "reality" || realityPubKey != nil {
+            return VPNTLSConfig(
+                enabled: true,
+                serverName: nonEmpty(stringValue(realitySettings?["serverName"])) ?? hostFallback ?? defaultServer,
+                insecure: false,
+                alpn: stringArray(realitySettings?["alpn"]),
+                fingerprint: nonEmpty(stringValue(realitySettings?["fingerprint"])),
+                realityPublicKey: realityPubKey,
+                realityShortId: nonEmpty(stringValue(realitySettings?["shortId"]) ?? stringValue(realitySettings?["sid"]))
+            )
+        }
+
+        if security == "tls" || forceTLS {
+            return VPNTLSConfig(
+                enabled: true,
+                serverName: nonEmpty(stringValue(tlsSettings?["serverName"])) ?? hostFallback ?? defaultServer,
+                insecure: boolValue(tlsSettings?["allowInsecure"]),
+                alpn: stringArray(tlsSettings?["alpn"]),
+                fingerprint: nonEmpty(stringValue(tlsSettings?["fingerprint"]))
+            )
+        }
+
+        return nil
+    }
+
+    private static func parseXrayTransport(_ stream: [String: Any]?) -> VPNTransportConfig? {
+        guard let stream else { return nil }
+        let network = (stream["network"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "tcp"
+
+        switch network {
+        case "ws", "websocket":
+            let ws = stream["wsSettings"] as? [String: Any]
+            let headers = stringDictionary(ws?["headers"])
+            let host = nonEmpty(stringValue(ws?["host"])) ?? headers?["Host"] ?? headers?["host"]
+            let rawPath = nonEmpty(stringValue(ws?["path"])) ?? "/"
+            let extracted = URIProtocolParsers.extractWebSocketEarlyData(from: rawPath)
+            return VPNTransportConfig(
+                type: .ws,
+                path: extracted.path,
+                host: nonEmpty(host),
+                headers: headers,
+                maxEarlyData: extracted.maxEarlyData,
+                earlyDataHeaderName: extracted.headerName
+            )
+
+        case "grpc":
+            let grpc = stream["grpcSettings"] as? [String: Any]
+            return VPNTransportConfig(
+                type: .grpc,
+                serviceName: nonEmpty(stringValue(grpc?["serviceName"])) ?? ""
+            )
+
+        case "h2", "http":
+            let http = stream["httpSettings"] as? [String: Any]
+            let pathVal = (http?["path"] as? [Any]).flatMap { stringValue($0.first) }
+                ?? stringValue(http?["path"])
+            let hostVal = (http?["host"] as? [Any]).flatMap { stringValue($0.first) }
+                ?? stringValue(http?["host"])
+            return VPNTransportConfig(
+                type: .http,
+                path: nonEmpty(pathVal) ?? "/",
+                host: nonEmpty(hostVal)
+            )
+
+        case "httpupgrade":
+            let hu = stream["httpupgradeSettings"] as? [String: Any]
+            let headers = stringDictionary(hu?["headers"])
+            let host = nonEmpty(stringValue(hu?["host"])) ?? headers?["Host"] ?? headers?["host"]
+            return VPNTransportConfig(
+                type: .httpupgrade,
+                path: nonEmpty(stringValue(hu?["path"])) ?? "/",
+                host: nonEmpty(host),
+                headers: headers
+            )
+
+        case "tcp", "raw", "":
+            let tcp = stream["tcpSettings"] as? [String: Any]
+            let header = tcp?["header"] as? [String: Any]
+            if (header?["type"] as? String)?.lowercased() == "http" {
+                let request = header?["request"] as? [String: Any]
+                let pathVal = (request?["path"] as? [Any]).flatMap { stringValue($0.first) }
+                    ?? stringValue(request?["path"])
+                let reqHeaders = request?["headers"] as? [String: Any]
+                let rawHost = reqHeaders?["Host"] ?? reqHeaders?["host"]
+                let hostVal = (rawHost as? [Any]).flatMap { stringValue($0.first) }
+                    ?? stringValue(rawHost)
+                return VPNTransportConfig(
+                    type: .http,
+                    path: nonEmpty(pathVal) ?? "/",
+                    host: nonEmpty(hostVal)
+                )
+            }
+            return nil
+
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - sing-box JSON
 
     private static func extractSingBoxNodes(from json: [String: Any], subscriptionID: UUID?) -> [VPNNode] {
         var nodes: [VPNNode] = []
@@ -91,8 +589,7 @@ public enum SubscriptionParser {
                 guard let type = (outbound["type"] as? String)?.lowercased(),
                       let rawServer = outbound["server"] as? String,
                       !rawServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      let port = outbound["server_port"] as? Int,
-                      (1...65535).contains(port)
+                      let port = validatedPort(intValue(outbound["server_port"]))
                 else {
                     continue
                 }
@@ -124,7 +621,7 @@ public enum SubscriptionParser {
                         port: port,
                         uuid: outbound["uuid"] as? String,
                         security: outbound["security"] as? String ?? "auto",
-                        alterId: outbound["alter_id"] as? Int ?? 0,
+                        alterId: intValue(outbound["alter_id"]) ?? 0,
                         transport: transport,
                         tls: tls,
                         subscriptionID: subscriptionID
@@ -160,8 +657,8 @@ public enum SubscriptionParser {
                         password: outbound["password"] as? String,
                         obfsType: obfs?["type"] as? String,
                         obfsPassword: obfs?["password"] as? String,
-                        upMbps: outbound["up_mbps"] as? Int,
-                        downMbps: outbound["down_mbps"] as? Int,
+                        upMbps: intValue(outbound["up_mbps"]),
+                        downMbps: intValue(outbound["down_mbps"]),
                         tls: tls,
                         subscriptionID: subscriptionID
                     ), detourTag: detourTag)
@@ -189,7 +686,7 @@ public enum SubscriptionParser {
                         password: outbound["password"] as? String,
                         idleSessionCheckInterval: outbound["idle_session_check_interval"] as? String,
                         idleSessionTimeout: outbound["idle_session_timeout"] as? String,
-                        minIdleSession: outbound["min_idle_session"] as? Int,
+                        minIdleSession: intValue(outbound["min_idle_session"]),
                         tls: tls,
                         subscriptionID: subscriptionID
                     ), detourTag: detourTag)
@@ -200,7 +697,7 @@ public enum SubscriptionParser {
                         server: server,
                         port: port,
                         password: outbound["password"] as? String,
-                        shadowTLSVersion: outbound["version"] as? Int ?? 3,
+                        shadowTLSVersion: intValue(outbound["version"]) ?? 3,
                         tls: tls,
                         subscriptionID: subscriptionID
                     ), detourTag: detourTag)
@@ -211,6 +708,7 @@ public enum SubscriptionParser {
                         server: server,
                         port: port,
                         password: outbound["password"] as? String,
+                        method: nonEmpty(stringValue(outbound["version"])),
                         username: outbound["username"] as? String,
                         subscriptionID: subscriptionID
                     ), detourTag: detourTag)
@@ -223,6 +721,17 @@ public enum SubscriptionParser {
                         password: outbound["password"] as? String,
                         username: outbound["username"] as? String,
                         tls: tls,
+                        subscriptionID: subscriptionID
+                    ), detourTag: detourTag)
+                case "ssh":
+                    appendNode(VPNNode(
+                        name: tag,
+                        protocol: .ssh,
+                        server: server,
+                        port: port,
+                        password: outbound["password"] as? String,
+                        privateKey: outbound["private_key"] as? String,
+                        username: (outbound["user"] as? String) ?? (outbound["username"] as? String),
                         subscriptionID: subscriptionID
                     ), detourTag: detourTag)
                 default:
@@ -239,8 +748,7 @@ public enum SubscriptionParser {
                       let peer = peers.first,
                       let rawServer = peer["address"] as? String,
                       !rawServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      let port = peer["port"] as? Int,
-                      (1...65535).contains(port)
+                      let port = validatedPort(intValue(peer["port"]))
                 else {
                     continue
                 }
@@ -256,8 +764,8 @@ public enum SubscriptionParser {
                     publicKey: peer["public_key"] as? String,
                     preSharedKey: peer["pre_shared_key"] as? String,
                     localAddresses: endpoint["address"] as? [String],
-                    mtu: endpoint["mtu"] as? Int,
-                    reserved: peer["reserved"] as? [Int],
+                    mtu: intValue(endpoint["mtu"]),
+                    reserved: parseReserved(peer["reserved"]),
                     allowedIPs: peer["allowed_ips"] as? [String],
                     subscriptionID: subscriptionID
                 ), detourTag: detourTag)
@@ -312,8 +820,125 @@ public enum SubscriptionParser {
             host: hostVal,
             serviceName: dict["service_name"] as? String,
             headers: headers,
-            maxEarlyData: dict["max_early_data"] as? Int,
+            maxEarlyData: intValue(dict["max_early_data"]),
             earlyDataHeaderName: dict["early_data_header_name"] as? String
         )
+    }
+
+    // MARK: - Helpers
+
+    private static func stripBOM(_ text: String) -> String {
+        var result = text
+        while result.hasPrefix("\u{FEFF}") {
+            result.removeFirst()
+        }
+        return result
+    }
+
+    private static func validatedPort(_ port: Int?) -> Int? {
+        guard let port, (1...65535).contains(port) else { return nil }
+        return port
+    }
+
+    private static func cleanIPv6Host(_ host: String) -> String {
+        host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    }
+
+    private static func normalizeCIDR(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/") else { return trimmed }
+        return trimmed.contains(":") ? "\(trimmed)/128" : "\(trimmed)/32"
+    }
+
+    private static func splitHostPort(_ value: String) -> (String, Int)? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("[") {
+            guard let closeIdx = trimmed.firstIndex(of: "]") else { return nil }
+            let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
+            let afterBracket = trimmed[trimmed.index(after: closeIdx)...]
+            guard afterBracket.hasPrefix(":"),
+                  let port = validatedPort(Int(afterBracket.dropFirst()))
+            else {
+                return nil
+            }
+            return (host, port)
+        }
+        guard let colonIdx = trimmed.lastIndex(of: ":") else { return nil }
+        let host = String(trimmed[..<colonIdx])
+        guard !host.isEmpty,
+              let port = validatedPort(Int(trimmed[trimmed.index(after: colonIdx)...]))
+        else {
+            return nil
+        }
+        return (host, port)
+    }
+
+    private static func parseReserved(_ value: Any?) -> [Int]? {
+        if let arr = value as? [Any] {
+            let ints = arr.compactMap { intValue($0) }.filter { (0...255).contains($0) }
+            return (arr.count == 3 && ints.count == 3) ? ints : nil
+        }
+        guard let str = nonEmpty(stringValue(value)) else { return nil }
+        if str.contains(",") {
+            let parts = str.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard parts.count == 3 else { return nil }
+            let ints = parts.compactMap(Int.init).filter { (0...255).contains($0) }
+            return ints.count == 3 ? ints : nil
+        }
+        if let data = Base64Helper.decodeData(str), data.count == 3 {
+            return data.map(Int.init)
+        }
+        return nil
+    }
+
+    private static func stringValue(_ value: Any?) -> String? {
+        switch value {
+        case let s as String: return s
+        case let n as NSNumber: return n.stringValue
+        default: return nil
+        }
+    }
+
+    private static func intValue(_ value: Any?) -> Int? {
+        switch value {
+        case let i as Int: return i
+        case let n as NSNumber: return n.intValue
+        case let s as String: return Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        default: return nil
+        }
+    }
+
+    private static func boolValue(_ value: Any?) -> Bool {
+        switch value {
+        case let b as Bool: return b
+        case let n as NSNumber: return n.boolValue
+        case let s as String:
+            let l = s.lowercased()
+            return l == "true" || l == "1" || l == "yes"
+        default: return false
+        }
+    }
+
+    private static func stringArray(_ value: Any?) -> [String] {
+        guard let arr = value as? [Any] else { return [] }
+        return arr.compactMap { nonEmpty(stringValue($0)) }
+    }
+
+    private static func stringDictionary(_ value: Any?) -> [String: String]? {
+        guard let raw = value as? [String: Any] else { return nil }
+        var out: [String: String] = [:]
+        for (k, v) in raw {
+            if let s = stringValue(v) {
+                out[k] = s
+            }
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 }

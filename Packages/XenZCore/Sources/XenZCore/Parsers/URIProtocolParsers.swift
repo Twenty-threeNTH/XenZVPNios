@@ -2,9 +2,12 @@ import Foundation
 
 public enum Base64Helper {
     public static func decodeData(_ input: String) -> Data? {
-        let stripped = input
+        var stripped = input
             .components(separatedBy: .whitespacesAndNewlines)
             .joined()
+        while stripped.hasPrefix("\u{FEFF}") {
+            stripped.removeFirst()
+        }
         guard !stripped.isEmpty else { return nil }
 
         // Handle URL-safe Base64 variants and missing padding
@@ -13,7 +16,9 @@ public enum Base64Helper {
             .replacingOccurrences(of: "_", with: "/")
 
         let remainder = normalized.count % 4
-        if remainder != 0 {
+        if remainder == 1 {
+            return nil
+        } else if remainder != 0 {
             normalized.append(String(repeating: "=", count: 4 - remainder))
         }
         return Data(base64Encoded: normalized, options: [.ignoreUnknownCharacters])
@@ -25,19 +30,113 @@ public enum Base64Helper {
     }
 
     public static func looksLikeBase64Payload(_ input: String) -> Bool {
-        let cleaned = input.components(separatedBy: .whitespacesAndNewlines).joined()
+        var cleaned = input.components(separatedBy: .whitespacesAndNewlines).joined()
+        while cleaned.hasPrefix("\u{FEFF}") {
+            cleaned.removeFirst()
+        }
         guard cleaned.count >= 16, !cleaned.contains("://") else { return false }
         let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-")
         guard cleaned.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
         guard let decoded = decodeString(cleaned) else { return false }
-        return decoded.contains("://")
+        var decodedTrimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        while decodedTrimmed.hasPrefix("\u{FEFF}") {
+            decodedTrimmed.removeFirst()
+        }
+        let lower = decodedTrimmed.lowercased()
+        if decodedTrimmed.contains("://") {
+            return true
+        }
+        if decodedTrimmed.contains("proxies:") {
+            return true
+        }
+        if lower.contains("[interface]") && lower.contains("[peer]") {
+            return true
+        }
+        if (decodedTrimmed.hasPrefix("{") || decodedTrimmed.hasPrefix("["))
+            && (lower.contains("\"outbounds\"") || lower.contains("\"endpoints\"") || lower.contains("\"protocol\""))
+        {
+            return true
+        }
+        if lower.contains("#profile-title:") || lower.contains("#subscription-userinfo:") {
+            return true
+        }
+        return false
     }
 }
 
 public enum URIProtocolParsers {
+    private static let scannableSchemes: [String] = [
+        "hysteria2://",
+        "wireguard://",
+        "shadowtls://",
+        "socks5h://",
+        "socks4a://",
+        "v2rayn://",
+        "anytls://",
+        "trojan://",
+        "socks5://",
+        "socks4://",
+        "vless://",
+        "vmess://",
+        "socks://",
+        "https://",
+        "http://",
+        "tuic://",
+        "hy2://",
+        "ssh://",
+        "wg://",
+        "ss://",
+    ]
+
+    public static func extractNodes(from text: String, subscriptionID: UUID? = nil) -> [VPNNode] {
+        extractCandidateURIs(from: text)
+            .compactMap { parseNodeDirectly(from: $0, subscriptionID: subscriptionID) }
+    }
+
+    public static func extractCandidateURIs(from text: String) -> [String] {
+        var results: [String] = []
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = stripBOM(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if shouldSkipMetadataOrRoutingLine(line) {
+                continue
+            }
+
+            let candidates = scanURITokens(in: line)
+            for candidate in candidates {
+                let lower = candidate.lowercased()
+                if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+                    if looksLikeHTTPProxyURI(candidate) {
+                        results.append(candidate)
+                    }
+                } else {
+                    results.append(candidate)
+                }
+            }
+        }
+        return results
+    }
+
     public static func parseNode(from rawURI: String, subscriptionID: UUID? = nil) -> VPNNode? {
-        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        let trimmed = stripBOM(rawURI).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !shouldSkipMetadataOrRoutingLine(trimmed) else { return nil }
+
+        if let direct = parseNodeDirectly(from: trimmed, subscriptionID: subscriptionID) {
+            return direct
+        }
+
+        // Handle messy single-line pastes with leading/trailing text or emojis
+        for candidate in scanURITokens(in: trimmed) {
+            if let node = parseNodeDirectly(from: candidate, subscriptionID: subscriptionID) {
+                return node
+            }
+        }
+        return nil
+    }
+
+    private static func parseNodeDirectly(from rawURI: String, subscriptionID: UUID? = nil) -> VPNNode? {
+        let trimmed = stripBOM(rawURI).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !shouldSkipMetadataOrRoutingLine(trimmed) else { return nil }
 
         let lower = trimmed.lowercased()
         if lower.hasPrefix("vless://") {
@@ -58,8 +157,17 @@ public enum URIProtocolParsers {
             return parseAnyTLS(trimmed, subscriptionID: subscriptionID)
         } else if lower.hasPrefix("shadowtls://") {
             return parseShadowTLS(trimmed, subscriptionID: subscriptionID)
-        } else if lower.hasPrefix("socks://") || lower.hasPrefix("socks5://") {
+        } else if lower.hasPrefix("socks://")
+            || lower.hasPrefix("socks5://")
+            || lower.hasPrefix("socks5h://")
+            || lower.hasPrefix("socks4://")
+            || lower.hasPrefix("socks4a://")
+        {
             return parseSocks(trimmed, subscriptionID: subscriptionID)
+        } else if lower.hasPrefix("ssh://") {
+            return parseSSH(trimmed, subscriptionID: subscriptionID)
+        } else if lower.hasPrefix("v2rayn://") {
+            return parseV2RayN(trimmed, subscriptionID: subscriptionID)
         } else if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
             return parseHTTPProxy(trimmed, subscriptionID: subscriptionID)
         }
@@ -67,6 +175,7 @@ public enum URIProtocolParsers {
     }
 
     public static func parseWireGuardConf(_ text: String, fallbackName: String = "WireGuard", subscriptionID: UUID? = nil) -> [VPNNode] {
+        let cleanText = stripBOM(text)
         var privateKey: String?
         var addresses: [String] = []
         var mtu: Int?
@@ -87,7 +196,7 @@ public enum URIProtocolParsers {
             }
         }
 
-        for rawLine in text.components(separatedBy: .newlines) {
+        for rawLine in cleanText.components(separatedBy: .newlines) {
             var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if let hashIdx = line.firstIndex(of: "#") {
                 line = String(line[..<hashIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -163,11 +272,11 @@ public enum URIProtocolParsers {
                 publicKey: pubKey,
                 preSharedKey: psk,
                 localAddresses: localAddrs,
-                mtu: mtu ?? 1380,
+                mtu: mtu ?? 1280,
                 reserved: reserved,
                 allowedIPs: (allowed?.isEmpty == false) ? allowed : ["0.0.0.0/0", "::/0"],
                 subscriptionID: subscriptionID,
-                originalURI: text
+                originalURI: cleanText
             ))
         }
         return nodes
@@ -275,6 +384,90 @@ public enum URIProtocolParsers {
             )
         }
 
+        // Shadowrocket query-style VMess: vmess://base64(method:uuid@host:port)?remarks=...&obfs=...&tls=1
+        let fragmentParts = body.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        let beforeFragment = String(fragmentParts[0])
+        let srFragmentName = fragmentParts.count > 1 ? decodedFragment(String(fragmentParts[1])) : nil
+        let querySplit = beforeFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let base64Candidate = String(querySplit[0]).trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\r\n"))
+        let rawQuery = querySplit.count > 1 ? String(querySplit[1]) : ""
+
+        if !base64Candidate.contains("@"),
+           let decoded = Base64Helper.decodeString(base64Candidate),
+           let atIdx = decoded.lastIndex(of: "@")
+        {
+            let credPart = String(decoded[..<atIdx])
+            var serverPart = String(decoded[decoded.index(after: atIdx)...])
+            while serverPart.hasSuffix("/") { serverPart.removeLast() }
+            if let (host, port) = splitHostPort(serverPart) {
+                let cipherFromCred: String
+                let uuid: String
+                if let colonIdx = credPart.firstIndex(of: ":") {
+                    cipherFromCred = nonEmpty(String(credPart[..<colonIdx])) ?? "auto"
+                    uuid = String(credPart[credPart.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    cipherFromCred = "auto"
+                    uuid = credPart.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+
+                if !uuid.isEmpty {
+                    let params = parseQueryParameters(rawQuery)
+                    let name = decodedFragment(params["remarks"] ?? params["remark"] ?? params["ps"])
+                        ?? srFragmentName
+                        ?? "VMess \(host)"
+                    let obfsHost = extractShadowrocketObfsHost(params["obfsparam"])
+                    let hostHeader = nonEmpty(params["host"]) ?? obfsHost
+                    let secParam = params["security"]?.lowercased() ?? ""
+                    let tlsFlag = params["tls"]?.lowercased() ?? ""
+                    let tlsEnabled = parseBool(tlsFlag) || tlsFlag == "tls" || secParam == "tls"
+                    let sni = nonEmpty(params["peer"]) ?? nonEmpty(params["sni"]) ?? hostHeader ?? host
+                    let tls = tlsEnabled ? VPNTLSConfig(
+                        enabled: true,
+                        serverName: sni,
+                        insecure: parseBool(params["allowinsecure"] ?? params["insecure"]),
+                        alpn: parseCSV(params["alpn"]),
+                        fingerprint: nonEmpty(params["fp"])
+                    ) : nil
+
+                    let transportTypeStr = nonEmpty(params["obfs"])
+                        ?? nonEmpty(params["type"])
+                        ?? nonEmpty(params["net"])
+                        ?? (parseBool(params["ws"]) ? "ws" : "tcp")
+                    let transport = parseTransport(
+                        typeString: transportTypeStr,
+                        path: params["path"] ?? params["wspath"],
+                        host: hostHeader,
+                        serviceName: params["servicename"] ?? params["path"],
+                        headerType: params["headertype"],
+                        sniFallback: nonEmpty(params["peer"]) ?? nonEmpty(params["sni"])
+                    )
+
+                    let resolvedCipher: String
+                    if let explicit = nonEmpty(params["scy"] ?? params["method"] ?? params["cipher"] ?? params["encryption"]) {
+                        resolvedCipher = explicit
+                    } else if !secParam.isEmpty && secParam != "tls" && secParam != "reality" {
+                        resolvedCipher = params["security"] ?? cipherFromCred
+                    } else {
+                        resolvedCipher = cipherFromCred
+                    }
+
+                    return VPNNode(
+                        name: name,
+                        protocol: .vmess,
+                        server: cleanIPv6Host(host),
+                        port: port,
+                        uuid: uuid,
+                        security: resolvedCipher,
+                        alterId: intValue(params["alterid"] ?? params["aid"]) ?? 0,
+                        transport: transport,
+                        tls: tls,
+                        subscriptionID: subscriptionID,
+                        originalURI: uri
+                    )
+                }
+            }
+        }
+
         // Standard URI fallback: vmess://uuid@host:port?...#name
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let uuid = nonEmpty(components.user),
@@ -285,23 +478,25 @@ public enum URIProtocolParsers {
         }
 
         let params = queryDictionary(components)
-        let name = fragmentName ?? "VMess \(host)"
+        let name = fragmentName ?? decodedFragment(params["remarks"] ?? params["remark"]) ?? "VMess \(host)"
+        let obfsHost = extractShadowrocketObfsHost(params["obfsparam"])
+        let hostHeader = nonEmpty(params["host"]) ?? obfsHost
         let security = params["security"]?.lowercased() ?? ""
-        let tlsEnabled = security == "tls" || parseBool(params["tls"])
+        let tlsEnabled = security == "tls" || parseBool(params["tls"]) || params["tls"]?.lowercased() == "tls"
         let tls = tlsEnabled ? VPNTLSConfig(
             enabled: true,
-            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["host"]) ?? host,
+            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? hostHeader ?? host,
             insecure: parseBool(params["allowinsecure"] ?? params["insecure"]),
             alpn: parseCSV(params["alpn"]),
             fingerprint: nonEmpty(params["fp"])
         ) : nil
         let transport = parseTransport(
-            typeString: params["type"] ?? params["net"] ?? "tcp",
+            typeString: params["obfs"] ?? params["type"] ?? params["net"] ?? "tcp",
             path: params["path"],
-            host: params["host"],
+            host: hostHeader,
             serviceName: params["servicename"],
             headerType: params["headertype"],
-            sniFallback: params["sni"]
+            sniFallback: params["sni"] ?? params["peer"]
         )
 
         return VPNNode(
@@ -310,8 +505,8 @@ public enum URIProtocolParsers {
             server: cleanIPv6Host(host),
             port: port,
             uuid: uuid,
-            security: nonEmpty(params["encryption"]) ?? "auto",
-            alterId: Int(params["aid"] ?? "0") ?? 0,
+            security: nonEmpty(params["encryption"] ?? params["scy"]) ?? "auto",
+            alterId: Int(params["alterid"] ?? params["aid"] ?? "0") ?? 0,
             transport: transport,
             tls: tls,
             subscriptionID: subscriptionID,
@@ -512,7 +707,7 @@ public enum URIProtocolParsers {
         guard let publicKey = nonEmpty(params["publickey"]) else { return nil }
         let name = fragmentName ?? "WireGuard \(host)"
         let localAddrs = parseCSV(params["address"]).map { normalizeCIDR($0) }
-        let mtu = params["mtu"].flatMap(Int.init) ?? 1380
+        let mtu = params["mtu"].flatMap(Int.init) ?? 1280
         let reserved = parseReserved(params["reserved"])
 
         return VPNNode(
@@ -642,17 +837,67 @@ public enum URIProtocolParsers {
         )
     }
 
-    // MARK: - SOCKS5
+    // MARK: - SOCKS (SOCKS5 / SOCKS5h / SOCKS4 / SOCKS4a)
 
     private static func parseSocks(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        let lower = uri.lowercased()
+        let socksVersion: String?
+        let defaultPrefix: String
         let normalizedURI: String
-        if uri.lowercased().hasPrefix("socks5://") {
+
+        if lower.hasPrefix("socks5h://") {
+            socksVersion = nil
+            defaultPrefix = "SOCKS5"
+            normalizedURI = "socks5://" + uri.dropFirst("socks5h://".count)
+        } else if lower.hasPrefix("socks5://") {
+            socksVersion = nil
+            defaultPrefix = "SOCKS5"
             normalizedURI = uri
-        } else if uri.lowercased().hasPrefix("socks://") {
+        } else if lower.hasPrefix("socks4a://") {
+            socksVersion = "4a"
+            defaultPrefix = "SOCKS4a"
+            normalizedURI = "socks5://" + uri.dropFirst("socks4a://".count)
+        } else if lower.hasPrefix("socks4://") {
+            socksVersion = "4"
+            defaultPrefix = "SOCKS4"
+            normalizedURI = "socks5://" + uri.dropFirst("socks4://".count)
+        } else if lower.hasPrefix("socks://") {
+            socksVersion = nil
+            defaultPrefix = "SOCKS5"
             normalizedURI = "socks5://" + uri.dropFirst("socks://".count)
         } else {
+            socksVersion = nil
+            defaultPrefix = "SOCKS5"
             normalizedURI = uri
         }
+
+        // Handle legacy Base64 socks://base64(user:pass@host:port)#name
+        let afterNorm = String(normalizedURI.dropFirst("socks5://".count))
+        let fragParts = afterNorm.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        let bodyBeforeFrag = String(fragParts[0])
+        let legacyFragName = fragParts.count > 1 ? decodedFragment(String(fragParts[1])) : nil
+        if !bodyBeforeFrag.contains("@"), !bodyBeforeFrag.contains(":"),
+           let decoded = Base64Helper.decodeString(bodyBeforeFrag)
+        {
+            let rebuilt = "socks5://\(decoded)" + (legacyFragName.map { "#\($0)" } ?? "")
+            if let (components, fragmentName) = splitFragmentAndParseComponents(rebuilt),
+               let host = nonEmpty(components.host),
+               let port = validatedPort(components.port)
+            {
+                return VPNNode(
+                    name: fragmentName ?? "\(defaultPrefix) \(host)",
+                    protocol: .socks,
+                    server: cleanIPv6Host(host),
+                    port: port,
+                    password: components.password.map { $0.removingPercentEncoding ?? $0 },
+                    method: socksVersion,
+                    username: nonEmpty(components.user?.removingPercentEncoding ?? components.user),
+                    subscriptionID: subscriptionID,
+                    originalURI: uri
+                )
+            }
+        }
+
         guard let (components, fragmentName) = splitFragmentAndParseComponents(normalizedURI),
               let host = nonEmpty(components.host),
               let port = validatedPort(components.port)
@@ -676,15 +921,118 @@ public enum URIProtocolParsers {
         }
 
         return VPNNode(
-            name: fragmentName ?? "SOCKS5 \(host)",
+            name: fragmentName ?? "\(defaultPrefix) \(host)",
             protocol: .socks,
             server: cleanIPv6Host(host),
             port: port,
             password: password,
+            method: socksVersion,
             username: username,
             subscriptionID: subscriptionID,
             originalURI: uri
         )
+    }
+
+    // MARK: - SSH
+
+    private static func parseSSH(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        let afterScheme = String(uri.dropFirst("ssh://".count))
+        let fragSplit = afterScheme.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        let bodyBeforeFrag = String(fragSplit[0])
+        let rawFragName = fragSplit.count > 1 ? decodedFragment(String(fragSplit[1])) : nil
+
+        // Support legacy Base64 ssh://base64(user:pass@host:port)#name
+        let effectiveURI: String
+        if !bodyBeforeFrag.contains("@"), !bodyBeforeFrag.contains(":"), !bodyBeforeFrag.contains("?"),
+           let decoded = Base64Helper.decodeString(bodyBeforeFrag),
+           decoded.contains("@") || decoded.contains(":")
+        {
+            effectiveURI = "ssh://\(decoded)" + (rawFragName.map { "#\($0)" } ?? "")
+        } else {
+            effectiveURI = uri
+        }
+
+        guard let (components, fragmentName) = splitFragmentAndParseComponents(effectiveURI),
+              let host = nonEmpty(components.host),
+              let port = validatedPort(components.port ?? 22)
+        else {
+            return nil
+        }
+
+        let params = queryDictionary(components)
+        var username: String?
+        var password: String?
+        if let rawUser = nonEmpty(components.user?.removingPercentEncoding ?? components.user) {
+            if let rawPass = components.password {
+                username = rawUser
+                password = rawPass.removingPercentEncoding ?? rawPass
+            } else if let decoded = Base64Helper.decodeString(rawUser), decoded.contains(":") {
+                let parts = decoded.split(separator: ":", maxSplits: 1)
+                username = nonEmpty(String(parts[0]))
+                password = parts.count > 1 ? String(parts[1]) : nil
+            } else {
+                username = rawUser
+            }
+        }
+        if username == nil {
+            username = nonEmpty(params["user"] ?? params["username"])
+        }
+        if password == nil {
+            password = nonEmpty(params["password"] ?? params["pass"])
+        }
+
+        var privateKey: String?
+        if let rawKey = nonEmpty(params["private_key"] ?? params["privatekey"] ?? params["private-key"] ?? params["key"]) {
+            if rawKey.contains("-----BEGIN") {
+                privateKey = rawKey
+            } else if let decodedKey = Base64Helper.decodeString(rawKey), decodedKey.contains("-----BEGIN") {
+                privateKey = decodedKey
+            } else {
+                privateKey = rawKey
+            }
+        }
+
+        return VPNNode(
+            name: fragmentName ?? rawFragName ?? "SSH \(host)",
+            protocol: .ssh,
+            server: cleanIPv6Host(host),
+            port: port,
+            password: password,
+            privateKey: privateKey,
+            username: username,
+            subscriptionID: subscriptionID,
+            originalURI: uri
+        )
+    }
+
+    // MARK: - V2RayN Wrapper URI
+
+    private static func parseV2RayN(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
+        let body = String(uri.dropFirst("v2rayn://".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return nil }
+
+        let decodedBody = body.removingPercentEncoding ?? body
+        let lowerBody = decodedBody.lowercased()
+        if !lowerBody.hasPrefix("v2rayn://"),
+           scannableSchemes.contains(where: { lowerBody.hasPrefix($0) })
+        {
+            return parseNodeDirectly(from: decodedBody, subscriptionID: subscriptionID)
+        }
+
+        let withoutFrag = body.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? body
+        if let decoded = Base64Helper.decodeString(withoutFrag) {
+            let trimmedDecoded = stripBOM(decoded).trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedDecoded.hasPrefix("{") {
+                return parseVMess("vmess://\(body)", subscriptionID: subscriptionID)
+            }
+            let lowerDecoded = trimmedDecoded.lowercased()
+            if !lowerDecoded.hasPrefix("v2rayn://"),
+               scannableSchemes.contains(where: { lowerDecoded.hasPrefix($0) })
+            {
+                return parseNodeDirectly(from: trimmedDecoded, subscriptionID: subscriptionID)
+            }
+        }
+        return nil
     }
 
     // MARK: - HTTP / HTTPS Proxy
@@ -695,10 +1043,10 @@ public enum URIProtocolParsers {
         else {
             return nil
         }
-        // Require explicit credentials or #fragment so bare subscription URLs are never misparsed as HTTP proxies.
+        // Require explicit credentials or root-path #fragment so subscription/webpage URLs are never misparsed as HTTP proxies.
         let hasUser = nonEmpty(components.user) != nil
-        let hasFragment = fragmentName != nil
-        guard hasUser || hasFragment else {
+        let hasRootFragment = fragmentName != nil && (components.path.isEmpty || components.path == "/")
+        guard hasUser || hasRootFragment else {
             return nil
         }
         let isTLS = components.scheme?.lowercased() == "https"
@@ -821,7 +1169,28 @@ public enum URIProtocolParsers {
         }
     }
 
+    public static func parseQueryParameters(_ rawQuery: String) -> [String: String] {
+        guard !rawQuery.isEmpty else { return [:] }
+        var result: [String: String] = [:]
+        for rawPair in rawQuery.split(separator: "&", omittingEmptySubsequences: true) {
+            let parts = rawPair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let rawKey = String(parts[0])
+            let rawVal = parts.count > 1 ? String(parts[1]) : ""
+            let key = (rawKey.removingPercentEncoding ?? rawKey)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let value = rawVal.removingPercentEncoding ?? rawVal
+            if !key.isEmpty {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
     private static func queryDictionary(_ components: URLComponents) -> [String: String] {
+        if let rawQuery = components.percentEncodedQuery, !rawQuery.isEmpty {
+            return parseQueryParameters(rawQuery)
+        }
         var result: [String: String] = [:]
         for item in components.queryItems ?? [] {
             result[item.name.lowercased()] = item.value ?? ""
@@ -830,7 +1199,7 @@ public enum URIProtocolParsers {
     }
 
     private static func splitFragmentAndParseComponents(_ uri: String) -> (URLComponents, String?)? {
-        let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = stripBOM(uri).trimmingCharacters(in: .whitespacesAndNewlines)
         let basePart: String
         let rawFragment: String?
         if let hashIdx = trimmed.firstIndex(of: "#") {
@@ -844,8 +1213,138 @@ public enum URIProtocolParsers {
 
         let components = URLComponents(string: basePart)
             ?? URLComponents(string: basePart.replacingOccurrences(of: " ", with: "%20"))
+            ?? sanitizeQueryAndParseComponents(basePart)
         guard let components else { return nil }
         return (components, decodedFragment(rawFragment))
+    }
+
+    private static func sanitizeQueryAndParseComponents(_ basePart: String) -> URLComponents? {
+        guard let qIdx = basePart.firstIndex(of: "?") else { return nil }
+        let prefix = String(basePart[..<qIdx]).replacingOccurrences(of: " ", with: "%20")
+        let rawQuery = String(basePart[basePart.index(after: qIdx)...])
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.insert(charactersIn: "%")
+        guard let encodedQuery = rawQuery.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            return nil
+        }
+        return URLComponents(string: "\(prefix)?\(encodedQuery)")
+    }
+
+    private static func shouldSkipMetadataOrRoutingLine(_ line: String) -> Bool {
+        if line.hasPrefix("#") {
+            return true
+        }
+        let lower = line.lowercased()
+        if lower.hasPrefix("happ://routing") || lower.hasPrefix("happ://crypt") || lower.hasPrefix("ajk://") {
+            return true
+        }
+        return false
+    }
+
+    private static func scanURITokens(in line: String) -> [String] {
+        var foundStarts: [String.Index] = []
+        for scheme in scannableSchemes {
+            var searchStart = line.startIndex
+            while searchStart < line.endIndex,
+                  let range = line.range(of: scheme, options: [.caseInsensitive], range: searchStart..<line.endIndex)
+            {
+                searchStart = range.upperBound
+                if range.lowerBound > line.startIndex {
+                    let prev = line[line.index(before: range.lowerBound)]
+                    if prev.isASCII && (prev.isLetter || prev.isNumber || prev == "+" || prev == "-" || prev == ".") {
+                        continue
+                    }
+                }
+                if !foundStarts.contains(range.lowerBound) {
+                    foundStarts.append(range.lowerBound)
+                }
+            }
+        }
+        guard !foundStarts.isEmpty else { return [] }
+        foundStarts.sort()
+
+        var tokens: [String] = []
+        for idx in foundStarts.indices {
+            let start = foundStarts[idx]
+            let end = (idx + 1 < foundStarts.count) ? foundStarts[idx + 1] : line.endIndex
+            let opener: Character? = start > line.startIndex ? line[line.index(before: start)] : nil
+            var candidate = String(line[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if let opener, let closer = matchingDelimiter(for: opener), let closeIdx = candidate.firstIndex(of: closer) {
+                if closer != ")" || !candidate[..<closeIdx].contains(Character("(")) {
+                    candidate = String(candidate[..<closeIdx])
+                }
+            }
+
+            if !candidate.contains("#") {
+                if let wsIdx = candidate.firstIndex(where: { $0.isWhitespace || $0.isNewline }) {
+                    candidate = String(candidate[..<wsIdx])
+                }
+            }
+
+            candidate = trimTrailingNoise(candidate, hadOpeningParen: opener == "(")
+            if !candidate.isEmpty {
+                tokens.append(candidate)
+            }
+        }
+        return tokens
+    }
+
+    private static func matchingDelimiter(for opener: Character) -> Character? {
+        switch opener {
+        case "`": return "`"
+        case "\"": return "\""
+        case "'": return "'"
+        case "<": return ">"
+        case "(": return ")"
+        default: return nil
+        }
+    }
+
+    private static func trimTrailingNoise(_ raw: String, hadOpeningParen: Bool) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = s.last {
+            if last == "`" || last == "\"" || last == "'" || last == ">" || last == "," || last == ";" {
+                s.removeLast()
+            } else if last == ")" && (hadOpeningParen || !s.contains("(")) {
+                s.removeLast()
+            } else if last == "." && !s.contains("#") {
+                s.removeLast()
+            } else {
+                break
+            }
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func looksLikeHTTPProxyURI(_ candidate: String) -> Bool {
+        guard let (components, fragmentName) = splitFragmentAndParseComponents(candidate),
+              nonEmpty(components.host) != nil
+        else {
+            return false
+        }
+        let hasUser = nonEmpty(components.user) != nil
+        let hasRootFragment = fragmentName != nil && (components.path.isEmpty || components.path == "/")
+        return hasUser || hasRootFragment
+    }
+
+    private static func extractShadowrocketObfsHost(_ raw: String?) -> String? {
+        guard let cleaned = nonEmpty(raw) else { return nil }
+        if cleaned.hasPrefix("{"),
+           let data = cleaned.data(using: .utf8),
+           let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        {
+            return nonEmpty(stringValue(dict["Host"]) ?? stringValue(dict["host"]))
+        }
+        return cleaned
+    }
+
+    private static func stripBOM(_ text: String) -> String {
+        var result = text
+        while result.hasPrefix("\u{FEFF}") {
+            result.removeFirst()
+        }
+        return result
     }
 
     private static func normalizeCIDR(_ raw: String) -> String {

@@ -213,7 +213,7 @@ public final class SharedContainerStore: @unchecked Sendable {
     public func loadOrCreateIPCSecret() -> String {
         lock.lock()
         defer { lock.unlock() }
-        if let data = try? Data(contentsOf: ipcSecretURL),
+        if let data = coordinatedRead(from: ipcSecretURL),
            let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
            text.count >= 32
         {
@@ -222,7 +222,7 @@ public final class SharedContainerStore: @unchecked Sendable {
         let generated = Self.generateRandomSecret()
         if let data = generated.data(using: .utf8) {
             try? ensureDirectoryLocked(baseDirectory)
-            try? writeProtectedData(data, to: ipcSecretURL)
+            try? coordinatedWrite(data, to: ipcSecretURL)
         }
         return generated
     }
@@ -232,13 +232,13 @@ public final class SharedContainerStore: @unchecked Sendable {
         defer { lock.unlock() }
         guard let data = secret.data(using: .utf8) else { return }
         try? ensureDirectoryLocked(baseDirectory)
-        try? writeProtectedData(data, to: ipcSecretURL)
+        try? coordinatedWrite(data, to: ipcSecretURL)
     }
 
     public func loadAppState() -> PersistedAppState {
         lock.lock()
         defer { lock.unlock() }
-        guard let data = try? Data(contentsOf: subscriptionsURL),
+        guard let data = coordinatedRead(from: subscriptionsURL),
               let state = try? decoder.decode(PersistedAppState.self, from: data)
         else {
             return PersistedAppState(settings: loadSettingsUnlocked())
@@ -251,9 +251,9 @@ public final class SharedContainerStore: @unchecked Sendable {
         defer { lock.unlock() }
         try ensureDirectoryLocked(baseDirectory)
         let data = try encoder.encode(state)
-        try writeProtectedData(data, to: subscriptionsURL)
+        try coordinatedWrite(data, to: subscriptionsURL)
         let settingsData = try encoder.encode(state.settings)
-        try writeProtectedData(settingsData, to: settingsURL)
+        try coordinatedWrite(settingsData, to: settingsURL)
     }
 
     public func loadSettings() -> VPNSettings {
@@ -263,7 +263,7 @@ public final class SharedContainerStore: @unchecked Sendable {
     }
 
     private func loadSettingsUnlocked() -> VPNSettings {
-        guard let data = try? Data(contentsOf: settingsURL),
+        guard let data = coordinatedRead(from: settingsURL),
               let settings = try? decoder.decode(VPNSettings.self, from: data)
         else {
             return VPNSettings()
@@ -276,7 +276,7 @@ public final class SharedContainerStore: @unchecked Sendable {
         defer { lock.unlock() }
         try ensureDirectoryLocked(baseDirectory)
         let data = try encoder.encode(settings)
-        try writeProtectedData(data, to: settingsURL)
+        try coordinatedWrite(data, to: settingsURL)
     }
 
     public func saveActiveConfig(_ jsonContent: String) throws {
@@ -288,13 +288,13 @@ public final class SharedContainerStore: @unchecked Sendable {
                 NSLocalizedDescriptionKey: "Failed to encode active config as UTF-8.",
             ])
         }
-        try writeProtectedData(data, to: activeConfigURL)
+        try coordinatedWrite(data, to: activeConfigURL)
     }
 
     public func loadActiveConfig() -> String? {
         lock.lock()
         defer { lock.unlock() }
-        guard let data = try? Data(contentsOf: activeConfigURL) else {
+        guard let data = coordinatedRead(from: activeConfigURL) else {
             return nil
         }
         return String(data: data, encoding: .utf8)
@@ -303,7 +303,7 @@ public final class SharedContainerStore: @unchecked Sendable {
     public func clearActiveConfig() {
         lock.lock()
         defer { lock.unlock() }
-        try? fileManager.removeItem(at: activeConfigURL)
+        coordinatedRemove(at: activeConfigURL)
     }
 
     public func saveLastTunnelError(_ message: String) {
@@ -312,14 +312,14 @@ public final class SharedContainerStore: @unchecked Sendable {
         try? ensureDirectoryLocked(baseDirectory)
         let stamped = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)"
         if let data = stamped.data(using: .utf8) {
-            try? writeProtectedData(data, to: lastTunnelErrorURL)
+            try? coordinatedWrite(data, to: lastTunnelErrorURL)
         }
     }
 
     public func loadLastTunnelError() -> String? {
         lock.lock()
         defer { lock.unlock() }
-        guard let data = try? Data(contentsOf: lastTunnelErrorURL),
+        guard let data = coordinatedRead(from: lastTunnelErrorURL),
               let text = String(data: data, encoding: .utf8)
         else {
             return nil
@@ -331,13 +331,13 @@ public final class SharedContainerStore: @unchecked Sendable {
     public func clearLastTunnelError() {
         lock.lock()
         defer { lock.unlock() }
-        try? fileManager.removeItem(at: lastTunnelErrorURL)
+        coordinatedRemove(at: lastTunnelErrorURL)
     }
 
     public func loadCrashReportTail(maxBytes: Int = 8192) -> String? {
         lock.lock()
         defer { lock.unlock() }
-        guard let data = try? Data(contentsOf: tunnelCrashLogURL), !data.isEmpty else {
+        guard let data = coordinatedRead(from: tunnelCrashLogURL), !data.isEmpty else {
             return nil
         }
         let slice = data.count > maxBytes ? data.suffix(maxBytes) : data[...]
@@ -350,18 +350,71 @@ public final class SharedContainerStore: @unchecked Sendable {
         defer { lock.unlock() }
         try? ensureDirectoryLocked(baseDirectory)
         guard let data = try? encoder.encode(status) else { return }
-        try? writeProtectedData(data, to: widgetStatusURL)
+        try? coordinatedWrite(data, to: widgetStatusURL)
     }
 
     public func loadWidgetStatus() -> WidgetVPNStatus? {
         lock.lock()
         defer { lock.unlock() }
-        guard let data = try? Data(contentsOf: widgetStatusURL),
+        guard let data = coordinatedRead(from: widgetStatusURL),
               let status = try? decoder.decode(WidgetVPNStatus.self, from: data)
         else {
             return nil
         }
         return status
+    }
+
+    private func coordinatedRead(from url: URL) -> Data? {
+        var coordinatorError: NSError?
+        var readData: Data?
+        var didRunAccessor = false
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
+            didRunAccessor = true
+            readData = try? Data(contentsOf: coordinatedURL)
+        }
+        if !didRunAccessor {
+            return try? Data(contentsOf: url)
+        }
+        return readData
+    }
+
+    private func coordinatedWrite(_ data: Data, to url: URL) throws {
+        var coordinatorError: NSError?
+        var writeError: Error?
+        var didRunAccessor = false
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: url, options: [.forReplacing], error: &coordinatorError) { coordinatedURL in
+            didRunAccessor = true
+            do {
+                try writeProtectedData(data, to: coordinatedURL)
+            } catch {
+                writeError = error
+            }
+        }
+        if let writeError {
+            throw writeError
+        }
+        if let coordinatorError {
+            if !didRunAccessor {
+                try writeProtectedData(data, to: url)
+                return
+            }
+            throw coordinatorError
+        }
+    }
+
+    private func coordinatedRemove(at url: URL) {
+        var coordinatorError: NSError?
+        var didRunAccessor = false
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: url, options: [.forDeleting], error: &coordinatorError) { coordinatedURL in
+            didRunAccessor = true
+            try? fileManager.removeItem(at: coordinatedURL)
+        }
+        if !didRunAccessor {
+            try? fileManager.removeItem(at: url)
+        }
     }
 
     private func writeProtectedData(_ data: Data, to url: URL) throws {

@@ -48,7 +48,8 @@ final class LiveActivityManager: ObservableObject {
 
         do {
             if #available(iOS 16.2, *) {
-                let content = ActivityContent(state: state, staleDate: nil)
+                let staleDate = Date().addingTimeInterval(45)
+                let content = ActivityContent(state: state, staleDate: staleDate)
                 _ = try Activity.request(attributes: attributes, content: content, pushType: nil)
             } else {
                 _ = try Activity.request(attributes: attributes, contentState: state, pushType: nil)
@@ -90,9 +91,10 @@ final class LiveActivityManager: ObservableObject {
         )
 
         Task {
+            let staleDate = Date().addingTimeInterval(45)
             for activity in activities {
                 if #available(iOS 16.2, *) {
-                    await activity.update(ActivityContent(state: state, staleDate: nil))
+                    await activity.update(ActivityContent(state: state, staleDate: staleDate))
                 } else {
                     await activity.update(using: state)
                 }

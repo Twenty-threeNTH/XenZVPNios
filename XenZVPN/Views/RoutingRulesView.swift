@@ -7,6 +7,7 @@ struct RoutingRulesView: View {
 
     @State private var showAddRule = false
     @State private var bypassDomainsText = ""
+    @State private var isApplying = false
 
     var body: some View {
         Form {
@@ -21,7 +22,7 @@ struct RoutingRulesView: View {
             } header: {
                 Text("Remote Rule Sets (.srs)")
             } footer: {
-                Text("Downloads lightweight binary sing-box rule sets from SagerNet with automatic 7-day updates. Regional bypass sends matching domestic traffic direct while keeping international traffic routed through the VPN.")
+                Text("Downloads lightweight binary sing-box rule sets via CDN mirror with automatic 7-day updates. Regional bypass sends matching domestic domains, banking/telecom services, and country IPs direct while routing international traffic through the VPN.")
             }
             .listRowBackground(XenZTheme.card)
 
@@ -102,7 +103,10 @@ struct RoutingRulesView: View {
             if vpnManager.isConnected {
                 Section {
                     Button {
+                        guard !isApplying else { return }
+                        isApplying = true
                         Task {
+                            defer { isApplying = false }
                             let ok = await vpnManager.hotReload(
                                 nodes: subscriptionService.activeNodesForConfig,
                                 activeNodeID: subscriptionService.activeNodeID,
@@ -116,12 +120,21 @@ struct RoutingRulesView: View {
                     } label: {
                         HStack {
                             Spacer()
-                            Label("Apply Rules to Active Tunnel", systemImage: "arrow.triangle.2.circlepath")
-                                .font(.headline)
-                                .foregroundStyle(XenZTheme.cyan)
+                            if isApplying {
+                                ProgressView()
+                                    .tint(XenZTheme.cyan)
+                                Text("Applying Rules…")
+                                    .font(.headline)
+                                    .foregroundStyle(XenZTheme.cyan)
+                            } else {
+                                Label("Apply Rules to Active Tunnel", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.headline)
+                                    .foregroundStyle(XenZTheme.cyan)
+                            }
                             Spacer()
                         }
                     }
+                    .disabled(isApplying)
                 }
                 .listRowBackground(XenZTheme.card)
             }

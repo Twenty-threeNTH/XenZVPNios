@@ -62,7 +62,23 @@ public enum VPNIntentController {
         if let activeSub, activeSub.useRawConfig, let raw = activeSub.rawSingBoxConfig, !raw.isEmpty {
             return try SingBoxConfigGenerator.normalizeRawSingBoxConfig(raw, settings: state.settings)
         }
-        let nodes = (activeSub?.nodes.isEmpty == false) ? activeSub!.nodes : state.subscriptions.flatMap(\.nodes)
+        let allNodes = state.subscriptions.flatMap(\.nodes)
+        var nodes = (activeSub?.nodes.isEmpty == false) ? activeSub!.nodes : allNodes
+        if activeSub?.nodes.isEmpty == false {
+            var includedIDs = Set(nodes.map(\.id))
+            let allByID = Dictionary(allNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var pendingDetours = nodes.compactMap(\.detourNodeID)
+            while let targetID = pendingDetours.popLast() {
+                guard !includedIDs.contains(targetID), let targetNode = allByID[targetID] else {
+                    continue
+                }
+                includedIDs.insert(targetID)
+                nodes.append(targetNode)
+                if let chainedID = targetNode.detourNodeID {
+                    pendingDetours.append(chainedID)
+                }
+            }
+        }
         if !nodes.isEmpty {
             return try SingBoxConfigGenerator.generate(
                 nodes: nodes,
@@ -127,30 +143,7 @@ public enum VPNIntentController {
            let data = configJSON.data(using: .utf8)
         {
             try? store.saveActiveConfig(configJSON)
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let guardBox = OneShotIntentGuard(continuation)
-                let timeoutTask = Task.detached {
-                    try? await Task.sleep(nanoseconds: 12 * NSEC_PER_SEC)
-                    guardBox.resume(throwing: NSError(domain: "XenZVPNIntent", code: 2, userInfo: [
-                        NSLocalizedDescriptionKey: "Tunnel reload timed out.",
-                    ]))
-                }
-                do {
-                    try session.sendProviderMessage(data) { response in
-                        timeoutTask.cancel()
-                        if let response, !response.isEmpty, let errText = String(data: response, encoding: .utf8) {
-                            guardBox.resume(throwing: NSError(domain: "XenZVPNIntent", code: 1, userInfo: [
-                                NSLocalizedDescriptionKey: errText,
-                            ]))
-                        } else {
-                            guardBox.resume()
-                        }
-                    }
-                } catch {
-                    timeoutTask.cancel()
-                    guardBox.resume(throwing: error)
-                }
-            }
+            try await sendProviderMessageWithTimeout(session: session, data: data, timeoutSeconds: 12)
             persistStatus(isConnected: true, statusText: "Connected")
             return
         }
@@ -184,6 +177,37 @@ public enum VPNIntentController {
         }
     }
 
+    private static func sendProviderMessageWithTimeout(
+        session: NETunnelProviderSession,
+        data: Data,
+        timeoutSeconds: TimeInterval
+    ) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let guardBox = OneShotIntentGuard(continuation)
+            let timeoutTask = Task.detached {
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * Double(NSEC_PER_SEC)))
+                guardBox.resume(throwing: NSError(domain: "XenZVPNIntent", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Tunnel update timed out.",
+                ]))
+            }
+            do {
+                try session.sendProviderMessage(data) { response in
+                    timeoutTask.cancel()
+                    if let response, !response.isEmpty, let errText = String(data: response, encoding: .utf8) {
+                        guardBox.resume(throwing: NSError(domain: "XenZVPNIntent", code: 1, userInfo: [
+                            NSLocalizedDescriptionKey: errText,
+                        ]))
+                    } else {
+                        guardBox.resume()
+                    }
+                }
+            } catch {
+                timeoutTask.cancel()
+                guardBox.resume(throwing: error)
+            }
+        }
+    }
+
     public static func setRoutingMode(_ mode: RoutingMode) async throws {
         let store = SharedContainerStore.shared
         var state = store.loadAppState()
@@ -208,7 +232,7 @@ public enum VPNIntentController {
         {
             try? store.saveActiveConfig(configJSON)
             if let data = configJSON.data(using: .utf8) {
-                try? session.sendProviderMessage(data) { _ in }
+                try await sendProviderMessageWithTimeout(session: session, data: data, timeoutSeconds: 10)
             }
         }
         reloadSystemSurfaces()

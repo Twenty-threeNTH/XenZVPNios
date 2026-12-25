@@ -313,10 +313,6 @@ struct DiagnosticsView: View {
     }
 
     private var hardwareAndCoreSection: some View {
-        let budget = DeviceHardwareInfo.networkExtensionMemoryBudgetBytes
-        let usedBytes = max(0, commandClient.memoryBytes)
-        let usageRatio = min(1.0, Double(usedBytes) / Double(budget))
-        let gaugeColor: Color = usageRatio >= 0.85 ? XenZTheme.rose : (usageRatio >= 0.65 ? XenZTheme.amber : XenZTheme.emerald)
         let thermalColor: Color = {
             switch hardware.thermalState {
             case .nominal: return XenZTheme.emerald
@@ -348,28 +344,9 @@ struct DiagnosticsView: View {
             diagRow("Core Engine", "sing-box \(LibboxVersion())")
             diagRow("Go Runtime", LibboxGoVersion())
             diagRow("TUN Stack", subscriptionService.settings.tunStack.displayName)
+            diagRow("TUN MTU", subscriptionService.settings.tunMTU == 0 ? "Auto (4064)" : "\(subscriptionService.settings.tunMTU)")
             diagRow("Direct DNS", subscriptionService.settings.directDNS)
-            if commandClient.goroutines > 0 {
-                diagRow("Go Goroutines", "\(commandClient.goroutines)")
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Tunnel Memory (50 MiB Cap)")
-                        .font(.subheadline)
-                    Spacer()
-                    Text(
-                        usedBytes > 0
-                            ? "\(SubscriptionUserInfo.formatBytes(usedBytes)) / 50 MB"
-                            : "Idle"
-                    )
-                    .font(.caption.monospaced())
-                    .foregroundStyle(usedBytes > 0 ? gaugeColor : .secondary)
-                }
-                if usedBytes > 0 {
-                    ProgressView(value: usageRatio)
-                        .tint(gaugeColor)
-                }
-            }
+            DiagnosticsTelemetryRows(telemetryStore: commandClient.telemetryStore)
             Button {
                 let rec = DeviceHardwareInfo.recommendedTuning(isCellular: networkIsCellular)
                 subscriptionService.updateSettings { s in
@@ -531,6 +508,12 @@ struct DiagnosticsView: View {
     }
 
     private func buildDiagnosticReport() -> String {
+        let mtuText = subscriptionService.settings.tunMTU == 0
+            ? "Auto (4064)"
+            : "\(subscriptionService.settings.tunMTU)"
+        let memText = commandClient.memoryBytes > 0
+            ? String(format: "%.1f MB / 50 MB", Double(commandClient.memoryBytes) / (1024.0 * 1024.0))
+            : "Idle"
         let lines: [String] = [
             "XenZVPN Diagnostic Report",
             "App: \(appVersion) (\(buildNumber))",
@@ -548,12 +531,56 @@ struct DiagnosticsView: View {
             "Thermal: \(hardware.thermalLabel) | Low Power Mode: \(hardware.isLowPowerMode)",
             "Network Path: \(networkHardwareText)",
             "Core: sing-box \(LibboxVersion()) | Go: \(LibboxGoVersion()) | Goroutines: \(commandClient.goroutines)",
-            "Stack: \(subscriptionService.settings.tunStack.rawValue) | MTU: \(subscriptionService.settings.tunMTU) | Direct DNS: \(subscriptionService.settings.directDNS)",
-            "Tunnel Memory: \(commandClient.memoryBytes > 0 ? SubscriptionUserInfo.formatBytes(commandClient.memoryBytes) : "Idle") / 50 MiB",
+            "Stack: \(subscriptionService.settings.tunStack.rawValue) | MTU: \(mtuText) | Direct DNS: \(subscriptionService.settings.directDNS)",
+            "Tunnel Memory: \(memText)",
             "VPN Status: \(vpnManager.statusText) | Profile Installed: \(vpnManager.hasInstalledProfile)",
             "Last Error: \(vpnManager.lastDisconnectDetail ?? store.loadLastTunnelError() ?? "none")",
             "Crash Log:\n\(crashLogTail ?? "none")",
         ]
         return lines.joined(separator: "\n")
+    }
+}
+
+private struct DiagnosticsTelemetryRows: View {
+    @ObservedObject var telemetryStore: TunnelTelemetryStore
+
+    var body: some View {
+        let budget = DeviceHardwareInfo.networkExtensionMemoryBudgetBytes
+        let usedBytes = max(0, telemetryStore.memoryBytes)
+        let usedMB = Double(usedBytes) / (1024.0 * 1024.0)
+        let usageRatio = min(1.0, Double(usedBytes) / Double(budget))
+        let gaugeColor: Color = usedMB > 42.0 ? XenZTheme.rose : (usedMB >= 32.0 ? XenZTheme.amber : XenZTheme.emerald)
+
+        if telemetryStore.goroutines > 0 {
+            HStack(alignment: .top) {
+                Text("Go Goroutines")
+                    .font(.subheadline)
+                Spacer(minLength: 12)
+                Text("\(telemetryStore.goroutines)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+                    .textSelection(.enabled)
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Tunnel Memory (50 MB Cap)")
+                    .font(.subheadline)
+                Spacer()
+                Text(
+                    usedBytes > 0
+                        ? String(format: "%.1f MB / 50 MB", usedMB)
+                        : "Idle"
+                )
+                .font(.caption.monospaced())
+                .foregroundStyle(usedBytes > 0 ? gaugeColor : .secondary)
+            }
+            if usedBytes > 0 {
+                ProgressView(value: usageRatio)
+                    .tint(gaugeColor)
+            }
+        }
     }
 }

@@ -12,6 +12,7 @@ public enum VPNProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
     case socks
     case http
     case shadowtls
+    case ssh
 
     public var id: String { rawValue }
 
@@ -28,6 +29,7 @@ public enum VPNProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
         case .socks: return "SOCKS5"
         case .http: return "HTTP"
         case .shadowtls: return "ShadowTLS"
+        case .ssh: return "SSH"
         }
     }
 
@@ -44,6 +46,7 @@ public enum VPNProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
         case .socks: return "SOCKS"
         case .http: return "HTTP"
         case .shadowtls: return "STLS"
+        case .ssh: return "SSH"
         }
     }
 }
@@ -506,17 +509,133 @@ public enum RegionalBypassCountry: String, Codable, CaseIterable, Identifiable, 
 
     public var geoIPRuleSetURL: String? {
         guard self != .none else { return nil }
-        return "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-\(rawValue).srs"
+        return "https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-\(rawValue).srs"
     }
 
     public var geoSiteRuleSetURL: String? {
         guard self == .cn else { return nil }
-        return "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"
+        return "https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs"
     }
 
     public var countryTLDSuffix: String? {
         guard self != .none else { return nil }
         return ".\(rawValue)"
+    }
+
+    public var curatedBypassDomains: [String] {
+        switch self {
+        case .kh:
+            return [
+                "ababank.com",
+                "acledabank.com.kh",
+                "wingbank.com.kh",
+                "canadiabank.com.kh",
+                "smart.com.kh",
+                "metfone.com.kh",
+                "cellcard.com.kh",
+                "khmer24.com",
+                "wownow.com",
+                "sabay.com",
+                "nham24.com",
+                "foodpanda.com.kh",
+                "grab.com",
+            ]
+        case .cn:
+            return [
+                "qq.com",
+                "wechat.com",
+                "weixin.qq.com",
+                "alipay.com",
+                "taobao.com",
+                "tmall.com",
+                "jd.com",
+                "baidu.com",
+                "bilibili.com",
+            ]
+        case .vn:
+            return [
+                "vietcombank.com.vn",
+                "techcombank.com.vn",
+                "mbbank.com.vn",
+                "momo.vn",
+                "zalopay.vn",
+                "shopee.vn",
+                "lazada.vn",
+                "tiki.vn",
+                "grab.com",
+            ]
+        case .th:
+            return [
+                "kasikornbank.com",
+                "scb.co.th",
+                "bangkokbank.com",
+                "krungthai.com",
+                "truemoney.com",
+                "shopee.co.th",
+                "lazada.co.th",
+                "grab.com",
+            ]
+        case .sg:
+            return [
+                "dbs.com.sg",
+                "ocbc.com",
+                "uob.com.sg",
+                "singpass.gov.sg",
+                "grab.com",
+                "shopee.sg",
+                "lazada.sg",
+            ]
+        case .jp:
+            return [
+                "rakuten.co.jp",
+                "yahoo.co.jp",
+                "paypay.ne.jp",
+                "mufg.jp",
+                "smbc.co.jp",
+                "jp-bank.japanpost.jp",
+            ]
+        case .kr:
+            return [
+                "naver.com",
+                "daum.net",
+                "kakao.com",
+                "coupang.com",
+                "toss.im",
+                "kbstar.com",
+                "shinhan.com",
+            ]
+        case .id:
+            return [
+                "bca.co.id",
+                "bankmandiri.co.id",
+                "bri.co.id",
+                "bni.co.id",
+                "tokopedia.com",
+                "shopee.co.id",
+                "gojek.com",
+                "grab.com",
+            ]
+        case .ru:
+            return [
+                "sberbank.ru",
+                "tbank.ru",
+                "gosuslugi.ru",
+                "yandex.ru",
+                "vk.com",
+                "ozon.ru",
+                "wildberries.ru",
+            ]
+        case .ir:
+            return [
+                "shaparak.ir",
+                "digikala.com",
+                "snapp.ir",
+                "aparat.com",
+                "divar.ir",
+            ]
+        case .none, .us:
+            return []
+        }
     }
 }
 
@@ -641,9 +760,13 @@ public struct WidgetVPNStatus: Codable, Equatable, Sendable {
 }
 
 public struct VPNSettings: Codable, Hashable, Sendable {
+    public static let currentSchemaVersion = 2
+
     public var routingMode: RoutingMode
     public var autoSelectFastest: Bool
     public var bypassLAN: Bool
+    public var bypassAPNs: Bool
+    public var autoVerifyIP: Bool
     public var enableIPv6: Bool
     public var killSwitchEnabled: Bool
     public var tunMTU: Int
@@ -673,6 +796,8 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     public var captivePortalBypassEnabled: Bool
     public var appLockEnabled: Bool
     public var lockSecretsOnly: Bool
+    public var sendDeviceHWID: Bool
+    public var settingsSchemaVersion: Int
 
     private enum LegacyCodingKeys: String, CodingKey {
         case blockAds
@@ -683,11 +808,13 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         routingMode: RoutingMode = .rule,
         autoSelectFastest: Bool = false,
         bypassLAN: Bool = true,
+        bypassAPNs: Bool = true,
+        autoVerifyIP: Bool = true,
         enableIPv6: Bool = false,
         killSwitchEnabled: Bool = false,
-        tunMTU: Int = 1380,
-        tunStack: TUNStack = .mixed,
-        remoteDNS: String = "1.1.1.1",
+        tunMTU: Int = 0,
+        tunStack: TUNStack = .system,
+        remoteDNS: String = "https://dns.google/dns-query",
         directDNS: String = "local",
         autoUpdateOnLaunch: Bool = true,
         onDemandEnabled: Bool = false,
@@ -711,11 +838,15 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         trustedWiFiSSIDs: [String] = [],
         captivePortalBypassEnabled: Bool = true,
         appLockEnabled: Bool = false,
-        lockSecretsOnly: Bool = false
+        lockSecretsOnly: Bool = false,
+        sendDeviceHWID: Bool = false,
+        settingsSchemaVersion: Int = VPNSettings.currentSchemaVersion
     ) {
         self.routingMode = routingMode
         self.autoSelectFastest = autoSelectFastest
         self.bypassLAN = bypassLAN
+        self.bypassAPNs = bypassAPNs
+        self.autoVerifyIP = autoVerifyIP
         self.enableIPv6 = enableIPv6
         self.killSwitchEnabled = killSwitchEnabled
         self.tunMTU = tunMTU
@@ -745,25 +876,31 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         self.captivePortalBypassEnabled = captivePortalBypassEnabled
         self.appLockEnabled = appLockEnabled
         self.lockSecretsOnly = lockSecretsOnly
+        self.sendDeviceHWID = sendDeviceHWID
+        self.settingsSchemaVersion = settingsSchemaVersion
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+        let schemaVersion = try c.decodeIfPresent(Int.self, forKey: .settingsSchemaVersion) ?? 1
+
         routingMode = try c.decodeIfPresent(RoutingMode.self, forKey: .routingMode) ?? .rule
         autoSelectFastest = try c.decodeIfPresent(Bool.self, forKey: .autoSelectFastest) ?? false
         bypassLAN = try c.decodeIfPresent(Bool.self, forKey: .bypassLAN) ?? true
+        bypassAPNs = try c.decodeIfPresent(Bool.self, forKey: .bypassAPNs) ?? true
+        autoVerifyIP = try c.decodeIfPresent(Bool.self, forKey: .autoVerifyIP) ?? true
         enableIPv6 = try c.decodeIfPresent(Bool.self, forKey: .enableIPv6) ?? false
         killSwitchEnabled = try c.decodeIfPresent(Bool.self, forKey: .killSwitchEnabled) ?? false
-        tunMTU = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1380
-        tunStack = try c.decodeIfPresent(TUNStack.self, forKey: .tunStack) ?? .mixed
-        remoteDNS = try c.decodeIfPresent(String.self, forKey: .remoteDNS) ?? "1.1.1.1"
+        tunMTU = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 0
+        tunStack = try c.decodeIfPresent(TUNStack.self, forKey: .tunStack) ?? .system
+        var decodedRemoteDNS = try c.decodeIfPresent(String.self, forKey: .remoteDNS) ?? "https://dns.google/dns-query"
         directDNS = try c.decodeIfPresent(String.self, forKey: .directDNS) ?? "local"
         autoUpdateOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateOnLaunch) ?? true
         onDemandEnabled = try c.decodeIfPresent(Bool.self, forKey: .onDemandEnabled) ?? false
         logLevel = try c.decodeIfPresent(String.self, forKey: .logLevel) ?? "info"
         customBypassDomains = try c.decodeIfPresent([String].self, forKey: .customBypassDomains) ?? []
-        urlTestURL = try c.decodeIfPresent(String.self, forKey: .urlTestURL) ?? "https://www.gstatic.com/generate_204"
+        var decodedURLTestURL = try c.decodeIfPresent(String.self, forKey: .urlTestURL) ?? "https://www.gstatic.com/generate_204"
         urlTestIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .urlTestIntervalSeconds) ?? 300
         urlTestToleranceMs = try c.decodeIfPresent(Int.self, forKey: .urlTestToleranceMs) ?? 50
         autoFailoverEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoFailoverEnabled) ?? true
@@ -786,6 +923,45 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         captivePortalBypassEnabled = try c.decodeIfPresent(Bool.self, forKey: .captivePortalBypassEnabled) ?? true
         appLockEnabled = try c.decodeIfPresent(Bool.self, forKey: .appLockEnabled) ?? false
         lockSecretsOnly = try c.decodeIfPresent(Bool.self, forKey: .lockSecretsOnly) ?? false
+        sendDeviceHWID = try c.decodeIfPresent(Bool.self, forKey: .sendDeviceHWID) ?? false
+
+        // One-time migration from legacy slow v1 defaults without overriding future intentional v2 choices.
+        if schemaVersion < 2 {
+            if decodedRemoteDNS.trimmingCharacters(in: .whitespacesAndNewlines) == "1.1.1.1" {
+                decodedRemoteDNS = "https://dns.google/dns-query"
+            }
+            if decodedURLTestURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "http://cp.cloudflare.com/generate_204" {
+                decodedURLTestURL = "https://www.gstatic.com/generate_204"
+            }
+        }
+        remoteDNS = decodedRemoteDNS
+        urlTestURL = decodedURLTestURL
+        settingsSchemaVersion = Self.currentSchemaVersion
+    }
+
+    public mutating func resetNetworkDefaults() {
+        let fresh = VPNSettings()
+        routingMode = fresh.routingMode
+        autoSelectFastest = fresh.autoSelectFastest
+        bypassLAN = fresh.bypassLAN
+        bypassAPNs = fresh.bypassAPNs
+        autoVerifyIP = fresh.autoVerifyIP
+        enableIPv6 = fresh.enableIPv6
+        tunMTU = fresh.tunMTU
+        tunStack = fresh.tunStack
+        remoteDNS = fresh.remoteDNS
+        directDNS = fresh.directDNS
+        logLevel = fresh.logLevel
+        urlTestURL = fresh.urlTestURL
+        urlTestIntervalSeconds = fresh.urlTestIntervalSeconds
+        urlTestToleranceMs = fresh.urlTestToleranceMs
+        autoFailoverEnabled = fresh.autoFailoverEnabled
+        failoverThreshold = fresh.failoverThreshold
+        blockQUIC = fresh.blockQUIC
+        enableFakeIP = fresh.enableFakeIP
+        enableTCPFastOpen = fresh.enableTCPFastOpen
+        enableMultiplex = fresh.enableMultiplex
+        settingsSchemaVersion = Self.currentSchemaVersion
     }
 }
 
@@ -802,19 +978,22 @@ public struct SubscriptionHeaderMetadata: Codable, Hashable, Sendable {
     public var updateIntervalHours: Int?
     public var webPageURL: String?
     public var supportURL: String?
+    public var fallbackURL: String?
 
     public init(
         title: String? = nil,
         userInfo: SubscriptionUserInfo? = nil,
         updateIntervalHours: Int? = nil,
         webPageURL: String? = nil,
-        supportURL: String? = nil
+        supportURL: String? = nil,
+        fallbackURL: String? = nil
     ) {
         self.title = title
         self.userInfo = userInfo
         self.updateIntervalHours = updateIntervalHours
         self.webPageURL = webPageURL
         self.supportURL = supportURL
+        self.fallbackURL = fallbackURL
     }
 }
 

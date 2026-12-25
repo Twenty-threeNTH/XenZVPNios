@@ -58,6 +58,8 @@ targets:
       - sdk: NetworkExtension.framework
       - sdk: StoreKit.framework
       - sdk: AVFoundation.framework
+      - sdk: PhotosUI.framework
+      - sdk: CoreImage.framework
       - sdk: LocalAuthentication.framework
       - sdk: WidgetKit.framework
       - sdk: ActivityKit.framework

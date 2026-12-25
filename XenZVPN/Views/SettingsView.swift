@@ -1,9 +1,18 @@
 import AppIntents
 import Libbox
 import SwiftUI
+import UIKit
+import UserNotifications
 import XenZCore
 
+private enum SpeedPreset: String {
+    case lowLatency = "Low Latency"
+    case balanced = "Balanced"
+    case compat = "Compat"
+}
+
 struct SettingsView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var storeKitManager: StoreKitManager
@@ -12,6 +21,52 @@ struct SettingsView: View {
     @State private var showPaywall = false
     @State private var showDiagnostics = false
     @State private var showBackupSheet = false
+    @State private var showResetDefaultsConfirm = false
+    @State private var isApplyingChanges = false
+    @State private var isOptimizingHardware = false
+    @State private var lastCustomMTU: Int = 1360
+    @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
+    @State private var lastAppliedRemoteDNS = ""
+    @State private var lastAppliedDirectDNS = ""
+    @State private var lastAppliedFakeIP = false
+
+    private var activeSpeedPreset: SpeedPreset? {
+        let s = subscriptionService.settings
+        if s.tunStack == .system &&
+            s.tunMTU == 1360 &&
+            s.blockQUIC == true &&
+            s.enableFakeIP == true &&
+            s.enableTCPFastOpen == false &&
+            s.enableMultiplex == false &&
+            s.remoteDNS == "tcp://8.8.8.8" &&
+            s.urlTestURL == "https://www.gstatic.com/generate_204"
+        {
+            return .lowLatency
+        }
+        if s.tunStack == .system &&
+            s.tunMTU == 0 &&
+            s.blockQUIC == true &&
+            s.enableFakeIP == false &&
+            s.enableTCPFastOpen == false &&
+            s.enableMultiplex == false &&
+            s.remoteDNS == "https://dns.google/dns-query" &&
+            s.urlTestURL == "https://www.gstatic.com/generate_204"
+        {
+            return .balanced
+        }
+        if s.tunStack == .mixed &&
+            s.tunMTU == 1280 &&
+            s.blockQUIC == false &&
+            s.enableFakeIP == false &&
+            s.enableTCPFastOpen == false &&
+            s.enableMultiplex == false &&
+            s.remoteDNS == "tcp://8.8.8.8" &&
+            s.urlTestURL == "https://www.gstatic.com/generate_204"
+        {
+            return .compat
+        }
+        return nil
+    }
 
     var body: some View {
         NavigationStack {
@@ -53,28 +108,29 @@ struct SettingsView: View {
                 if vpnManager.isConnected {
                     Section {
                         Button {
-                            Task {
-                                let ok = await vpnManager.hotReload(
-                                    nodes: subscriptionService.activeNodesForConfig,
-                                    activeNodeID: subscriptionService.activeNodeID,
-                                    activeSubscription: subscriptionService.activeSubscription,
-                                    settings: subscriptionService.settings
-                                )
-                                subscriptionService.showToast(
-                                    ok ? "Settings applied to active tunnel" : (vpnManager.lastError ?? "Reload failed")
-                                )
-                            }
+                            applyChangesToActiveTunnel()
                         } label: {
                             HStack {
-                                Label("Apply Changes to Active Tunnel", systemImage: "arrow.triangle.2.circlepath")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(XenZTheme.cyan)
+                                if isApplyingChanges {
+                                    ProgressView()
+                                        .tint(XenZTheme.cyan)
+                                    Text("Applying Changes…")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(XenZTheme.cyan)
+                                } else {
+                                    Label("Apply Changes to Active Tunnel", systemImage: "arrow.triangle.2.circlepath")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(XenZTheme.cyan)
+                                }
                                 Spacer()
-                                Image(systemName: "bolt.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(XenZTheme.cyan)
+                                if !isApplyingChanges {
+                                    Image(systemName: "bolt.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(XenZTheme.cyan)
+                                }
                             }
                         }
+                        .disabled(isApplyingChanges)
                     }
                     .listRowBackground(XenZTheme.card)
                 }
@@ -112,37 +168,70 @@ struct SettingsView: View {
                         }
                     }
 
-                    Stepper("TUN MTU: \(subscriptionService.settings.tunMTU)", value: binding(\.tunMTU), in: 1280...9000, step: 10)
+                    Toggle("Auto TUN MTU (4064)", isOn: Binding(
+                        get: { subscriptionService.settings.tunMTU == 0 },
+                        set: { useAuto in
+                            if useAuto {
+                                if subscriptionService.settings.tunMTU >= 1280 {
+                                    lastCustomMTU = subscriptionService.settings.tunMTU
+                                }
+                                subscriptionService.updateSettings { $0.tunMTU = 0 }
+                            } else {
+                                let restored = max(1280, min(9000, lastCustomMTU))
+                                subscriptionService.updateSettings { $0.tunMTU = restored }
+                            }
+                        }
+                    ))
+
+                    if subscriptionService.settings.tunMTU == 0 {
+                        infoRow("Effective TUN MTU", "Auto (4064)")
+                    } else {
+                        Stepper(
+                            "TUN MTU: \(subscriptionService.settings.tunMTU)",
+                            value: Binding(
+                                get: { max(1280, min(9000, subscriptionService.settings.tunMTU)) },
+                                set: { newVal in
+                                    lastCustomMTU = newVal
+                                    subscriptionService.updateSettings { $0.tunMTU = newVal }
+                                }
+                            ),
+                            in: 1280...9000,
+                            step: 10
+                        )
+                    }
 
                     Toggle("Bypass LAN & Private IPs", isOn: binding(\.bypassLAN))
+                    Toggle("Bypass Apple Push & System Services", isOn: binding(\.bypassAPNs))
+                    Toggle("Auto-Verify Exit IP", isOn: binding(\.autoVerifyIP))
                     Toggle("Enable IPv6 Tunnel", isOn: binding(\.enableIPv6))
                     Toggle("Auto-Select Fastest (urltest)", isOn: binding(\.autoSelectFastest))
 
                     Button {
-                        let rec = DeviceHardwareInfo.recommendedTuning()
-                        subscriptionService.updateSettings { s in
-                            s.tunStack = rec.tunStack
-                            s.tunMTU = rec.tunMTU
-                            s.urlTestIntervalSeconds = rec.urlTestIntervalSeconds
-                            s.liveActivityEnabled = rec.liveActivityEnabled
-                        }
-                        subscriptionService.showToast(rec.summary)
+                        optimizeForDevice()
                     } label: {
-                        Label("Optimize for This Device", systemImage: "cpu.fill")
-                            .foregroundStyle(XenZTheme.emerald)
+                        HStack {
+                            Label("Optimize for This Device", systemImage: "cpu.fill")
+                                .foregroundStyle(XenZTheme.emerald)
+                            Spacer()
+                            if isOptimizingHardware {
+                                ProgressView()
+                                    .tint(XenZTheme.emerald)
+                            }
+                        }
                     }
+                    .disabled(isOptimizingHardware)
                 } header: {
                     Text("Routing & Tunnel")
                 } footer: {
-                    Text("Kill Switch blocks non-VPN traffic if the tunnel drops. Reconnect or apply settings for tunnel changes to take effect.")
+                    Text("Auto MTU uses 4064 bytes for optimal iOS utun throughput. Bypass Apple Push & System Services keeps APNs, iCloud/push, and iOS Software Updates direct.")
                 }
                 .listRowBackground(XenZTheme.card)
 
                 Section {
                     HStack(spacing: 8) {
-                        speedProfileButton("Low Latency") { s in
+                        speedProfileButton("Low Latency", preset: .lowLatency) { s in
+                            s.tunStack = .system
                             s.tunMTU = 1360
-                            s.tunStack = .mixed
                             s.blockQUIC = true
                             s.enableFakeIP = true
                             s.enableTCPFastOpen = false
@@ -150,33 +239,37 @@ struct SettingsView: View {
                             s.remoteDNS = "tcp://8.8.8.8"
                             s.urlTestURL = "https://www.gstatic.com/generate_204"
                         }
-                        speedProfileButton("Balanced") { s in
-                            s.tunMTU = 1380
-                            s.tunStack = .mixed
+                        speedProfileButton("Balanced", preset: .balanced) { s in
+                            s.tunStack = .system
+                            s.tunMTU = 0
                             s.blockQUIC = true
                             s.enableFakeIP = false
                             s.enableTCPFastOpen = false
                             s.enableMultiplex = false
+                            s.remoteDNS = "https://dns.google/dns-query"
+                            s.urlTestURL = "https://www.gstatic.com/generate_204"
                         }
-                        speedProfileButton("Compat") { s in
+                        speedProfileButton("Compat", preset: .compat) { s in
+                            s.tunStack = .mixed
                             s.tunMTU = 1280
-                            s.tunStack = .system
                             s.blockQUIC = false
                             s.enableFakeIP = false
                             s.enableTCPFastOpen = false
                             s.enableMultiplex = false
+                            s.remoteDNS = "tcp://8.8.8.8"
+                            s.urlTestURL = "https://www.gstatic.com/generate_204"
                         }
                     }
                     .padding(.vertical, 2)
 
                     Toggle("Block QUIC (Force Fast TCP)", isOn: binding(\.blockQUIC))
-                    Toggle("FakeIP Instant DNS", isOn: binding(\.enableFakeIP))
+                    Toggle("FakeIP Instant DNS", isOn: dnsSettingBinding(\.enableFakeIP))
                     Toggle("TCP Fast Open", isOn: binding(\.enableTCPFastOpen))
                     Toggle("Multiplex (h2mux — sing-box only)", isOn: binding(\.enableMultiplex))
                 } header: {
                     Text("Speed & Protocol Tuning")
                 } footer: {
-                    Text("Low Latency uses FakeIP (0ms DNS), MTU 1360, TFO, TCP DNS, and HTTP 204 urltest without h2mux HoL blocking. Balanced keeps MTU 1400 and Block QUIC. Use Compat on restrictive networks.")
+                    Text("Low Latency / Gaming uses System stack, FakeIP (0ms DNS), MTU 1360, Block QUIC, and TCP 8.8.8.8 without TFO/h2mux. Balanced uses System stack, Auto MTU (4064), Block QUIC, and Google DoH. Compat uses Mixed stack, MTU 1280, and allows QUIC for restrictive networks.")
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -202,9 +295,9 @@ struct SettingsView: View {
                             .font(.caption.monospaced())
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
-                                urlTestPresetButton("Cloudflare HTTP", value: "http://cp.cloudflare.com/generate_204")
-                                urlTestPresetButton("Google HTTP", value: "http://www.gstatic.com/generate_204")
                                 urlTestPresetButton("Google HTTPS", value: "https://www.gstatic.com/generate_204")
+                                urlTestPresetButton("Google HTTP", value: "http://www.gstatic.com/generate_204")
+                                urlTestPresetButton("Cloudflare HTTP", value: "http://cp.cloudflare.com/generate_204")
                             }
                         }
                     }
@@ -215,7 +308,7 @@ struct SettingsView: View {
                     HStack {
                         Text("Remote DNS")
                         Spacer()
-                        TextField("tcp://8.8.8.8", text: debouncedBinding(\.remoteDNS))
+                        TextField("https://dns.google/dns-query", text: dnsDebouncedBinding(\.remoteDNS))
                             .multilineTextAlignment(.trailing)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -226,6 +319,7 @@ struct SettingsView: View {
                             Text("Remote")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            remoteDNSPresetButton("Google DoH", value: "https://dns.google/dns-query")
                             remoteDNSPresetButton("8.8.8.8 TCP", value: "tcp://8.8.8.8")
                             remoteDNSPresetButton("1.1.1.1 TCP", value: "tcp://1.1.1.1")
                             remoteDNSPresetButton("1.1.1.1 DoH", value: "https://1.1.1.1/dns-query")
@@ -237,7 +331,7 @@ struct SettingsView: View {
                     HStack {
                         Text("Direct DNS")
                         Spacer()
-                        TextField("local", text: debouncedBinding(\.directDNS))
+                        TextField("local", text: dnsDebouncedBinding(\.directDNS))
                             .multilineTextAlignment(.trailing)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -252,25 +346,78 @@ struct SettingsView: View {
                         dnsPresetButton("1.1.1.1", value: "1.1.1.1")
                         dnsPresetButton("8.8.8.8", value: "8.8.8.8")
                     }
-                    Button(role: .destructive) {
-                        let dir = SharedContainerStore.shared.workingDirectory
-                        for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
-                            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "sparkles")
+                            .font(.subheadline)
+                            .foregroundStyle(XenZTheme.emerald)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Auto-Flush DNS Cache")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white)
+                            Text("Stale DNS cache is cleared automatically on connect, node switch, DNS changes, and Wi-Fi/Cellular transitions.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                        subscriptionService.showToast("DNS cache cleared. Reconnect to apply.")
-                    } label: {
-                        Label("Flush DNS Cache", systemImage: "trash")
                     }
+                    .padding(.vertical, 2)
                 } header: {
                     Text("DNS")
                 } footer: {
-                    Text("For Cloudflare CDN/Worker VLESS nodes, tcp://8.8.8.8 Remote DNS and http://www.gstatic.com/generate_204 URLTest often work more reliably than 1.1.1.1.")
+                    Text("Google DoH (https://dns.google/dns-query) works reliably across Cloudflare Workers and standard nodes. Use tcp://8.8.8.8 for Low Latency / Gaming.")
                 }
                 .listRowBackground(XenZTheme.card)
 
-                Section("Subscriptions, Alerts & Live Activity") {
+                Section {
                     Toggle("Auto-Update on Launch", isOn: binding(\.autoUpdateOnLaunch))
-                    Toggle("Usage (80%) & Expiry (3d) Alerts", isOn: binding(\.usageAlertsEnabled))
+                    Toggle("Usage (80%) & Expiry (3d) Alerts", isOn: Binding(
+                        get: { subscriptionService.settings.usageAlertsEnabled },
+                        set: { enabled in
+                            subscriptionService.updateSettings { $0.usageAlertsEnabled = enabled }
+                            if enabled {
+                                Task {
+                                    _ = await SubscriptionAlertService.shared.requestPermissionIfNeeded()
+                                    notificationStatus = await SubscriptionAlertService.shared.authorizationStatus()
+                                }
+                            }
+                        }
+                    ))
+
+                    if subscriptionService.settings.usageAlertsEnabled {
+                        HStack {
+                            Text("Notification Permission")
+                                .font(.subheadline)
+                            Spacer()
+                            Text(notificationStatusLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(notificationStatusColor)
+                        }
+
+                        if notificationStatus == .denied {
+                            Button {
+                                if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(settingsURL)
+                                }
+                            } label: {
+                                Label("Open iOS Settings", systemImage: "gear")
+                                    .foregroundStyle(XenZTheme.amber)
+                            }
+                        } else {
+                            Button {
+                                Task {
+                                    let sent = await SubscriptionAlertService.shared.sendTestNotification()
+                                    notificationStatus = await SubscriptionAlertService.shared.authorizationStatus()
+                                    subscriptionService.showToast(
+                                        sent ? "Test notification sent" : "Enable notifications in iOS Settings"
+                                    )
+                                }
+                            } label: {
+                                Label("Send Test Notification", systemImage: "bell.badge")
+                                    .foregroundStyle(XenZTheme.cyan)
+                            }
+                        }
+                    }
+
                     Toggle("Live Activity / Dynamic Island", isOn: binding(\.liveActivityEnabled))
                     Picker("Log Level", selection: binding(\.logLevel)) {
                         Text("Trace").tag("trace")
@@ -279,10 +426,12 @@ struct SettingsView: View {
                         Text("Warn").tag("warn")
                         Text("Error").tag("error")
                     }
+                } header: {
+                    Text("Subscriptions, Alerts & Live Activity")
                 }
                 .listRowBackground(XenZTheme.card)
 
-                Section("Security, Privacy & Backup") {
+                Section {
                     Toggle("App Lock (\(authManager.biometryDisplayName))", isOn: protectedToggleBinding(
                         \.appLockEnabled,
                         reason: "Authenticate to change App Lock."
@@ -291,6 +440,7 @@ struct SettingsView: View {
                         \.lockSecretsOnly,
                         reason: "Authenticate to change secret protection."
                     ))
+                    Toggle("Send Device HWID to Subscription Panels", isOn: binding(\.sendDeviceHWID))
                     Button {
                         showBackupSheet = true
                     } label: {
@@ -306,6 +456,10 @@ struct SettingsView: View {
                     infoRow("At-Rest Encryption", "iOS Data Protection + No iCloud Backup")
                     infoRow("Subscription Fetch", "TLS 1.2+ Ephemeral (No Downgrades)")
                     infoRow("IPC Authentication", "Per-Session 256-bit Random Secret")
+                } header: {
+                    Text("Security, Privacy & Backup")
+                } footer: {
+                    Text("Device HWID headers (x-hwid, x-device-os, x-ver-os, x-device-model) are off by default. Enable only if your provider enforces device limits.")
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -317,7 +471,7 @@ struct SettingsView: View {
                 }
                 .listRowBackground(XenZTheme.card)
 
-                Section("Diagnostics") {
+                Section("Diagnostics & Reset") {
                     Button {
                         showDiagnostics = true
                     } label: {
@@ -329,6 +483,11 @@ struct SettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                    }
+                    Button(role: .destructive) {
+                        showResetDefaultsConfirm = true
+                    } label: {
+                        Label("Reset Network Settings to Defaults", systemImage: "arrow.counterclockwise")
                     }
                     infoRow("Core Engine", "sing-box \(LibboxVersion())")
                     infoRow("Bundle ID", SharedContainerStore.shared.baseBundleIdentifier)
@@ -342,6 +501,24 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(XenZTheme.background)
             .navigationTitle("Settings")
+            .onAppear {
+                if subscriptionService.settings.tunMTU >= 1280 {
+                    lastCustomMTU = subscriptionService.settings.tunMTU
+                }
+                if lastAppliedRemoteDNS.isEmpty {
+                    snapshotAppliedDNSSettings()
+                }
+                Task {
+                    notificationStatus = await SubscriptionAlertService.shared.authorizationStatus()
+                }
+            }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase == .active {
+                    Task {
+                        notificationStatus = await SubscriptionAlertService.shared.authorizationStatus()
+                    }
+                }
+            }
             .onDisappear {
                 subscriptionService.save()
             }
@@ -354,6 +531,100 @@ struct SettingsView: View {
             .sheet(isPresented: $showBackupSheet) {
                 BackupRestoreSheet()
             }
+            .confirmationDialog(
+                "Reset Network Settings?",
+                isPresented: $showResetDefaultsConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Reset to Defaults", role: .destructive) {
+                    subscriptionService.updateSettings { $0.resetNetworkDefaults() }
+                    if !vpnManager.isConnected {
+                        _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+                    }
+                    subscriptionService.showToast("Network settings reset to defaults")
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Resets TUN stack, Auto MTU (4064), DNS, Speed Tuning, and URLTest defaults. Keeps subscriptions, Kill Switch, On-Demand, custom rules, App Lock, and HWID preference intact.")
+            }
+        }
+    }
+
+    private func snapshotAppliedDNSSettings() {
+        lastAppliedRemoteDNS = subscriptionService.settings.remoteDNS
+        lastAppliedDirectDNS = subscriptionService.settings.directDNS
+        lastAppliedFakeIP = subscriptionService.settings.enableFakeIP
+    }
+
+    @MainActor
+    private func applyChangesToActiveTunnel() {
+        guard !isApplyingChanges else { return }
+        isApplyingChanges = true
+        let settings = subscriptionService.settings
+        let dnsChanged = settings.remoteDNS != lastAppliedRemoteDNS ||
+            settings.directDNS != lastAppliedDirectDNS ||
+            settings.enableFakeIP != lastAppliedFakeIP
+
+        Task {
+            defer { isApplyingChanges = false }
+            _ = await vpnManager.updateOnDemand(settings: settings)
+            let ok = await vpnManager.hotReload(
+                nodes: subscriptionService.activeNodesForConfig,
+                activeNodeID: subscriptionService.activeNodeID,
+                activeSubscription: subscriptionService.activeSubscription,
+                settings: settings
+            )
+            if ok && dnsChanged {
+                _ = await vpnManager.flushLiveDNSCache()
+                snapshotAppliedDNSSettings()
+            } else if ok {
+                snapshotAppliedDNSSettings()
+            }
+            subscriptionService.showToast(
+                ok
+                    ? (dnsChanged ? "Settings applied & DNS cache flushed" : "Settings applied to active tunnel")
+                    : (vpnManager.lastError ?? "Reload failed")
+            )
+        }
+    }
+
+    @MainActor
+    private func optimizeForDevice() {
+        guard !isOptimizingHardware else { return }
+        isOptimizingHardware = true
+        Task {
+            defer { isOptimizingHardware = false }
+            let isCellular = await DeviceHardwareInfo.detectIsCellular()
+            let rec = DeviceHardwareInfo.recommendedTuning(isCellular: isCellular)
+            subscriptionService.updateSettings { s in
+                s.tunStack = rec.tunStack
+                s.tunMTU = rec.tunMTU
+                s.urlTestIntervalSeconds = rec.urlTestIntervalSeconds
+                s.liveActivityEnabled = rec.liveActivityEnabled
+            }
+            if rec.tunMTU >= 1280 {
+                lastCustomMTU = rec.tunMTU
+            }
+            subscriptionService.showToast(rec.summary)
+        }
+    }
+
+    private var notificationStatusLabel: String {
+        switch notificationStatus {
+        case .authorized: return "Enabled"
+        case .provisional: return "Provisional"
+        case .ephemeral: return "Ephemeral"
+        case .denied: return "Denied"
+        case .notDetermined: return "Not Requested"
+        @unknown default: return "Unknown"
+        }
+    }
+
+    private var notificationStatusColor: Color {
+        switch notificationStatus {
+        case .authorized, .provisional, .ephemeral: return XenZTheme.emerald
+        case .denied: return XenZTheme.rose
+        default: return XenZTheme.amber
         }
     }
 
@@ -381,12 +652,40 @@ struct SettingsView: View {
         )
     }
 
+    private func dnsSettingBinding<Value: Equatable>(_ keyPath: WritableKeyPath<VPNSettings, Value>) -> Binding<Value> {
+        Binding(
+            get: { subscriptionService.settings[keyPath: keyPath] },
+            set: { newValue in
+                if newValue != subscriptionService.settings[keyPath: keyPath] {
+                    subscriptionService.updateSettings { $0[keyPath: keyPath] = newValue }
+                    if !vpnManager.isConnected {
+                        _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+                    }
+                }
+            }
+        )
+    }
+
     private func debouncedBinding<Value: Equatable>(_ keyPath: WritableKeyPath<VPNSettings, Value>) -> Binding<Value> {
         Binding(
             get: { subscriptionService.settings[keyPath: keyPath] },
             set: { newValue in
                 if newValue != subscriptionService.settings[keyPath: keyPath] {
                     subscriptionService.updateSettingsDebounced { $0[keyPath: keyPath] = newValue }
+                }
+            }
+        )
+    }
+
+    private func dnsDebouncedBinding<Value: Equatable>(_ keyPath: WritableKeyPath<VPNSettings, Value>) -> Binding<Value> {
+        Binding(
+            get: { subscriptionService.settings[keyPath: keyPath] },
+            set: { newValue in
+                if newValue != subscriptionService.settings[keyPath: keyPath] {
+                    subscriptionService.updateSettingsDebounced { $0[keyPath: keyPath] = newValue }
+                    if !vpnManager.isConnected {
+                        _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+                    }
                 }
             }
         )
@@ -426,18 +725,25 @@ struct SettingsView: View {
         }
     }
 
-    private func speedProfileButton(_ title: String, apply: @escaping (inout VPNSettings) -> Void) -> some View {
-        Button {
+    private func speedProfileButton(_ title: String, preset: SpeedPreset, apply: @escaping (inout VPNSettings) -> Void) -> some View {
+        let isActive = activeSpeedPreset == preset
+        return Button {
             subscriptionService.updateSettings(apply)
+            if subscriptionService.settings.tunMTU >= 1280 {
+                lastCustomMTU = subscriptionService.settings.tunMTU
+            }
+            if !vpnManager.isConnected {
+                _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+            }
             subscriptionService.showToast("Applied \(title) profile")
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(isActive ? .black : .white)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
-                .background(XenZTheme.background, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(XenZTheme.cardBorder, lineWidth: 1))
+                .background(isActive ? XenZTheme.cyan : XenZTheme.background, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(isActive ? XenZTheme.cyan : XenZTheme.cardBorder, lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
@@ -460,6 +766,9 @@ struct SettingsView: View {
         let isSelected = subscriptionService.settings.remoteDNS == value
         return Button(label) {
             subscriptionService.updateSettings { $0.remoteDNS = value }
+            if !vpnManager.isConnected {
+                _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+            }
         }
         .font(.caption2.weight(.semibold))
         .foregroundStyle(isSelected ? .black : .white)
@@ -474,6 +783,9 @@ struct SettingsView: View {
         let isSelected = subscriptionService.settings.directDNS == value
         return Button(label) {
             subscriptionService.updateSettings { $0.directDNS = value }
+            if !vpnManager.isConnected {
+                _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+            }
         }
         .font(.caption2.weight(.semibold))
         .foregroundStyle(isSelected ? .black : .white)

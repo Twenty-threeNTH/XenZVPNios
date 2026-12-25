@@ -232,14 +232,16 @@ final class XenZCoreTests: XCTestCase {
             let clashAPI = try XCTUnwrap(experimental["clash_api"] as? [String: Any])
             XCTAssertEqual(clashAPI["default_mode"] as? String, mode.rawValue)
 
-            // Verify upgraded defaults: local DNS and mixed TUN stack
+            // Verify upgraded defaults: local DNS, system TUN stack, and Auto MTU (0 -> 4064)
             let dns = try XCTUnwrap(json["dns"] as? [String: Any])
             let servers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
             let localServer = try XCTUnwrap(servers.first(where: { $0["tag"] as? String == "local" }))
             XCTAssertEqual(localServer["type"] as? String, "local")
 
             let inbounds = try XCTUnwrap(json["inbounds"] as? [[String: Any]])
-            XCTAssertEqual(inbounds[0]["stack"] as? String, "mixed")
+            XCTAssertEqual(inbounds[0]["stack"] as? String, "system")
+            XCTAssertEqual(inbounds[0]["mtu"] as? Int, 4064)
+            XCTAssertNil(inbounds[0]["endpoint_independent_nat"])
         }
     }
 
@@ -363,11 +365,14 @@ final class XenZCoreTests: XCTestCase {
         var settingsV4 = VPNSettings()
         settingsV4.enableIPv6 = false
         let jsonV4Str = try SingBoxConfigGenerator.generate(nodes: nodes, activeNodeID: nodes[0].id, settings: settingsV4)
-        XCTAssertFalse(jsonV4Str.contains("independent_cache"))
         let jsonV4 = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonV4Str.utf8)) as? [String: Any])
 
         let dnsV4 = try XCTUnwrap(jsonV4["dns"] as? [String: Any])
         XCTAssertEqual(dnsV4["strategy"] as? String, "ipv4_only")
+        XCTAssertEqual(dnsV4["independent_cache"] as? Bool, true)
+        XCTAssertEqual(dnsV4["cache_capacity"] as? Int, 4096)
+        let optimisticV4 = try XCTUnwrap(dnsV4["optimistic"] as? [String: Any])
+        XCTAssertEqual(optimisticV4["enabled"] as? Bool, true)
 
         let experimental = try XCTUnwrap(jsonV4["experimental"] as? [String: Any])
         let cacheFile = try XCTUnwrap(experimental["cache_file"] as? [String: Any])
@@ -703,7 +708,6 @@ final class XenZCoreTests: XCTestCase {
         ]
 
         let jsonStr = try SingBoxConfigGenerator.generate(nodes: [node], activeNodeID: node.id, settings: settings)
-        XCTAssertFalse(jsonStr.contains("\"download_detour\""))
         XCTAssertFalse(jsonStr.contains("\"type\" : \"block\""))
 
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any])
@@ -716,6 +720,11 @@ final class XenZCoreTests: XCTestCase {
         let ruleSets = try XCTUnwrap(route["rule_set"] as? [[String: Any]])
         let rsTags = Set(ruleSets.compactMap { $0["tag"] as? String })
         XCTAssertEqual(rsTags, ["geosite-ads", "geoip-cn", "geosite-cn"])
+        for ruleSet in ruleSets {
+            XCTAssertEqual(ruleSet["download_detour"] as? String, "proxy")
+            XCTAssertEqual(ruleSet["update_interval"] as? String, "7d")
+            XCTAssertTrue((ruleSet["url"] as? String)?.hasPrefix("https://cdn.jsdelivr.net/gh/SagerNet/") == true)
+        }
 
         let routeRules = try XCTUnwrap(route["rules"] as? [[String: Any]])
         XCTAssertTrue(routeRules.contains(where: { $0["protocol"] as? String == "quic" && $0["action"] as? String == "reject" }))
@@ -881,7 +890,10 @@ final class XenZCoreTests: XCTestCase {
     func testV140UnifiedSpeedTuningSchemaGuardsAndLegacyDecoding() throws {
         // 1. Defaults & legacy cross-branch decoding
         let defaults = VPNSettings()
-        XCTAssertEqual(defaults.tunMTU, 1380)
+        XCTAssertEqual(defaults.tunMTU, 0)
+        XCTAssertEqual(defaults.tunStack, .system)
+        XCTAssertEqual(defaults.remoteDNS, "https://dns.google/dns-query")
+        XCTAssertEqual(defaults.directDNS, "local")
         XCTAssertTrue(defaults.blockQUIC)
         XCTAssertFalse(defaults.enableFakeIP)
         XCTAssertFalse(defaults.enableTCPFastOpen)
@@ -893,7 +905,8 @@ final class XenZCoreTests: XCTestCase {
         let decodedLegacy = try JSONDecoder().decode(VPNSettings.self, from: legacyJSON)
         XCTAssertTrue(decodedLegacy.adBlockEnabled)
         XCTAssertEqual(decodedLegacy.trustedWiFiSSIDs, ["HomeWiFi", "Office"])
-        XCTAssertEqual(decodedLegacy.tunMTU, 1380)
+        XCTAssertEqual(decodedLegacy.tunMTU, 0)
+        XCTAssertEqual(decodedLegacy.tunStack, .system)
         XCTAssertTrue(decodedLegacy.blockQUIC)
 
         // 2. Full node matrix for TFO, multiplex, udp_fragment, VLESS flow guard
@@ -977,7 +990,10 @@ final class XenZCoreTests: XCTestCase {
 
         let route = try XCTUnwrap(root["route"] as? [String: Any])
         let routeRules = try XCTUnwrap(route["rules"] as? [[String: Any]])
-        XCTAssertEqual(routeRules.first?["timeout"] as? String, "150ms")
+        XCTAssertEqual(routeRules.first?["port"] as? [Int], [53])
+        XCTAssertEqual(routeRules.first?["action"] as? String, "hijack-dns")
+        XCTAssertEqual(routeRules.dropFirst().first?["action"] as? String, "sniff")
+        XCTAssertEqual(routeRules.dropFirst().first?["timeout"] as? String, "100ms")
 
         let directIdx = try XCTUnwrap(routeRules.firstIndex(where: { $0["clash_mode"] as? String == "direct" }))
         let quicIdx = try XCTUnwrap(routeRules.firstIndex(where: { $0["protocol"] as? String == "quic" && $0["action"] as? String == "reject" }))
@@ -1163,7 +1179,7 @@ final class XenZCoreTests: XCTestCase {
         let defaults = VPNSettings()
         XCTAssertEqual(defaults.urlTestURL, "https://www.gstatic.com/generate_204")
 
-        // 1. Default config (enableIPv6 = false, blockQUIC = true, tunStack = .mixed)
+        // 1. Default config (enableIPv6 = false, blockQUIC = true, tunStack = .system, tunMTU = 0 -> 4064)
         let trojan = VPNNode(name: "Trojan", protocol: .trojan, server: "1.2.3.4", port: 443, password: "pw", tls: VPNTLSConfig(enabled: true, serverName: "example.com"))
         let wg = VPNNode(name: "WG", protocol: .wireguard, server: "1.2.3.5", port: 51820, privateKey: "priv", publicKey: "pub")
         let defaultJSON = try SingBoxConfigGenerator.generate(nodes: [trojan, wg], activeNodeID: trojan.id, settings: defaults)
@@ -1181,14 +1197,19 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertLessThan(aaaaIdx, globalIdx)
         XCTAssertLessThan(httpsIdx, globalIdx)
 
-        // TUN endpoint_independent_nat on mixed stack, sniff timeout 150ms
+        // TUN omits endpoint_independent_nat on system stack, Auto MTU -> 4064, port 53 hijack before 100ms sniff
         let inbounds = try XCTUnwrap(defaultRoot["inbounds"] as? [[String: Any]])
-        XCTAssertEqual(inbounds.first?["endpoint_independent_nat"] as? Bool, true)
+        XCTAssertEqual(inbounds.first?["stack"] as? String, "system")
+        XCTAssertEqual(inbounds.first?["mtu"] as? Int, 4064)
+        XCTAssertNil(inbounds.first?["endpoint_independent_nat"])
         let route = try XCTUnwrap(defaultRoot["route"] as? [String: Any])
         let routeRules = try XCTUnwrap(route["rules"] as? [[String: Any]])
-        XCTAssertEqual(routeRules.first?["timeout"] as? String, "150ms")
+        XCTAssertEqual(routeRules.first?["port"] as? [Int], [53])
+        XCTAssertEqual(routeRules.first?["action"] as? String, "hijack-dns")
+        XCTAssertEqual(routeRules.dropFirst().first?["action"] as? String, "sniff")
+        XCTAssertEqual(routeRules.dropFirst().first?["timeout"] as? String, "100ms")
 
-        // urltest interrupt_exist_connections false, outbound + direct connect_timeout 5s, WG mtu 1380 + connect_timeout 5s
+        // urltest interrupt_exist_connections false, outbound + direct connect_timeout 5s, WG fallback mtu 1280 + keepalive 25
         let outbounds = try XCTUnwrap(defaultRoot["outbounds"] as? [[String: Any]])
         let autoOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "auto" }))
         XCTAssertEqual(autoOB["interrupt_exist_connections"] as? Bool, false)
@@ -1200,15 +1221,17 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertEqual(directOB["udp_fragment"] as? Bool, true)
         let endpoints = try XCTUnwrap(defaultRoot["endpoints"] as? [[String: Any]])
         let wgEP = try XCTUnwrap(endpoints.first)
-        XCTAssertEqual(wgEP["mtu"] as? Int, 1380)
+        XCTAssertEqual(wgEP["mtu"] as? Int, 1280)
         XCTAssertEqual(wgEP["connect_timeout"] as? String, "5s")
+        let wgPeers = try XCTUnwrap(wgEP["peers"] as? [[String: Any]])
+        XCTAssertEqual(wgPeers.first?["persistent_keepalive_interval"] as? Int, 25)
 
-        // 2. IPv6 enabled + blockQUIC disabled + FakeIP disabled omits AAAA and HTTPS/SVCB rules; system stack omits endpoint_independent_nat
+        // 2. IPv6 enabled + blockQUIC disabled + FakeIP disabled omits AAAA and HTTPS/SVCB rules; mixed stack includes endpoint_independent_nat
         var alt = VPNSettings()
         alt.enableIPv6 = true
         alt.blockQUIC = false
         alt.enableFakeIP = false
-        alt.tunStack = .system
+        alt.tunStack = .mixed
         alt.remoteDNS = "udp://1.1.1.1"
         let altJSON = try SingBoxConfigGenerator.generate(nodes: [trojan], activeNodeID: trojan.id, settings: alt)
         let altRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(altJSON.utf8)) as? [String: Any])
@@ -1221,7 +1244,7 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertEqual(altRemote["type"] as? String, "udp")
         XCTAssertEqual(altRemote["server"] as? String, "1.1.1.1")
         let altInbounds = try XCTUnwrap(altRoot["inbounds"] as? [[String: Any]])
-        XCTAssertNil(altInbounds.first?["endpoint_independent_nat"])
+        XCTAssertEqual(altInbounds.first?["endpoint_independent_nat"] as? Bool, true)
 
         // 3. gVisor stack includes endpoint_independent_nat: true
         alt.tunStack = .gvisor
@@ -1353,5 +1376,921 @@ final class XenZCoreTests: XCTestCase {
         let huHeaders = try XCTUnwrap(huTransport["headers"] as? [String: String])
         XCTAssertEqual(huHeaders["X-Custom"], "abc")
         XCTAssertNil(huHeaders["Host"])
+    }
+
+    func testV145DefaultsMigrationAutoMTUAndWireGuardFallbackKeepalive() throws {
+        // 1. Default settings contract
+        let defaults = VPNSettings()
+        XCTAssertEqual(defaults.tunMTU, 0)
+        XCTAssertEqual(defaults.tunStack, .system)
+        XCTAssertEqual(defaults.remoteDNS, "https://dns.google/dns-query")
+        XCTAssertEqual(defaults.directDNS, "local")
+        XCTAssertEqual(defaults.urlTestURL, "https://www.gstatic.com/generate_204")
+        XCTAssertEqual(defaults.bypassAPNs, true)
+        XCTAssertEqual(defaults.autoVerifyIP, true)
+        XCTAssertEqual(defaults.sendDeviceHWID, false)
+        XCTAssertEqual(defaults.settingsSchemaVersion, VPNSettings.currentSchemaVersion)
+        XCTAssertEqual(VPNSettings.currentSchemaVersion, 2)
+
+        // 2. One-time v1 -> v2 migration updates slow v1 defaults
+        let v1JSON = Data(#"{"remoteDNS":"1.1.1.1","urlTestURL":"http://cp.cloudflare.com/generate_204"}"#.utf8)
+        let migrated = try JSONDecoder().decode(VPNSettings.self, from: v1JSON)
+        XCTAssertEqual(migrated.remoteDNS, "https://dns.google/dns-query")
+        XCTAssertEqual(migrated.urlTestURL, "https://www.gstatic.com/generate_204")
+        XCTAssertEqual(migrated.settingsSchemaVersion, 2)
+
+        // Explicit v2 custom choices are preserved without re-migrating
+        let v2JSON = Data(#"{"settingsSchemaVersion":2,"remoteDNS":"1.1.1.1","urlTestURL":"http://cp.cloudflare.com/generate_204"}"#.utf8)
+        let preserved = try JSONDecoder().decode(VPNSettings.self, from: v2JSON)
+        XCTAssertEqual(preserved.remoteDNS, "1.1.1.1")
+        XCTAssertEqual(preserved.urlTestURL, "http://cp.cloudflare.com/generate_204")
+        XCTAssertEqual(preserved.settingsSchemaVersion, 2)
+
+        // 3. resetNetworkDefaults() resets network fields while preserving security/rules/HWID
+        var custom = VPNSettings()
+        custom.tunMTU = 1360
+        custom.tunStack = .gvisor
+        custom.remoteDNS = "tcp://8.8.8.8"
+        custom.bypassAPNs = false
+        custom.autoVerifyIP = false
+        custom.killSwitchEnabled = true
+        custom.onDemandEnabled = true
+        custom.appLockEnabled = true
+        custom.sendDeviceHWID = true
+        custom.customRules = [CustomRoutingRule(matchType: .domain, value: "keep.example", action: .direct, enabled: true)]
+        custom.resetNetworkDefaults()
+        XCTAssertEqual(custom.tunMTU, 0)
+        XCTAssertEqual(custom.tunStack, .system)
+        XCTAssertEqual(custom.remoteDNS, "https://dns.google/dns-query")
+        XCTAssertEqual(custom.bypassAPNs, true)
+        XCTAssertEqual(custom.autoVerifyIP, true)
+        XCTAssertEqual(custom.killSwitchEnabled, true)
+        XCTAssertEqual(custom.onDemandEnabled, true)
+        XCTAssertEqual(custom.appLockEnabled, true)
+        XCTAssertEqual(custom.sendDeviceHWID, true)
+        XCTAssertEqual(custom.customRules.count, 1)
+
+        // 4. Auto MTU (0 -> 4064) and explicit 1280...9000 preservation in generate() and normalizeRawSingBoxConfig()
+        let node = VPNNode(name: "Test", protocol: .trojan, server: "1.2.3.4", port: 443, password: "pw")
+        let rawConfig = #"{"outbounds":[{"type":"direct","tag":"direct"}]}"#
+
+        for (configuredMTU, expectedMTU) in [(0, 4064), (1280, 1280), (1360, 1360), (4064, 4064), (9000, 9000), (500, 1280), (12000, 9000)] {
+            var s = VPNSettings()
+            s.tunMTU = configuredMTU
+            let genStr = try SingBoxConfigGenerator.generate(nodes: [node], activeNodeID: node.id, settings: s)
+            let genRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(genStr.utf8)) as? [String: Any])
+            let genInbounds = try XCTUnwrap(genRoot["inbounds"] as? [[String: Any]])
+            XCTAssertEqual(genInbounds.first?["mtu"] as? Int, expectedMTU, "generate() MTU mismatch for \(configuredMTU)")
+
+            let normStr = try SingBoxConfigGenerator.normalizeRawSingBoxConfig(rawConfig, settings: s)
+            let normRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(normStr.utf8)) as? [String: Any])
+            let normInbounds = try XCTUnwrap(normRoot["inbounds"] as? [[String: Any]])
+            XCTAssertEqual(normInbounds.first?["mtu"] as? Int, expectedMTU, "normalizeRawSingBoxConfig() MTU mismatch for \(configuredMTU)")
+        }
+
+        // 5. WireGuard fallback MTU 1280 across parsers & generator + persistent_keepalive_interval == 25
+        let wgConfNoMTU = """
+        [Interface]
+        PrivateKey = privkey
+        Address = 10.7.0.2/32
+
+        [Peer]
+        PublicKey = pubkey
+        Endpoint = wg.example.com:51820
+        """
+        let confNodes = URIProtocolParsers.parseWireGuardConf(wgConfNoMTU, fallbackName: "WG-NoMTU")
+        XCTAssertEqual(confNodes.count, 1)
+        XCTAssertEqual(confNodes[0].mtu, 1280)
+
+        let wgURINoMTU = try XCTUnwrap(URIProtocolParsers.parseNode(from: "wireguard://privkey@wg.example.com:51820?publickey=pubkey#WG-URI"))
+        XCTAssertEqual(wgURINoMTU.mtu, 1280)
+        let wgURIExplicit = try XCTUnwrap(URIProtocolParsers.parseNode(from: "wireguard://privkey@wg.example.com:51820?publickey=pubkey&mtu=1380#WG-Explicit"))
+        XCTAssertEqual(wgURIExplicit.mtu, 1380)
+
+        let clashWG = """
+        proxies:
+          - name: "WG-Default"
+            type: wireguard
+            server: wg.example.com
+            port: 51820
+            private-key: priv
+            public-key: pub
+          - name: "WG-Custom"
+            type: wireguard
+            server: wg.example.com
+            port: 51820
+            private-key: priv
+            public-key: pub
+            mtu: 1380
+        """
+        let clashWGNodes = ClashYAMLParser.parse(yamlString: clashWG)
+        XCTAssertEqual(clashWGNodes.first(where: { $0.name == "WG-Default" })?.mtu, 1280)
+        XCTAssertEqual(clashWGNodes.first(where: { $0.name == "WG-Custom" })?.mtu, 1380)
+
+        let wgNilMTU = VPNNode(name: "WG-Nil", protocol: .wireguard, server: "1.2.3.4", port: 51820, privateKey: "priv", publicKey: "pub", mtu: nil)
+        let wgExplicitMTU = VPNNode(name: "WG-1380", protocol: .wireguard, server: "1.2.3.5", port: 51820, privateKey: "priv", publicKey: "pub", mtu: 1380)
+        let wgJSON = try SingBoxConfigGenerator.generate(nodes: [wgNilMTU, wgExplicitMTU], activeNodeID: wgNilMTU.id, settings: defaults)
+        let wgRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(wgJSON.utf8)) as? [String: Any])
+        let endpoints = try XCTUnwrap(wgRoot["endpoints"] as? [[String: Any]])
+        let epNil = try XCTUnwrap(endpoints.first(where: { $0["tag"] as? String == "WG-Nil" }))
+        let ep1380 = try XCTUnwrap(endpoints.first(where: { $0["tag"] as? String == "WG-1380" }))
+        XCTAssertEqual(epNil["mtu"] as? Int, 1280)
+        XCTAssertEqual(ep1380["mtu"] as? Int, 1380)
+        let epPeers = try XCTUnwrap(epNil["peers"] as? [[String: Any]])
+        XCTAssertEqual(epPeers.first?["persistent_keepalive_interval"] as? Int, 25)
+    }
+
+    func testV145DNSBoostingSniffOrderAppleOTABypassAndNTP() throws {
+        let node = VPNNode(name: "SG", protocol: .vless, server: "1.2.3.4", port: 443, uuid: "11111111-2222-3333-4444-555555555555")
+        var settings = VPNSettings()
+        settings.enableFakeIP = true
+        settings.blockQUIC = true
+        settings.bypassAPNs = true
+        settings.regionalBypass = .kh
+        settings.customBypassDomains = ["corp.local"]
+        settings.customRules = [
+            CustomRoutingRule(matchType: .domainSuffix, value: "direct.local", action: .direct, enabled: true),
+            CustomRoutingRule(matchType: .domainSuffix, value: "proxy.local", action: .proxy, enabled: true),
+        ]
+        // Empty DNS settings must fall back to Google DoH + local
+        settings.remoteDNS = "   "
+        settings.directDNS = ""
+
+        let configStr = try SingBoxConfigGenerator.generate(nodes: [node], activeNodeID: node.id, settings: settings)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(configStr.utf8)) as? [String: Any])
+
+        // DNS boosting & empty fallbacks
+        let dns = try XCTUnwrap(root["dns"] as? [String: Any])
+        XCTAssertEqual(dns["independent_cache"] as? Bool, true)
+        XCTAssertEqual(dns["cache_capacity"] as? Int, 4096)
+        let optimistic = try XCTUnwrap(dns["optimistic"] as? [String: Any])
+        XCTAssertEqual(optimistic["enabled"] as? Bool, true)
+
+        let dnsServers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+        let remoteServer = try XCTUnwrap(dnsServers.first(where: { $0["tag"] as? String == "remote" }))
+        XCTAssertEqual(remoteServer["type"] as? String, "https")
+        XCTAssertEqual(remoteServer["server"] as? String, "dns.google")
+        XCTAssertEqual(remoteServer["path"] as? String, "/dns-query")
+        let localServer = try XCTUnwrap(dnsServers.first(where: { $0["tag"] as? String == "local" }))
+        XCTAssertEqual(localServer["type"] as? String, "local")
+
+        // Verify full Apple Software Update / OTA / System bypass list
+        let requiredAppleDomains = [
+            "mesu.apple.com",
+            "gdmf.apple.com",
+            "updates.cdn-apple.com",
+            "updates-http.cdn-apple.com",
+            "appldnld.apple.com",
+            "swscan.apple.com",
+            "swcdn.apple.com",
+            "swdist.apple.com",
+            "gs.apple.com",
+            "gsa.apple.com",
+            "ocsp.apple.com",
+            "ocsp2.apple.com",
+            "xp.apple.com",
+            "configuration.apple.com",
+            "captive.apple.com",
+            "push.apple.com",
+        ]
+        for domain in requiredAppleDomains {
+            XCTAssertTrue(SingBoxConfigGenerator.appleSystemBypassDomains.contains(domain), "Missing Apple bypass domain: \(domain)")
+        }
+
+        // DNS rule ordering: direct -> Apple bypass (local, excluded from FakeIP) -> custom/regional direct -> HTTPS/SVCB -> global -> FakeIP
+        let dnsRules = try XCTUnwrap(dns["rules"] as? [[String: Any]])
+        let dnsDirectIdx = try XCTUnwrap(dnsRules.firstIndex(where: { $0["clash_mode"] as? String == "direct" }))
+        let dnsAppleIdx = try XCTUnwrap(dnsRules.firstIndex(where: {
+            ($0["domain_suffix"] as? [String]) == SingBoxConfigGenerator.appleSystemBypassDomains && $0["server"] as? String == "local"
+        }))
+        let dnsCustomDirectIdx = try XCTUnwrap(dnsRules.firstIndex(where: {
+            ($0["domain_suffix"] as? [String]) == ["direct.local"] && $0["server"] as? String == "local"
+        }))
+        let dnsBypassIdx = try XCTUnwrap(dnsRules.firstIndex(where: {
+            ($0["domain_suffix"] as? [String]) == ["corp.local"] && $0["server"] as? String == "local"
+        }))
+        let dnsRegionalCuratedIdx = try XCTUnwrap(dnsRules.firstIndex(where: {
+            ($0["domain_suffix"] as? [String]) == RegionalBypassCountry.kh.curatedBypassDomains && $0["server"] as? String == "local"
+        }))
+        let dnsHttpsIdx = try XCTUnwrap(dnsRules.firstIndex(where: {
+            ($0["query_type"] as? [String]) == ["HTTPS", "SVCB"] && $0["action"] as? String == "predefined" && $0["rcode"] as? String == "NOERROR"
+        }))
+        let dnsGlobalFakeIPIdx = try XCTUnwrap(dnsRules.firstIndex(where: {
+            $0["clash_mode"] as? String == "global" && $0["server"] as? String == "fakeip"
+        }))
+        let dnsFallbackFakeIPIdx = try XCTUnwrap(dnsRules.lastIndex(where: { $0["server"] as? String == "fakeip" }))
+
+        XCTAssertLessThan(dnsDirectIdx, dnsAppleIdx)
+        XCTAssertLessThan(dnsAppleIdx, dnsHttpsIdx)
+        XCTAssertLessThan(dnsCustomDirectIdx, dnsHttpsIdx)
+        XCTAssertLessThan(dnsBypassIdx, dnsHttpsIdx)
+        XCTAssertLessThan(dnsRegionalCuratedIdx, dnsHttpsIdx)
+        XCTAssertLessThan(dnsHttpsIdx, dnsGlobalFakeIPIdx)
+        XCTAssertLessThan(dnsAppleIdx, dnsGlobalFakeIPIdx)
+        XCTAssertLessThan(dnsAppleIdx, dnsFallbackFakeIPIdx)
+
+        // Route rule ordering: port 53 hijack -> 100ms sniff -> dns hijack -> direct -> NTP 123 -> Apple OTA + APNs 5223 -> clash_mode global
+        let route = try XCTUnwrap(root["route"] as? [String: Any])
+        let routeRules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        XCTAssertEqual(routeRules[0]["port"] as? [Int], [53])
+        XCTAssertEqual(routeRules[0]["action"] as? String, "hijack-dns")
+        XCTAssertEqual(routeRules[1]["action"] as? String, "sniff")
+        XCTAssertEqual(routeRules[1]["timeout"] as? String, "100ms")
+        XCTAssertEqual(routeRules[2]["protocol"] as? String, "dns")
+        XCTAssertEqual(routeRules[2]["action"] as? String, "hijack-dns")
+
+        XCTAssertTrue(routeRules.contains(where: { ($0["port"] as? [Int]) == [123] && $0["outbound"] as? String == "direct" }))
+        let routeAppleIdx = try XCTUnwrap(routeRules.firstIndex(where: {
+            ($0["domain_suffix"] as? [String]) == SingBoxConfigGenerator.appleSystemBypassDomains && $0["outbound"] as? String == "direct"
+        }))
+        let routeAPNsPortIdx = try XCTUnwrap(routeRules.firstIndex(where: {
+            ($0["network"] as? [String]) == ["tcp"] && ($0["port"] as? [Int]) == [5223] && $0["outbound"] as? String == "direct"
+        }))
+        let routeGlobalIdx = try XCTUnwrap(routeRules.firstIndex(where: { $0["clash_mode"] as? String == "global" }))
+        XCTAssertLessThan(routeAppleIdx, routeGlobalIdx)
+        XCTAssertLessThan(routeAPNsPortIdx, routeGlobalIdx)
+    }
+
+    func testV145CambodiaRegionalBypassCDNAndDownloadDetour() throws {
+        let expectedKHDomains = [
+            "ababank.com",
+            "acledabank.com.kh",
+            "wingbank.com.kh",
+            "canadiabank.com.kh",
+            "smart.com.kh",
+            "metfone.com.kh",
+            "cellcard.com.kh",
+            "khmer24.com",
+            "wownow.com",
+            "sabay.com",
+            "nham24.com",
+            "foodpanda.com.kh",
+            "grab.com",
+        ]
+        for domain in expectedKHDomains {
+            XCTAssertTrue(RegionalBypassCountry.kh.curatedBypassDomains.contains(domain), "Missing .kh curated domain: \(domain)")
+        }
+        XCTAssertEqual(RegionalBypassCountry.kh.countryTLDSuffix, ".kh")
+        XCTAssertEqual(
+            RegionalBypassCountry.kh.geoIPRuleSetURL,
+            "https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-kh.srs"
+        )
+
+        let node = VPNNode(name: "SG", protocol: .vless, server: "1.2.3.4", port: 443, uuid: "11111111-2222-3333-4444-555555555555")
+        var settings = VPNSettings()
+        settings.regionalBypass = .kh
+        settings.adBlockEnabled = true
+        let jsonStr = try SingBoxConfigGenerator.generate(nodes: [node], activeNodeID: node.id, settings: settings)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any])
+
+        let route = try XCTUnwrap(root["route"] as? [String: Any])
+        let ruleSets = try XCTUnwrap(route["rule_set"] as? [[String: Any]])
+        let khGeoIP = try XCTUnwrap(ruleSets.first(where: { $0["tag"] as? String == "geoip-kh" }))
+        XCTAssertEqual(khGeoIP["url"] as? String, "https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-kh.srs")
+        XCTAssertEqual(khGeoIP["download_detour"] as? String, "proxy")
+        XCTAssertEqual(khGeoIP["update_interval"] as? String, "7d")
+
+        let adsSet = try XCTUnwrap(ruleSets.first(where: { $0["tag"] as? String == "geosite-ads" }))
+        XCTAssertEqual(adsSet["url"] as? String, "https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-category-ads-all.srs")
+        XCTAssertEqual(adsSet["download_detour"] as? String, "proxy")
+
+        let routeRules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        XCTAssertTrue(routeRules.contains(where: { ($0["domain_suffix"] as? [String]) == [".kh"] && $0["outbound"] as? String == "direct" }))
+        XCTAssertTrue(routeRules.contains(where: { ($0["domain_suffix"] as? [String]) == RegionalBypassCountry.kh.curatedBypassDomains && $0["outbound"] as? String == "direct" }))
+        XCTAssertTrue(routeRules.contains(where: { ($0["rule_set"] as? [String]) == ["geoip-kh"] && $0["outbound"] as? String == "direct" }))
+
+        let dns = try XCTUnwrap(root["dns"] as? [String: Any])
+        let dnsRules = try XCTUnwrap(dns["rules"] as? [[String: Any]])
+        XCTAssertTrue(dnsRules.contains(where: { ($0["domain_suffix"] as? [String]) == [".kh"] && $0["server"] as? String == "local" }))
+        XCTAssertTrue(dnsRules.contains(where: { ($0["domain_suffix"] as? [String]) == RegionalBypassCountry.kh.curatedBypassDomains && $0["server"] as? String == "local" }))
+    }
+
+    func testV145ALPNNormalizationTCPKeepalivesSSHAndSecretRedaction() throws {
+        let entryID = UUID()
+        let nodes: [VPNNode] = [
+            VPNNode(
+                id: entryID,
+                name: "WS-EmptyALPN",
+                protocol: .vless,
+                server: "1.2.3.1",
+                port: 443,
+                uuid: "11111111-2222-3333-4444-555555555555",
+                transport: VPNTransportConfig(type: .ws, path: "/ws", host: "cdn.example.com"),
+                tls: VPNTLSConfig(enabled: true, serverName: "cdn.example.com", alpn: [])
+            ),
+            VPNNode(
+                name: "WS-H2ALPN",
+                protocol: .trojan,
+                server: "1.2.3.2",
+                port: 443,
+                password: "pw",
+                transport: VPNTransportConfig(type: .ws, path: "/ws", host: "ws.example.com"),
+                tls: VPNTLSConfig(enabled: true, serverName: "ws.example.com", alpn: ["h2", "http/1.1"])
+            ),
+            VPNNode(
+                name: "HU-H3ALPN",
+                protocol: .vless,
+                server: "1.2.3.3",
+                port: 443,
+                uuid: "11111111-2222-3333-4444-555555555555",
+                transport: VPNTransportConfig(type: .httpupgrade, path: "/up", host: "up.example.com"),
+                tls: VPNTLSConfig(enabled: true, serverName: "up.example.com", alpn: ["h3"])
+            ),
+            VPNNode(
+                name: "GRPC-H2",
+                protocol: .vless,
+                server: "1.2.3.4",
+                port: 443,
+                uuid: "11111111-2222-3333-4444-555555555555",
+                transport: VPNTransportConfig(type: .grpc, serviceName: "svc"),
+                tls: VPNTLSConfig(enabled: true, serverName: "grpc.example.com", alpn: ["h2"])
+            ),
+            VPNNode(
+                name: "Reality-NoTouch",
+                protocol: .vless,
+                server: "1.2.3.5",
+                port: 443,
+                uuid: "11111111-2222-3333-4444-555555555555",
+                transport: VPNTransportConfig(type: .ws, path: "/r"),
+                tls: VPNTLSConfig(enabled: true, serverName: "www.apple.com", alpn: ["h2"], realityPublicKey: "pbk123")
+            ),
+            VPNNode(
+                name: "Hy2-UDP",
+                protocol: .hysteria2,
+                server: "1.2.3.6",
+                port: 8443,
+                password: "pw",
+                tls: VPNTLSConfig(enabled: true, serverName: "hy.example.com")
+            ),
+            VPNNode(
+                name: "Detoured-TCP",
+                protocol: .socks,
+                server: "1.2.3.7",
+                port: 1080,
+                detourNodeID: entryID
+            ),
+            VPNNode(
+                name: "SSH-Node",
+                protocol: .ssh,
+                server: "1.2.3.8",
+                port: 22,
+                password: "ssh-secret-pass",
+                privateKey: "ssh-private-key-secret",
+                username: "tunneluser"
+            ),
+        ]
+
+        let jsonStr = try SingBoxConfigGenerator.generate(nodes: nodes, activeNodeID: entryID, settings: VPNSettings())
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any])
+        let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
+        func outbound(_ tag: String) throws -> [String: Any] {
+            try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == tag }))
+        }
+
+        // ALPN normalization for WS & HTTPUpgrade only
+        let wsEmptyTLS = try XCTUnwrap(try outbound("WS-EmptyALPN")["tls"] as? [String: Any])
+        XCTAssertEqual(wsEmptyTLS["alpn"] as? [String], ["http/1.1"])
+        let wsH2TLS = try XCTUnwrap(try outbound("WS-H2ALPN")["tls"] as? [String: Any])
+        XCTAssertEqual(wsH2TLS["alpn"] as? [String], ["http/1.1"])
+        let huH3TLS = try XCTUnwrap(try outbound("HU-H3ALPN")["tls"] as? [String: Any])
+        XCTAssertEqual(huH3TLS["alpn"] as? [String], ["http/1.1"])
+
+        let grpcTLS = try XCTUnwrap(try outbound("GRPC-H2")["tls"] as? [String: Any])
+        XCTAssertEqual(grpcTLS["alpn"] as? [String], ["h2"])
+        let realityTLS = try XCTUnwrap(try outbound("Reality-NoTouch")["tls"] as? [String: Any])
+        XCTAssertEqual(realityTLS["alpn"] as? [String], ["h2"])
+
+        // TCP keepalives on direct & TCP-capable outbounds (when detour == nil), omitted on UDP & detoured hops
+        for tag in ["direct", "WS-EmptyALPN", "WS-H2ALPN", "GRPC-H2", "SSH-Node"] {
+            XCTAssertEqual(try outbound(tag)["tcp_keep_alive"] as? String, "1m", "Missing tcp_keep_alive on \(tag)")
+            XCTAssertEqual(try outbound(tag)["tcp_keep_alive_interval"] as? String, "15s", "Missing tcp_keep_alive_interval on \(tag)")
+        }
+        for tag in ["Hy2-UDP", "Detoured-TCP"] {
+            XCTAssertNil(try outbound(tag)["tcp_keep_alive"], "Unexpected tcp_keep_alive on \(tag)")
+            XCTAssertNil(try outbound(tag)["tcp_keep_alive_interval"], "Unexpected tcp_keep_alive_interval on \(tag)")
+        }
+
+        // SSH outbound structure
+        let sshOB = try outbound("SSH-Node")
+        XCTAssertEqual(sshOB["type"] as? String, "ssh")
+        XCTAssertEqual(sshOB["user"] as? String, "tunneluser")
+
+        // redactSecrets masks WARP tokens + private_key + password + uuid
+        let secretPayload = """
+        {
+          "server": "162.159.192.1",
+          "private_key": "WARP_PRIV_KEY_SECRET",
+          "token": "WARP_BEARER_TOKEN_123",
+          "access_token": "WARP_ACCESS_TOKEN_456",
+          "license": "WARP_LICENSE_789",
+          "license_key": "WARP_LICENSE_KEY_000",
+          "client_id": "AQID"
+        }
+        """
+        let redacted = SingBoxConfigGenerator.redactSecrets(in: secretPayload)
+        XCTAssertFalse(redacted.contains("WARP_PRIV_KEY_SECRET"))
+        XCTAssertFalse(redacted.contains("WARP_BEARER_TOKEN_123"))
+        XCTAssertFalse(redacted.contains("WARP_ACCESS_TOKEN_456"))
+        XCTAssertFalse(redacted.contains("WARP_LICENSE_789"))
+        XCTAssertFalse(redacted.contains("WARP_LICENSE_KEY_000"))
+        XCTAssertFalse(redacted.contains("AQID"))
+        XCTAssertTrue(redacted.contains("162.159.192.1"))
+        XCTAssertTrue(redacted.contains("••••••••"))
+    }
+
+    func testV145UniversalLinksHappV2BoxAJKParsersHeadersAndSSRF() throws {
+        // 1. Happ deep links
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("happ://add/https://example.com/sub"),
+            .remoteSubscription(url: "https://example.com/sub", name: nil)
+        )
+        let happVLESS = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls#HappNode"
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("happ://add/\(happVLESS)"),
+            .directPayload(payload: happVLESS, name: "HappNode")
+        )
+        if case .unsupported(let routingMsg) = UniversalLinkResolver.resolve("happ://routing/onadd/eyJ0ZXN0IjoxfQ==") {
+            XCTAssertFalse(routingMsg.isEmpty)
+        } else {
+            XCTFail("Expected happ://routing/ to resolve as .unsupported")
+        }
+        for cryptLink in ["happ://crypt/abc123", "happ://crypt3/abc123", "happ://crypt5/xyz987"] {
+            if case .unsupported(let msg) = UniversalLinkResolver.resolve(cryptLink) {
+                XCTAssertTrue(msg.lowercased().contains("encrypted") || msg.lowercased().contains("happ"), "Expected clear Happ encrypted warning, got: \(msg)")
+            } else {
+                XCTFail("Expected \(cryptLink) to resolve as .unsupported")
+            }
+        }
+
+        // 2. V2Box deep links, encrypted .v2box detection, JSON arrays, and single Xray JSON
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("v2box://install-sub?url=https%3A%2F%2Fexample.com%2Fsub&name=V2Box+Sub"),
+            .remoteSubscription(url: "https://example.com/sub", name: "V2Box Sub")
+        )
+        let v2boxVLESS = "vless://11111111-2222-3333-4444-555555555555@v2.example.com:443?security=tls&sni=v2.example.com&type=ws#V2Node"
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("v2box://install-config?url=\(v2boxVLESS)"),
+            .directPayload(payload: v2boxVLESS, name: "V2Node")
+        )
+        let v2boxFileURL = URL(fileURLWithPath: "/tmp/provider.v2box")
+        XCTAssertTrue(UniversalLinkResolver.isEncryptedV2BoxFile(url: v2boxFileURL, data: Data([0x00, 0x1A, 0xFF, 0x42])))
+        XCTAssertTrue(UniversalLinkResolver.isEncryptedV2BoxFile(url: v2boxFileURL, data: Data("opaque-encrypted-blob-without-config".utf8)))
+        XCTAssertFalse(UniversalLinkResolver.isEncryptedV2BoxFile(url: v2boxFileURL, data: Data(v2boxVLESS.utf8)))
+        XCTAssertFalse(UniversalLinkResolver.isEncryptedV2BoxFile(url: URL(fileURLWithPath: "/tmp/plain.txt"), data: Data([0x00, 0x1A])))
+
+        let jsonArrayPayload = """
+        [
+          {
+            "remarks": "V2Box SG",
+            "outbounds": [
+              {
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {
+                  "vnext": [{
+                    "address": "sg.example.com",
+                    "port": 443,
+                    "users": [{ "id": "11111111-2222-3333-4444-555555555555", "flow": "xtls-rprx-vision" }]
+                  }]
+                },
+                "streamSettings": {
+                  "network": "tcp",
+                  "security": "reality",
+                  "realitySettings": { "serverName": "www.apple.com", "publicKey": "pbk123", "shortId": "ab", "fingerprint": "chrome" }
+                }
+              }
+            ]
+          },
+          {
+            "remarks": "V2Box JP",
+            "outbounds": [
+              {
+                "tag": "proxy",
+                "protocol": "trojan",
+                "settings": {
+                  "servers": [{ "address": "jp.example.com", "port": 443, "password": "secret" }]
+                },
+                "streamSettings": {
+                  "network": "ws",
+                  "security": "tls",
+                  "tlsSettings": { "serverName": "jp.example.com" },
+                  "wsSettings": { "path": "/ws?ed=2048", "headers": { "Host": "jp.example.com" } }
+                }
+              }
+            ]
+          }
+        ]
+        """
+        let arrayResult = try SubscriptionParser.parse(rawPayload: jsonArrayPayload)
+        XCTAssertEqual(arrayResult.nodes.count, 2)
+        XCTAssertNil(arrayResult.rawSingBoxConfig)
+        XCTAssertEqual(arrayResult.nodes[0].name, "V2Box SG")
+        XCTAssertEqual(arrayResult.nodes[0].protocol, .vless)
+        XCTAssertEqual(arrayResult.nodes[0].tls?.realityPublicKey, "pbk123")
+        XCTAssertEqual(arrayResult.nodes[1].name, "V2Box JP")
+        XCTAssertEqual(arrayResult.nodes[1].protocol, .trojan)
+        XCTAssertEqual(arrayResult.nodes[1].transport?.maxEarlyData, 2048)
+
+        let singleXrayJSON = """
+        {
+          "remarks": "Single Xray",
+          "outbounds": [
+            {
+              "tag": "vmess-ws",
+              "protocol": "vmess",
+              "settings": {
+                "vnext": [{ "address": "vm.example.com", "port": 443, "users": [{ "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "alterId": 0, "security": "auto" }] }]
+              },
+              "streamSettings": {
+                "network": "ws",
+                "security": "tls",
+                "tlsSettings": { "serverName": "vm.example.com" },
+                "wsSettings": { "path": "/v", "host": "vm.example.com" }
+              }
+            },
+            {
+              "tag": "wg-xray",
+              "protocol": "wireguard",
+              "settings": {
+                "secretKey": "privKey",
+                "address": ["172.16.0.2/32"],
+                "reserved": [1, 2, 3],
+                "peers": [{ "publicKey": "pubKey", "endpoint": "162.159.192.1:2408" }]
+              }
+            },
+            { "tag": "direct", "protocol": "freedom" }
+          ]
+        }
+        """
+        let xrayResult = try SubscriptionParser.parse(rawPayload: singleXrayJSON)
+        XCTAssertEqual(xrayResult.nodes.count, 2)
+        XCTAssertNil(xrayResult.rawSingBoxConfig)
+        XCTAssertEqual(xrayResult.nodes[0].protocol, .vmess)
+        XCTAssertEqual(xrayResult.nodes[1].protocol, .wireguard)
+        XCTAssertEqual(xrayResult.nodes[1].mtu, 1280)
+        XCTAssertEqual(xrayResult.nodes[1].reserved, [1, 2, 3])
+
+        // 3. AJK deep links (query, add/, import/#, std & URL-safe unpadded Base64, unrecognized warning, SSRF block)
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("ajk://import?url=https%3A%2F%2Fexample.com%2Fsub&name=AJK%20VIP"),
+            .remoteSubscription(url: "https://example.com/sub", name: "AJK VIP")
+        )
+        let ajkVLESS = "vless://11111111-2222-3333-4444-555555555555@ajk.example.com:443?security=tls#AJKNode"
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("ajk://add/\(ajkVLESS)"),
+            .directPayload(payload: ajkVLESS, name: "AJKNode")
+        )
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("ajk://import/https://example.com/sub#MyProfile"),
+            .remoteSubscription(url: "https://example.com/sub", name: "MyProfile")
+        )
+
+        let stdSubURL = "https://example.com/sub?a=1&b=2"
+        let stdB64 = Data(stdSubURL.utf8).base64EncodedString()
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("ajk://\(stdB64)"),
+            .remoteSubscription(url: stdSubURL, name: nil)
+        )
+
+        let urlSafeSubURL = "https://example.com/sub?k=foo&v=bar~bazz"
+        let urlSafeUnpadded = Data(urlSafeSubURL.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        XCTAssertTrue(urlSafeUnpadded.contains("-") && urlSafeUnpadded.contains("_") && !urlSafeUnpadded.contains("="))
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("ajk://\(urlSafeUnpadded)"),
+            .remoteSubscription(url: urlSafeSubURL, name: nil)
+        )
+
+        let ajkB64Node = Data(ajkVLESS.utf8).base64EncodedString()
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("ajk://\(ajkB64Node)"),
+            .directPayload(payload: ajkVLESS, name: "AJKNode")
+        )
+
+        if case .unsupported(let msg) = UniversalLinkResolver.resolve("ajk://encryptedOpaqueBlobXYZ!!!") {
+            XCTAssertTrue(msg.lowercased().contains("ajk"), "Expected clear AJK warning, got: \(msg)")
+        } else {
+            XCTFail("Expected unrecognized ajk:// payload to resolve as .unsupported")
+        }
+
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("ajk://import?url=http%3A%2F%2F127.0.0.1%2Fsub", enforceSSRFGuard: true),
+            .unsupported(message: "Blocked unsafe local/loopback subscription link.")
+        )
+
+        // 4. Other client deep links & direct URIs
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("sing-box://import-remote-profile?url=https%3A%2F%2Fexample.com%2Fbox.json#BoxProfile"),
+            .remoteSubscription(url: "https://example.com/box.json", name: "BoxProfile")
+        )
+        let subTargetB64 = Data("https://example.com/sub".utf8).base64EncodedString()
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("sub://\(subTargetB64)#SubName"),
+            .remoteSubscription(url: "https://example.com/sub", name: "SubName")
+        )
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("shadowrocket://add/sub://\(subTargetB64)?remark=SR+Sub"),
+            .remoteSubscription(url: "https://example.com/sub", name: "SR Sub")
+        )
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("hiddify://import/https://example.com/sub#Hiddify"),
+            .remoteSubscription(url: "https://example.com/sub", name: "Hiddify")
+        )
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("clash://install-config?url=https%3A%2F%2Fexample.com%2Fclash.yaml&name=ClashSub"),
+            .remoteSubscription(url: "https://example.com/clash.yaml", name: "ClashSub")
+        )
+        let directHY2 = "hy2://pass@hy.example.com:8443?sni=hy.example.com#DirectHY2"
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve(directHY2),
+            .directPayload(payload: directHY2, name: "DirectHY2")
+        )
+
+        // 5. Preserve '=' inside query values (ECH keys, Base64 tokens, WS paths)
+        let parsedParams = URIProtocolParsers.parseQueryParameters("security=tls&ech=AQID==&path=%2Fws%3Ftoken%3Dabc%3D%3D")
+        XCTAssertEqual(parsedParams["ech"], "AQID==")
+        XCTAssertEqual(parsedParams["path"], "/ws?token=abc==")
+
+        let eqVLESS = try XCTUnwrap(URIProtocolParsers.parseNode(
+            from: "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=example.com&type=ws&path=/ws?token=abc==&ech=AQID==#EqNode"
+        ))
+        XCTAssertEqual(eqVLESS.transport?.path, "/ws?token=abc==")
+
+        let eqWG = try XCTUnwrap(URIProtocolParsers.parseNode(
+            from: "wireguard://privKey==@wg.example.com:51820?publickey=pubKey==&reserved=AQID#WG-Eq"
+        ))
+        XCTAssertEqual(eqWG.privateKey, "privKey==")
+        XCTAssertEqual(eqWG.publicKey, "pubKey==")
+
+        // 6. Messy Telegram paste + standalone happ://routing/ & ajk:// stripping + inline body headers
+        let titleB64 = "base64:" + Data("Telegram VIP".utf8).base64EncodedString()
+        let messyPaste = """
+        \u{FEFF}#profile-title: \(titleB64)
+        #profile-update-interval: 6
+        #subscription-userinfo: upload=1024; download=2048; total=1048576; expire=1893456000
+        #fallback-url: https://backup.example.com/sub
+        #support-url: https://t.me/xenzsupport
+        #profile-web-page-url: https://xenzvpn.example.com
+        happ://routing/onadd/eyJydWxlcyI6W119
+        ajk://standalone-metadata-line
+        🔥 Fast SG Node: vless://11111111-2222-3333-4444-555555555555@sg.example.com:443?security=tls&sni=sg.example.com#SG%20Fast
+        Visit https://t.me/xenzchannel for updates
+        🚀 HK Turbo -> hy2://hy2pass@hk.example.com:8443?sni=hk.example.com#HK%20Turbo
+        """
+        let bodyMeta = SubscriptionHeaderParser.parseBodyMetadata(from: messyPaste)
+        XCTAssertEqual(bodyMeta.title, "Telegram VIP")
+        XCTAssertEqual(bodyMeta.updateIntervalHours, 6)
+        XCTAssertEqual(bodyMeta.userInfo?.upload, 1024)
+        XCTAssertEqual(bodyMeta.userInfo?.download, 2048)
+        XCTAssertEqual(bodyMeta.userInfo?.total, 1_048_576)
+        XCTAssertEqual(bodyMeta.fallbackURL, "https://backup.example.com/sub")
+        XCTAssertEqual(bodyMeta.supportURL, "https://t.me/xenzsupport")
+        XCTAssertEqual(bodyMeta.webPageURL, "https://xenzvpn.example.com")
+
+        // Header precedence over body metadata on merge
+        let mergedMeta = SubscriptionHeaderParser.parse(headers: ["profile-title": "Header Title"], bodyPayload: messyPaste)
+        XCTAssertEqual(mergedMeta.title, "Header Title")
+        XCTAssertEqual(mergedMeta.fallbackURL, "https://backup.example.com/sub")
+
+        let messyParsed = try SubscriptionParser.parse(rawPayload: messyPaste)
+        XCTAssertEqual(messyParsed.format, .uriList)
+        XCTAssertEqual(messyParsed.nodes.count, 2)
+        XCTAssertEqual(messyParsed.nodes[0].protocol, .vless)
+        XCTAssertEqual(messyParsed.nodes[1].protocol, .hysteria2)
+
+        // 7. SSRF loopback & link-local blocking after unwrapping
+        for blockedLink in [
+            "http://localhost/sub",
+            "http://127.0.0.1:8080/sub",
+            "http://[::1]/sub",
+            "http://0.0.0.0/sub",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[fe80::1]/sub",
+            "happ://add/http://127.0.0.1/sub",
+            "v2box://install-sub?url=http%3A%2F%2Flocalhost%2Fsub",
+            "sub://\(Data("http://127.0.0.1/sub".utf8).base64EncodedString())",
+        ] {
+            XCTAssertEqual(
+                UniversalLinkResolver.resolve(blockedLink, enforceSSRFGuard: true),
+                .unsupported(message: "Blocked unsafe local/loopback subscription link."),
+                "Expected SSRF block for \(blockedLink)"
+            )
+        }
+    }
+
+    func testV145WARPReservedDecodingDeepLinksChainingAndFakeIPGuard() throws {
+        // 1. WARP client_id Base64 -> 3-byte reserved decoding (standard & URL-safe)
+        XCTAssertEqual(UniversalLinkResolver.decodeWARPReserved(fromClientID: "AQID"), [1, 2, 3])
+        XCTAssertEqual(UniversalLinkResolver.decodeWARPReserved(fromClientID: "-_-_"), [251, 255, 191])
+        XCTAssertEqual(UniversalLinkResolver.decodeWARPReserved(fromClientID: "+/+/"), [251, 255, 191])
+        XCTAssertNil(UniversalLinkResolver.decodeWARPReserved(fromClientID: ""))
+        XCTAssertNil(UniversalLinkResolver.decodeWARPReserved(fromClientID: "YWJjZGVm")) // 6 bytes != 3
+
+        // 2. warp:// deep links
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("warp://auto"),
+            .warpImport(endpoint: nil, name: nil, detourTag: nil)
+        )
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("warp://162.159.192.1:2408#CF-WARP"),
+            .warpImport(endpoint: "162.159.192.1:2408", name: "CF-WARP", detourTag: nil)
+        )
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("warp://auto?detour=SG-Entry&name=WARP+Chained"),
+            .warpImport(endpoint: nil, name: "WARP Chained", detourTag: "SG-Entry")
+        )
+
+        // 3. WARP WireGuard endpoint generation: mtu 1280, reserved 3 bytes, optional detour chaining, FakeIP disabled when endpoints non-empty
+        let entryID = UUID()
+        let entryNode = VPNNode(
+            id: entryID,
+            name: "SG-Entry",
+            protocol: .vless,
+            server: "sg.example.com",
+            port: 443,
+            uuid: "11111111-2222-3333-4444-555555555555",
+            tls: VPNTLSConfig(enabled: true, serverName: "sg.example.com")
+        )
+        let reserved = try XCTUnwrap(UniversalLinkResolver.decodeWARPReserved(fromClientID: "AQID"))
+        let warpNode = VPNNode(
+            name: "CF-WARP",
+            protocol: .wireguard,
+            server: "162.159.192.1",
+            port: 2408,
+            privateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            publicKey: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+            localAddresses: ["172.16.0.2/32", "2606:4700:110::1/128"],
+            mtu: 1280,
+            reserved: reserved,
+            allowedIPs: ["0.0.0.0/0", "::/0"],
+            detourNodeID: entryID
+        )
+
+        var settings = VPNSettings()
+        settings.enableFakeIP = true
+        let configStr = try SingBoxConfigGenerator.generate(
+            nodes: [entryNode, warpNode],
+            activeNodeID: warpNode.id,
+            settings: settings
+        )
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(configStr.utf8)) as? [String: Any])
+
+        let endpoints = try XCTUnwrap(root["endpoints"] as? [[String: Any]])
+        XCTAssertEqual(endpoints.count, 1)
+        let warpEP = endpoints[0]
+        XCTAssertEqual(warpEP["type"] as? String, "wireguard")
+        XCTAssertEqual(warpEP["tag"] as? String, "CF-WARP")
+        XCTAssertEqual(warpEP["mtu"] as? Int, 1280)
+        XCTAssertEqual(warpEP["detour"] as? String, "SG-Entry")
+        XCTAssertNil(warpEP["domain_resolver"])
+
+        let peers = try XCTUnwrap(warpEP["peers"] as? [[String: Any]])
+        XCTAssertEqual(peers.first?["address"] as? String, "162.159.192.1")
+        XCTAssertEqual(peers.first?["port"] as? Int, 2408)
+        XCTAssertEqual(peers.first?["reserved"] as? [Int], [1, 2, 3])
+        XCTAssertEqual(peers.first?["persistent_keepalive_interval"] as? Int, 25)
+
+        // FakeIP must be automatically disabled when WireGuard endpoints are non-empty
+        let dns = try XCTUnwrap(root["dns"] as? [String: Any])
+        let dnsServers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+        XCTAssertFalse(dnsServers.contains(where: { $0["tag"] as? String == "fakeip" }))
+        let exp = try XCTUnwrap(root["experimental"] as? [String: Any])
+        let cacheFile = try XCTUnwrap(exp["cache_file"] as? [String: Any])
+        XCTAssertEqual(cacheFile["store_fakeip"] as? Bool, false)
+    }
+
+    func testV145ExtendedProtocolsSocks4SSHV2RayNShadowrocketVMessAndUnsupportedFormats() throws {
+        // 1. URL-safe unpadded sub://
+        let urlSafeSubURL = "https://example.com/sub?k=foo&v=bar~bazz"
+        let urlSafeUnpadded = Data(urlSafeSubURL.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("sub://\(urlSafeUnpadded)#URLSafeSub"),
+            .remoteSubscription(url: urlSafeSubURL, name: "URLSafeSub")
+        )
+
+        // 2. socks4, socks4a, socks5h, ssh URI parsing & sing-box outbound generation
+        let s4 = try XCTUnwrap(URIProtocolParsers.parseNode(from: "socks4://user4@1.2.3.4:1080#S4"))
+        XCTAssertEqual(s4.protocol, .socks)
+        XCTAssertEqual(s4.method, "4")
+        XCTAssertEqual(s4.username, "user4")
+
+        let s4a = try XCTUnwrap(URIProtocolParsers.parseNode(from: "socks4a://1.2.3.5:1080#S4A"))
+        XCTAssertEqual(s4a.protocol, .socks)
+        XCTAssertEqual(s4a.method, "4a")
+
+        let s5h = try XCTUnwrap(URIProtocolParsers.parseNode(from: "socks5h://u5:p5@1.2.3.6:1080#S5H"))
+        XCTAssertEqual(s5h.protocol, .socks)
+        XCTAssertEqual(s5h.username, "u5")
+        XCTAssertEqual(s5h.password, "p5")
+
+        let ssh = try XCTUnwrap(URIProtocolParsers.parseNode(from: "ssh://root:s3cr3t@ssh.example.com:2222#MySSH"))
+        XCTAssertEqual(ssh.protocol, .ssh)
+        XCTAssertEqual(ssh.username, "root")
+        XCTAssertEqual(ssh.password, "s3cr3t")
+        XCTAssertEqual(ssh.port, 2222)
+
+        let genStr = try SingBoxConfigGenerator.generate(nodes: [s4, s4a, s5h, ssh], activeNodeID: s4.id, settings: VPNSettings())
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(genStr.utf8)) as? [String: Any])
+        let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
+        XCTAssertEqual(outbounds.first(where: { $0["tag"] as? String == "S4" })?["version"] as? String, "4")
+        XCTAssertEqual(outbounds.first(where: { $0["tag"] as? String == "S4A" })?["version"] as? String, "4a")
+        XCTAssertEqual(outbounds.first(where: { $0["tag"] as? String == "S5H" })?["version"] as? String, "5")
+        let sshOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "MySSH" }))
+        XCTAssertEqual(sshOB["type"] as? String, "ssh")
+        XCTAssertEqual(sshOB["user"] as? String, "root")
+        XCTAssertEqual(sshOB["password"] as? String, "s3cr3t")
+
+        // 3. Clash YAML socks4/socks4a/socks5h/ssh
+        let clashExt = """
+        proxies:
+          - name: "Clash-S4"
+            type: socks4
+            server: 1.2.3.4
+            port: 1080
+          - name: "Clash-S4A"
+            type: socks4a
+            server: 1.2.3.5
+            port: 1080
+          - name: "Clash-S5H"
+            type: socks5h
+            server: 1.2.3.6
+            port: 1080
+            username: u
+            password: p
+          - name: "Clash-SSH"
+            type: ssh
+            server: ssh.example.com
+            port: 22
+            username: ops
+            password: pw
+        """
+        let clashNodes = ClashYAMLParser.parse(yamlString: clashExt)
+        XCTAssertEqual(clashNodes.count, 4)
+        XCTAssertEqual(clashNodes.first(where: { $0.name == "Clash-S4" })?.method, "4")
+        XCTAssertEqual(clashNodes.first(where: { $0.name == "Clash-S4A" })?.method, "4a")
+        XCTAssertEqual(clashNodes.first(where: { $0.name == "Clash-S5H" })?.protocol, .socks)
+        XCTAssertEqual(clashNodes.first(where: { $0.name == "Clash-SSH" })?.protocol, .ssh)
+
+        // 4. v2rayn:// Base64 VMess JSON & Shadowrocket query-style vmess://
+        let vmessJSON = #"{"v":"2","ps":"V2RayN Node","add":"vn.example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","aid":"0","net":"ws","type":"none","host":"vn.example.com","path":"/vn","tls":"tls"}"#
+        let vmessB64 = Data(vmessJSON.utf8).base64EncodedString()
+        let v2raynNode = try XCTUnwrap(URIProtocolParsers.parseNode(from: "v2rayn://\(vmessB64)"))
+        XCTAssertEqual(v2raynNode.protocol, .vmess)
+        XCTAssertEqual(v2raynNode.name, "V2RayN Node")
+        XCTAssertEqual(v2raynNode.server, "vn.example.com")
+        if case .directPayload(_, let resolvedName) = UniversalLinkResolver.resolve("v2rayn://\(vmessB64)") {
+            XCTAssertEqual(resolvedName, "V2RayN Node")
+        } else {
+            XCTFail("Expected v2rayn:// VMess JSON to resolve as .directPayload")
+        }
+
+        let srCredB64 = Data("chacha20-poly1305:11111111-2222-3333-4444-555555555555@sr.example.com:443".utf8).base64EncodedString()
+        let srURI = "vmess://\(srCredB64)?remarks=SR+VMess&obfs=websocket&path=%2Fsrws&obfsParam=%7B%22Host%22%3A%22cdn.sr.example.com%22%7D&tls=1&peer=cdn.sr.example.com"
+        let srNode = try XCTUnwrap(URIProtocolParsers.parseNode(from: srURI))
+        XCTAssertEqual(srNode.protocol, .vmess)
+        XCTAssertEqual(srNode.name, "SR VMess")
+        XCTAssertEqual(srNode.server, "sr.example.com")
+        XCTAssertEqual(srNode.security, "chacha20-poly1305")
+        XCTAssertEqual(srNode.transport?.type, .ws)
+        XCTAssertEqual(srNode.transport?.path, "/srws")
+        XCTAssertEqual(srNode.transport?.host, "cdn.sr.example.com")
+        XCTAssertEqual(srNode.tls?.enabled, true)
+        XCTAssertEqual(srNode.tls?.serverName, "cdn.sr.example.com")
+
+        // 5. Unsupported transport (xhttp / splithttp) & OpenVPN (.ovpn) warnings
+        if case .unsupported(let xhttpMsg) = UniversalLinkResolver.resolve(
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?type=xhttp&security=tls#XHTTP"
+        ) {
+            XCTAssertTrue(xhttpMsg.lowercased().contains("xhttp"))
+        } else {
+            XCTFail("Expected xhttp URI to resolve as .unsupported")
+        }
+
+        let ovpnText = """
+        client
+        dev tun
+        proto udp
+        remote vpn.example.com 1194
+        <ca>
+        -----BEGIN CERTIFICATE-----
+        TEST
+        -----END CERTIFICATE-----
+        </ca>
+        """
+        if case .unsupported(let ovpnMsg) = UniversalLinkResolver.resolve(ovpnText) {
+            XCTAssertTrue(ovpnMsg.lowercased().contains("openvpn"))
+        } else {
+            XCTFail("Expected OpenVPN config text to resolve as .unsupported")
+        }
+        if case .unsupported(let ovpnURLMsg) = UniversalLinkResolver.resolve("https://example.com/profile.ovpn") {
+            XCTAssertTrue(ovpnURLMsg.lowercased().contains("openvpn"))
+        } else {
+            XCTFail("Expected .ovpn URL to resolve as .unsupported")
+        }
     }
 }

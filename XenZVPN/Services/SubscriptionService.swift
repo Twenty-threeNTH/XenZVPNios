@@ -1,8 +1,39 @@
 import Foundation
 import Libbox
+import Security
 import XenZCore
 
-private final class SubscriptionSessionDelegate: NSObject, URLSessionTaskDelegate {
+public enum ImportSource: String, Sendable {
+    case deepLink
+    case qrCode
+    case clipboard
+    case manualURL
+    case manualText
+    case file
+}
+
+private final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let allowLocalHost: Bool
+    private let lock = NSLock()
+    private var storedPermanentRedirectURL: String?
+    private var storedSecurityBlockReason: String?
+
+    init(allowLocalHost: Bool) {
+        self.allowLocalHost = allowLocalHost
+    }
+
+    var permanentRedirectURL: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedPermanentRedirectURL
+    }
+
+    var securityBlockReason: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedSecurityBlockReason
+    }
+
     func urlSession(
         _: URLSession,
         task _: URLSessionTask,
@@ -16,6 +47,49 @@ private final class SubscriptionSessionDelegate: NSObject, URLSessionTaskDelegat
            fromScheme == "https",
            toScheme == "http"
         {
+            lock.lock()
+            storedSecurityBlockReason = "Blocked insecure HTTPS → HTTP redirect."
+            lock.unlock()
+            completionHandler(nil)
+            return
+        }
+
+        if let nextURL = request.url {
+            if !allowLocalHost && UniversalLinkResolver.isBlockedLocalHost(nextURL) {
+                lock.lock()
+                storedSecurityBlockReason = "Blocked redirect to unsafe local/loopback address."
+                lock.unlock()
+                completionHandler(nil)
+                return
+            }
+
+            if response.statusCode == 301 || response.statusCode == 308 {
+                let scheme = nextURL.scheme?.lowercased()
+                if scheme == "https" || scheme == "http" {
+                    lock.lock()
+                    storedPermanentRedirectURL = nextURL.absoluteString
+                    lock.unlock()
+                }
+            }
+        }
+
+        completionHandler(request)
+    }
+}
+
+private final class SubscriptionSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _: URLSession,
+        task _: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let fromScheme = response.url?.scheme?.lowercased(),
+           let toScheme = request.url?.scheme?.lowercased(),
+           fromScheme == "https",
+           toScheme == "http"
+        {
             completionHandler(nil)
             return
         }
@@ -23,9 +97,26 @@ private final class SubscriptionSessionDelegate: NSObject, URLSessionTaskDelegat
     }
 }
 
+private struct SubscriptionFetchOutcome {
+    let payload: String
+    let parsed: ImportResult
+    let metadata: SubscriptionHeaderMetadata
+    let permanentRedirectURL: String?
+}
+
+private struct SubscriptionFetchAttemptError: Error, LocalizedError {
+    let message: String
+    let discoveredFallbackURL: String?
+
+    var errorDescription: String? { message }
+}
+
 @MainActor
 final class SubscriptionService: ObservableObject {
     private static let maxPayloadBytes = 10 * 1024 * 1024 // 10 MB hard safety cap
+    private static let hwidKeychainService = "com.xenzvpn.ios.hwid"
+    private static let hwidKeychainAccount = "device_hwid_v1"
+    private static let fallbackURLDefaultsPrefix = "xenz.sub.fallback."
 
     @Published var subscriptions: [SubscriptionProfile] = [] {
         didSet { recomputeActiveTagMap() }
@@ -45,11 +136,13 @@ final class SubscriptionService: ObservableObject {
     private let session: URLSession
     private let sessionDelegate = SubscriptionSessionDelegate()
     private let persistenceQueue = DispatchQueue(label: "com.xenzvpn.ios.persistence", qos: .utility)
+    private let appVersion: String
     private var toastTask: Task<Void, Never>?
     private var debouncedSaveTask: Task<Void, Never>?
 
     init() {
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.4"
+        let resolvedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.5"
+        self.appVersion = resolvedVersion
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -59,7 +152,7 @@ final class SubscriptionService: ObservableObject {
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 35
         config.httpAdditionalHeaders = [
-            "User-Agent": "XenZVPN/\(appVersion) (iOS; sing-box \(LibboxVersion()))",
+            "User-Agent": "XenZVPN/\(resolvedVersion) (iOS; sing-box \(LibboxVersion()))",
         ]
         session = URLSession(configuration: config, delegate: sessionDelegate, delegateQueue: nil)
         load()
@@ -82,10 +175,24 @@ final class SubscriptionService: ObservableObject {
     }
 
     var activeNodesForConfig: [VPNNode] {
-        if let sub = activeSubscription, !sub.nodes.isEmpty {
-            return sub.nodes
+        guard let sub = activeSubscription, !sub.nodes.isEmpty else {
+            return allNodes
         }
-        return allNodes
+        var result = sub.nodes
+        var includedIDs = Set(result.map(\.id))
+        let allByID = Dictionary(allNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var pendingDetours = result.compactMap(\.detourNodeID)
+        while let targetID = pendingDetours.popLast() {
+            guard !includedIDs.contains(targetID), let targetNode = allByID[targetID] else {
+                continue
+            }
+            includedIDs.insert(targetID)
+            result.append(targetNode)
+            if let chainedID = targetNode.detourNodeID {
+                pendingDetours.append(chainedID)
+            }
+        }
+        return result
     }
 
     private func recomputeActiveTagMap() {
@@ -155,59 +262,105 @@ final class SubscriptionService: ObservableObject {
         save()
     }
 
-    func addRemoteSubscription(urlString: String, customName: String?) async throws {
+    // MARK: - Universal Import
+
+    func importUniversalInput(_ raw: String, customName: String? = nil, source: ImportSource) async throws {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            let err = makeError("Import input is empty.", code: 400)
+            showToast(err.localizedDescription)
+            throw err
+        }
+
+        let target = UniversalLinkResolver.resolve(trimmed, enforceSSRFGuard: source == .deepLink)
+        let overrideName = customName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+
+        switch target {
+        case .remoteSubscription(let urlString, let resolvedName):
+            try await addRemoteSubscription(
+                urlString: urlString,
+                customName: overrideName ?? resolvedName,
+                allowLocalHost: source != .deepLink
+            )
+
+        case .directPayload(let payload, let resolvedName):
+            let name = overrideName ?? resolvedName ?? defaultImportName(for: source)
+            try importPayload(payload, name: name)
+
+        case .warpImport(let endpoint, let resolvedName, let detourTag):
+            isRefreshing = true
+            defer { isRefreshing = false }
+
+            let credentials = try await WARPRegistrationService.shared.loadOrRegisterAccount()
+            let parsedEndpoint = WARPRegistrationService.parseEndpoint(endpoint)
+            let detourNodeID = resolveDetourNodeID(forTag: detourTag)
+            let node = WARPRegistrationService.shared.makeNode(
+                from: credentials,
+                endpoint: parsedEndpoint.host,
+                port: parsedEndpoint.port,
+                name: overrideName ?? resolvedName,
+                detourNodeID: detourNodeID
+            )
+            appendManualNodes([node], groupName: "Cloudflare WARP")
+            showToast("Added \"\(node.name)\"")
+
+        case .unsupported(let message):
+            showToast(message)
+            throw makeError(message, code: 422)
+        }
+    }
+
+    func addRemoteSubscription(
+        urlString: String,
+        customName: String?,
+        allowLocalHost: Bool = true
+    ) async throws {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = validateSubscriptionURL(trimmed, allowLocalHost: true) else {
-            throw NSError(domain: "SubscriptionService", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Please enter a valid http:// or https:// subscription URL.",
-            ])
+        guard let url = validateSubscriptionURL(trimmed, allowLocalHost: allowLocalHost) else {
+            throw makeError(
+                allowLocalHost
+                    ? "Please enter a valid http:// or https:// subscription URL."
+                    : "Blocked unsafe local/loopback subscription link.",
+                code: 1
+            )
         }
 
         isRefreshing = true
         defer { isRefreshing = false }
 
-        let (data, response) = try await session.data(from: url)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw NSError(domain: "SubscriptionService", code: code, userInfo: [
-                NSLocalizedDescriptionKey: "Subscription server returned HTTP \(code).",
-            ])
-        }
-        guard data.count <= Self.maxPayloadBytes else {
-            throw NSError(domain: "SubscriptionService", code: 413, userInfo: [
-                NSLocalizedDescriptionKey: "Subscription payload exceeds the 10 MB safety limit.",
-            ])
-        }
-        guard let payload = String(data: data, encoding: .utf8), !payload.isEmpty else {
-            throw NSError(domain: "SubscriptionService", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "Received an empty or non-UTF8 response from the subscription URL.",
-            ])
-        }
-
-        let headers = SubscriptionHeaderParser.parse(headers: http.allHeaderFields)
         let subID = UUID()
-        let fallbackName = customName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
-            ?? headers.title
+        let initialFallbackName = customName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             ?? url.host
             ?? "Subscription"
-        let parsed = try await Task.detached(priority: .userInitiated) {
-            try SubscriptionParser.parse(rawPayload: payload, fallbackName: fallbackName, subscriptionID: subID)
-        }.value
+
+        let outcome = try await fetchWithFallback(
+            primaryURL: url,
+            cachedFallbackURLString: nil,
+            fallbackName: initialFallbackName,
+            subscriptionID: subID,
+            allowLocalHost: allowLocalHost
+        )
+
+        let resolvedName = customName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            ?? outcome.metadata.title
+            ?? initialFallbackName
+        let persistedURL = outcome.permanentRedirectURL ?? trimmed
 
         let profile = SubscriptionProfile(
             id: subID,
-            name: customName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? headers.title ?? fallbackName,
-            url: trimmed,
-            autoUpdateIntervalHours: headers.updateIntervalHours ?? 24,
+            name: resolvedName,
+            url: persistedURL,
+            autoUpdateIntervalHours: outcome.metadata.updateIntervalHours ?? 24,
             lastUpdated: Date(),
-            userInfo: headers.userInfo,
-            nodes: parsed.nodes,
-            rawSingBoxConfig: parsed.rawSingBoxConfig,
+            userInfo: outcome.metadata.userInfo,
+            nodes: outcome.parsed.nodes,
+            rawSingBoxConfig: outcome.parsed.rawSingBoxConfig,
             useRawConfig: false,
-            webPageURL: headers.webPageURL,
-            supportURL: headers.supportURL
+            webPageURL: outcome.metadata.webPageURL,
+            supportURL: outcome.metadata.supportURL
         )
 
+        persistFallbackURL(outcome.metadata.fallbackURL, for: subID)
         subscriptions.insert(profile, at: 0)
         activeSubscriptionID = profile.id
         activeNodeID = profile.nodes.first?.id
@@ -223,37 +376,19 @@ final class SubscriptionService: ObservableObject {
             return
         }
         let fallbackName = subscriptions[initialIdx].name
+        let cachedFallback = loadFallbackURL(for: profileID)
 
         isRefreshing = true
         defer { isRefreshing = false }
 
         do {
-            let (data, response) = try await session.data(from: url)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-                throw NSError(domain: "SubscriptionService", code: code, userInfo: [
-                    NSLocalizedDescriptionKey: "HTTP \(code)",
-                ])
-            }
-            guard data.count <= Self.maxPayloadBytes else {
-                throw NSError(domain: "SubscriptionService", code: 413, userInfo: [
-                    NSLocalizedDescriptionKey: "Payload exceeds 10 MB limit",
-                ])
-            }
-            guard let payload = String(data: data, encoding: .utf8) else {
-                throw NSError(domain: "SubscriptionService", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "Invalid UTF-8 response",
-                ])
-            }
-
-            let headers = SubscriptionHeaderParser.parse(headers: http.allHeaderFields)
-            let parsed = try await Task.detached(priority: .userInitiated) {
-                try SubscriptionParser.parse(
-                    rawPayload: payload,
-                    fallbackName: fallbackName,
-                    subscriptionID: profileID
-                )
-            }.value
+            let outcome = try await fetchWithFallback(
+                primaryURL: url,
+                cachedFallbackURLString: cachedFallback,
+                fallbackName: fallbackName,
+                subscriptionID: profileID,
+                allowLocalHost: true
+            )
 
             // Re-resolve index after await so concurrent add/delete never causes stale index crashes
             guard let idx = subscriptions.firstIndex(where: { $0.id == profileID }) else { return }
@@ -265,7 +400,7 @@ final class SubscriptionService: ObservableObject {
                 },
                 uniquingKeysWith: { first, _ in first }
             )
-            let updatedNodes = parsed.nodes.map { node -> VPNNode in
+            let updatedNodes = outcome.parsed.nodes.map { node -> VPNNode in
                 var copy = node
                 copy.latencyMs = previousLatencies["\(node.server):\(node.port):\(node.name)"]
                 return copy
@@ -273,21 +408,25 @@ final class SubscriptionService: ObservableObject {
 
             let previousActiveKey = activeNode.map { "\($0.server):\($0.port):\($0.name)" }
             subscriptions[idx].nodes = updatedNodes
-            subscriptions[idx].rawSingBoxConfig = parsed.rawSingBoxConfig
+            subscriptions[idx].rawSingBoxConfig = outcome.parsed.rawSingBoxConfig
             subscriptions[idx].lastUpdated = Date()
             subscriptions[idx].lastError = nil
-            if let userInfo = headers.userInfo {
+            if let permanentRedirect = outcome.permanentRedirectURL {
+                subscriptions[idx].url = permanentRedirect
+            }
+            if let userInfo = outcome.metadata.userInfo {
                 subscriptions[idx].userInfo = userInfo
             }
-            if let interval = headers.updateIntervalHours {
+            if let interval = outcome.metadata.updateIntervalHours {
                 subscriptions[idx].autoUpdateIntervalHours = interval
             }
-            if let web = headers.webPageURL {
+            if let web = outcome.metadata.webPageURL {
                 subscriptions[idx].webPageURL = web
             }
-            if let support = headers.supportURL {
+            if let support = outcome.metadata.supportURL {
                 subscriptions[idx].supportURL = support
             }
+            persistFallbackURL(outcome.metadata.fallbackURL, for: profileID)
 
             if activeSubscriptionID == profileID {
                 if let previousActiveKey,
@@ -327,37 +466,74 @@ final class SubscriptionService: ObservableObject {
     func importPayload(_ payload: String, name: String = "Imported Profile") throws {
         let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.utf8.count <= Self.maxPayloadBytes else {
-            throw NSError(domain: "SubscriptionService", code: 413, userInfo: [
-                NSLocalizedDescriptionKey: "Imported configuration exceeds the 10 MB safety limit.",
-            ])
+            throw makeError("Imported configuration exceeds the 10 MB safety limit.", code: 413)
         }
-        let subID = UUID()
-        let parsed = try SubscriptionParser.parse(rawPayload: trimmed, fallbackName: name, subscriptionID: subID)
 
-        if parsed.nodes.count == 1 && parsed.format == .uriList {
-            appendManualNodes(parsed.nodes, groupName: name)
+        let bodyMeta = SubscriptionHeaderParser.parseBodyMetadata(from: trimmed)
+        let effectiveName: String = {
+            if let metaTitle = bodyMeta.title?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty,
+               name == "Imported Profile" || name == "Clipboard Import" || name == "QR Import" || name == "Manual Import"
+            {
+                return metaTitle
+            }
+            return name
+        }()
+
+        let subID = UUID()
+        let parsed = try SubscriptionParser.parse(rawPayload: trimmed, fallbackName: effectiveName, subscriptionID: subID)
+
+        if parsed.nodes.count == 1 && parsed.format == .uriList && bodyMeta.userInfo == nil {
+            appendManualNodes(parsed.nodes, groupName: effectiveName)
             showToast("Imported \(parsed.nodes[0].name)")
             return
         }
 
         let profile = SubscriptionProfile(
             id: subID,
-            name: name,
+            name: effectiveName,
             url: nil,
-            autoUpdateIntervalHours: nil,
+            autoUpdateIntervalHours: bodyMeta.updateIntervalHours,
             lastUpdated: Date(),
-            userInfo: nil,
+            userInfo: bodyMeta.userInfo,
             nodes: parsed.nodes,
-            rawSingBoxConfig: parsed.rawSingBoxConfig
+            rawSingBoxConfig: parsed.rawSingBoxConfig,
+            webPageURL: bodyMeta.webPageURL,
+            supportURL: bodyMeta.supportURL
         )
+        persistFallbackURL(bodyMeta.fallbackURL, for: subID)
         subscriptions.insert(profile, at: 0)
         activeSubscriptionID = profile.id
         activeNodeID = profile.nodes.first?.id
         save()
-        showToast("Imported \"\(name)\" (\(parsed.nodes.count) nodes)")
+        showToast("Imported \"\(effectiveName)\" (\(parsed.nodes.count) nodes)")
     }
 
     func importFromFile(url: URL) throws {
+        let (text, fallbackName) = try readValidatedImportFile(url: url)
+        let resolved = UniversalLinkResolver.resolve(text, enforceSSRFGuard: false)
+        switch resolved {
+        case .directPayload(let payload, let resolvedName):
+            try importPayload(payload, name: resolvedName ?? fallbackName)
+        case .unsupported(let message):
+            throw makeError(message, code: 422)
+        case .remoteSubscription, .warpImport:
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.importUniversalInput(text, customName: fallbackName, source: .file)
+                } catch {
+                    self.showToast("Import failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func importFromFileAsync(url: URL) async throws {
+        let (text, fallbackName) = try readValidatedImportFile(url: url)
+        try await importUniversalInput(text, customName: fallbackName, source: .file)
+    }
+
+    private func readValidatedImportFile(url: URL) throws -> (text: String, fallbackName: String) {
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
             if accessed {
@@ -365,23 +541,23 @@ final class SubscriptionService: ObservableObject {
             }
         }
         if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > Self.maxPayloadBytes {
-            throw NSError(domain: "SubscriptionService", code: 413, userInfo: [
-                NSLocalizedDescriptionKey: "Configuration file exceeds the 10 MB safety limit.",
-            ])
+            throw makeError("Configuration file exceeds the 10 MB safety limit.", code: 413)
         }
         let data = try Data(contentsOf: url)
         guard data.count <= Self.maxPayloadBytes else {
-            throw NSError(domain: "SubscriptionService", code: 413, userInfo: [
-                NSLocalizedDescriptionKey: "Configuration file exceeds the 10 MB safety limit.",
-            ])
+            throw makeError("Configuration file exceeds the 10 MB safety limit.", code: 413)
         }
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw NSError(domain: "SubscriptionService", code: 3, userInfo: [
-                NSLocalizedDescriptionKey: "Unable to read file as UTF-8 text.",
-            ])
+        if UniversalLinkResolver.isEncryptedV2BoxFile(url: url, data: data) {
+            throw makeError(
+                "Encrypted .v2box backups cannot be decrypted by third-party apps. Export as a standard subscription URL, URI list, or sing-box JSON instead.",
+                code: 422
+            )
+        }
+        guard let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw makeError("Unable to read file as UTF-8 text.", code: 3)
         }
         let name = url.deletingPathExtension().lastPathComponent
-        try importPayload(text, name: name.isEmpty ? "Imported File" : name)
+        return (text, name.isEmpty ? "Imported File" : name)
     }
 
     func addManualNode(_ node: VPNNode) {
@@ -483,9 +659,10 @@ final class SubscriptionService: ObservableObject {
 
     func saveBackupToiCloud(password: String) throws -> URL {
         guard let url = iCloudBackupURL() else {
-            throw NSError(domain: "SubscriptionService", code: 404, userInfo: [
-                NSLocalizedDescriptionKey: "iCloud container is unavailable on this build. Use Export Backup to save directly to iCloud Drive in Files.",
-            ])
+            throw makeError(
+                "iCloud container is unavailable on this build. Use Export Backup to save directly to iCloud Drive in Files.",
+                code: 404
+            )
         }
         let encrypted = try exportEncryptedBackup(password: password)
         try encrypted.write(to: url, options: [.atomic])
@@ -497,6 +674,7 @@ final class SubscriptionService: ObservableObject {
             subscriptions.filter { $0.id == id }.flatMap(\.nodes).map(\.id)
         )
         subscriptions.removeAll { $0.id == id }
+        UserDefaults.standard.removeObject(forKey: Self.fallbackURLDefaultsPrefix + id.uuidString)
         clearDanglingDetours(removedIDs: removedNodeIDs)
         normalizeSelection()
         save()
@@ -569,14 +747,12 @@ final class SubscriptionService: ObservableObject {
                 for sIdx in updated.indices where updated[sIdx].id == activeSub.id {
                     for nIdx in updated[sIdx].nodes.indices {
                         let nodeID = updated[sIdx].nodes[nIdx].id
-                        if let tag = tagMap[nodeID],
-                           let ms = delays[tag],
-                           ms > 0,
-                           ms <= TunnelCommandClient.maxValidDelayMs
-                        {
-                            updated[sIdx].nodes[nIdx].latencyMs = ms
-                        } else {
-                            updated[sIdx].nodes[nIdx].latencyMs = -1
+                        if let tag = tagMap[nodeID], let ms = delays[tag] {
+                            if ms > 0 && ms <= TunnelCommandClient.maxValidDelayMs {
+                                updated[sIdx].nodes[nIdx].latencyMs = ms
+                            } else {
+                                updated[sIdx].nodes[nIdx].latencyMs = -1
+                            }
                         }
                     }
                 }
@@ -651,31 +827,273 @@ final class SubscriptionService: ObservableObject {
     }
 
     func handleDeepLink(_ url: URL) async {
-        let scheme = url.scheme?.lowercased() ?? ""
         if url.isFileURL {
             do {
-                try importFromFile(url: url)
+                try await importFromFileAsync(url: url)
             } catch {
                 showToast("Import failed: \(error.localizedDescription)")
             }
             return
         }
+        do {
+            try await importUniversalInput(url.absoluteString, source: .deepLink)
+        } catch {
+            showToast("Import failed: \(error.localizedDescription)")
+        }
+    }
 
-        if scheme == "xenzvpn" || scheme == "sing-box" {
-            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            if let subURL = comps?.queryItems?.first(where: { $0.name.lowercased() == "url" })?.value {
-                // Guard deep-link imports against SSRF to loopback / link-local hosts
-                guard validateSubscriptionURL(subURL, allowLocalHost: false) != nil else {
-                    showToast("Blocked unsafe subscription link")
-                    return
-                }
-                let name = comps?.queryItems?.first(where: { $0.name.lowercased() == "name" })?.value
-                do {
-                    try await addRemoteSubscription(urlString: subURL, customName: name)
-                } catch {
-                    showToast("Subscription import failed: \(error.localizedDescription)")
+    // MARK: - Remote Fetch Pipeline (UA Fallback, Redirect Persistence, HWID, Fallback URL)
+
+    private func userAgentFallbackChain() -> [String] {
+        [
+            "XenZVPN/\(appVersion) (iOS; sing-box \(LibboxVersion()))",
+            "Happ/3.0",
+            "V2Box/10.2.0",
+            "v2rayNG/1.9.0",
+            "Shadowrocket/2100",
+            "clash-verge/v2.0.0",
+        ]
+    }
+
+    private func fetchWithFallback(
+        primaryURL: URL,
+        cachedFallbackURLString: String?,
+        fallbackName: String,
+        subscriptionID: UUID,
+        allowLocalHost: Bool
+    ) async throws -> SubscriptionFetchOutcome {
+        do {
+            return try await fetchAndParseSingleURL(
+                url: primaryURL,
+                fallbackName: fallbackName,
+                subscriptionID: subscriptionID,
+                allowLocalHost: allowLocalHost
+            )
+        } catch {
+            let discoveredFallback = (error as? SubscriptionFetchAttemptError)?.discoveredFallbackURL
+            let candidateFallback = discoveredFallback ?? cachedFallbackURLString
+            if let candidateFallback,
+               let fallbackURL = validateSubscriptionURL(candidateFallback, allowLocalHost: allowLocalHost),
+               fallbackURL.absoluteString.caseInsensitiveCompare(primaryURL.absoluteString) != .orderedSame
+            {
+                // Block HTTPS -> HTTP downgrade when jumping to a fallback URL
+                let isDowngrade = (primaryURL.scheme?.lowercased() == "https" && fallbackURL.scheme?.lowercased() == "http")
+                if !isDowngrade {
+                    return try await fetchAndParseSingleURL(
+                        url: fallbackURL,
+                        fallbackName: fallbackName,
+                        subscriptionID: subscriptionID,
+                        allowLocalHost: allowLocalHost
+                    )
                 }
             }
+            throw error
+        }
+    }
+
+    private func fetchAndParseSingleURL(
+        url: URL,
+        fallbackName: String,
+        subscriptionID: UUID,
+        allowLocalHost: Bool
+    ) async throws -> SubscriptionFetchOutcome {
+        let userAgents = userAgentFallbackChain()
+        let sendHWID = settings.sendDeviceHWID
+        let hwidValue = sendHWID ? loadOrCreateDeviceHWID() : nil
+        let osVersion = Self.osVersionString()
+        let deviceModel = DeviceHardwareInfo.machineIdentifier()
+
+        var discoveredFallbackURL: String?
+        var lastErrorMessage = "Failed to fetch subscription."
+
+        for userAgent in userAgents {
+            var request = URLRequest(url: url, timeoutInterval: 20)
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("*/*", forHTTPHeaderField: "Accept")
+            if let hwidValue {
+                request.setValue(hwidValue, forHTTPHeaderField: "x-hwid")
+                request.setValue("iOS", forHTTPHeaderField: "x-device-os")
+                request.setValue(osVersion, forHTTPHeaderField: "x-ver-os")
+                request.setValue(deviceModel, forHTTPHeaderField: "x-device-model")
+            }
+
+            let redirectDelegate = FetchRedirectDelegate(allowLocalHost: allowLocalHost)
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request, delegate: redirectDelegate)
+            } catch {
+                if let blockReason = redirectDelegate.securityBlockReason {
+                    throw makeError(blockReason, code: 403)
+                }
+                throw SubscriptionFetchAttemptError(
+                    message: error.localizedDescription,
+                    discoveredFallbackURL: discoveredFallbackURL
+                )
+            }
+
+            if let blockReason = redirectDelegate.securityBlockReason {
+                throw makeError(blockReason, code: 403)
+            }
+
+            guard let http = response as? HTTPURLResponse else {
+                throw SubscriptionFetchAttemptError(
+                    message: "Received an invalid HTTP response from the subscription server.",
+                    discoveredFallbackURL: discoveredFallbackURL
+                )
+            }
+
+            let headerOnlyMeta = SubscriptionHeaderParser.parse(headers: http.allHeaderFields)
+            if let fb = headerOnlyMeta.fallbackURL, !fb.isEmpty {
+                discoveredFallbackURL = fb
+            }
+
+            if http.statusCode == 403 || http.statusCode == 406 {
+                lastErrorMessage = "Subscription server returned HTTP \(http.statusCode)."
+                continue
+            }
+
+            guard (200...299).contains(http.statusCode) else {
+                throw SubscriptionFetchAttemptError(
+                    message: "Subscription server returned HTTP \(http.statusCode).",
+                    discoveredFallbackURL: discoveredFallbackURL
+                )
+            }
+
+            guard data.count <= Self.maxPayloadBytes else {
+                throw makeError("Subscription payload exceeds the 10 MB safety limit.", code: 413)
+            }
+
+            if UniversalLinkResolver.isEncryptedV2BoxFile(url: url, data: data) {
+                throw makeError(
+                    "Encrypted .v2box payloads cannot be decrypted by third-party apps. Use a standard subscription URL instead.",
+                    code: 422
+                )
+            }
+
+            guard let payload = String(data: data, encoding: .utf8),
+                  !payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                lastErrorMessage = "Received an empty or non-UTF8 response from the subscription URL."
+                continue
+            }
+
+            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            let leading = payload.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80).lowercased()
+            let isHTML = contentType.contains("text/html")
+                || leading.hasPrefix("<!doctype html")
+                || leading.hasPrefix("<html")
+            if isHTML {
+                lastErrorMessage = "Subscription server returned an HTML page instead of VPN profiles."
+                continue
+            }
+
+            let mergedMeta = SubscriptionHeaderParser.parse(headers: http.allHeaderFields, bodyPayload: payload)
+            if let fb = mergedMeta.fallbackURL, !fb.isEmpty {
+                discoveredFallbackURL = fb
+            }
+
+            let parseName = mergedMeta.title ?? fallbackName
+            do {
+                let parsed = try await Task.detached(priority: .userInitiated) {
+                    try SubscriptionParser.parse(rawPayload: payload, fallbackName: parseName, subscriptionID: subscriptionID)
+                }.value
+
+                if !parsed.nodes.isEmpty || parsed.rawSingBoxConfig != nil {
+                    return SubscriptionFetchOutcome(
+                        payload: payload,
+                        parsed: parsed,
+                        metadata: mergedMeta,
+                        permanentRedirectURL: redirectDelegate.permanentRedirectURL
+                    )
+                }
+                lastErrorMessage = "Subscription returned 0 valid VPN nodes."
+            } catch {
+                lastErrorMessage = error.localizedDescription
+            }
+        }
+
+        throw SubscriptionFetchAttemptError(
+            message: lastErrorMessage,
+            discoveredFallbackURL: discoveredFallbackURL
+        )
+    }
+
+    private func loadOrCreateDeviceHWID() -> String {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.hwidKeychainService,
+            kSecAttrAccount as String: Self.hwidKeychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+           let data = item as? Data,
+           let existing = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty
+        {
+            return existing
+        }
+
+        let generated = UUID().uuidString.lowercased()
+        if let data = generated.data(using: .utf8) {
+            let base: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.hwidKeychainService,
+                kSecAttrAccount as String: Self.hwidKeychainAccount,
+            ]
+            SecItemDelete(base as CFDictionary)
+            var addQuery = base
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(addQuery as CFDictionary, nil)
+        }
+        return generated
+    }
+
+    private static func osVersionString() -> String {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        if v.patchVersion > 0 {
+            return "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+        }
+        return "\(v.majorVersion).\(v.minorVersion)"
+    }
+
+    private func persistFallbackURL(_ urlString: String?, for subscriptionID: UUID) {
+        let key = Self.fallbackURLDefaultsPrefix + subscriptionID.uuidString
+        if let trimmed = urlString?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            UserDefaults.standard.set(trimmed, forKey: key)
+        }
+    }
+
+    private func loadFallbackURL(for subscriptionID: UUID) -> String? {
+        UserDefaults.standard.string(forKey: Self.fallbackURLDefaultsPrefix + subscriptionID.uuidString)
+    }
+
+    private func resolveDetourNodeID(forTag detourTag: String?) -> UUID? {
+        guard let raw = detourTag?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower == "active" || lower == "proxy" || lower == "current" {
+            return activeNode?.id
+        }
+        if let tagMatch = activeOutboundTagMap.first(where: { $0.value.caseInsensitiveCompare(raw) == .orderedSame })?.key {
+            return tagMatch
+        }
+        return allNodes.first(where: { $0.name.caseInsensitiveCompare(raw) == .orderedSame })?.id
+    }
+
+    private func defaultImportName(for source: ImportSource) -> String {
+        switch source {
+        case .deepLink: return "Imported Link"
+        case .qrCode: return "QR Import"
+        case .clipboard: return "Clipboard Import"
+        case .manualURL: return "Subscription"
+        case .manualText: return "Manual Import"
+        case .file: return "Imported File"
         }
     }
 
@@ -689,12 +1107,8 @@ final class SubscriptionService: ObservableObject {
             return nil
         }
 
-        if !allowLocalHost {
-            if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0"
-                || host.hasPrefix("169.254.") || host.hasPrefix("fe80:")
-            {
-                return nil
-            }
+        if !allowLocalHost && UniversalLinkResolver.isBlockedLocalHost(url) {
+            return nil
         }
         return url
     }
@@ -757,6 +1171,12 @@ final class SubscriptionService: ObservableObject {
                 self?.toastMessage = nil
             }
         }
+    }
+
+    private func makeError(_ message: String, code: Int) -> NSError {
+        NSError(domain: "SubscriptionService", code: code, userInfo: [
+            NSLocalizedDescriptionKey: message,
+        ])
     }
 }
 

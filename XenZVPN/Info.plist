@@ -51,6 +51,36 @@
 			<array>
 				<string>xenzvpn</string>
 				<string>sing-box</string>
+				<string>v2box</string>
+				<string>happ</string>
+				<string>ajk</string>
+				<string>warp</string>
+				<string>sub</string>
+				<string>shadowrocket</string>
+				<string>v2ray</string>
+				<string>v2rayn</string>
+				<string>v2rayng</string>
+				<string>v2raytun</string>
+				<string>clash</string>
+				<string>clashmeta</string>
+				<string>streisand</string>
+				<string>hiddify</string>
+				<string>karing</string>
+				<string>nekobox</string>
+				<string>vless</string>
+				<string>vmess</string>
+				<string>trojan</string>
+				<string>ss</string>
+				<string>hy2</string>
+				<string>hysteria2</string>
+				<string>tuic</string>
+				<string>wg</string>
+				<string>wireguard</string>
+				<string>anytls</string>
+				<string>shadowtls</string>
+				<string>socks</string>
+				<string>socks5</string>
+				<string>ssh</string>
 			</array>
 		</dict>
 	</array>
@@ -65,6 +95,8 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>XenZVPN uses the camera to scan QR codes for importing VPN server configurations and subscription links.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>XenZVPN accesses your photo library to decode QR codes from screenshots and saved images.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>XenZVPN uses Face ID to protect your VPN profiles, server credentials, and configuration secrets.</string>
 	<key>NSSupportsLiveActivities</key>

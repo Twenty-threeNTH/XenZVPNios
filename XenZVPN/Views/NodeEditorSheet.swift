@@ -52,13 +52,14 @@ struct NodeEditorSheet: View {
     @State private var grpcServiceName = ""
     @State private var wsEarlyData = ""
 
-    // WireGuard
+    // WireGuard / SSH key
     @State private var wgPrivateKey = ""
     @State private var wgPublicKey = ""
     @State private var wgPSK = ""
     @State private var wgAddress = "10.0.0.2/32"
-    @State private var wgMTU = "1380"
+    @State private var wgMTU = "1280"
     @State private var wgReserved = ""
+    @State private var sshPrivateKey = ""
 
     // Proxy Chaining (Detour)
     @State private var detourNodeID: UUID?
@@ -90,7 +91,7 @@ struct NodeEditorSheet: View {
     }
 
     private var supportsTLS: Bool {
-        selectedProtocol != .shadowsocks && selectedProtocol != .wireguard && selectedProtocol != .socks
+        selectedProtocol != .shadowsocks && selectedProtocol != .wireguard && selectedProtocol != .socks && selectedProtocol != .ssh
     }
 
     private var requiresTLS: Bool {
@@ -134,7 +135,7 @@ struct NodeEditorSheet: View {
                         TextField("Local Address (10.0.0.2/32)", text: $wgAddress)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        TextField("MTU (1380)", text: $wgMTU)
+                        TextField("MTU (1280)", text: $wgMTU)
                             .keyboardType(.numberPad)
                         TextField("Reserved (optional, e.g. 1,2,3 or Base64)", text: $wgReserved)
                             .textInputAutocapitalization(.never)
@@ -205,8 +206,8 @@ struct NodeEditorSheet: View {
                     .autocorrectionDisabled()
                     .font(.subheadline.monospaced())
             }
-            if selectedProtocol == .socks || selectedProtocol == .http {
-                TextField("Username (optional)", text: $username)
+            if selectedProtocol == .socks || selectedProtocol == .http || selectedProtocol == .ssh {
+                TextField(selectedProtocol == .ssh ? "Username" : "Username (optional)", text: $username)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
@@ -227,16 +228,22 @@ struct NodeEditorSheet: View {
             if selectedProtocol == .trojan || selectedProtocol == .shadowsocks ||
                 selectedProtocol == .hysteria2 || selectedProtocol == .tuic ||
                 selectedProtocol == .anytls || (selectedProtocol == .shadowtls && shadowTLSVersion >= 2) ||
-                selectedProtocol == .socks || selectedProtocol == .http
+                selectedProtocol == .socks || selectedProtocol == .http || selectedProtocol == .ssh
             {
                 TextField(
-                    (selectedProtocol == .socks || selectedProtocol == .http || selectedProtocol == .shadowtls)
+                    (selectedProtocol == .socks || selectedProtocol == .http || selectedProtocol == .shadowtls || selectedProtocol == .ssh)
                         ? "Password (optional)"
                         : "Password",
                     text: $password
                 )
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+            }
+            if selectedProtocol == .ssh {
+                TextField("Private Key (optional, PEM)", text: $sshPrivateKey)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption.monospaced())
             }
             if selectedProtocol == .shadowsocks {
                 TextField("Cipher Method (aes-256-gcm)", text: $method)
@@ -385,11 +392,12 @@ struct NodeEditorSheet: View {
         grpcServiceName = node.transport?.serviceName ?? ""
         wsEarlyData = node.transport?.maxEarlyData.map(String.init) ?? ""
 
-        wgPrivateKey = node.privateKey ?? ""
+        wgPrivateKey = node.protocol == .wireguard ? (node.privateKey ?? "") : ""
+        sshPrivateKey = node.protocol == .ssh ? (node.privateKey ?? "") : ""
         wgPublicKey = node.publicKey ?? ""
         wgPSK = node.preSharedKey ?? ""
         wgAddress = node.localAddresses?.joined(separator: ", ") ?? "10.0.0.2/32"
-        wgMTU = String(node.mtu ?? 1380)
+        wgMTU = String(node.mtu ?? 1280)
         wgReserved = node.reserved?.map(String.init).joined(separator: ",") ?? ""
         detourNodeID = node.detourNodeID
     }
@@ -456,6 +464,7 @@ struct NodeEditorSheet: View {
         let cleanHeartbeat = heartbeat.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanIdleCheck = idleCheckInterval.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanIdleTimeout = idleTimeout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSSHPrivateKey = sshPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let keepPassword = selectedProtocol != .wireguard && !(selectedProtocol == .shadowtls && shadowTLSVersion == 1)
         let preservedHeaders = (editingNode?.transport?.type == transportType) ? editingNode?.transport?.headers : nil
         let preservedEarlyDataHeader: String? = (transportType == .ws && (earlyDataInt ?? 0) > 0)
@@ -476,6 +485,26 @@ struct NodeEditorSheet: View {
             return existing.server != host || existing.port != port || existing.protocol != selectedProtocol
         }()
 
+        let savedMethod: String? = {
+            if selectedProtocol == .shadowsocks {
+                return cleanMethod.isEmpty ? "aes-256-gcm" : cleanMethod
+            }
+            if selectedProtocol == .socks, editingNode?.protocol == .socks {
+                return editingNode?.method
+            }
+            return nil
+        }()
+
+        let savedPrivateKey: String? = {
+            if selectedProtocol == .wireguard {
+                return wgPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if selectedProtocol == .ssh && !cleanSSHPrivateKey.isEmpty {
+                return cleanSSHPrivateKey
+            }
+            return nil
+        }()
+
         let node = VPNNode(
             id: editingNode?.id ?? UUID(),
             name: displayName,
@@ -488,19 +517,19 @@ struct NodeEditorSheet: View {
             alterId: selectedProtocol == .vmess ? (Int(vmessAlterId.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) : nil,
             packetEncoding: (editingNode?.protocol == selectedProtocol) ? editingNode?.packetEncoding : nil,
             password: keepPassword ? (password.isEmpty ? nil : password) : nil,
-            method: selectedProtocol == .shadowsocks ? (cleanMethod.isEmpty ? "aes-256-gcm" : cleanMethod) : nil,
+            method: savedMethod,
             obfsType: (selectedProtocol == .hysteria2 && !cleanObfsPassword.isEmpty) ? "salamander" : nil,
             obfsPassword: (selectedProtocol == .hysteria2 && !cleanObfsPassword.isEmpty) ? cleanObfsPassword : nil,
             upMbps: selectedProtocol == .hysteria2 ? Int(upMbps.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
             downMbps: selectedProtocol == .hysteria2 ? Int(downMbps.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
-            privateKey: selectedProtocol == .wireguard ? wgPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            privateKey: savedPrivateKey,
             publicKey: selectedProtocol == .wireguard ? wgPublicKey.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
             preSharedKey: (selectedProtocol == .wireguard && !wgPSK.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? wgPSK.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
             localAddresses: selectedProtocol == .wireguard ? (addrs.isEmpty ? ["10.0.0.2/32"] : addrs) : nil,
-            mtu: selectedProtocol == .wireguard ? (Int(wgMTU.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1380) : nil,
+            mtu: selectedProtocol == .wireguard ? (Int(wgMTU.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1280) : nil,
             reserved: parsedReserved,
             allowedIPs: selectedProtocol == .wireguard ? (editingNode?.allowedIPs ?? ["0.0.0.0/0", "::/0"]) : nil,
-            username: ((selectedProtocol == .socks || selectedProtocol == .http) && !cleanUser.isEmpty) ? cleanUser : nil,
+            username: ((selectedProtocol == .socks || selectedProtocol == .http || selectedProtocol == .ssh) && !cleanUser.isEmpty) ? cleanUser : nil,
             congestionControl: selectedProtocol == .tuic ? congestionControl : nil,
             udpRelayMode: selectedProtocol == .tuic ? udpRelayMode : nil,
             zeroRTTHandshake: selectedProtocol == .tuic ? zeroRTTHandshake : nil,

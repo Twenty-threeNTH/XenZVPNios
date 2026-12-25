@@ -2,15 +2,36 @@ import Foundation
 import UserNotifications
 import XenZCore
 
+private final class ForegroundNotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    func userNotificationCenter(
+        _: UNUserNotificationCenter,
+        willPresent _: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
+    }
+}
+
 @MainActor
 final class SubscriptionAlertService {
     static let shared = SubscriptionAlertService()
 
     private let defaults = UserDefaults.standard
     private let center = UNUserNotificationCenter.current()
+    private let notificationDelegate = ForegroundNotificationDelegate()
 
     private init() {}
 
+    func configureForegroundPresentation() {
+        center.delegate = notificationDelegate
+    }
+
+    func authorizationStatus() async -> UNAuthorizationStatus {
+        let settings = await center.notificationSettings()
+        return settings.authorizationStatus
+    }
+
+    @discardableResult
     func requestPermissionIfNeeded() async -> Bool {
         let settings = await center.notificationSettings()
         switch settings.authorizationStatus {
@@ -21,6 +42,17 @@ final class SubscriptionAlertService {
         default:
             return false
         }
+    }
+
+    @discardableResult
+    func sendTestNotification() async -> Bool {
+        let authorized = await requestPermissionIfNeeded()
+        guard authorized else { return false }
+        return await postNotification(
+            id: "test.\(Int(Date().timeIntervalSince1970))",
+            title: "XenZVPN Notifications Active",
+            body: "Alerts for failover, data quota, and expiry are working immediately."
+        )
     }
 
     func evaluateAlerts(subscriptions: [SubscriptionProfile], enabled: Bool) async {
@@ -79,26 +111,34 @@ final class SubscriptionAlertService {
 
         for item in pending {
             defaults.set(true, forKey: item.key)
-            await postNotification(id: item.key, title: item.title, body: item.body)
+            _ = await postNotification(id: item.key, title: item.title, body: item.body)
         }
     }
 
     func notifyFailover(from oldNode: String, to newNode: String) async {
         let authorized = await requestPermissionIfNeeded()
         guard authorized else { return }
-        await postNotification(
+        _ = await postNotification(
             id: "failover.\(Int(Date().timeIntervalSince1970))",
             title: "Auto-Failover Activated",
             body: "Switched from \(oldNode) to \(newNode) after connection checks failed."
         )
     }
 
-    private func postNotification(id: String, title: String, body: String) async {
+    @discardableResult
+    private func postNotification(id: String, title: String, body: String) async -> Bool {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         content.sound = .default
+        content.interruptionLevel = .active
+        content.relevanceScore = 1.0
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
-        try? await center.add(request)
+        do {
+            try await center.add(request)
+            return true
+        } catch {
+            return false
+        }
     }
 }

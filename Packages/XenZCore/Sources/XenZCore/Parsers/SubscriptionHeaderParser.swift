@@ -15,15 +15,74 @@ public enum SubscriptionHeaderParser {
         let updateInterval = parseUpdateInterval(normalized["profile-update-interval"])
         let webPage = nonEmpty(normalized["profile-web-page-url"])
         let support = nonEmpty(normalized["support-url"])
+        let fallback = nonEmpty(normalized["fallback-url"]) ?? nonEmpty(normalized["profile-fallback-url"])
 
         return SubscriptionHeaderMetadata(
             title: title,
             userInfo: userInfo,
             updateIntervalHours: updateInterval,
             webPageURL: webPage,
-            supportURL: support
+            supportURL: support,
+            fallbackURL: fallback
         )
     }
+
+    public static func parse(headers: [AnyHashable: Any], bodyPayload: String) -> SubscriptionHeaderMetadata {
+        parse(headers: headers).merging(body: parseBodyMetadata(from: bodyPayload))
+    }
+
+    public static func parseBodyMetadata(from payload: String) -> SubscriptionHeaderMetadata {
+        var text = stripBOM(payload).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return SubscriptionHeaderMetadata() }
+
+        // If the subscription body is Base64-encoded, decode it so inline #header lines inside are parsed
+        if !text.hasPrefix("#"),
+           !text.hasPrefix("{"),
+           !text.hasPrefix("["),
+           !text.contains("://"),
+           !text.contains("proxies:"),
+           Base64Helper.looksLikeBase64Payload(text),
+           let decoded = Base64Helper.decodeString(text)
+        {
+            text = stripBOM(decoded)
+        }
+
+        var normalized: [String: String] = [:]
+        for rawLine in text.components(separatedBy: .newlines) {
+            let trimmed = stripBOM(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("#") else { continue }
+
+            let withoutHash = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+            let parts = withoutHash.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { continue }
+
+            let key = parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard Self.supportedBodyHeaderKeys.contains(key) else { continue }
+
+            if let value = nonEmpty(String(parts[1])), normalized[key] == nil {
+                normalized[key] = value
+            }
+        }
+
+        return SubscriptionHeaderMetadata(
+            title: parseProfileTitle(normalized["profile-title"]),
+            userInfo: parseUserInfo(normalized["subscription-userinfo"]),
+            updateIntervalHours: parseUpdateInterval(normalized["profile-update-interval"]),
+            webPageURL: nonEmpty(normalized["profile-web-page-url"]),
+            supportURL: nonEmpty(normalized["support-url"]),
+            fallbackURL: nonEmpty(normalized["fallback-url"]) ?? nonEmpty(normalized["profile-fallback-url"])
+        )
+    }
+
+    private static let supportedBodyHeaderKeys: Set<String> = [
+        "profile-title",
+        "profile-update-interval",
+        "subscription-userinfo",
+        "support-url",
+        "profile-web-page-url",
+        "fallback-url",
+        "profile-fallback-url",
+    ]
 
     public static func parseUserInfo(_ header: String?) -> SubscriptionUserInfo? {
         guard let header = nonEmpty(header) else { return nil }
@@ -134,10 +193,31 @@ public enum SubscriptionHeaderParser {
         return filename
     }
 
+    private static func stripBOM(_ text: String) -> String {
+        var result = text
+        while result.hasPrefix("\u{FEFF}") {
+            result.removeFirst()
+        }
+        return result
+    }
+
     private static func nonEmpty(_ value: String?) -> String? {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
         return trimmed
+    }
+}
+
+public extension SubscriptionHeaderMetadata {
+    func merging(body: SubscriptionHeaderMetadata) -> SubscriptionHeaderMetadata {
+        SubscriptionHeaderMetadata(
+            title: title ?? body.title,
+            userInfo: userInfo ?? body.userInfo,
+            updateIntervalHours: updateIntervalHours ?? body.updateIntervalHours,
+            webPageURL: webPageURL ?? body.webPageURL,
+            supportURL: supportURL ?? body.supportURL,
+            fallbackURL: fallbackURL ?? body.fallbackURL
+        )
     }
 }

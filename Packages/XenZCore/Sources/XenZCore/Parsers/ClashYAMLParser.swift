@@ -3,7 +3,11 @@ import Yams
 
 public enum ClashYAMLParser {
     public static func parse(yamlString: String, subscriptionID: UUID? = nil) -> [VPNNode] {
-        guard let root = try? Yams.load(yaml: yamlString) as? [String: Any],
+        var cleaned = yamlString
+        while cleaned.hasPrefix("\u{FEFF}") {
+            cleaned.removeFirst()
+        }
+        guard let root = try? Yams.load(yaml: cleaned) as? [String: Any],
               let proxies = root["proxies"] as? [[String: Any]]
         else {
             return []
@@ -179,7 +183,7 @@ public enum ClashYAMLParser {
                 publicKey: publicKey,
                 preSharedKey: nonEmpty(stringValue(dict["pre-shared-key"]) ?? stringValue(dict["preshared-key"])),
                 localAddresses: addresses.isEmpty ? ["10.0.0.2/32"] : addresses,
-                mtu: intValue(dict["mtu"]) ?? 1380,
+                mtu: intValue(dict["mtu"]) ?? 1280,
                 reserved: reserved,
                 allowedIPs: ["0.0.0.0/0", "::/0"],
                 subscriptionID: subscriptionID
@@ -251,14 +255,33 @@ public enum ClashYAMLParser {
                 subscriptionID: subscriptionID
             )
 
-        case "socks5", "socks":
+        case "socks5", "socks5h", "socks4", "socks4a", "socks":
+            let socksVersion: String?
+            switch type {
+            case "socks4": socksVersion = "4"
+            case "socks4a": socksVersion = "4a"
+            default: socksVersion = nonEmpty(stringValue(dict["version"]))
+            }
             return VPNNode(
                 name: name,
                 protocol: .socks,
                 server: server,
                 port: port,
                 password: nonEmpty(stringValue(dict["password"])),
+                method: socksVersion,
                 username: nonEmpty(stringValue(dict["username"])),
+                subscriptionID: subscriptionID
+            )
+
+        case "ssh":
+            return VPNNode(
+                name: name,
+                protocol: .ssh,
+                server: server,
+                port: port,
+                password: nonEmpty(stringValue(dict["password"])),
+                privateKey: nonEmpty(stringValue(dict["private-key"]) ?? stringValue(dict["private_key"])),
+                username: nonEmpty(stringValue(dict["username"]) ?? stringValue(dict["user"])),
                 subscriptionID: subscriptionID
             )
 

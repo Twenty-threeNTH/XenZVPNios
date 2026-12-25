@@ -13,7 +13,7 @@ enum LatencyTester {
         private let lock = NSLock()
         private let connection: NWConnection
         private let rejectVPNPath: Bool
-        private let startTime: CFAbsoluteTime
+        private var startTime: CFAbsoluteTime
         private var continuation: CheckedContinuation<Int?, Never>?
         private var timeoutWorkItem: DispatchWorkItem?
         private var finished = false
@@ -49,7 +49,10 @@ enum LatencyTester {
                         self.finish(nil)
                         return
                     }
-                    let elapsedMs = max(1, Int((CFAbsoluteTimeGetCurrent() - self.startTime) * 1000))
+                    self.lock.lock()
+                    let started = self.startTime
+                    self.lock.unlock()
+                    let elapsedMs = max(1, Int((CFAbsoluteTimeGetCurrent() - started) * 1000))
                     self.finish(elapsedMs)
                 case .waiting(let error):
                     if LatencyTester.isTerminalWaitingError(error) {
@@ -61,9 +64,10 @@ enum LatencyTester {
                     break
                 }
             }
+            self.startTime = CFAbsoluteTimeGetCurrent()
+            lock.unlock()
             connection.start(queue: queue)
             queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
-            lock.unlock()
         }
 
         func cancel() {
@@ -416,9 +420,9 @@ enum LatencyTester {
                     break
                 }
             }
+            lock.unlock()
             connection.start(queue: queue)
             queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
-            lock.unlock()
         }
 
         func cancel() {
@@ -603,9 +607,10 @@ enum LatencyTester {
 
         var results: [UUID: Int] = [:]
         var iterator = uniqueTargets.makeIterator()
+        let concurrency = min(8, max(1, maxConcurrency))
 
         await withTaskGroup(of: ([UUID], Int?).self) { group in
-            for _ in 0..<min(maxConcurrency, uniqueTargets.count) {
+            for _ in 0..<min(concurrency, uniqueTargets.count) {
                 if let target = iterator.next() {
                     group.addTask {
                         let ms: Int?

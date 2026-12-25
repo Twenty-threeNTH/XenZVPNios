@@ -1,4 +1,6 @@
 import AVFoundation
+import CoreImage
+import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -8,6 +10,9 @@ struct QRScannerSheet: View {
 
     @State private var torchEnabled = false
     @State private var errorMessage: String?
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var isDecodingPhoto = false
+    @State private var scanResetToken = 0
 
     var body: some View {
         NavigationStack {
@@ -18,13 +23,16 @@ struct QRScannerSheet: View {
                     Image(systemName: "qrcode.viewfinder")
                         .font(.system(size: 56))
                         .foregroundStyle(XenZTheme.cyan)
-                    Text("Camera QR scanning requires a physical iOS device.")
+                    Text("Camera QR scanning requires a physical iOS device.\nTap the photo icon above to import a QR code from your library.")
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
                 }
                 #else
-                QRScannerRepresentable(torchEnabled: $torchEnabled) { code in
+                QRScannerRepresentable(
+                    torchEnabled: $torchEnabled,
+                    resetToken: scanResetToken
+                ) { code in
                     onScan(code)
                     dismiss()
                 } onError: { message in
@@ -37,15 +45,40 @@ struct QRScannerSheet: View {
                     .frame(width: 240, height: 240)
                 #endif
 
+                if isDecodingPhoto {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                            .tint(XenZTheme.cyan)
+                            .scaleEffect(1.2)
+                        Text("Scanning photo…")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(18)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                }
+
                 if let errorMessage {
                     VStack {
                         Spacer()
-                        Text(errorMessage)
-                            .font(.footnote)
+                        HStack(spacing: 10) {
+                            Text(errorMessage)
+                                .font(.footnote)
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button("Retry") {
+                                self.errorMessage = nil
+                                scanResetToken &+= 1
+                            }
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
-                            .padding(12)
-                            .background(XenZTheme.rose.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
-                            .padding()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.2), in: Capsule())
+                        }
+                        .padding(12)
+                        .background(XenZTheme.rose.opacity(0.9), in: RoundedRectangle(cornerRadius: 10))
+                        .padding()
                     }
                 }
             }
@@ -55,73 +88,101 @@ struct QRScannerSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                        Image(systemName: "photo.on.rectangle")
+                    }
+                    .disabled(isDecodingPhoto)
+                    .accessibilityLabel("Import QR from Photos")
+
+                    #if !targetEnvironment(simulator)
                     Button {
                         torchEnabled.toggle()
                     } label: {
                         Image(systemName: torchEnabled ? "flashlight.on.fill" : "flashlight.off.fill")
                     }
+                    .accessibilityLabel(torchEnabled ? "Turn Off Flashlight" : "Turn On Flashlight")
+                    #endif
                 }
             }
+            .onChange(of: selectedPhotoItem) { newItem in
+                guard let newItem else { return }
+                selectedPhotoItem = nil
+                decodeSelectedPhoto(newItem)
+            }
         }
+    }
+
+    @MainActor
+    private func decodeSelectedPhoto(_ item: PhotosPickerItem) {
+        isDecodingPhoto = true
+        errorMessage = nil
+        Task {
+            let imageData = try? await item.loadTransferable(type: Data.self)
+            let decoded: String?
+            if let imageData, !imageData.isEmpty {
+                decoded = await Task.detached(priority: .userInitiated) {
+                    Self.decodeQRCode(from: imageData)
+                }.value
+            } else {
+                decoded = nil
+            }
+            isDecodingPhoto = false
+            if let code = decoded, !code.isEmpty {
+                let haptic = UINotificationFeedbackGenerator()
+                haptic.notificationOccurred(.success)
+                onScan(code)
+                dismiss()
+            } else {
+                errorMessage = "No QR code found in the selected photo."
+                scanResetToken &+= 1
+            }
+        }
+    }
+
+    private nonisolated static func decodeQRCode(from data: Data) -> String? {
+        guard let ciImage = CIImage(data: data, options: [.applyOrientationProperty: true])
+            ?? UIImage(data: data).flatMap({ CIImage(image: $0) })
+        else {
+            return nil
+        }
+        let detector = CIDetector(
+            ofType: CIDetectorTypeQRCode,
+            context: nil,
+            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+        )
+        let features = detector?.features(in: ciImage) ?? []
+        for case let qrFeature as CIQRCodeFeature in features {
+            if let message = qrFeature.messageString?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !message.isEmpty
+            {
+                return message
+            }
+        }
+        return nil
     }
 }
 
-private struct QRScannerRepresentable: UIViewControllerRepresentable {
-    @Binding var torchEnabled: Bool
-    let onScan: (String) -> Void
-    let onError: (String) -> Void
+private final class QRCaptureSessionController: @unchecked Sendable {
+    let session = AVCaptureSession()
+    let sessionQueue = DispatchQueue(label: "com.xenzvpn.ios.qr.session", qos: .userInitiated)
+    private var isConfigured = false
+    private var shouldRun = false
 
-    func makeUIViewController(context: Context) -> ScannerViewController {
-        let controller = ScannerViewController()
-        controller.onScan = onScan
-        controller.onError = onError
-        return controller
-    }
+    func configureAndPrepare(
+        delegate: QRScannerViewController,
+        onReady: @escaping @Sendable () -> Void,
+        onError: @escaping @Sendable (String) -> Void
+    ) {
+        sessionQueue.async { [weak self, weak delegate] in
+            guard let self else { return }
+            self.shouldRun = true
 
-    func updateUIViewController(_ uiViewController: ScannerViewController, context: Context) {
-        uiViewController.setTorch(torchEnabled)
-    }
-
-    final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
-        var onScan: ((String) -> Void)?
-        var onError: ((String) -> Void)?
-
-        private let session = AVCaptureSession()
-        private let sessionQueue = DispatchQueue(label: "com.xenzvpn.ios.qr.session", qos: .userInitiated)
-        private var previewLayer: AVCaptureVideoPreviewLayer?
-        private var hasDeliveredResult = false
-
-        override func viewDidLoad() {
-            super.viewDidLoad()
-            view.backgroundColor = .black
-
-            switch AVCaptureDevice.authorizationStatus(for: .video) {
-            case .authorized:
-                configureCameraSession()
-            case .notDetermined:
-                AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                    DispatchQueue.main.async {
-                        if granted {
-                            self?.configureCameraSession()
-                        } else {
-                            self?.onError?("Camera permission denied. Enable Camera access for XenZVPN in Settings.")
-                        }
-                    }
+            if !self.isConfigured {
+                guard let device = AVCaptureDevice.default(for: .video) else {
+                    onError("Camera unavailable on this device.")
+                    return
                 }
-            case .denied, .restricted:
-                onError?("Camera access is restricted or denied. Enable it in iOS Settings to scan QR codes.")
-            @unknown default:
-                onError?("Camera permission unavailable.")
-            }
-        }
-
-        private func configureCameraSession() {
-            guard let device = AVCaptureDevice.default(for: .video) else {
-                onError?("Camera unavailable on this device.")
-                return
-            }
-            do {
                 if (device.isFocusModeSupported(.continuousAutoFocus) || device.isExposureModeSupported(.continuousAutoExposure)),
                    (try? device.lockForConfiguration()) != nil
                 {
@@ -133,45 +194,77 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
                         device.exposureMode = .continuousAutoExposure
                     }
                 }
-                let input = try AVCaptureDeviceInput(device: device)
-                if session.canAddInput(input) {
-                    session.addInput(input)
-                }
-                let output = AVCaptureMetadataOutput()
-                if session.canAddOutput(output) {
-                    session.addOutput(output)
-                    output.setMetadataObjectsDelegate(self, queue: .main)
-                    output.metadataObjectTypes = [.qr]
-                }
-                let preview = AVCaptureVideoPreviewLayer(session: session)
-                preview.frame = view.layer.bounds
-                preview.videoGravity = .resizeAspectFill
-                view.layer.addSublayer(preview)
-                previewLayer = preview
 
-                sessionQueue.async { [weak self] in
-                    guard let self, !self.session.isRunning else { return }
-                    self.session.startRunning()
+                self.session.beginConfiguration()
+                var failureMessage: String?
+                do {
+                    let input = try AVCaptureDeviceInput(device: device)
+                    if self.session.canAddInput(input) {
+                        self.session.addInput(input)
+                    } else {
+                        failureMessage = "Unable to add camera input."
+                    }
+
+                    if failureMessage == nil {
+                        let output = AVCaptureMetadataOutput()
+                        if self.session.canAddOutput(output) {
+                            self.session.addOutput(output)
+                            if let delegate {
+                                output.setMetadataObjectsDelegate(delegate, queue: .main)
+                            }
+                            if output.availableMetadataObjectTypes.contains(.qr) {
+                                output.metadataObjectTypes = [.qr]
+                            } else {
+                                failureMessage = "QR code scanning is not supported on this camera."
+                            }
+                        } else {
+                            failureMessage = "Unable to add QR metadata output."
+                        }
+                    }
+                } catch {
+                    failureMessage = "Camera error: \(error.localizedDescription)"
                 }
-            } catch {
-                onError?("Camera error: \(error.localizedDescription)")
+                self.session.commitConfiguration()
+
+                if let failureMessage {
+                    onError(failureMessage)
+                    return
+                }
+                self.isConfigured = true
+            }
+
+            onReady()
+        }
+    }
+
+    func startRunning() {
+        sessionQueue.async { [weak self] in
+            guard let self, self.isConfigured, self.shouldRun, !self.session.isRunning else { return }
+            self.session.startRunning()
+        }
+    }
+
+    func resumeRunning() {
+        sessionQueue.async { [weak self] in
+            guard let self, self.isConfigured else { return }
+            self.shouldRun = true
+            if !self.session.isRunning {
+                self.session.startRunning()
             }
         }
+    }
 
-        override func viewDidLayoutSubviews() {
-            super.viewDidLayoutSubviews()
-            previewLayer?.frame = view.layer.bounds
-        }
-
-        override func viewWillDisappear(_ animated: Bool) {
-            super.viewWillDisappear(animated)
-            sessionQueue.async { [weak self] in
-                guard let self, self.session.isRunning else { return }
+    func stopRunning() {
+        sessionQueue.async {
+            self.shouldRun = false
+            if self.session.isRunning {
                 self.session.stopRunning()
             }
         }
+    }
 
-        func setTorch(_ enabled: Bool) {
+    func setTorch(_ enabled: Bool) {
+        sessionQueue.async {
             guard let device = AVCaptureDevice.default(for: .video),
                   device.hasTorch,
                   (try? device.lockForConfiguration()) != nil
@@ -181,22 +274,174 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
             defer { device.unlockForConfiguration() }
             device.torchMode = enabled ? .on : .off
         }
+    }
+}
 
-        func metadataOutput(_: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from _: AVCaptureConnection) {
-            guard !hasDeliveredResult,
-                  let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-                  let value = obj.stringValue, !value.isEmpty
-            else {
-                return
+private final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    var onScan: ((String) -> Void)?
+    var onError: ((String) -> Void)?
+    var lastAppliedResetToken = 0
+
+    private let sessionController = QRCaptureSessionController()
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var hasDeliveredResult = false
+    private var isViewVisible = false
+    private var lastDetectedValue: String?
+    private var lastDetectedTime: Date = .distantPast
+    private let duplicateDebounceInterval: TimeInterval = 1.5
+
+    deinit {
+        sessionController.stopRunning()
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        isViewVisible = true
+        requestPermissionAndConfigure()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        isViewVisible = true
+        hasDeliveredResult = false
+        if previewLayer != nil {
+            sessionController.resumeRunning()
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.layer.bounds
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        isViewVisible = false
+        sessionController.stopRunning()
+    }
+
+    func setTorch(_ enabled: Bool) {
+        sessionController.setTorch(enabled)
+    }
+
+    func resetAndResumeScanning() {
+        hasDeliveredResult = false
+        lastDetectedValue = nil
+        lastDetectedTime = .distantPast
+        if previewLayer != nil {
+            sessionController.resumeRunning()
+        } else {
+            requestPermissionAndConfigure()
+        }
+    }
+
+    private func requestPermissionAndConfigure() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            configureCameraSession()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if granted {
+                        self.configureCameraSession()
+                    } else {
+                        self.hasDeliveredResult = false
+                        self.onError?("Camera permission denied. Enable Camera access for XenZVPN in Settings.")
+                    }
+                }
             }
-            hasDeliveredResult = true
-            let haptic = UINotificationFeedbackGenerator()
-            haptic.notificationOccurred(.success)
-            sessionQueue.async { [weak self] in
-                guard let self, self.session.isRunning else { return }
-                self.session.stopRunning()
+        case .denied, .restricted:
+            hasDeliveredResult = false
+            onError?("Camera access is restricted or denied. Enable it in iOS Settings to scan QR codes.")
+        @unknown default:
+            hasDeliveredResult = false
+            onError?("Camera permission unavailable.")
+        }
+    }
+
+    private func configureCameraSession() {
+        sessionController.configureAndPrepare(
+            delegate: self,
+            onReady: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isViewVisible else { return }
+                    if self.previewLayer == nil {
+                        let preview = AVCaptureVideoPreviewLayer(session: self.sessionController.session)
+                        preview.frame = self.view.layer.bounds
+                        preview.videoGravity = .resizeAspectFill
+                        self.view.layer.insertSublayer(preview, at: 0)
+                        self.previewLayer = preview
+                    } else {
+                        self.previewLayer?.frame = self.view.layer.bounds
+                    }
+                    self.sessionController.startRunning()
+                }
+            },
+            onError: { [weak self] message in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.hasDeliveredResult = false
+                    self.onError?(message)
+                }
             }
-            onScan?(value)
+        )
+    }
+
+    nonisolated func metadataOutput(
+        _: AVCaptureMetadataOutput,
+        didOutput metadataObjects: [AVMetadataObject],
+        from _: AVCaptureConnection
+    ) {
+        let value = metadataObjects
+            .compactMap { ($0 as? AVMetadataMachineReadableCodeObject)?.stringValue }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        guard let value else { return }
+        Task { @MainActor [weak self] in
+            self?.handleDetectedValue(value)
+        }
+    }
+
+    private func handleDetectedValue(_ value: String) {
+        let now = Date()
+        if value == lastDetectedValue && now.timeIntervalSince(lastDetectedTime) < duplicateDebounceInterval {
+            return
+        }
+        guard !hasDeliveredResult else { return }
+        hasDeliveredResult = true
+        lastDetectedValue = value
+        lastDetectedTime = now
+
+        let haptic = UINotificationFeedbackGenerator()
+        haptic.notificationOccurred(.success)
+        sessionController.stopRunning()
+        onScan?(value)
+    }
+}
+
+private struct QRScannerRepresentable: UIViewControllerRepresentable {
+    @Binding var torchEnabled: Bool
+    let resetToken: Int
+    let onScan: (String) -> Void
+    let onError: (String) -> Void
+
+    func makeUIViewController(context: Context) -> QRScannerViewController {
+        let controller = QRScannerViewController()
+        controller.onScan = onScan
+        controller.onError = onError
+        controller.lastAppliedResetToken = resetToken
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: QRScannerViewController, context: Context) {
+        uiViewController.onScan = onScan
+        uiViewController.onError = onError
+        uiViewController.setTorch(torchEnabled)
+        if uiViewController.lastAppliedResetToken != resetToken {
+            uiViewController.lastAppliedResetToken = resetToken
+            uiViewController.resetAndResumeScanning()
         }
     }
 }

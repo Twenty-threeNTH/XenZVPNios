@@ -56,7 +56,9 @@ struct DashboardView: View {
                     }
 
                     routingModeCard
-                    liveTelemetryCard
+                    LiveTelemetryCardView(telemetryStore: commandClient.telemetryStore) {
+                        showConnections = true
+                    }
 
                     if let sub = subscriptionService.activeSubscription, let userInfo = sub.userInfo {
                         subscriptionUsageCard(subName: sub.name, userInfo: userInfo)
@@ -314,7 +316,7 @@ struct DashboardView: View {
                 quickToolButton(title: subscriptionService.settings.routingMode.displayName, icon: "point.3.connected.trianglepath.dotted", color: XenZTheme.amber) {
                     cycleRoutingMode()
                 }
-                quickToolButton(title: "Conns (\(commandClient.activeConnectionCount))", icon: "network", color: Color.purple) {
+                QuickConnsToolButton(commandClient: commandClient, telemetryStore: commandClient.telemetryStore) {
                     showConnections = true
                 }
                 quickToolButton(
@@ -375,17 +377,50 @@ struct DashboardView: View {
     }
 
     private var ipVerifyCard: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "network.badge.shield.half.filled")
+        let isChecking = vpnManager.isCheckingIP
+        let info = vpnManager.ipInfo
+        let isErrorState = !isChecking && (info?.isError == true)
+        let isVerifiedState = !isChecking && info != nil && info?.isError == false
+        let accentColor: Color = isChecking
+            ? XenZTheme.cyan
+            : (isErrorState ? XenZTheme.amber : XenZTheme.emerald)
+
+        return HStack(spacing: 12) {
+            Image(systemName: isErrorState ? "exclamationmark.triangle.fill" : "network.badge.shield.half.filled")
                 .font(.title3)
-                .foregroundStyle(XenZTheme.emerald)
+                .foregroundStyle(accentColor)
 
             VStack(alignment: .leading, spacing: 2) {
-                if let info = vpnManager.ipInfo {
-                    Text("\(info.ip) • \(info.country)")
+                if isChecking {
+                    Text("Verifying Exit IP…")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    if let info, !info.isError {
+                        Text("\(info.ip) • \(info.country)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text("Checking public IP & route through active tunnel")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                } else if let info, info.isError {
+                    Text(info.ip.isEmpty ? "Exit IP Unverified" : info.ip)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(XenZTheme.amber)
+                        .lineLimit(1)
+                    Text(info.isp.isEmpty ? "Could not reach IP verification servers. Tap Retry." : info.isp)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                } else if let info, isVerifiedState {
+                    Text(info.country.isEmpty ? info.ip : "\(info.ip) • \(info.country)")
                         .font(.subheadline.monospaced().weight(.semibold))
                         .foregroundStyle(.white)
-                    Text(info.isp)
+                        .lineLimit(1)
+                    Text(info.isp.isEmpty ? "Exit IP verified" : info.isp)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -412,23 +447,24 @@ struct DashboardView: View {
             }
 
             Button {
-                Task { await vpnManager.checkExternalIP() }
+                Task { await vpnManager.checkExternalIP(force: true) }
             } label: {
-                if vpnManager.isCheckingIP {
-                    ProgressView().tint(.white)
+                if isChecking {
+                    ProgressView().tint(XenZTheme.cyan)
                 } else {
-                    Text(vpnManager.ipInfo == nil ? "Verify IP" : "Refresh")
+                    Text(isErrorState ? "Retry" : (isVerifiedState ? "Refresh" : "Verify IP"))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.black)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(XenZTheme.emerald, in: Capsule())
+                        .background(isErrorState ? XenZTheme.amber : XenZTheme.emerald, in: Capsule())
                 }
             }
+            .disabled(isChecking)
         }
         .padding(12)
         .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(XenZTheme.emerald.opacity(0.35), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(accentColor.opacity(isErrorState ? 0.5 : 0.35), lineWidth: 1))
     }
 
     private var activeServerCard: some View {
@@ -538,73 +574,6 @@ struct DashboardView: View {
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
     }
 
-    private var liveTelemetryCard: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 12) {
-                telemetryMetric(
-                    title: "Download",
-                    value: SubscriptionUserInfo.formatRate(commandClient.downlinkBps),
-                    total: SubscriptionUserInfo.formatBytes(commandClient.downlinkTotal),
-                    color: XenZTheme.cyan,
-                    icon: "arrow.down"
-                )
-                Divider()
-                    .frame(height: 44)
-                    .overlay(XenZTheme.cardBorder)
-                telemetryMetric(
-                    title: "Upload",
-                    value: SubscriptionUserInfo.formatRate(commandClient.uplinkBps),
-                    total: SubscriptionUserInfo.formatBytes(commandClient.uplinkTotal),
-                    color: XenZTheme.emerald,
-                    icon: "arrow.up"
-                )
-            }
-
-            SparklineView(downlink: commandClient.downlinkHistory, uplink: commandClient.uplinkHistory)
-                .frame(height: 54)
-
-            HStack {
-                Button {
-                    showConnections = true
-                } label: {
-                    Label("\(commandClient.connectionsOut) conns", systemImage: "point.3.connected.trianglepath.dotted")
-                        .foregroundStyle(XenZTheme.cyan)
-                }
-                .buttonStyle(.plain)
-                Spacer()
-                Label(
-                    commandClient.memoryBytes > 0 ? SubscriptionUserInfo.formatBytes(commandClient.memoryBytes) : "Idle",
-                    systemImage: "memorychip"
-                )
-            }
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
-        }
-        .padding(14)
-        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
-    }
-
-    private func telemetryMetric(title: String, value: String, total: String, color: Color, icon: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(color)
-                Text(title)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Text(value)
-                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                .foregroundStyle(.white)
-            Text("Total \(total)")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     private func subscriptionUsageCard(subName: String, userInfo: SubscriptionUserInfo) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -708,6 +677,106 @@ struct DashboardView: View {
     }
 }
 
+struct LiveTelemetryCardView: View {
+    @ObservedObject var telemetryStore: TunnelTelemetryStore
+    let onOpenConnections: () -> Void
+
+    var body: some View {
+        let usedBytes = max(0, telemetryStore.memoryBytes)
+        let usedMB = Double(usedBytes) / (1024.0 * 1024.0)
+        let memoryColor: Color = usedMB > 42.0 ? XenZTheme.rose : (usedMB >= 32.0 ? XenZTheme.amber : XenZTheme.emerald)
+
+        VStack(spacing: 12) {
+            HStack(spacing: 12) {
+                telemetryMetric(
+                    title: "Download",
+                    value: SubscriptionUserInfo.formatRate(telemetryStore.downlinkBps),
+                    total: SubscriptionUserInfo.formatBytes(telemetryStore.downlinkTotal),
+                    color: XenZTheme.cyan,
+                    icon: "arrow.down"
+                )
+                Divider()
+                    .frame(height: 44)
+                    .overlay(XenZTheme.cardBorder)
+                telemetryMetric(
+                    title: "Upload",
+                    value: SubscriptionUserInfo.formatRate(telemetryStore.uplinkBps),
+                    total: SubscriptionUserInfo.formatBytes(telemetryStore.uplinkTotal),
+                    color: XenZTheme.emerald,
+                    icon: "arrow.up"
+                )
+            }
+
+            SparklineView(downlink: telemetryStore.downlinkHistory, uplink: telemetryStore.uplinkHistory)
+                .frame(height: 54)
+
+            HStack {
+                Button(action: onOpenConnections) {
+                    Label("\(telemetryStore.connectionsOut) conns", systemImage: "point.3.connected.trianglepath.dotted")
+                        .foregroundStyle(XenZTheme.cyan)
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                Label(
+                    usedBytes > 0 ? String(format: "%.1f MB / 50 MB", usedMB) : "Idle / 50 MB",
+                    systemImage: "memorychip"
+                )
+                .foregroundStyle(usedBytes > 0 ? memoryColor : .secondary)
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+    }
+
+    private func telemetryMetric(title: String, value: String, total: String, color: Color, icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(color)
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(value)
+                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                .foregroundStyle(.white)
+            Text("Total \(total)")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct QuickConnsToolButton: View {
+    @ObservedObject var commandClient: TunnelCommandClient
+    @ObservedObject var telemetryStore: TunnelTelemetryStore
+    let action: () -> Void
+
+    var body: some View {
+        let _ = telemetryStore.connectionsOut
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "network")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.purple)
+                Text("Conns (\(commandClient.displayedConnectionCount))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(XenZTheme.card, in: Capsule())
+            .overlay(Capsule().stroke(Color.purple.opacity(0.35), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 private struct PowerButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -728,8 +797,8 @@ private struct QuickSetupSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Quick Import Subscription") {
-                    TextField("https://example.com/sub", text: $subURL)
+                Section("Quick Import Link or Subscription") {
+                    TextField("https://…, v2box://, happ://, ajk://, warp://", text: $subURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
@@ -737,7 +806,7 @@ private struct QuickSetupSheet: View {
                         importURL()
                     } label: {
                         HStack {
-                            Label("Add Subscription URL", systemImage: "link.badge.plus")
+                            Label("Import Link / Subscription", systemImage: "link.badge.plus")
                                 .foregroundStyle(XenZTheme.cyan)
                             Spacer()
                             if isLoading { ProgressView() }
@@ -754,7 +823,8 @@ private struct QuickSetupSheet: View {
                         Label("Import from Clipboard", systemImage: "doc.on.clipboard")
                             .foregroundStyle(.white)
                     }
-                    Text("You can also open the Subscriptions tab to scan a QR code, import a file, or create a server manually.")
+                    .disabled(isLoading)
+                    Text("Supports subscription URLs, Happ, V2Box, AJK, Shadowrocket, Hiddify, WARP, and direct node URIs. Open Subscriptions to scan a QR code, pick a QR photo, or generate Cloudflare WARP.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -782,12 +852,13 @@ private struct QuickSetupSheet: View {
         }
     }
 
+    @MainActor
     private func importURL() {
         isLoading = true
         errorMessage = nil
         Task {
             do {
-                try await subscriptionService.addRemoteSubscription(urlString: subURL, customName: nil)
+                try await subscriptionService.importUniversalInput(subURL, customName: nil, source: .manualURL)
                 dismiss()
             } catch {
                 errorMessage = error.localizedDescription
@@ -796,24 +867,22 @@ private struct QuickSetupSheet: View {
         }
     }
 
+    @MainActor
     private func pasteClipboard() {
         guard let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
             errorMessage = "Clipboard is empty."
             return
         }
-        let lower = text.lowercased()
-        let isCredentialedProxyURI = (lower.hasPrefix("http://") || lower.hasPrefix("https://"))
-            && !(URLComponents(string: text)?.user?.isEmpty ?? true)
-        if !isCredentialedProxyURI && (lower.hasPrefix("http://") || lower.hasPrefix("https://")) {
-            subURL = text
-            importURL()
-            return
-        }
-        do {
-            try subscriptionService.importPayload(text, name: "Clipboard Import")
-            dismiss()
-        } catch {
-            errorMessage = error.localizedDescription
+        isLoading = true
+        errorMessage = nil
+        Task {
+            do {
+                try await subscriptionService.importUniversalInput(text, customName: nil, source: .clipboard)
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+                isLoading = false
+            }
         }
     }
 }
@@ -1048,6 +1117,7 @@ private struct QuickNodePickerSheet: View {
         case .shadowtls: return Color.pink
         case .socks: return Color.gray
         case .http: return Color.blue
+        case .ssh: return Color.yellow
         }
     }
 

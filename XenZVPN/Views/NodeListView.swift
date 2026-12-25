@@ -11,6 +11,7 @@ struct NodeListView: View {
     @EnvironmentObject private var commandClient: TunnelCommandClient
     @State private var inspectedNode: VPNNode?
     @State private var editingNode: VPNNode?
+    @State private var showWARPGenerator = false
     @State private var searchText = ""
     @State private var selectedProtocol: VPNProtocol?
 
@@ -155,7 +156,7 @@ struct NodeListView: View {
                                     }
                                     Spacer()
                                     latencyBadge(displayedLatency(for: node, tagMap: tagMap))
-                                    if subscriptionService.activeNodeID == node.id {
+                                    if !subscriptionService.settings.autoSelectFastest && subscriptionService.activeNodeID == node.id {
                                         Image(systemName: "checkmark.circle.fill")
                                             .foregroundStyle(XenZTheme.cyan)
                                     }
@@ -204,6 +205,13 @@ struct NodeListView: View {
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 12) {
                     Button {
+                        showWARPGenerator = true
+                    } label: {
+                        Image(systemName: "bolt.shield")
+                    }
+                    .accessibilityLabel("Generate Cloudflare WARP")
+
+                    Button {
                         subscriptionService.sortNodesByLatency(in: subscriptionID)
                         subscriptionService.showToast("Sorted nodes by latency")
                     } label: {
@@ -225,18 +233,12 @@ struct NodeListView: View {
                                 commandClient: commandClient,
                                 vpnConnected: vpnManager.isConnected
                             )
-                            if let fastest = subscriptionService.selectFastestNode(in: subscriptionID),
-                               vpnManager.isConnected
+                            if let sub = subscriptionService.subscriptions.first(where: { $0.id == subscriptionID }),
+                               let fastest = sub.nodes
+                                .filter({ ($0.latencyMs ?? -1) > 0 })
+                                .min(by: { ($0.latencyMs ?? .max) < ($1.latencyMs ?? .max) })
                             {
-                                await vpnManager.switchNodeOrReload(
-                                    targetNode: fastest,
-                                    nodes: subscriptionService.activeNodesForConfig,
-                                    activeNodeID: subscriptionService.activeNodeID,
-                                    activeSubscription: subscriptionService.activeSubscription,
-                                    settings: subscriptionService.settings,
-                                    commandClient: commandClient,
-                                    quotaSummary: quotaSummary
-                                )
+                                subscriptionService.showToast("Fastest: \(fastest.name) (\(fastest.latencyMs ?? 0) ms)")
                             }
                         }
                     } label: {
@@ -256,6 +258,9 @@ struct NodeListView: View {
         }
         .sheet(item: $editingNode) { node in
             NodeEditorSheet(editingNode: node, subscriptionID: subscriptionID)
+        }
+        .sheet(isPresented: $showWARPGenerator) {
+            WARPGeneratorSheet(targetSubscriptionID: subscriptionID)
         }
     }
 
@@ -304,6 +309,7 @@ struct NodeListView: View {
         case .shadowtls: return Color.pink
         case .socks: return Color.gray
         case .http: return Color.blue
+        case .ssh: return Color.yellow
         }
     }
 }
@@ -453,7 +459,8 @@ private struct NodeDetailSheet: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Edit") {
                         dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 150_000_000)
                             onEdit()
                         }
                     }

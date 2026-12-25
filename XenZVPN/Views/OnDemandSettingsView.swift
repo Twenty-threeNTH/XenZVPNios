@@ -23,7 +23,7 @@ struct OnDemandSettingsView: View {
                     Label("Trade-Offs Warning", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(XenZTheme.amber)
-                    Text("Enabling Kill Switch blocks all non-VPN traffic if the tunnel drops. Local AirPlay/AirDrop, Wi-Fi printers, and captive portal logins may fail while active. Reconnect after changing this option.")
+                    Text("Enabling Kill Switch blocks all non-VPN traffic if the tunnel drops. Local AirPlay/AirDrop, Wi-Fi printers, captive portal logins, and iOS OTA Software Updates may still fail or be disrupted while includeAllNetworks is active. Reconnect after changing this option.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

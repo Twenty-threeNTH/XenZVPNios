@@ -21,8 +21,8 @@ struct XenZVPNApp: App {
         setupOptions.logMaxLines = 1000
         setupOptions.crashReportSource = "app"
         setupOptions.debug = false
-        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "13"
-        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.4"
+        setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "14"
+        setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.5"
         setupOptions.platformMetadata = DeviceHardwareInfo.platformMetadataJSON()
         if store.usesLoopbackIPC {
             setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
@@ -30,6 +30,7 @@ struct XenZVPNApp: App {
         }
         var setupError: NSError?
         LibboxSetup(setupOptions, &setupError)
+        SubscriptionAlertService.shared.configureForegroundPresentation()
     }
 
     var body: some Scene {
@@ -49,6 +50,9 @@ struct XenZVPNApp: App {
                 }
                 .task {
                     authManager.lockIfNeeded(appLockEnabled: subscriptionService.settings.appLockEnabled)
+                    if subscriptionService.settings.usageAlertsEnabled {
+                        _ = await SubscriptionAlertService.shared.requestPermissionIfNeeded()
+                    }
                     if subscriptionService.settings.autoUpdateOnLaunch {
                         await subscriptionService.refreshAllSubscriptions(onlyDue: true)
                     }
@@ -123,7 +127,18 @@ struct XenZVPNApp: App {
                 subscriptionService.pendingBackupImportData = backupData
                 return
             }
+            do {
+                try await subscriptionService.importFromFileAsync(url: url)
+            } catch {
+                subscriptionService.showToast("Import failed: \(error.localizedDescription)")
+            }
+            return
         }
-        await subscriptionService.handleDeepLink(url)
+
+        do {
+            try await subscriptionService.importUniversalInput(url.absoluteString, source: .deepLink)
+        } catch {
+            subscriptionService.showToast(error.localizedDescription)
+        }
     }
 }

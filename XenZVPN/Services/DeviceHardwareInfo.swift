@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import LocalAuthentication
+import Network
 import UIKit
 import XenZCore
 
@@ -14,6 +15,32 @@ struct HardwareTuningRecommendation: Sendable {
 
 enum DeviceHardwareInfo {
     static let networkExtensionMemoryBudgetBytes: Int64 = 50 * 1024 * 1024 // 50 MiB iOS Jetsam cap
+
+    private final class CellularProbeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        private let monitor: NWPathMonitor
+        private var continuation: CheckedContinuation<Bool, Never>?
+
+        init(monitor: NWPathMonitor, continuation: CheckedContinuation<Bool, Never>) {
+            self.monitor = monitor
+            self.continuation = continuation
+        }
+
+        func finish(_ isCellular: Bool) {
+            lock.lock()
+            guard !resumed, let cont = continuation else {
+                lock.unlock()
+                return
+            }
+            resumed = true
+            continuation = nil
+            lock.unlock()
+            monitor.pathUpdateHandler = nil
+            monitor.cancel()
+            cont.resume(returning: isCellular)
+        }
+    }
 
     struct Snapshot: Sendable {
         let machineIdentifier: String
@@ -87,28 +114,47 @@ enum DeviceHardwareInfo {
         )
     }
 
+    static func detectIsCellular() async -> Bool {
+        await withCheckedContinuation { continuation in
+            let monitor = NWPathMonitor()
+            let queue = DispatchQueue(label: "com.xenzvpn.ios.cellularprobe", qos: .utility)
+            let box = CellularProbeBox(monitor: monitor, continuation: continuation)
+            monitor.pathUpdateHandler = { path in
+                let isCellular = path.usesInterfaceType(.cellular)
+                    && !path.usesInterfaceType(.wifi)
+                    && !path.usesInterfaceType(.wiredEthernet)
+                box.finish(isCellular)
+            }
+            monitor.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 1.5) {
+                box.finish(false)
+            }
+        }
+    }
+
     static func recommendedTuning(isCellular: Bool = false) -> HardwareTuningRecommendation {
         let ramBytes = Int64(ProcessInfo.processInfo.physicalMemory)
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         let thermal = ProcessInfo.processInfo.thermalState
         let constrainedHardware = ramBytes < (4 * 1024 * 1024 * 1024) || lowPower || thermal == .serious || thermal == .critical
 
-        let mtu = isCellular ? 1360 : 1400
+        let mtu = isCellular ? 1360 : 0
+        let mtuLabel = isCellular ? "1360 (Cellular)" : "Auto (4064)"
         if constrainedHardware {
             return HardwareTuningRecommendation(
                 tunStack: .system,
                 tunMTU: mtu,
                 urlTestIntervalSeconds: 600,
                 liveActivityEnabled: false,
-                summary: "Tuned for lower memory & power usage: System stack, MTU \(mtu)\(isCellular ? " (Cellular)" : ""), 10m urltest, Live Activity off."
+                summary: "Tuned for lower memory & power usage: System stack, MTU \(mtuLabel), 10m urltest, Live Activity off."
             )
         }
         return HardwareTuningRecommendation(
-            tunStack: .mixed,
+            tunStack: .system,
             tunMTU: mtu,
             urlTestIntervalSeconds: 300,
             liveActivityEnabled: true,
-            summary: "Tuned for Apple Silicon performance: Mixed stack, MTU \(mtu)\(isCellular ? " (Cellular)" : ""), 5m urltest."
+            summary: "Tuned for Apple Silicon performance: System stack, MTU \(mtuLabel), 5m urltest."
         )
     }
 

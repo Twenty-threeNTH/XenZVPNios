@@ -5,10 +5,26 @@ import NetworkExtension
 import WidgetKit
 import XenZCore
 
-struct ExternalIPInfo: Sendable {
+struct ExternalIPInfo: Equatable, Sendable {
     let ip: String
     let country: String
     let isp: String
+    let isError: Bool
+    let checkedAt: Date
+
+    init(
+        ip: String,
+        country: String,
+        isp: String,
+        isError: Bool = false,
+        checkedAt: Date = Date()
+    ) {
+        self.ip = ip
+        self.country = country
+        self.isp = isp
+        self.isError = isError
+        self.checkedAt = checkedAt
+    }
 }
 
 @MainActor
@@ -20,20 +36,50 @@ final class VPNConnectionManager: ObservableObject {
     @Published private(set) var stageText: String?
     @Published private(set) var activeConfigJSON: String = ""
     @Published private(set) var isBusy = false
+    @Published private(set) var isPreparingConnection = false
     @Published private(set) var hasInstalledProfile = false
     @Published private(set) var ipInfo: ExternalIPInfo?
     @Published private(set) var isCheckingIP = false
+
+    private enum PendingTunnelUpdate {
+        case reload(
+            nodes: [VPNNode],
+            activeNodeID: UUID?,
+            activeSubscription: SubscriptionProfile?,
+            settings: VPNSettings
+        )
+        case switchNode(
+            targetNode: VPNNode?,
+            nodes: [VPNNode],
+            activeNodeID: UUID?,
+            activeSubscription: SubscriptionProfile?,
+            settings: VPNSettings,
+            commandClient: TunnelCommandClient,
+            quotaSummary: String?
+        )
+    }
+
+    private static let clearDNSCacheMessage = Data("CLEAR_DNS_CACHE".utf8)
 
     private let store = SharedContainerStore.shared
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     private var previousStatus: NEVPNStatus = .disconnected
     private var userInitiatedStop = false
+    private var connectTask: Task<Void, Never>?
+    private var connectGeneration: UInt64 = 0
     private var watchdogTask: Task<Void, Never>?
     private var failoverTask: Task<Void, Never>?
+    private var ipCheckTask: Task<Void, Never>?
+    private var ipCheckToken: UInt64 = 0
     private var consecutiveFailures = 0
     private var loadedSubscriptionID: UUID?
     private var loadedNodeTagMap: [UUID: String] = [:]
+
+    private var isApplyingTunnelUpdate = false
+    private var pendingTunnelUpdate: PendingTunnelUpdate?
+    private var pendingTunnelUpdateWaiters: [CheckedContinuation<Bool, Never>] = []
+    private var tunnelUpdateGeneration: UInt64 = 0
 
     init() {
         Task {
@@ -42,8 +88,10 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     deinit {
+        connectTask?.cancel()
         watchdogTask?.cancel()
         failoverTask?.cancel()
+        ipCheckTask?.cancel()
         if let statusObserver {
             NotificationCenter.default.removeObserver(statusObserver)
         }
@@ -54,10 +102,13 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     var isTransitioning: Bool {
-        status == .connecting || status == .disconnecting || status == .reasserting
+        isPreparingConnection || status == .connecting || status == .disconnecting || status == .reasserting
     }
 
     var statusText: String {
+        if isPreparingConnection && (status == .disconnected || status == .invalid) {
+            return "Connecting…"
+        }
         switch status {
         case .invalid: return "Not Configured"
         case .disconnected: return "Disconnected"
@@ -80,15 +131,7 @@ final class VPNConnectionManager: ObservableObject {
                 previousStatus = status
                 connectedDate = existing.connection.connectedDate
                 if status == .connected {
-                    let appState = store.loadAppState()
-                    let activeSub = appState.activeSubscriptionID.flatMap { id in
-                        appState.subscriptions.first(where: { $0.id == id })
-                    } ?? appState.subscriptions.first
-                    let activeNodes = (activeSub?.nodes.isEmpty == false)
-                        ? activeSub!.nodes
-                        : appState.subscriptions.flatMap(\.nodes)
-                    loadedSubscriptionID = activeSub?.id
-                    loadedNodeTagMap = SingBoxConfigGenerator.outboundTagMap(for: activeNodes)
+                    syncLoadedStateFromStore()
                 }
             } else {
                 hasInstalledProfile = false
@@ -140,83 +183,138 @@ final class VPNConnectionManager: ObservableObject {
         activeSubscription: SubscriptionProfile?,
         settings: VPNSettings
     ) async {
+        // Coalesce rapid double-taps onto the active in-flight connection task.
+        if let existingTask = connectTask {
+            await existingTask.value
+            return
+        }
+        if status == .connected || status == .connecting || status == .reasserting {
+            return
+        }
         guard !isBusy else { return }
-        isBusy = true
-        userInitiatedStop = false
-        lastError = nil
-        lastDisconnectDetail = nil
-        ipInfo = nil
-        store.clearLastTunnelError()
-        defer {
-            isBusy = false
-            stageText = nil
-        }
 
-        do {
-            stageText = "Resolving server…"
-            let preResolvedHosts = await preResolveNodes(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
-
-            stageText = "Generating config…"
-            let configJSON = try generateConfig(
-                nodes: nodes,
-                activeNodeID: activeNodeID,
-                activeSubscription: activeSubscription,
-                settings: settings,
-                preResolvedHosts: preResolvedHosts
-            )
-
-            stageText = "Validating config…"
-            try await validateConfigAsync(configJSON)
-            try? store.saveActiveConfig(configJSON)
-            activeConfigJSON = configJSON
-            loadedSubscriptionID = activeSubscription?.id
-            loadedNodeTagMap = SingBoxConfigGenerator.outboundTagMap(for: nodes)
-
-            stageText = "Configuring iOS VPN profile…"
-            let sessionSecret: String?
-            if store.usesLoopbackIPC {
-                let freshSecret = SharedContainerStore.generateRandomSecret()
-                store.saveIPCSecret(freshSecret)
-                let setupOptions = LibboxSetupOptions()
-                setupOptions.basePath = store.baseDirectory.path
-                setupOptions.workingPath = store.workingDirectory.path
-                setupOptions.tempPath = store.tempDirectory.path
-                setupOptions.logMaxLines = 300
-                setupOptions.crashReportSource = "app"
-                setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
-                setupOptions.commandServerSecret = freshSecret
-                var setupErr: NSError?
-                LibboxSetup(setupOptions, &setupErr)
-                sessionSecret = freshSecret
-            } else {
-                sessionSecret = nil
+        connectGeneration &+= 1
+        let gen = connectGeneration
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isBusy = true
+            self.isPreparingConnection = true
+            self.userInitiatedStop = false
+            self.lastError = nil
+            self.lastDisconnectDetail = nil
+            self.ipInfo = nil
+            self.cancelIPCheck()
+            self.store.clearLastTunnelError()
+            defer {
+                if self.connectGeneration == gen {
+                    self.isBusy = false
+                    self.isPreparingConnection = false
+                    self.stageText = nil
+                    self.connectTask = nil
+                }
             }
 
-            let tunnelManager = try await ensureManagerWithRetry(configJSON: configJSON, ipcSecret: sessionSecret, settings: settings)
-
-            stageText = "Starting tunnel…"
-            var options: [String: NSObject] = [
-                "configContent": configJSON as NSString,
-            ]
-            if let sessionSecret {
-                options["ipcSecret"] = sessionSecret as NSString
+            // If a disconnect just began, wait briefly for teardown instead of failing or silently dropping.
+            if self.status == .disconnecting {
+                self.stageText = "Waiting for previous tunnel to stop…"
+                for _ in 0..<25 {
+                    if Task.isCancelled || self.connectGeneration != gen { return }
+                    if self.status != .disconnecting { break }
+                    try? await Task.sleep(nanoseconds: 100 * NSEC_PER_MSEC)
+                }
+                if Task.isCancelled || self.connectGeneration != gen { return }
             }
-            try tunnelManager.connection.startVPNTunnel(options: options)
-            startWatchdog()
-        } catch {
-            lastError = describeError(error, context: "Could not start VPN")
-            lastDisconnectDetail = lastError
+
+            do {
+                self.stageText = "Resolving server…"
+                let preResolvedHosts = await self.preResolveNodes(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
+                guard !Task.isCancelled, self.connectGeneration == gen else { return }
+
+                self.stageText = "Generating config…"
+                let configJSON = try self.generateConfig(
+                    nodes: nodes,
+                    activeNodeID: activeNodeID,
+                    activeSubscription: activeSubscription,
+                    settings: settings,
+                    preResolvedHosts: preResolvedHosts
+                )
+
+                self.stageText = "Validating config…"
+                try await self.validateConfigAsync(configJSON)
+                guard !Task.isCancelled, self.connectGeneration == gen else { return }
+
+                try? self.store.saveActiveConfig(configJSON)
+                self.activeConfigJSON = configJSON
+                self.loadedSubscriptionID = activeSubscription?.id
+                self.loadedNodeTagMap = SingBoxConfigGenerator.outboundTagMap(for: nodes)
+
+                // Safe pre-start DNS cache cleanup (unlinks SQLite files only when tunnel is stopped).
+                self.clearStaleDNSCacheFilesIfStopped()
+
+                self.stageText = "Configuring iOS VPN profile…"
+                let sessionSecret: String?
+                if self.store.usesLoopbackIPC {
+                    let freshSecret = SharedContainerStore.generateRandomSecret()
+                    self.store.saveIPCSecret(freshSecret)
+                    let setupOptions = LibboxSetupOptions()
+                    setupOptions.basePath = self.store.baseDirectory.path
+                    setupOptions.workingPath = self.store.workingDirectory.path
+                    setupOptions.tempPath = self.store.tempDirectory.path
+                    setupOptions.logMaxLines = 300
+                    setupOptions.crashReportSource = "app"
+                    setupOptions.debug = false
+                    setupOptions.appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "14"
+                    setupOptions.appMarketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.5"
+                    setupOptions.platformMetadata = DeviceHardwareInfo.platformMetadataJSON()
+                    setupOptions.commandServerListenPort = SharedContainerStore.loopbackCommandPort
+                    setupOptions.commandServerSecret = freshSecret
+                    var setupErr: NSError?
+                    LibboxSetup(setupOptions, &setupErr)
+                    sessionSecret = freshSecret
+                } else {
+                    sessionSecret = nil
+                }
+
+                let tunnelManager = try await self.ensureManagerWithRetry(configJSON: configJSON, ipcSecret: sessionSecret, settings: settings)
+                guard !Task.isCancelled, self.connectGeneration == gen else { return }
+
+                self.stageText = "Starting tunnel…"
+                var options: [String: NSObject] = [
+                    "configContent": configJSON as NSString,
+                ]
+                if let sessionSecret {
+                    options["ipcSecret"] = sessionSecret as NSString
+                }
+                try tunnelManager.connection.startVPNTunnel(options: options)
+                self.startWatchdog()
+            } catch {
+                if !Task.isCancelled && self.connectGeneration == gen {
+                    self.lastError = self.describeError(error, context: "Could not start VPN")
+                    self.lastDisconnectDetail = self.lastError
+                }
+            }
         }
+        connectTask = task
+        await task.value
     }
 
     func disconnect() {
         userInitiatedStop = true
+        connectGeneration &+= 1
+        connectTask?.cancel()
+        connectTask = nil
+        isPreparingConnection = false
+        isBusy = false
+        cancelPendingTunnelUpdates()
+        cancelIPCheck()
         watchdogTask?.cancel()
         watchdogTask = nil
         stopFailoverMonitor()
         lastError = nil
         stageText = nil
         ipInfo = nil
+        loadedSubscriptionID = nil
+        loadedNodeTagMap.removeAll()
         manager?.connection.stopVPNTunnel()
     }
 
@@ -227,11 +325,172 @@ final class VPNConnectionManager: ObservableObject {
         activeSubscription: SubscriptionProfile?,
         settings: VPNSettings
     ) async -> Bool {
-        guard status == .connected, let session = manager?.connection as? NETunnelProviderSession else {
+        await enqueueTunnelUpdate(
+            .reload(
+                nodes: nodes,
+                activeNodeID: activeNodeID,
+                activeSubscription: activeSubscription,
+                settings: settings
+            )
+        )
+    }
+
+    /// Switches outbound in-place via Libbox without dropping active connections when possible;
+    /// falls back to hotReload when changing subscriptions or using raw sing-box JSON.
+    func switchNodeOrReload(
+        targetNode: VPNNode?,
+        nodes: [VPNNode],
+        activeNodeID: UUID?,
+        activeSubscription: SubscriptionProfile?,
+        settings: VPNSettings,
+        commandClient: TunnelCommandClient,
+        quotaSummary: String? = nil
+    ) async {
+        _ = await enqueueTunnelUpdate(
+            .switchNode(
+                targetNode: targetNode,
+                nodes: nodes,
+                activeNodeID: activeNodeID,
+                activeSubscription: activeSubscription,
+                settings: settings,
+                commandClient: commandClient,
+                quotaSummary: quotaSummary
+            )
+        )
+    }
+
+    private func enqueueTunnelUpdate(_ update: PendingTunnelUpdate) async -> Bool {
+        guard status == .connected else { return false }
+
+        if isApplyingTunnelUpdate {
+            // Coalesce rapid/overlapping switches and reloads so only the latest request executes next.
+            // Preserve a pending full reload if a settings change was queued before a node switch.
+            if case .reload = pendingTunnelUpdate,
+               case .switchNode(_, let nodes, let activeNodeID, let activeSubscription, let settings, _, _) = update
+            {
+                pendingTunnelUpdate = .reload(
+                    nodes: nodes,
+                    activeNodeID: activeNodeID,
+                    activeSubscription: activeSubscription,
+                    settings: settings
+                )
+            } else {
+                pendingTunnelUpdate = update
+            }
+            return await withCheckedContinuation { continuation in
+                pendingTunnelUpdateWaiters.append(continuation)
+            }
+        }
+
+        isApplyingTunnelUpdate = true
+        let generation = tunnelUpdateGeneration
+        let primaryResult = await executeTunnelUpdate(update, generation: generation)
+
+        while tunnelUpdateGeneration == generation, status == .connected, let nextUpdate = pendingTunnelUpdate {
+            pendingTunnelUpdate = nil
+            let batchWaiters = pendingTunnelUpdateWaiters
+            pendingTunnelUpdateWaiters.removeAll()
+
+            let batchResult = await executeTunnelUpdate(nextUpdate, generation: generation)
+            for waiter in batchWaiters {
+                waiter.resume(returning: batchResult)
+            }
+        }
+
+        // Release any leftover waiters if disconnected mid-flight.
+        if !pendingTunnelUpdateWaiters.isEmpty {
+            let remaining = pendingTunnelUpdateWaiters
+            pendingTunnelUpdateWaiters.removeAll()
+            pendingTunnelUpdate = nil
+            for waiter in remaining {
+                waiter.resume(returning: false)
+            }
+        }
+
+        isApplyingTunnelUpdate = false
+        return primaryResult
+    }
+
+    private func cancelPendingTunnelUpdates() {
+        tunnelUpdateGeneration &+= 1
+        pendingTunnelUpdate = nil
+        let waiters = pendingTunnelUpdateWaiters
+        pendingTunnelUpdateWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: false)
+        }
+    }
+
+    private func executeTunnelUpdate(_ update: PendingTunnelUpdate, generation: UInt64) async -> Bool {
+        guard tunnelUpdateGeneration == generation, status == .connected else { return false }
+        switch update {
+        case .reload(let nodes, let activeNodeID, let activeSubscription, let settings):
+            return await performHotReload(
+                nodes: nodes,
+                activeNodeID: activeNodeID,
+                activeSubscription: activeSubscription,
+                settings: settings,
+                generation: generation
+            )
+
+        case .switchNode(let targetNode, let nodes, let activeNodeID, let activeSubscription, let settings, let commandClient, let quotaSummary):
+            if activeSubscription?.useRawConfig != true,
+               loadedSubscriptionID == activeSubscription?.id
+            {
+                let tagMap = loadedNodeTagMap.isEmpty ? SingBoxConfigGenerator.outboundTagMap(for: nodes) : loadedNodeTagMap
+                let desiredTag: String? = settings.autoSelectFastest
+                    ? "auto"
+                    : targetNode.flatMap { tagMap[$0.id] }
+                if let desiredTag {
+                    let switched = await commandClient.selectOutbound(groupTag: "proxy", outboundTag: desiredTag)
+                    guard tunnelUpdateGeneration == generation, status == .connected else { return false }
+                    if switched {
+                        consecutiveFailures = 0
+                        ipInfo = nil
+                        let name = settings.autoSelectFastest ? "Auto (Fastest)" : (targetNode?.name ?? "XenZVPN")
+                        let proto = settings.autoSelectFastest ? "AUTO" : (targetNode?.protocol.shortTag ?? "")
+                        syncWidgetStatus(
+                            activeServerName: name,
+                            activeProtocol: proto,
+                            routingMode: settings.routingMode,
+                            quotaSummary: quotaSummary
+                        )
+                        scheduleAutoVerifyIP(enabled: settings.autoVerifyIP, delayMs: 800, force: true)
+                        return true
+                    }
+                }
+            }
+            let reloaded = await performHotReload(
+                nodes: nodes,
+                activeNodeID: activeNodeID,
+                activeSubscription: activeSubscription,
+                settings: settings,
+                generation: generation
+            )
+            if reloaded && !commandClient.isConnected {
+                commandClient.reconnect()
+            }
+            return reloaded
+        }
+    }
+
+    private func performHotReload(
+        nodes: [VPNNode],
+        activeNodeID: UUID?,
+        activeSubscription: SubscriptionProfile?,
+        settings: VPNSettings,
+        generation: UInt64
+    ) async -> Bool {
+        guard tunnelUpdateGeneration == generation,
+              status == .connected,
+              let session = manager?.connection as? NETunnelProviderSession
+        else {
             return false
         }
         do {
             let preResolvedHosts = await preResolveNodes(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
+            guard tunnelUpdateGeneration == generation, status == .connected else { return false }
+
             let configJSON = try generateConfig(
                 nodes: nodes,
                 activeNodeID: activeNodeID,
@@ -240,17 +499,23 @@ final class VPNConnectionManager: ObservableObject {
                 preResolvedHosts: preResolvedHosts
             )
             try await validateConfigAsync(configJSON)
+            guard tunnelUpdateGeneration == generation, status == .connected else { return false }
 
             guard let data = configJSON.data(using: .utf8) else { return false }
             try await Self.sendProviderMessageWithTimeout(session: session, data: data, timeoutSeconds: 12)
+            guard tunnelUpdateGeneration == generation, status == .connected else { return false }
+
             try? store.saveActiveConfig(configJSON)
             activeConfigJSON = configJSON
             loadedSubscriptionID = activeSubscription?.id
             loadedNodeTagMap = SingBoxConfigGenerator.outboundTagMap(for: nodes)
             ipInfo = nil
+            scheduleAutoVerifyIP(enabled: settings.autoVerifyIP, delayMs: 800, force: true)
             return true
         } catch {
-            lastError = "Reload failed: \(error.localizedDescription)"
+            if tunnelUpdateGeneration == generation {
+                lastError = "Reload failed: \(error.localizedDescription)"
+            }
             return false
         }
     }
@@ -311,48 +576,46 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
-    /// Switches outbound in-place via Libbox without dropping active connections when possible;
-    /// falls back to hotReload when changing subscriptions or using raw sing-box JSON.
-    func switchNodeOrReload(
-        targetNode: VPNNode?,
-        nodes: [VPNNode],
-        activeNodeID: UUID?,
-        activeSubscription: SubscriptionProfile?,
-        settings: VPNSettings,
-        commandClient: TunnelCommandClient,
-        quotaSummary: String? = nil
-    ) async {
-        guard status == .connected else { return }
-        if activeSubscription?.useRawConfig != true,
-           loadedSubscriptionID == activeSubscription?.id
-        {
-            let tagMap = loadedNodeTagMap.isEmpty ? SingBoxConfigGenerator.outboundTagMap(for: nodes) : loadedNodeTagMap
-            let desiredTag: String? = settings.autoSelectFastest
-                ? "auto"
-                : targetNode.flatMap { tagMap[$0.id] }
-            if let desiredTag {
-                let switched = await commandClient.selectOutbound(groupTag: "proxy", outboundTag: desiredTag)
-                if switched {
-                    consecutiveFailures = 0
-                    ipInfo = nil
-                    let name = settings.autoSelectFastest ? "Auto (Fastest)" : (targetNode?.name ?? "XenZVPN")
-                    let proto = settings.autoSelectFastest ? "AUTO" : (targetNode?.protocol.shortTag ?? "")
-                    syncWidgetStatus(
-                        activeServerName: name,
-                        activeProtocol: proto,
-                        routingMode: settings.routingMode,
-                        quotaSummary: quotaSummary
-                    )
-                    return
+    // MARK: - Safe Auto-Flush DNS Cache
+
+    /// Safely unlinks sing-box SQLite cache files ONLY while the tunnel is stopped/pre-start.
+    @discardableResult
+    func clearStaleDNSCacheFilesIfStopped() -> Bool {
+        let liveStatus = manager?.connection.status ?? status
+        guard liveStatus == .disconnected || liveStatus == .invalid else {
+            return false
+        }
+        let dir = store.workingDirectory
+        var removedAny = false
+        for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
+            let fileURL = dir.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                if (try? FileManager.default.removeItem(at: fileURL)) != nil {
+                    removedAny = true
                 }
             }
         }
-        await hotReload(
-            nodes: nodes,
-            activeNodeID: activeNodeID,
-            activeSubscription: activeSubscription,
-            settings: settings
-        )
+        return removedAny
+    }
+
+    /// Triggers an in-process async DNS cache flush inside the live tunnel without deleting open SQLite files.
+    @discardableResult
+    func flushLiveDNSCache() async -> Bool {
+        guard status == .connected,
+              let session = manager?.connection as? NETunnelProviderSession
+        else {
+            return false
+        }
+        do {
+            try await Self.sendProviderMessageWithTimeout(
+                session: session,
+                data: Self.clearDNSCacheMessage,
+                timeoutSeconds: 5
+            )
+            return true
+        } catch {
+            return false
+        }
     }
 
     func restartTunnel(
@@ -387,10 +650,10 @@ final class VPNConnectionManager: ObservableObject {
 
     func startFailoverMonitor(
         commandClient: TunnelCommandClient,
-        nodesProvider: @escaping () -> [VPNNode],
-        activeNodeIDProvider: @escaping () -> UUID?,
-        settingsProvider: @escaping () -> VPNSettings,
-        onFailover: @escaping (UUID, String, String) -> Void
+        nodesProvider: @MainActor @escaping () -> [VPNNode],
+        activeNodeIDProvider: @MainActor @escaping () -> UUID?,
+        settingsProvider: @MainActor @escaping () -> VPNSettings,
+        onFailover: @MainActor @escaping (UUID, String, String) -> Void
     ) {
         stopFailoverMonitor()
         consecutiveFailures = 0
@@ -412,6 +675,7 @@ final class VPNConnectionManager: ObservableObject {
                 let settings = settingsProvider()
                 let nodes = nodesProvider()
                 guard settings.autoFailoverEnabled,
+                      settings.routingMode != .direct,
                       !settings.autoSelectFastest,
                       nodes.count >= 2,
                       let activeID = activeNodeIDProvider(),
@@ -468,13 +732,14 @@ final class VPNConnectionManager: ObservableObject {
                     self.consecutiveFailures = 0
                     self.ipInfo = nil
                     onFailover(replacement.id, activeNode.name, replacement.name)
+                    self.scheduleAutoVerifyIP(enabled: settings.autoVerifyIP, delayMs: 800, force: true)
                     await SubscriptionAlertService.shared.notifyFailover(from: activeNode.name, to: replacement.name)
                 }
             }
         }
     }
 
-    private static func probeActiveTunnel(urlString: String) async -> Bool {
+    nonisolated private static func probeActiveTunnel(urlString: String) async -> Bool {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         let upgraded: String
         if trimmed.lowercased().hasPrefix("http://") {
@@ -489,6 +754,7 @@ final class VPNConnectionManager: ObservableObject {
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
         config.timeoutIntervalForRequest = 4
         config.timeoutIntervalForResource = 5
         let session = URLSession(configuration: config)
@@ -561,23 +827,33 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
-    func updateOnDemand(settings: VPNSettings) async {
+    @discardableResult
+    func updateOnDemand(settings: VPNSettings) async -> Bool {
         if manager == nil {
             await loadManager()
         }
-        guard let manager else { return }
+        guard let manager else { return false }
         do {
             try await manager.loadFromPreferences()
             if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
                 proto.includeAllNetworks = settings.killSwitchEnabled
                 proto.excludeLocalNetworks = settings.bypassLAN
+                if #available(iOS 16.4, *) {
+                    proto.excludeAPNs = settings.bypassAPNs
+                    proto.excludeCellularServices = true
+                }
+                if #available(iOS 17.4, *) {
+                    proto.excludeDeviceCommunication = true
+                }
                 manager.protocolConfiguration = proto
             }
             manager.isOnDemandEnabled = settings.onDemandEnabled
             manager.onDemandRules = buildOnDemandRules(settings: settings)
             try await manager.saveToPreferences()
+            return true
         } catch {
             lastError = describeError(error, context: "Failed to update On-Demand setting")
+            return false
         }
     }
 
@@ -588,9 +864,18 @@ final class VPNConnectionManager: ObservableObject {
         }
         try? await manager.loadFromPreferences()
         let liveStatus = manager.connection.status
+        let wasConnected = (previousStatus == .connected)
         previousStatus = liveStatus
         status = liveStatus
         connectedDate = manager.connection.connectedDate
+        if liveStatus == .connected {
+            if !wasConnected || loadedSubscriptionID == nil || loadedNodeTagMap.isEmpty {
+                syncLoadedStateFromStore()
+            }
+        } else if liveStatus == .disconnected || liveStatus == .invalid {
+            loadedSubscriptionID = nil
+            loadedNodeTagMap.removeAll()
+        }
     }
 
     func syncWidgetStatus(
@@ -649,6 +934,8 @@ final class VPNConnectionManager: ObservableObject {
             return
         }
         do {
+            cancelPendingTunnelUpdates()
+            cancelIPCheck()
             existing.connection.stopVPNTunnel()
             try await existing.removeFromPreferences()
             manager = nil
@@ -657,25 +944,73 @@ final class VPNConnectionManager: ObservableObject {
             connectedDate = nil
             lastError = nil
             lastDisconnectDetail = nil
+            loadedSubscriptionID = nil
+            loadedNodeTagMap.removeAll()
         } catch {
             lastError = describeError(error, context: "Failed to remove VPN profile")
         }
     }
 
-    func checkExternalIP() async {
-        guard !isCheckingIP else { return }
-        isCheckingIP = true
-        defer { isCheckingIP = false }
+    // MARK: - Auto Verify Exit IP
 
-        if let info = await fetchGeoIP(from: "https://api.ip.sb/geoip") {
-            ipInfo = info
-            return
+    func scheduleAutoVerifyIP(enabled: Bool, delayMs: UInt64 = 800, force: Bool = true) {
+        guard enabled, status == .connected else { return }
+        if !force && isCheckingIP { return }
+        ipCheckTask?.cancel()
+        ipCheckToken &+= 1
+        let token = ipCheckToken
+        ipCheckTask = Task { @MainActor [weak self] in
+            if delayMs > 0 {
+                try? await Task.sleep(nanoseconds: delayMs * NSEC_PER_MSEC)
+            }
+            guard let self, !Task.isCancelled, self.ipCheckToken == token, self.status == .connected else {
+                return
+            }
+            await self.performExternalIPCheck(token: token)
         }
-        if let info = await fetchGeoIP(from: "https://ipwho.is/") {
-            ipInfo = info
-            return
+    }
+
+    func checkExternalIP(force: Bool = true) async {
+        if !force && isCheckingIP { return }
+        ipCheckTask?.cancel()
+        ipCheckToken &+= 1
+        let token = ipCheckToken
+        let task = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.ipCheckToken == token else { return }
+            await self.performExternalIPCheck(token: token)
         }
-        ipInfo = ExternalIPInfo(ip: "Unavailable", country: "Check connection", isp: "-")
+        ipCheckTask = task
+        await task.value
+    }
+
+    private func cancelIPCheck() {
+        ipCheckToken &+= 1
+        ipCheckTask?.cancel()
+        ipCheckTask = nil
+        isCheckingIP = false
+    }
+
+    private func performExternalIPCheck(token: UInt64) async {
+        isCheckingIP = true
+        defer {
+            if ipCheckToken == token {
+                isCheckingIP = false
+                ipCheckTask = nil
+            }
+        }
+        let info = await Self.resolveExternalIPWithFallback()
+        guard !Task.isCancelled, ipCheckToken == token else { return }
+        if let info {
+            ipInfo = info
+        } else {
+            ipInfo = ExternalIPInfo(
+                ip: "Unavailable",
+                country: "Verification failed",
+                isp: "Tap Refresh to retry",
+                isError: true,
+                checkedAt: Date()
+            )
+        }
     }
 
     func previewConfig(
@@ -701,6 +1036,18 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     // MARK: - Private Helpers
+
+    private func syncLoadedStateFromStore() {
+        let appState = store.loadAppState()
+        let activeSub = appState.activeSubscriptionID.flatMap { id in
+            appState.subscriptions.first(where: { $0.id == id })
+        } ?? appState.subscriptions.first
+        let activeNodes = (activeSub?.nodes.isEmpty == false)
+            ? activeSub!.nodes
+            : appState.subscriptions.flatMap(\.nodes)
+        loadedSubscriptionID = activeSub?.id
+        loadedNodeTagMap = SingBoxConfigGenerator.outboundTagMap(for: activeNodes)
+    }
 
     private func preResolveNodes(
         nodes: [VPNNode],
@@ -735,7 +1082,7 @@ final class VPNConnectionManager: ObservableObject {
             appendWithDetours(node)
         }
 
-        let maxHosts = 24
+        let maxHosts = 12
         var uniqueHosts: [String] = []
         for node in orderedTargets {
             if uniqueHosts.count >= maxHosts { break }
@@ -763,7 +1110,7 @@ final class VPNConnectionManager: ObservableObject {
             for _ in 0..<min(maxConcurrency, uniqueHosts.count) {
                 if let host = iterator.next() {
                     group.addTask {
-                        let addrs = await LatencyTester.resolveHost(host, ipv4Only: ipv4Only, timeout: 1.5)
+                        let addrs = await LatencyTester.resolveHost(host, ipv4Only: ipv4Only, timeout: 0.9)
                         return (host, addrs)
                     }
                 }
@@ -779,7 +1126,7 @@ final class VPNConnectionManager: ObservableObject {
                 }
                 if let nextHost = iterator.next() {
                     group.addTask {
-                        let addrs = await LatencyTester.resolveHost(nextHost, ipv4Only: ipv4Only, timeout: 1.5)
+                        let addrs = await LatencyTester.resolveHost(nextHost, ipv4Only: ipv4Only, timeout: 0.9)
                         return (nextHost, addrs)
                     }
                 }
@@ -834,7 +1181,7 @@ final class VPNConnectionManager: ObservableObject {
         proto.excludeLocalNetworks = settings.bypassLAN
         proto.includeAllNetworks = settings.killSwitchEnabled
         if #available(iOS 16.4, *) {
-            proto.excludeAPNs = true
+            proto.excludeAPNs = settings.bypassAPNs
             proto.excludeCellularServices = true
         }
         if #available(iOS 17.4, *) {
@@ -886,27 +1233,36 @@ final class VPNConnectionManager: ObservableObject {
             queue: .main
         ) { [weak self] notification in
             guard let connection = notification.object as? NEVPNConnection else { return }
+            let newStatus = connection.status
+            let newConnectedDate = connection.connectedDate
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let oldStatus = self.previousStatus
-                let newStatus = connection.status
                 self.previousStatus = newStatus
                 self.status = newStatus
-                self.connectedDate = connection.connectedDate
+                self.connectedDate = newConnectedDate
 
                 if newStatus == .connected {
                     self.watchdogTask?.cancel()
                     self.watchdogTask = nil
                     self.lastError = nil
                     self.stageText = nil
+                    if self.loadedSubscriptionID == nil || self.loadedNodeTagMap.isEmpty {
+                        self.syncLoadedStateFromStore()
+                    }
                 } else if newStatus == .disconnected || newStatus == .invalid {
                     self.watchdogTask?.cancel()
                     self.watchdogTask = nil
+                    self.cancelPendingTunnelUpdates()
+                    self.cancelIPCheck()
                     self.stopFailoverMonitor()
+                    self.loadedSubscriptionID = nil
+                    self.loadedNodeTagMap.removeAll()
                     if !self.userInitiatedStop,
-                       (oldStatus == .connecting || oldStatus == .reasserting || oldStatus == .connected)
+                       (oldStatus == .connecting || oldStatus == .reasserting || oldStatus == .connected),
+                       let liveConnection = self.manager?.connection
                     {
-                        await self.captureDisconnectError(from: connection)
+                        await self.captureDisconnectError(from: liveConnection)
                     }
                     self.userInitiatedStop = false
                 }
@@ -973,34 +1329,169 @@ final class VPNConnectionManager: ObservableObject {
         return "\(context): \(error.localizedDescription)"
     }
 
-    private func fetchGeoIP(from urlString: String) async -> ExternalIPInfo? {
-        guard let url = URL(string: urlString) else { return nil }
+    // MARK: - Multi-Endpoint Exit IP Resolution
+
+    nonisolated private static func isValidIPAddress(_ candidate: String) -> Bool {
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, trimmed, &ipv4) == 1 { return true }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, trimmed, &ipv6) == 1 { return true }
+        return false
+    }
+
+    nonisolated private static func makeIPCheckSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.tlsMinimumSupportedProtocolVersion = .TLSv12
-        config.timeoutIntervalForRequest = 8
-        config.timeoutIntervalForResource = 10
-        let session = URLSession(configuration: config)
+        config.timeoutIntervalForRequest = 5
+        config.timeoutIntervalForResource = 5
+        return URLSession(configuration: config)
+    }
+
+    nonisolated private static func resolveExternalIPWithFallback() async -> ExternalIPInfo? {
+        // Tier 1: Race rich GeoIP endpoints first for Country + ISP metadata.
+        let tier1 = await raceIPProbes([
+            { await fetchIPSB() },
+            { await fetchIPWhois() },
+        ])
+        if let tier1 { return tier1 }
+        guard !Task.isCancelled else { return nil }
+
+        // Tier 2: Race high-availability fallback endpoints (Cloudflare trace + ipify).
+        return await raceIPProbes([
+            { await fetchCloudflareTrace() },
+            { await fetchIpify() },
+        ])
+    }
+
+    nonisolated private static func raceIPProbes(_ probes: [@Sendable () async -> ExternalIPInfo?]) async -> ExternalIPInfo? {
+        await withTaskGroup(of: ExternalIPInfo?.self) { group in
+            for probe in probes {
+                group.addTask {
+                    await probe()
+                }
+            }
+            for await result in group {
+                if let valid = result {
+                    group.cancelAll()
+                    return valid
+                }
+            }
+            return nil
+        }
+    }
+
+    nonisolated private static func fetchIPSB() async -> ExternalIPInfo? {
+        guard let url = URL(string: "https://api.ip.sb/geoip") else { return nil }
+        let session = makeIPCheckSession()
         defer { session.finishTasksAndInvalidate() }
 
-        var request = URLRequest(url: url, timeoutInterval: 8)
+        var request = URLRequest(url: url, timeoutInterval: 5)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let ip = (json["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              isValidIPAddress(ip)
         else {
             return nil
         }
 
-        let ip = (json["ip"] as? String) ?? "Unknown"
-        let country = (json["country"] as? String) ?? (json["country_code"] as? String) ?? "Unknown"
+        let country = (json["country"] as? String)
+            ?? (json["country_code"] as? String)
+            ?? "Unknown"
         let isp = (json["isp"] as? String)
             ?? (json["organization"] as? String)
-            ?? ((json["connection"] as? [String: Any])?["isp"] as? String)
+            ?? (json["asn_organization"] as? String)
             ?? "-"
-        return ExternalIPInfo(ip: ip, country: country, isp: isp)
+        return ExternalIPInfo(ip: ip, country: country, isp: isp, isError: false, checkedAt: Date())
+    }
+
+    nonisolated private static func fetchIPWhois() async -> ExternalIPInfo? {
+        guard let url = URL(string: "https://ipwho.is/") else { return nil }
+        let session = makeIPCheckSession()
+        defer { session.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (json["success"] as? Bool) != false,
+              let ip = (json["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              isValidIPAddress(ip)
+        else {
+            return nil
+        }
+
+        let country = (json["country"] as? String)
+            ?? (json["country_code"] as? String)
+            ?? "Unknown"
+        let conn = json["connection"] as? [String: Any]
+        let isp = (conn?["isp"] as? String)
+            ?? (conn?["org"] as? String)
+            ?? (json["isp"] as? String)
+            ?? "-"
+        return ExternalIPInfo(ip: ip, country: country, isp: isp, isError: false, checkedAt: Date())
+    }
+
+    nonisolated private static func fetchCloudflareTrace() async -> ExternalIPInfo? {
+        guard let url = URL(string: "https://1.1.1.1/cdn-cgi/trace") else { return nil }
+        let session = makeIPCheckSession()
+        defer { session.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8)
+        else {
+            return nil
+        }
+
+        var fields: [String: String] = [:]
+        for line in text.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let key = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let val = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            fields[key] = val
+        }
+
+        guard let ip = fields["ip"], isValidIPAddress(ip) else {
+            return nil
+        }
+        let loc = fields["loc"].flatMap { $0.isEmpty ? nil : $0 } ?? "Verified"
+        let colo = fields["colo"].flatMap { $0.isEmpty ? nil : $0 }
+        let isp = colo.map { "Cloudflare Edge (\($0))" } ?? "Cloudflare Edge"
+        return ExternalIPInfo(ip: ip, country: loc, isp: isp, isError: false, checkedAt: Date())
+    }
+
+    nonisolated private static func fetchIpify() async -> ExternalIPInfo? {
+        guard let url = URL(string: "https://api4.ipify.org?format=json") else { return nil }
+        let session = makeIPCheckSession()
+        defer { session.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let ip = (json["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              isValidIPAddress(ip)
+        else {
+            return nil
+        }
+
+        return ExternalIPInfo(ip: ip, country: "Verified", isp: "ipify", isError: false, checkedAt: Date())
     }
 }

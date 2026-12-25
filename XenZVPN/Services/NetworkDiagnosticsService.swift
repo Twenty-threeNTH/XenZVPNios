@@ -95,6 +95,7 @@ final class NetworkDiagnosticsService: ObservableObject {
     @Published private(set) var quickTTFBMs: Int?
     @Published private(set) var quickProgress: Double = 0
     @Published private(set) var quickError: String?
+    @Published private(set) var quickMirrorHost: String?
     private var quickSpeedTask: Task<Void, Never>?
     private var quickSpeedToken: UInt64 = 0
 
@@ -253,9 +254,10 @@ final class NetworkDiagnosticsService: ObservableObject {
             if let (data, response) = try? await session.data(from: url),
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode),
-               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               (json["success"] as? Bool) != false,
+               let ip = json["ip"] as? String, !ip.isEmpty
             {
-                let ip = json["ip"] as? String
                 let country = (json["country"] as? String) ?? (json["country_code"] as? String)
                 let conn = json["connection"] as? [String: Any]
                 let isp = conn?["isp"] as? String
@@ -266,6 +268,22 @@ final class NetworkDiagnosticsService: ObservableObject {
                 let org = conn?["org"] as? String
                 let asnText = [asnNum, org].compactMap { $0 }.joined(separator: " ")
                 return (ip, country, isp, asnText.isEmpty ? nil : asnText)
+            }
+        }
+
+        if let url = URL(string: "https://ipinfo.io/json") {
+            let session = makeEphemeralSession(timeout: 6)
+            defer { session.finishTasksAndInvalidate() }
+            if let (data, response) = try? await session.data(from: url),
+               let http = response as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let ip = json["ip"] as? String, !ip.isEmpty
+            {
+                let country = json["country"] as? String
+                let org = json["org"] as? String
+                let asn: String? = (org?.hasPrefix("AS") == true) ? org : nil
+                return (ip, country, org, asn)
             }
         }
         return (nil, nil, nil, nil)
@@ -387,6 +405,10 @@ final class NetworkDiagnosticsService: ObservableObject {
 
     // MARK: - Libbox Apple-style Network Quality Test (RPM)
 
+    private struct UncheckedBox<T>: @unchecked Sendable {
+        let value: T
+    }
+
     func startNetworkQualityTest(vpnConnected: Bool, outboundTag: String = "proxy") {
         cancelNetworkQualityTest()
         nqRunToken &+= 1
@@ -423,7 +445,8 @@ final class NetworkDiagnosticsService: ObservableObject {
                         http3: http3,
                         handler: handler
                     )
-                    await self?.storeNQSession(session, token: token)
+                    let boxed = UncheckedBox<LibboxNetworkQualityTestSession?>(value: session)
+                    await self?.storeNQSession(boxed, token: token)
                 } catch {
                     try? standalone.disconnect()
                     await self?.finishNQError(error.localizedDescription, token: token)
@@ -448,22 +471,23 @@ final class NetworkDiagnosticsService: ObservableObject {
         isRunningNQ = false
         test?.cancel()
         if let session {
+            let boxed = UncheckedBox(value: session)
             Task.detached(priority: .utility) {
-                try? session.close()
+                try? boxed.value.close()
             }
         }
     }
 
-    private func storeNQSession(_ session: LibboxNetworkQualityTestSession?, token: UInt64) {
+    private func storeNQSession(_ boxed: UncheckedBox<LibboxNetworkQualityTestSession?>, token: UInt64) {
         guard nqRunToken == token, isRunningNQ else {
-            if let session {
+            if boxed.value != nil {
                 Task.detached(priority: .utility) {
-                    try? session.close()
+                    try? boxed.value?.close()
                 }
             }
             return
         }
-        nqSession = session
+        nqSession = boxed.value
     }
 
     private func finishNQError(_ message: String, token: UInt64) {
@@ -474,7 +498,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         nqSession = nil
     }
 
-    private final class NQHandler: NSObject, LibboxNetworkQualityTestHandlerProtocol {
+    private final class NQHandler: NSObject, LibboxNetworkQualityTestHandlerProtocol, @unchecked Sendable {
         weak var owner: NetworkDiagnosticsService?
         let token: UInt64
 
@@ -566,7 +590,8 @@ final class NetworkDiagnosticsService: ObservableObject {
                 }
                 do {
                     let session = try standalone.startSTUNTest(targetServer, outboundTag: outboundTag, handler: handler)
-                    await self?.storeSTUNSession(session, token: token)
+                    let boxed = UncheckedBox<LibboxSTUNTestSession?>(value: session)
+                    await self?.storeSTUNSession(boxed, token: token)
                 } catch {
                     try? standalone.disconnect()
                     await self?.finishSTUNError(error.localizedDescription, token: token)
@@ -591,22 +616,23 @@ final class NetworkDiagnosticsService: ObservableObject {
         isRunningSTUN = false
         test?.cancel()
         if let session {
+            let boxed = UncheckedBox(value: session)
             Task.detached(priority: .utility) {
-                try? session.close()
+                try? boxed.value.close()
             }
         }
     }
 
-    private func storeSTUNSession(_ session: LibboxSTUNTestSession?, token: UInt64) {
+    private func storeSTUNSession(_ boxed: UncheckedBox<LibboxSTUNTestSession?>, token: UInt64) {
         guard stunRunToken == token, isRunningSTUN else {
-            if let session {
+            if boxed.value != nil {
                 Task.detached(priority: .utility) {
-                    try? session.close()
+                    try? boxed.value?.close()
                 }
             }
             return
         }
-        stunSession = session
+        stunSession = boxed.value
     }
 
     private func finishSTUNError(_ message: String, token: UInt64) {
@@ -617,7 +643,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         stunSession = nil
     }
 
-    private final class STUNHandler: NSObject, LibboxSTUNTestHandlerProtocol {
+    private final class STUNHandler: NSObject, LibboxSTUNTestHandlerProtocol, @unchecked Sendable {
         weak var owner: NetworkDiagnosticsService?
         let token: UInt64
 
@@ -686,6 +712,8 @@ final class NetworkDiagnosticsService: ObservableObject {
         private let lock = NSLock()
         private let requestStart: CFAbsoluteTime
         private let maxDuration: TimeInterval
+        private let adaptiveMinBytes: Int64
+        private let adaptiveMinDuration: TimeInterval
         private let onProgress: @Sendable (Int?, Double, Double) -> Void
         private var firstByteAt: CFAbsoluteTime?
         private var lastUIUpdate: CFAbsoluteTime
@@ -697,12 +725,16 @@ final class NetworkDiagnosticsService: ObservableObject {
 
         init(
             maxDuration: TimeInterval = 8.0,
+            adaptiveMinBytes: Int64 = 5 * 1024 * 1024,
+            adaptiveMinDuration: TimeInterval = 3.0,
             onProgress: @escaping @Sendable (Int?, Double, Double) -> Void
         ) {
             let now = CFAbsoluteTimeGetCurrent()
             self.requestStart = now
             self.lastUIUpdate = now
             self.maxDuration = maxDuration
+            self.adaptiveMinBytes = adaptiveMinBytes
+            self.adaptiveMinDuration = adaptiveMinDuration
             self.onProgress = onProgress
         }
 
@@ -717,7 +749,7 @@ final class NetworkDiagnosticsService: ObservableObject {
                         return
                     }
                     self.continuation = cont
-                    var request = URLRequest(url: url, timeoutInterval: 12)
+                    var request = URLRequest(url: url, timeoutInterval: 10)
                     request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
                     let dataTask = session.dataTask(with: request)
                     self.task = dataTask
@@ -744,9 +776,10 @@ final class NetworkDiagnosticsService: ObservableObject {
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
                 completionHandler(.cancel)
-                finish(.failure(NSError(domain: "QuickSpeedTest", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "Speed test server returned an error.",
+                finish(.failure(NSError(domain: "QuickSpeedTest", code: code, userInfo: [
+                    NSLocalizedDescriptionKey: "Speed test mirror returned HTTP \(code).",
                 ])))
                 return
             }
@@ -773,18 +806,22 @@ final class NetworkDiagnosticsService: ObservableObject {
             receivedBytes += Int64(data.count)
             let start = firstByteAt ?? requestStart
             let elapsed = now - start
-            if elapsed >= maxDuration {
+            let reachedAdaptiveTarget = receivedBytes >= adaptiveMinBytes && elapsed >= adaptiveMinDuration
+            if elapsed >= maxDuration || reachedAdaptiveTarget {
                 stoppedByCap = true
                 shouldStop = true
+                let ttfbSnapshot = firstByteAt.map { max(1, Int(($0 - requestStart) * 1000)) }
                 outcome = DownloadOutcome(
                     receivedBytes: receivedBytes,
                     elapsedSeconds: max(0.05, elapsed),
-                    ttfbMs: emitTTFB
+                    ttfbMs: ttfbSnapshot
                 )
             } else if now - lastUIUpdate >= 0.2, elapsed > 0.05 {
                 lastUIUpdate = now
                 emitMbps = (Double(receivedBytes) * 8.0) / elapsed / 1_000_000.0
-                emitProgress = min(0.75, (elapsed / maxDuration) * 0.75)
+                let bytesFraction = Double(receivedBytes) / Double(10 * 1024 * 1024)
+                let timeFraction = elapsed / maxDuration
+                emitProgress = min(0.75, max(bytesFraction, timeFraction) * 0.75)
             }
             lock.unlock()
 
@@ -845,6 +882,18 @@ final class NetworkDiagnosticsService: ObservableObject {
         quickTTFBMs = nil
         quickProgress = 0
         quickError = nil
+        quickMirrorHost = nil
+
+        let downloadMirrors: [String] = [
+            "https://proof.ovh.net/files/10Mb.dat",
+            "https://cachefly.cachefly.net/10mb.test",
+            "https://speed.cloudflare.com/__down?bytes=10000000",
+        ]
+        let uploadEndpoints: [String] = [
+            "https://speed.cloudflare.com/__up",
+            "https://postman-echo.com/post",
+            "https://httpbin.org/post",
+        ]
 
         quickSpeedTask = Task { [weak self] in
             guard let self else { return }
@@ -855,80 +904,130 @@ final class NetworkDiagnosticsService: ObservableObject {
                 }
             }
 
-            guard let downURL = URL(string: "https://speed.cloudflare.com/__down?bytes=20000000") else { return }
+            var downloadOutcome: DownloadOutcome?
+            var lastDownloadError: String?
 
-            let delegateQueue = OperationQueue()
-            delegateQueue.maxConcurrentOperationCount = 1
-            delegateQueue.qualityOfService = .utility
-
-            let downConfig = URLSessionConfiguration.ephemeral
-            downConfig.urlCache = nil
-            downConfig.httpCookieStorage = nil
-            downConfig.httpShouldSetCookies = false
-            downConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
-            downConfig.timeoutIntervalForRequest = 12
-            downConfig.timeoutIntervalForResource = 15
-
-            let delegate = SpeedDownloadDelegate(maxDuration: 8.0) { [weak self] ttfb, mbps, progress in
-                Task { @MainActor [weak self] in
-                    guard let self, self.quickSpeedToken == token, self.isRunningQuickSpeed else { return }
-                    if let ttfb, self.quickTTFBMs == nil {
-                        self.quickTTFBMs = ttfb
-                    }
-                    if mbps > 0 {
-                        self.quickDownloadMbps = mbps
-                        self.quickPeakMbps = max(self.quickPeakMbps, mbps)
-                    }
-                    self.quickProgress = max(self.quickProgress, progress)
-                }
-            }
-            let downSession = URLSession(configuration: downConfig, delegate: delegate, delegateQueue: delegateQueue)
-
-            do {
-                let outcome = try await delegate.start(session: downSession, url: downURL)
-                downSession.finishTasksAndInvalidate()
-                guard self.quickSpeedToken == token, !Task.isCancelled else { return }
-
-                if let ttfb = outcome.ttfbMs, self.quickTTFBMs == nil {
-                    self.quickTTFBMs = ttfb
-                }
-                let finalDownMbps = (Double(outcome.receivedBytes) * 8.0) / max(0.05, outcome.elapsedSeconds) / 1_000_000.0
-                self.quickDownloadMbps = finalDownMbps
-                self.quickPeakMbps = max(self.quickPeakMbps, finalDownMbps)
-                self.quickProgress = 0.78
-
+            for mirrorURLString in downloadMirrors {
                 if Task.isCancelled || self.quickSpeedToken != token { return }
-                if let upURL = URL(string: "https://speed.cloudflare.com/__up") {
-                    let upSession = self.makeEphemeralSession(timeout: 12)
-                    defer { upSession.finishTasksAndInvalidate() }
-                    var warmReq = URLRequest(url: upURL, timeoutInterval: 5)
-                    warmReq.httpMethod = "HEAD"
-                    warmReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-                    _ = try? await upSession.data(for: warmReq)
-                    if Task.isCancelled || self.quickSpeedToken != token { return }
+                guard let downURL = URL(string: mirrorURLString) else { continue }
 
-                    let payload = Data(repeating: 0x58, count: 2 * 1024 * 1024)
-                    var upReq = URLRequest(url: upURL, timeoutInterval: 10)
-                    upReq.httpMethod = "POST"
-                    upReq.httpBody = payload
-                    let upStart = CFAbsoluteTimeGetCurrent()
-                    if let (_, upResp) = try? await upSession.data(for: upReq),
-                       let upHTTP = upResp as? HTTPURLResponse,
-                       (200...299).contains(upHTTP.statusCode),
-                       self.quickSpeedToken == token
-                    {
-                        let upElapsed = max(0.05, CFAbsoluteTimeGetCurrent() - upStart)
-                        self.quickUploadMbps = (Double(payload.count) * 8.0) / upElapsed / 1_000_000.0
+                self.quickMirrorHost = downURL.host
+
+                let delegateQueue = OperationQueue()
+                delegateQueue.maxConcurrentOperationCount = 1
+                delegateQueue.qualityOfService = .utility
+
+                let downConfig = URLSessionConfiguration.ephemeral
+                downConfig.urlCache = nil
+                downConfig.httpCookieStorage = nil
+                downConfig.httpShouldSetCookies = false
+                downConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                downConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
+                downConfig.timeoutIntervalForRequest = 10
+                downConfig.timeoutIntervalForResource = 14
+
+                let delegate = SpeedDownloadDelegate(
+                    maxDuration: 8.0,
+                    adaptiveMinBytes: 5 * 1024 * 1024,
+                    adaptiveMinDuration: 3.0
+                ) { [weak self] ttfb, mbps, progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.quickSpeedToken == token, self.isRunningQuickSpeed else { return }
+                        if let ttfb, self.quickTTFBMs == nil {
+                            self.quickTTFBMs = ttfb
+                        }
+                        if mbps > 0 {
+                            self.quickDownloadMbps = mbps
+                            self.quickPeakMbps = max(self.quickPeakMbps, mbps)
+                        }
+                        self.quickProgress = max(self.quickProgress, progress)
                     }
                 }
-                guard self.quickSpeedToken == token else { return }
-                self.quickProgress = 1.0
-            } catch {
-                downSession.invalidateAndCancel()
-                if self.quickSpeedToken == token, !Task.isCancelled {
-                    self.quickError = error.localizedDescription
+                let downSession = URLSession(configuration: downConfig, delegate: delegate, delegateQueue: delegateQueue)
+
+                do {
+                    let outcome = try await delegate.start(session: downSession, url: downURL)
+                    downSession.finishTasksAndInvalidate()
+                    guard self.quickSpeedToken == token, !Task.isCancelled else { return }
+
+                    if outcome.receivedBytes >= 32 * 1024 {
+                        downloadOutcome = outcome
+                        break
+                    }
+                    lastDownloadError = "\(downURL.host ?? "Mirror") returned incomplete payload."
+                } catch {
+                    downSession.invalidateAndCancel()
+                    if Task.isCancelled || self.quickSpeedToken != token { return }
+                    lastDownloadError = "\(downURL.host ?? "Mirror"): \(error.localizedDescription)"
+                    // Reset partial display metrics before trying next mirror
+                    self.quickDownloadMbps = 0
+                    self.quickPeakMbps = 0
+                    self.quickTTFBMs = nil
+                    self.quickProgress = 0
                 }
             }
+
+            guard let outcome = downloadOutcome else {
+                if self.quickSpeedToken == token, !Task.isCancelled {
+                    self.quickError = "Download failed across all mirrors. \(lastDownloadError ?? "")"
+                        .trimmingCharacters(in: .whitespaces)
+                }
+                return
+            }
+
+            if let ttfb = outcome.ttfbMs, self.quickTTFBMs == nil {
+                self.quickTTFBMs = ttfb
+            }
+            let finalDownMbps = (Double(outcome.receivedBytes) * 8.0) / max(0.05, outcome.elapsedSeconds) / 1_000_000.0
+            self.quickDownloadMbps = finalDownMbps
+            self.quickPeakMbps = max(self.quickPeakMbps, finalDownMbps)
+            self.quickProgress = 0.78
+
+            if Task.isCancelled || self.quickSpeedToken != token { return }
+
+            let payload = Data(repeating: 0x58, count: 2 * 1024 * 1024)
+            var uploadSucceeded = false
+            var lastUploadError: String?
+
+            for endpoint in uploadEndpoints {
+                if Task.isCancelled || self.quickSpeedToken != token { return }
+                guard let upURL = URL(string: endpoint) else { continue }
+                let upSession = self.makeEphemeralSession(timeout: 12)
+                defer { upSession.finishTasksAndInvalidate() }
+
+                var upReq = URLRequest(url: upURL, timeoutInterval: 12)
+                upReq.httpMethod = "POST"
+                upReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                upReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                upReq.httpBody = payload
+
+                let upStart = CFAbsoluteTimeGetCurrent()
+                do {
+                    let (_, upResp) = try await upSession.data(for: upReq)
+                    guard self.quickSpeedToken == token, !Task.isCancelled else { return }
+                    guard let upHTTP = upResp as? HTTPURLResponse else {
+                        lastUploadError = "\(upURL.host ?? "Upload server") returned an invalid response."
+                        continue
+                    }
+                    guard (200...299).contains(upHTTP.statusCode) else {
+                        lastUploadError = "\(upURL.host ?? "Upload server") returned HTTP \(upHTTP.statusCode)."
+                        continue
+                    }
+                    let upElapsed = max(0.05, CFAbsoluteTimeGetCurrent() - upStart)
+                    self.quickUploadMbps = (Double(payload.count) * 8.0) / upElapsed / 1_000_000.0
+                    uploadSucceeded = true
+                    break
+                } catch {
+                    if Task.isCancelled || self.quickSpeedToken != token { return }
+                    lastUploadError = "\(upURL.host ?? "Upload server"): \(error.localizedDescription)"
+                }
+            }
+
+            guard self.quickSpeedToken == token, !Task.isCancelled else { return }
+            if !uploadSucceeded {
+                self.quickError = "Upload test failed: \(lastUploadError ?? "all upload endpoints unreachable")"
+            }
+            self.quickProgress = 1.0
         }
     }
 

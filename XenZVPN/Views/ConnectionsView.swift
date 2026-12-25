@@ -40,7 +40,7 @@ struct ConnectionsView: View {
                         } label: {
                             Label("Close All", systemImage: "xmark.circle")
                         }
-                        .disabled(commandClient.activeConnectionCount == 0)
+                        .disabled(commandClient.displayedConnectionCount == 0)
                     }
                 }
         }
