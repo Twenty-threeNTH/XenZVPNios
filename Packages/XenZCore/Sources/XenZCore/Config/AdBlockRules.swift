@@ -25,6 +25,7 @@ public enum AdBlockRules {
         "ipinfo.io",
         "api64.ipify.org",
         "api4.ipify.org",
+        "api6.ipify.org",
     ]
 
     /// Returns AdBlock suffixes excluding any domain covered by `allowlist` or `exitIPProbeDomains`.

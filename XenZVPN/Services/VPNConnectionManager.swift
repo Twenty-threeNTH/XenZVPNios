@@ -641,8 +641,10 @@ final class VPNConnectionManager: ObservableObject {
                 try? self.store.saveActiveConfig(configJSON)
                 self.activeConfigJSON = configJSON
                 self.loadedSubscriptionID = activeSubscription?.id
+                self.loadedActiveNodeID = activeNodeID
                 self.loadedNodeTagMap = XrayConfigGenerator.outboundTagMap(for: nodes)
                 self.loadedAutoSelectFastest = settings.autoSelectFastest
+                self.updateWARPExitMetadata(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
 
                 // Clean up any stale pre-v2.0 cache.db files safely while stopped when DNS settings change.
                 let fingerprint = self.dnsSettingsFingerprint(for: settings)
@@ -1964,7 +1966,7 @@ final class VPNConnectionManager: ObservableObject {
         isCheckingIP = true
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.performExternalIPCheck(token: token, connGen: connGen, settleDelayMs: 0)
+            await self.performExternalIPCheck(token: token, connGen: connGen, settleDelayMs: 0, isAutoTrigger: false)
         }
         activeExitIPTask = task
         await task.value
@@ -1981,7 +1983,7 @@ final class VPNConnectionManager: ObservableObject {
         isCheckingIP = true
         activeExitIPTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.performExternalIPCheck(token: token, connGen: connGen, settleDelayMs: delayMs)
+            await self.performExternalIPCheck(token: token, connGen: connGen, settleDelayMs: delayMs, isAutoTrigger: true)
         }
     }
 
@@ -2012,7 +2014,7 @@ final class VPNConnectionManager: ObservableObject {
         isCheckingIP = false
     }
 
-    private func performExternalIPCheck(token: UInt64, connGen: UInt64, settleDelayMs: UInt64) async {
+    private func performExternalIPCheck(token: UInt64, connGen: UInt64, settleDelayMs: UInt64, isAutoTrigger: Bool) async {
         defer {
             if ipCheckToken == token {
                 isCheckingIP = false
@@ -2025,7 +2027,13 @@ final class VPNConnectionManager: ObservableObject {
             try? await Task.sleep(nanoseconds: settleDelayMs * NSEC_PER_MSEC)
         }
         guard !Task.isCancelled, status == .connected, ipCheckToken == token, connectionGeneration == connGen else { return }
-        let info = await NetworkDiagnosticsService.probeExitIPSequential()
+        var info = await NetworkDiagnosticsService.probeExitIPSequential(totalBudgetSeconds: isAutoTrigger ? 10.0 : 14.0)
+        if info == nil && isAutoTrigger {
+            guard !Task.isCancelled, status == .connected, ipCheckToken == token, connectionGeneration == connGen else { return }
+            try? await Task.sleep(nanoseconds: 2000 * NSEC_PER_MSEC)
+            guard !Task.isCancelled, status == .connected, ipCheckToken == token, connectionGeneration == connGen else { return }
+            info = await NetworkDiagnosticsService.probeExitIPSequential(totalBudgetSeconds: 8.0)
+        }
         guard !Task.isCancelled, status == .connected, ipCheckToken == token, connectionGeneration == connGen else { return }
         if let info {
             ipInfo = info
@@ -2436,12 +2444,16 @@ final class VPNConnectionManager: ObservableObject {
                         self.connectionGeneration &+= 1
                         self.exitIPCooldownUntil = .distantPast
                         self.ipInfo = nil
-                        self.syncLoadedStateFromStore()
+                        if self.loadedSubscriptionID == nil || self.loadedNodeTagMap.isEmpty || (self.loadedActiveNodeID == nil && self.exitNodeLabel == nil) {
+                            self.syncLoadedStateFromStore()
+                        }
                         HapticsManager.connectSuccess()
                         self.scheduleExitIPVerification(delayMs: Self.exitIPSettleDelayMs, force: true)
                     } else if self.loadedSubscriptionID == nil || self.loadedNodeTagMap.isEmpty {
                         self.syncLoadedStateFromStore()
                     }
+                } else if newStatus == .reasserting || newStatus == .disconnecting {
+                    self.cancelIPCheck()
                 } else if newStatus == .disconnected || newStatus == .invalid {
                     let wasUserStop = self.userInitiatedStop
                     self.userInitiatedStop = false

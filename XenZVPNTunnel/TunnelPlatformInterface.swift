@@ -451,7 +451,7 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
     // MARK: - Network Path Monitoring
 
     public func startNetworkPathMonitor() {
-        let monitor = NWPathMonitor()
+        let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other, .loopback])
         let monitorBox = UncheckedSendable(monitor)
         let previousMonitor = state.withLock { state -> UncheckedSendable<NWPathMonitor>? in
             let old = state.nwMonitor
@@ -490,7 +490,12 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
 
         let description = describeNetworkPath(path)
         let status = path.status
-        let primaryInterface = (status != .unsatisfied) ? path.availableInterfaces.first : nil
+        let primaryInterface = (status != .unsatisfied)
+            ? path.availableInterfaces.first(where: { $0.type != .other && $0.type != .loopback })
+            : nil
+        if status == .satisfied && primaryInterface == nil {
+            return
+        }
         let currentIndex: Int32 = primaryInterface.map { Int32($0.index) } ?? -1
         let currentType = primaryInterface?.type
         let hasIPv4 = (status == .satisfied) ? path.supportsIPv4 : state.withLock { $0.currentNetworkHasIPv4 }
@@ -575,8 +580,9 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
         case .requiresConnection: parts.append("requiresConnection")
         @unknown default: parts.append("unknown")
         }
-        if !path.availableInterfaces.isEmpty {
-            parts.append("interfaces=" + path.availableInterfaces.map { "\($0.name)#\($0.index)/\($0.type)" }.joined(separator: ","))
+        let physicalInterfaces = path.availableInterfaces.filter { $0.type != .other && $0.type != .loopback }
+        if !physicalInterfaces.isEmpty {
+            parts.append("interfaces=" + physicalInterfaces.map { "\($0.name)#\($0.index)/\($0.type)" }.joined(separator: ","))
         }
         if !path.gateways.isEmpty {
             parts.append("gateways=" + path.gateways.map { "\($0)" }.sorted().joined(separator: ","))

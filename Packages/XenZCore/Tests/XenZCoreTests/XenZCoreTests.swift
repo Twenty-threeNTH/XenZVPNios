@@ -2157,7 +2157,7 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertTrue(tags.contains("dns-bootstrap"))
         XCTAssertTrue(tags.contains("dns-direct"))
         XCTAssertTrue(tags.contains("dns-remote"))
-        XCTAssertEqual(AdBlockRules.exitIPProbeDomains, ["ipwho.is", "api.ip.sb", "ipinfo.io", "api64.ipify.org", "api4.ipify.org"])
+        XCTAssertEqual(AdBlockRules.exitIPProbeDomains, ["ipwho.is", "api.ip.sb", "ipinfo.io", "api64.ipify.org", "api4.ipify.org", "api6.ipify.org"])
         let speedtestServer = try XCTUnwrap(dnsServers.first(where: { $0["tag"] as? String == "dns-speedtest" }))
         XCTAssertEqual(speedtestServer["address"] as? String, "https://dns.google/dns-query")
         let speedtestDomains = try XCTUnwrap(speedtestServer["domains"] as? [String])
@@ -2247,6 +2247,10 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertFalse(normStr.contains("\"geoip:kh\""))
         XCTAssertFalse(normStr.contains("geosite:category-ads-all"))
         XCTAssertFalse(normStr.contains("\"localhost\""))
+        let normRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(normStr.utf8)) as? [String: Any])
+        let normDNS = try XCTUnwrap(normRoot["dns"] as? [String: Any])
+        let normHosts = try XCTUnwrap(normDNS["hosts"] as? [String: [String]])
+        XCTAssertEqual(normHosts["dns.google"], ["8.8.8.8", "8.8.4.4"])
     }
 
     func testNew2026NodeFieldsPinClearsInsecureAndFlatJSONAndValidation() throws {

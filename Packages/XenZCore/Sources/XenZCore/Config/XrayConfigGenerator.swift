@@ -897,16 +897,21 @@ public enum XrayConfigGenerator {
             root["outbounds"] = rawOutbounds.map { normalizeRawOutbound($0) }
         }
 
-        // 4. Normalize DNS servers (strip localhost, normalize unsupported schemes, deduplicate tags)
+        // 4. Normalize DNS servers (strip localhost, normalize unsupported schemes, deduplicate tags, pin DoH hosts)
         if var dns = root["dns"] as? [String: Any],
            var rawServers = dns["servers"] as? [Any]
         {
             var seenTags: Set<String> = []
+            var pinnedDNSNames: [String] = []
             for idx in rawServers.indices {
                 if let str = rawServers[idx] as? String {
                     let lower = str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     if lower == "fakedns" { continue }
-                    rawServers[idx] = normalizeDNSAddress(str, isDirect: lower == "local" || lower == "localhost", fallback: VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4).address
+                    let normalized = normalizeDNSAddress(str, isDirect: lower == "local" || lower == "localhost", fallback: VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
+                    rawServers[idx] = normalized.address
+                    if let host = normalized.host {
+                        pinnedDNSNames.append(host)
+                    }
                 } else if var serverDict = rawServers[idx] as? [String: Any] {
                     if let addr = serverDict["address"] as? String {
                         let lower = addr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -914,7 +919,11 @@ public enum XrayConfigGenerator {
                             let isDirect = (serverDict["tag"] as? String)?.lowercased().contains("direct") == true
                                 || (serverDict["tag"] as? String)?.lowercased().contains("bootstrap") == true
                                 || lower == "local" || lower == "localhost"
-                            serverDict["address"] = normalizeDNSAddress(addr, isDirect: isDirect, fallback: isDirect ? "local" : VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4).address
+                            let normalized = normalizeDNSAddress(addr, isDirect: isDirect, fallback: isDirect ? "local" : VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
+                            serverDict["address"] = normalized.address
+                            if let host = normalized.host {
+                                pinnedDNSNames.append(host)
+                            }
                         }
                     }
                     if let tag = serverDict["tag"] as? String, !tag.isEmpty {
@@ -928,6 +937,20 @@ public enum XrayConfigGenerator {
                         serverDict["tag"] = uniqueTag
                     }
                     rawServers[idx] = serverDict
+                }
+            }
+            if !pinnedDNSNames.isEmpty {
+                var hosts = (dns["hosts"] as? [String: Any]) ?? [:]
+                let includeIPv6 = settings.enableIPv6 || !networkHasIPv4
+                for dnsHost in deduplicated(pinnedDNSNames) {
+                    if hosts[dnsHost] == nil,
+                       let knownIPs = wellKnownDNSBootstrapHostsForNetwork(dnsHost, includeIPv6: includeIPv6)
+                    {
+                        hosts[dnsHost] = knownIPs
+                    }
+                }
+                if !hosts.isEmpty {
+                    dns["hosts"] = hosts
                 }
             }
             dns["servers"] = rawServers
