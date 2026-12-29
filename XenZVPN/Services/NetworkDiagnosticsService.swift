@@ -555,9 +555,8 @@ final class NetworkDiagnosticsService: ObservableObject {
             let country = countryCode.flatMap { Locale.current.localizedString(forRegionCode: $0) }
                 ?? rawCountry
                 ?? ""
-            let city = (json["city"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .flatMap { $0.isEmpty ? nil : $0 }
+            let rawCity = (json["city"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let city = rawCity.flatMap { $0.isEmpty ? nil : $0 }
             let isp = (json["org"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             var latitude: Double?
             var longitude: Double?
