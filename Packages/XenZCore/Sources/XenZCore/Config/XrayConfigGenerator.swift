@@ -936,7 +936,7 @@ public enum XrayConfigGenerator {
 
         // 5. Replace geoip:private/geoip:kh and drop geosite:category-ads-all in routing rules
         if var routing = root["routing"] as? [String: Any],
-           var rules = routing["rules"] as? [[String: Any]]
+           let rules = routing["rules"] as? [[String: Any]]
         {
             var cleanedRules: [[String: Any]] = []
             for var rule in rules {

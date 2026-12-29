@@ -108,6 +108,12 @@ public enum UniversalLinkResolver {
                 }
             }
         }
+        // Pure-Swift POSIX inet_aton parser: Darwin libc may reject leading-zero octal forms like 0177.0.0.1.
+        if let (b0, b1, _, _) = parseLegacyIPv4Bytes(host) {
+            if b0 == 127 || b0 == 0 || (b0 == 169 && b1 == 254) {
+                return true
+            }
+        }
 
         var ipv6 = in6_addr()
         if inet_pton(AF_INET6, host, &ipv6) == 1 {
@@ -132,6 +138,52 @@ public enum UniversalLinkResolver {
         }
 
         return false
+    }
+
+    private static func parseLegacyIPv4Bytes(_ host: String) -> (UInt8, UInt8, UInt8, UInt8)? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...4).contains(parts.count) else { return nil }
+
+        var values: [UInt64] = []
+        values.reserveCapacity(parts.count)
+        for rawPart in parts {
+            guard !rawPart.isEmpty else { return nil }
+            let part = rawPart.lowercased()
+            let parsed: UInt64?
+            if part.hasPrefix("0x") {
+                let hex = part.dropFirst(2)
+                guard !hex.isEmpty, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+                parsed = UInt64(hex, radix: 16)
+            } else if part.count > 1 && part.hasPrefix("0") {
+                guard part.allSatisfy({ $0 >= "0" && $0 <= "7" }) else { return nil }
+                parsed = UInt64(part, radix: 8)
+            } else {
+                guard part.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+                parsed = UInt64(part, radix: 10)
+            }
+            guard let val = parsed else { return nil }
+            values.append(val)
+        }
+
+        switch values.count {
+        case 1:
+            let a = values[0]
+            guard a <= 0xFFFF_FFFF else { return nil }
+            return (UInt8((a >> 24) & 0xFF), UInt8((a >> 16) & 0xFF), UInt8((a >> 8) & 0xFF), UInt8(a & 0xFF))
+        case 2:
+            guard values[0] <= 0xFF, values[1] <= 0x00FF_FFFF else { return nil }
+            let b = values[1]
+            return (UInt8(values[0]), UInt8((b >> 16) & 0xFF), UInt8((b >> 8) & 0xFF), UInt8(b & 0xFF))
+        case 3:
+            guard values[0] <= 0xFF, values[1] <= 0xFF, values[2] <= 0xFFFF else { return nil }
+            let c = values[2]
+            return (UInt8(values[0]), UInt8(values[1]), UInt8((c >> 8) & 0xFF), UInt8(c & 0xFF))
+        case 4:
+            guard values.allSatisfy({ $0 <= 0xFF }) else { return nil }
+            return (UInt8(values[0]), UInt8(values[1]), UInt8(values[2]), UInt8(values[3]))
+        default:
+            return nil
+        }
     }
 
     public static func decodeWARPReserved(fromClientID base64: String) -> [Int]? {
