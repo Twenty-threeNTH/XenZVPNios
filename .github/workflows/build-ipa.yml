@@ -63,7 +63,38 @@ jobs:
 
       - name: Install XcodeGen and ldid
         run: |
-          brew install xcodegen ldid
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          XCODEGEN_VERSION="2.49.1"
+          XCODEGEN_SHA256="85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
+          LDID_VERSION="v2.1.5-procursus8"
+          if [ "${ARCH}" = "arm64" ]; then
+            LDID_ASSET="ldid_macosx_arm64"
+            LDID_SHA256="99b8c3052c188184e259b9c512f8ceb7c40ca89e44c99bb96b38c4bd635ff4df"
+          else
+            LDID_ASSET="ldid_macosx_x86_64"
+            LDID_SHA256="d15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6"
+          fi
+
+          TMP_TOOLS="$(mktemp -d)"
+          trap 'rm -rf "${TMP_TOOLS}"' EXIT
+
+          curl -fsSL -o "${TMP_TOOLS}/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+          echo "${XCODEGEN_SHA256}  ${TMP_TOOLS}/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "${TMP_TOOLS}/xcodegen.zip" -d "${TMP_TOOLS}/xcodegen_unpacked"
+          sudo mkdir -p /usr/local/bin /usr/local/share/xcodegen
+          sudo install -m 0755 "${TMP_TOOLS}/xcodegen_unpacked/xcodegen/bin/xcodegen" /usr/local/bin/xcodegen
+          sudo cp -R "${TMP_TOOLS}/xcodegen_unpacked/xcodegen/share/xcodegen/." /usr/local/share/xcodegen/
+
+          curl -fsSL -o "${TMP_TOOLS}/ldid" \
+            "https://github.com/ProcursusTeam/ldid/releases/download/${LDID_VERSION}/${LDID_ASSET}"
+          echo "${LDID_SHA256}  ${TMP_TOOLS}/ldid" | shasum -a 256 -c -
+          sudo install -m 0755 "${TMP_TOOLS}/ldid" /usr/local/bin/ldid
+
+          echo "/usr/local/bin" >> "${GITHUB_PATH}"
+          /usr/local/bin/xcodegen --version
+          /usr/local/bin/ldid 2>&1 | head -n 3 || true
 
       - name: Setup Go 1.27.5
         uses: actions/setup-go@v5
