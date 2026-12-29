@@ -21,6 +21,7 @@ struct DashboardView: View {
     @State private var showRoutingRules = false
     @State private var showTrafficAnalytics = false
     @State private var showDNSInspector = false
+    @State private var showVPNPrivacyConsent = false
     @State private var pulseExpanded = false
     @State private var spinDegrees: Double = 0
 
@@ -212,6 +213,22 @@ struct DashboardView: View {
                         }
                 }
             }
+            .sheet(isPresented: $showVPNPrivacyConsent) {
+                VPNPrivacyConsentSheet {
+                    subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
+                    Task {
+                        await vpnManager.connect(
+                            nodes: subscriptionService.activeNodesForConfig,
+                            activeNodeID: subscriptionService.activeNodeID,
+                            activeSubscription: subscriptionService.activeSubscription,
+                            settings: subscriptionService.settings
+                        )
+                        if vpnManager.lastError != nil {
+                            HapticsManager.error()
+                        }
+                    }
+                }
+            }
             .onAppear {
                 updateAnimations(for: vpnManager.status)
             }
@@ -226,25 +243,31 @@ struct DashboardView: View {
 
     private func updateAnimations(for status: NEVPNStatus) {
         if vpnManager.isPowerSavingActive {
-            pulseExpanded = false
-            spinDegrees = 0
+            withAnimation(.easeOut(duration: 0.2)) {
+                pulseExpanded = false
+                spinDegrees = 0
+            }
             return
         }
         if status == .connected {
             withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
                 pulseExpanded = true
             }
-            spinDegrees = 0
+            withAnimation(.easeOut(duration: 0.2)) {
+                spinDegrees = 0
+            }
         } else if status == .connecting || status == .reasserting || status == .disconnecting {
-            pulseExpanded = false
+            withAnimation(.easeOut(duration: 0.2)) {
+                pulseExpanded = false
+            }
             withAnimation(.linear(duration: 1.2).repeatForever(autoreverses: false)) {
                 spinDegrees = 360
             }
         } else {
             withAnimation(.easeOut(duration: 0.3)) {
                 pulseExpanded = false
+                spinDegrees = 0
             }
-            spinDegrees = 0
         }
     }
 
@@ -292,7 +315,7 @@ struct DashboardView: View {
                 Circle()
                     .fill(statusColor.opacity(vpnManager.isConnected ? 0.22 : 0.08))
                     .frame(width: 196, height: 196)
-                    .scaleEffect(pulseExpanded ? 1.07 : 0.96)
+                    .scaleEffect(pulseExpanded && !vpnManager.isPowerSavingActive ? 1.07 : 0.96)
                     .blur(radius: vpnManager.isConnected ? 20 : 8)
 
                 Circle()
@@ -755,7 +778,7 @@ struct DashboardView: View {
 
             Button {
                 HapticsManager.selection()
-                Task { await vpnManager.checkExternalIP(force: true) }
+                Task { await vpnManager.verifyExitIP(force: true) }
             } label: {
                 if isChecking {
                     ProgressView().tint(accent)
@@ -944,6 +967,11 @@ struct DashboardView: View {
             return "urltest across \(subscriptionService.activeNodesForConfig.count) nodes"
         }
         if let node = subscriptionService.activeNode {
+            if let detourID = node.detourNodeID,
+               let entry = subscriptionService.activeNodesForConfig.first(where: { $0.id == detourID })
+            {
+                return "\(entry.displayName) → \(node.protocol.displayName) Exit"
+            }
             return "\(node.protocol.displayName) • \(node.endpointDescription)"
         }
         return String(localized: "Tap to import a subscription or add a server")
@@ -959,6 +987,11 @@ struct DashboardView: View {
         if subscriptionService.activeNodesForConfig.isEmpty {
             HapticsManager.warning()
             showQuickSetup = true
+            return
+        }
+
+        if !vpnManager.hasInstalledProfile && !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
+            showVPNPrivacyConsent = true
             return
         }
 
@@ -1219,7 +1252,9 @@ private struct ExitLocationMapCard: View {
 
     private func updatePulse() {
         if isPowerSaving {
-            pulseActive = false
+            withAnimation(.easeOut(duration: 0.2)) {
+                pulseActive = false
+            }
         } else {
             withAnimation(.easeInOut(duration: 1.5).repeatForever(autoreverses: true)) {
                 pulseActive = true
@@ -1325,7 +1360,9 @@ struct LiveTelemetryCardView: View {
 
     private func updateSparkPulse() {
         if isPowerSaving {
-            sparkPulse = false
+            withAnimation(.easeOut(duration: 0.2)) {
+                sparkPulse = false
+            }
         } else {
             withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) {
                 sparkPulse = true
@@ -1399,6 +1436,8 @@ private struct QuickSetupSheet: View {
     @State private var subURL = ""
     @State private var isLoading = false
     @State private var errorMessage: String?
+    @State private var pendingInsecureImport: (raw: String, source: ImportSource, url: String)?
+    @FocusState private var isURLFieldFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -1408,6 +1447,7 @@ private struct QuickSetupSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                        .focused($isURLFieldFocused)
                     Button {
                         importURL()
                     } label: {
@@ -1447,30 +1487,43 @@ private struct QuickSetupSheet: View {
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(XenZTheme.background)
             .navigationTitle("Quick Setup")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }
+                    Button("Close") {
+                        isURLFieldFocused = false
+                        dismiss()
+                    }
                 }
+            }
+            .alert(
+                "Unencrypted HTTP Subscription",
+                isPresented: Binding(
+                    get: { pendingInsecureImport != nil },
+                    set: { if !$0 { pendingInsecureImport = nil } }
+                )
+            ) {
+                Button("Cancel", role: .cancel) {
+                    pendingInsecureImport = nil
+                }
+                Button("Proceed Over HTTP", role: .destructive) {
+                    guard let pending = pendingInsecureImport else { return }
+                    pendingInsecureImport = nil
+                    performImport(pending.raw, source: pending.source, allowInsecureHTTP: true)
+                }
+            } message: {
+                Text("This subscription uses cleartext http:// (\(pendingInsecureImport?.url ?? "http://")), which could be intercepted or modified in transit. Continue anyway?")
             }
         }
     }
 
     @MainActor
     private func importURL() {
-        isLoading = true
-        errorMessage = nil
-        Task {
-            do {
-                try await subscriptionService.importUniversalInput(subURL, customName: nil, source: .manualURL)
-                dismiss()
-            } catch {
-                errorMessage = error.localizedDescription
-                isLoading = false
-            }
-        }
+        isURLFieldFocused = false
+        performImport(subURL, source: .manualURL, allowInsecureHTTP: false)
     }
 
     @MainActor
@@ -1479,12 +1532,29 @@ private struct QuickSetupSheet: View {
             errorMessage = "Clipboard is empty."
             return
         }
+        isURLFieldFocused = false
+        performImport(text, source: .clipboard, allowInsecureHTTP: false)
+    }
+
+    @MainActor
+    private func performImport(_ raw: String, source: ImportSource, allowInsecureHTTP: Bool) {
         isLoading = true
         errorMessage = nil
         Task {
             do {
-                try await subscriptionService.importUniversalInput(text, customName: nil, source: .clipboard)
+                try await subscriptionService.importUniversalInput(
+                    raw,
+                    customName: nil,
+                    source: source,
+                    allowInsecureHTTP: allowInsecureHTTP
+                )
                 dismiss()
+            } catch let secErr as SubscriptionSecurityError {
+                switch secErr {
+                case .insecureCleartextHTTP(let detectedURL):
+                    pendingInsecureImport = (raw: raw, source: source, url: detectedURL)
+                }
+                isLoading = false
             } catch {
                 errorMessage = error.localizedDescription
                 isLoading = false

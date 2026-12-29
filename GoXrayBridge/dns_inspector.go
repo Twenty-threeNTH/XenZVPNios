@@ -43,6 +43,8 @@ type dnsQueryBuffer struct {
 	mu       sync.Mutex
 	capacity int
 	entries  []dnsQueryRecord
+	head     int
+	count    int
 	lastSeq  int64
 }
 
@@ -52,7 +54,7 @@ func newDNSQueryBuffer(capacity int) *dnsQueryBuffer {
 	}
 	return &dnsQueryBuffer{
 		capacity: capacity,
-		entries:  make([]dnsQueryRecord, 0, capacity),
+		entries:  make([]dnsQueryRecord, capacity),
 	}
 }
 
@@ -60,16 +62,21 @@ func (b *dnsQueryBuffer) Append(rec dnsQueryRecord) int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if len(b.entries) == 0 {
+		b.entries = make([]dnsQueryRecord, b.capacity)
+	}
 	b.lastSeq++
 	rec.Seq = b.lastSeq
 	if rec.TimestampMs == 0 {
 		rec.TimestampMs = time.Now().UnixMilli()
 	}
-	if len(b.entries) >= b.capacity {
-		copy(b.entries, b.entries[1:])
-		b.entries[len(b.entries)-1] = rec
+	if b.count < len(b.entries) {
+		idx := (b.head + b.count) % len(b.entries)
+		b.entries[idx] = rec
+		b.count++
 	} else {
-		b.entries = append(b.entries, rec)
+		b.entries[b.head] = rec
+		b.head = (b.head + 1) % len(b.entries)
 	}
 	return b.lastSeq
 }
@@ -78,14 +85,26 @@ func (b *dnsQueryBuffer) Since(since int64) ([]dnsQueryRecord, int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if b.count == 0 {
+		return []dnsQueryRecord{}, b.lastSeq
+	}
 	if since < 0 || since > b.lastSeq {
 		since = 0
 	}
-	out := make([]dnsQueryRecord, 0, len(b.entries))
-	for _, entry := range b.entries {
-		if entry.Seq > since {
-			out = append(out, entry)
+	firstSeq := b.lastSeq - int64(b.count) + 1
+	startOffset := 0
+	if since >= firstSeq {
+		delta := since - firstSeq + 1
+		if delta >= int64(b.count) {
+			return []dnsQueryRecord{}, b.lastSeq
 		}
+		startOffset = int(delta)
+	}
+	n := b.count - startOffset
+	out := make([]dnsQueryRecord, n)
+	capLen := len(b.entries)
+	for i := 0; i < n; i++ {
+		out[i] = b.entries[(b.head+startOffset+i)%capLen]
 	}
 	return out, b.lastSeq
 }
@@ -93,7 +112,9 @@ func (b *dnsQueryBuffer) Since(since int64) ([]dnsQueryRecord, int64) {
 func (b *dnsQueryBuffer) Clear() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.entries = b.entries[:0]
+	clear(b.entries)
+	b.head = 0
+	b.count = 0
 }
 
 var globalDNSQueryBuffer = newDNSQueryBuffer(dnsQueryBufferCapacity)
@@ -179,6 +200,10 @@ func (i *dnsFlowInspector) observeTCPChunk(chunk []byte, isQuery bool) {
 	var packets [][]byte
 
 	i.mu.Lock()
+	if i.finished {
+		i.mu.Unlock()
+		return
+	}
 	var stream *[]byte
 	if isQuery {
 		stream = &i.tcpUpBuf
@@ -193,19 +218,26 @@ func (i *dnsFlowInspector) observeTCPChunk(chunk []byte, isQuery bool) {
 	}
 	*stream = append(*stream, chunk...)
 
-	for len(*stream) >= 2 {
-		msgLen := int(binary.BigEndian.Uint16((*stream)[:2]))
+	consumed := 0
+	for len(*stream)-consumed >= 2 {
+		msgLen := int(binary.BigEndian.Uint16((*stream)[consumed : consumed+2]))
 		if msgLen == 0 || msgLen > dnsInspectorMaxTCPBuf-2 {
-			*stream = (*stream)[:0]
+			consumed = len(*stream)
 			break
 		}
-		if len(*stream) < 2+msgLen {
+		if len(*stream)-consumed < 2+msgLen {
 			break
 		}
 		pkt := make([]byte, msgLen)
-		copy(pkt, (*stream)[2:2+msgLen])
-		*stream = (*stream)[2+msgLen:]
+		copy(pkt, (*stream)[consumed+2:consumed+2+msgLen])
+		consumed += 2 + msgLen
 		packets = append(packets, pkt)
+	}
+	if consumed == len(*stream) {
+		*stream = (*stream)[:0]
+	} else if consumed > 0 {
+		remaining := copy(*stream, (*stream)[consumed:])
+		*stream = (*stream)[:remaining]
 	}
 	i.mu.Unlock()
 
@@ -352,11 +384,15 @@ func (i *dnsFlowInspector) parseResponsePacket(pkt []byte) {
 	}
 
 	i.mu.Lock()
+	finished := i.finished
 	pq, found := i.pending[hdr.ID]
 	if found {
 		delete(i.pending, hdr.ID)
 	}
 	i.mu.Unlock()
+	if finished {
+		return
+	}
 
 	domain := pq.domain
 	if domain == "" {

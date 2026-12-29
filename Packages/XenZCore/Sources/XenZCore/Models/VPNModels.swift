@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum VPNProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -334,6 +335,11 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
     // Proxy Chaining / Multi-Hop
     public var detourNodeID: UUID?
 
+    // 2026 Xray-core TLS / Transport Options
+    public var useSystemCA: Bool?
+    public var wsEarlyData: Int?
+    public var xhttpDisableChromeParrot: Bool?
+
     // Common transport / TLS
     public var transport: VPNTransportConfig?
     public var tls: VPNTLSConfig?
@@ -381,6 +387,9 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         minIdleSession: Int? = nil,
         shadowTLSVersion: Int? = nil,
         detourNodeID: UUID? = nil,
+        useSystemCA: Bool? = nil,
+        wsEarlyData: Int? = nil,
+        xhttpDisableChromeParrot: Bool? = nil,
         transport: VPNTransportConfig? = nil,
         tls: VPNTLSConfig? = nil,
         subscriptionID: UUID? = nil,
@@ -424,6 +433,9 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         self.minIdleSession = minIdleSession
         self.shadowTLSVersion = shadowTLSVersion
         self.detourNodeID = detourNodeID
+        self.useSystemCA = useSystemCA
+        self.wsEarlyData = wsEarlyData
+        self.xhttpDisableChromeParrot = xhttpDisableChromeParrot
         self.transport = transport
         self.tls = tls
         self.subscriptionID = subscriptionID
@@ -470,6 +482,9 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         minIdleSession = try c.decodeIfPresent(Int.self, forKey: .minIdleSession)
         shadowTLSVersion = try c.decodeIfPresent(Int.self, forKey: .shadowTLSVersion)
         detourNodeID = try c.decodeIfPresent(UUID.self, forKey: .detourNodeID)
+        useSystemCA = try c.decodeIfPresent(Bool.self, forKey: .useSystemCA)
+        wsEarlyData = try c.decodeIfPresent(Int.self, forKey: .wsEarlyData)
+        xhttpDisableChromeParrot = try c.decodeIfPresent(Bool.self, forKey: .xhttpDisableChromeParrot)
         transport = try c.decodeIfPresent(VPNTransportConfig.self, forKey: .transport)
         tls = try c.decodeIfPresent(VPNTLSConfig.self, forKey: .tls)
         subscriptionID = try c.decodeIfPresent(UUID.self, forKey: .subscriptionID)
@@ -478,6 +493,16 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
         quality = try c.decodeIfPresent(NodeQualityMetrics.self, forKey: .quality)
         customDisplayName = try c.decodeIfPresent(String.self, forKey: .customDisplayName)
+    }
+
+    public var effectiveWSEarlyData: Int? {
+        if let wsEarlyData, wsEarlyData > 0 {
+            return wsEarlyData
+        }
+        if let maxED = transport?.maxEarlyData, maxED > 0 {
+            return maxED
+        }
+        return nil
     }
 
     public var displayName: String {
@@ -586,11 +611,18 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         "2022-blake3-aes-128-gcm",
         "2022-blake3-aes-256-gcm",
         "2022-blake3-chacha20-poly1305",
-        "none",
-        "plain",
+    ]
+
+    public static let supportedVLESSFlows: Set<String> = [
+        "xtls-rprx-vision",
+        "xtls-rprx-vision-udp443",
     ]
 
     private var xrayBlockingReason: String? {
+        let hasReality = tls?.enabled == true
+            && !(tls?.realityPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let effectiveTransport = transport?.type ?? .tcp
+
         switch `protocol` {
         case .tuic:
             return "TUIC is not supported by Xray-core v26. Use VLESS (XHTTP/REALITY), Hysteria2, WireGuard, Trojan, VMess, or Shadowsocks instead."
@@ -601,8 +633,17 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         case .ssh:
             return "SSH tunnels are not supported by Xray-core v26. Use VLESS, Trojan, Hysteria2, WireGuard, SOCKS5, or HTTP proxy instead."
         case .vless:
-            if transport?.type == .http {
+            if effectiveTransport == .http {
                 return "Legacy HTTP/2 ('h2'/'http') transport was removed in Xray-core v26. Switch to XHTTP (SplitHTTP), WebSocket, HTTPUpgrade, gRPC, or TCP."
+            }
+            if hasReality && effectiveTransport != .tcp && effectiveTransport != .xhttp && effectiveTransport != .grpc {
+                return "REALITY in Xray-core v26 only supports RAW (TCP), XHTTP, and gRPC transports."
+            }
+            if let rawFlow = flow?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawFlow.isEmpty,
+               !Self.supportedVLESSFlows.contains(rawFlow)
+            {
+                return "VLESS flow '\(rawFlow)' is not supported by Xray-core v26. Use 'xtls-rprx-vision' or leave empty."
             }
             let hasTLS = tls?.enabled == true
             let enc = vlessEncryption?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
@@ -612,13 +653,19 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
             }
             return nil
         case .vmess:
-            if transport?.type == .http {
+            if effectiveTransport == .http {
                 return "Legacy HTTP/2 ('h2'/'http') transport was removed in Xray-core v26. Switch to XHTTP (SplitHTTP), WebSocket, HTTPUpgrade, gRPC, or TCP."
+            }
+            if hasReality && effectiveTransport != .tcp && effectiveTransport != .xhttp && effectiveTransport != .grpc {
+                return "REALITY in Xray-core v26 only supports RAW (TCP), XHTTP, and gRPC transports."
             }
             return nil
         case .trojan:
-            if transport?.type == .http {
+            if effectiveTransport == .http {
                 return "Legacy HTTP/2 ('h2'/'http') transport was removed in Xray-core v26. Switch to XHTTP (SplitHTTP), WebSocket, HTTPUpgrade, gRPC, or TCP."
+            }
+            if hasReality && effectiveTransport != .tcp && effectiveTransport != .xhttp && effectiveTransport != .grpc {
+                return "REALITY in Xray-core v26 only supports RAW (TCP), XHTTP, and gRPC transports."
             }
             if tls?.enabled != true && !Self.isPrivateAddressOrDomain(server) {
                 return "Plaintext Trojan without TLS or REALITY to a public server is prohibited by Xray-core v26."
@@ -628,6 +675,9 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
             let cipher = (method ?? "aes-256-gcm").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if !cipher.isEmpty && !Self.supportedXrayShadowsocksCiphers.contains(cipher) {
                 return "Shadowsocks cipher '\(method ?? cipher)' is not supported by Xray-core v26. Use AEAD (aes-256-gcm, chacha20-ietf-poly1305) or Shadowsocks-2022 ciphers."
+            }
+            if (password ?? "").isEmpty {
+                return "Shadowsocks password cannot be empty in Xray-core v26."
             }
             return nil
         case .hysteria2, .wireguard, .socks, .http:
@@ -725,7 +775,10 @@ public struct SubscriptionUserInfo: Codable, Hashable, Sendable {
     }
 
     public var usedBytes: Int64 {
-        max(0, upload) + max(0, download)
+        let up = max(0, upload)
+        let down = max(0, download)
+        let (sum, overflow) = up.addingReportingOverflow(down)
+        return overflow ? Int64.max : sum
     }
 
     public var remainingBytes: Int64? {
@@ -746,8 +799,11 @@ public struct SubscriptionUserInfo: Codable, Hashable, Sendable {
     public var daysRemaining: Int? {
         guard let expire else { return nil }
         let seconds = expire.timeIntervalSinceNow
+        guard seconds.isFinite else { return nil }
         if seconds <= 0 { return 0 }
-        return Int(ceil(seconds / 86_400))
+        let days = ceil(seconds / 86_400)
+        if days >= Double(Int.max) { return Int.max }
+        return Int(days)
     }
 
     public static func formatBytes(_ bytes: Int64) -> String {
@@ -846,7 +902,12 @@ public struct SubscriptionProfile: Codable, Identifiable, Hashable, Sendable {
         autoUpdateIntervalHours = try c.decodeIfPresent(Int.self, forKey: .autoUpdateIntervalHours)
         lastUpdated = try c.decodeIfPresent(Date.self, forKey: .lastUpdated)
         userInfo = try c.decodeIfPresent(SubscriptionUserInfo.self, forKey: .userInfo)
-        nodes = try c.decodeIfPresent([VPNNode].self, forKey: .nodes) ?? []
+        let lossyNodes = (try? c.decodeIfPresent([LossyDecodable<VPNNode>].self, forKey: .nodes)) ?? nil
+        if let lossyNodes {
+            nodes = lossyNodes.compactMap(\.value)
+        } else {
+            nodes = []
+        }
         // Silently ignore legacy v1.4.x rawSingBoxConfig so upgrading users never feed sing-box JSON to Xray.
         _ = try? legacy.decodeIfPresent(String.self, forKey: .rawSingBoxConfig)
         let decodedRawXray = try c.decodeIfPresent(String.self, forKey: .rawXrayConfig)
@@ -1098,6 +1159,66 @@ public enum RegionalBypassCountry: String, Codable, CaseIterable, Identifiable, 
             return []
         }
     }
+
+    /// Compact static regional IPv4 CIDR allocations avoiding monolithic `geoip.dat` loads on iOS.
+    public var staticRegionalIPv4CIDRs: [String] {
+        switch self {
+        case .kh:
+            return Self.cambodiaIPv4CIDRs
+        default:
+            return []
+        }
+    }
+
+    /// Aggregated APNIC/ipdeny Cambodia (`KH`) IPv4 CIDR blocks (271 prefixes, ~439k addresses).
+    public static let cambodiaIPv4CIDRs: [String] = [
+        "5.28.32.0/22", "5.28.38.0/23", "27.0.88.0/22", "27.96.84.0/22", "27.109.112.0/22", "27.111.8.0/22",
+        "27.116.60.0/22", "36.37.128.0/17", "36.255.144.0/22", "43.226.12.0/22", "43.230.60.0/22", "43.230.192.0/22",
+        "43.231.220.0/22", "43.245.32.0/22", "43.245.200.0/22", "43.245.216.0/22", "43.250.228.0/22", "43.251.48.0/22",
+        "43.252.16.0/22", "43.255.112.0/22", "45.64.124.0/22", "45.114.160.0/22", "45.115.80.0/22", "45.115.180.0/22",
+        "45.115.208.0/22", "45.118.76.0/22", "45.119.132.0/22", "45.120.132.0/22", "45.121.236.0/22", "45.127.152.0/22",
+        "45.250.236.0/22", "49.156.0.0/22", "49.156.32.0/20", "58.97.192.0/19", "58.97.224.0/21", "69.194.192.0/20",
+        "79.109.1.0/24", "79.109.224.0/19", "87.247.160.0/21", "96.9.64.0/19", "103.3.28.0/22", "103.5.124.0/22",
+        "103.5.230.0/23", "103.6.8.0/22", "103.7.24.0/22", "103.7.144.0/24", "103.8.20.0/22", "103.8.240.0/22",
+        "103.9.188.0/22", "103.11.216.0/22", "103.12.160.0/22", "103.14.248.0/22", "103.16.60.0/22", "103.17.212.0/22",
+        "103.20.80.0/22", "103.20.156.0/22", "103.23.136.0/22", "103.23.213.0/24", "103.24.18.0/23", "103.24.32.0/22",
+        "103.25.92.0/22", "103.28.0.0/22", "103.28.242.0/23", "103.30.196.0/22", "103.31.128.0/22", "103.37.236.0/22",
+        "103.48.117.0/24", "103.49.40.0/22", "103.54.112.0/22", "103.63.190.0/24", "103.67.60.0/23", "103.68.44.0/22",
+        "103.69.68.0/22", "103.71.220.0/23", "103.73.164.0/22", "103.77.178.0/23", "103.78.128.0/22", "103.83.162.0/23",
+        "103.88.155.0/24", "103.88.162.0/24", "103.90.148.0/22", "103.95.132.0/22", "103.101.80.0/22", "103.101.152.0/24",
+        "103.101.156.0/22", "103.101.208.0/22", "103.104.228.0/24", "103.106.204.0/22", "103.108.218.0/23", "103.110.228.0/22",
+        "103.112.107.0/24", "103.112.240.0/22", "103.114.88.0/22", "103.115.172.0/22", "103.118.44.0/22", "103.119.80.0/23",
+        "103.119.96.0/22", "103.119.152.0/22", "103.120.120.0/22", "103.120.132.0/22", "103.121.188.0/22", "103.130.140.0/22",
+        "103.132.8.0/22", "103.134.176.0/22", "103.135.112.0/22", "103.136.20.0/22", "103.136.116.0/22", "103.136.176.0/22",
+        "103.138.52.0/24", "103.138.84.0/23", "103.138.192.0/23", "103.139.16.0/23", "103.139.20.0/23", "103.140.236.0/23",
+        "103.141.30.0/23", "103.141.164.0/23", "103.142.5.0/24", "103.142.208.0/23", "103.145.136.0/23", "103.146.44.0/23",
+        "103.147.234.0/23", "103.148.228.0/23", "103.151.116.0/23", "103.152.194.0/23", "103.154.20.0/23", "103.157.173.0/24",
+        "103.164.52.0/23", "103.166.94.0/24", "103.167.188.0/23", "103.172.250.0/23", "103.173.187.0/24", "103.177.210.0/23",
+        "103.178.18.0/23", "103.183.64.0/23", "103.185.230.0/24", "103.189.186.0/23", "103.193.204.0/22", "103.195.0.0/22",
+        "103.197.240.0/22", "103.206.68.0/22", "103.206.76.0/22", "103.206.200.0/22", "103.208.64.0/24", "103.210.210.0/24",
+        "103.214.148.0/22", "103.216.48.0/22", "103.218.176.0/23", "103.224.28.0/22", "103.225.118.0/23", "103.227.172.0/22",
+        "103.231.60.0/22", "103.232.192.0/22", "103.233.212.0/22", "103.237.52.0/23", "103.239.52.0/22", "103.240.112.0/22",
+        "103.241.100.0/22", "103.242.56.0/22", "103.244.248.0/22", "103.245.76.0/22", "103.248.40.0/22", "103.249.69.0/24",
+        "103.253.180.0/22", "110.74.192.0/19", "110.235.220.0/22", "110.235.240.0/20", "111.67.96.0/20", "111.90.176.0/20",
+        "111.118.128.0/19", "113.29.248.0/22", "113.130.124.0/22", "114.134.190.0/23", "115.178.24.0/23", "116.197.152.0/22",
+        "116.206.16.0/22", "116.212.128.0/19", "116.214.24.0/21", "117.20.112.0/21", "117.120.24.0/21", "118.67.200.0/21",
+        "119.13.56.0/21", "119.13.152.0/21", "119.15.80.0/20", "119.82.248.0/21", "120.136.24.0/21", "122.252.176.0/21",
+        "123.108.248.0/21", "124.108.4.0/22", "124.108.48.0/21", "124.109.16.0/22", "124.199.112.0/20", "124.248.160.0/19",
+        "136.228.128.0/19", "139.5.132.0/22", "144.48.136.0/22", "144.48.228.0/22", "144.79.168.0/23", "146.88.200.0/21",
+        "150.107.4.0/22", "150.129.20.0/22", "157.10.72.0/23", "157.15.69.0/24", "157.85.64.0/21", "157.119.96.0/22",
+        "160.22.76.0/23", "160.30.9.0/24", "160.202.32.0/22", "160.250.86.0/24", "162.4.174.0/23", "163.47.12.0/22",
+        "163.47.172.0/22", "163.53.28.0/22", "163.53.196.0/22", "163.223.174.0/23", "165.99.6.0/23", "167.179.0.0/23",
+        "167.179.4.0/22", "167.179.8.0/21", "167.179.16.0/22", "167.179.20.0/23", "167.179.28.0/22", "167.179.36.0/22",
+        "167.179.40.0/21", "167.179.192.0/22", "175.28.0.0/22", "175.100.0.0/17", "180.178.124.0/22", "183.81.184.0/21",
+        "185.175.228.0/22", "202.7.52.0/22", "202.8.72.0/22", "202.37.20.0/23", "202.37.179.0/24", "202.53.144.0/22",
+        "202.56.0.0/22", "202.57.208.0/22", "202.58.16.0/22", "202.58.96.0/22", "202.62.32.0/19", "202.79.24.0/21",
+        "202.84.72.0/21", "202.93.8.0/21", "202.93.153.0/24", "202.124.32.0/20", "202.129.236.0/24", "202.131.80.0/21",
+        "202.133.92.0/22", "202.150.0.0/22", "202.150.8.0/22", "202.172.20.0/22", "202.178.112.0/20", "203.18.216.0/21",
+        "203.80.160.0/21", "203.80.170.0/23", "203.95.196.0/22", "203.118.242.0/24", "203.119.79.0/24", "203.144.64.0/19",
+        "203.147.128.0/20", "203.167.16.0/22", "203.171.252.0/22", "203.176.128.0/20", "203.189.128.0/19", "203.217.168.0/22",
+        "203.223.32.0/20", "208.122.28.0/23", "210.247.192.0/20", "218.100.71.0/24", "220.158.232.0/22", "221.120.160.0/22",
+        "223.223.168.0/21",
+    ]
 }
 
 public enum CustomRuleMatchType: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -1312,8 +1433,8 @@ public struct AntiDPIConfig: Codable, Hashable, Sendable {
         preset: AntiDPIPreset = .off,
         fragmentEnabled: Bool = false,
         fragmentPackets: String = "tlshello",
-        fragmentLength: String = "50-100",
-        fragmentDelay: String = "10-20",
+        fragmentLength: String = "100-200",
+        fragmentDelay: String = "1-5",
         udpNoiseEnabled: Bool = false,
         udpNoiseRand: String = "10-20",
         udpNoiseDelay: String = "10-16"
@@ -1330,11 +1451,11 @@ public struct AntiDPIConfig: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        preset = try c.decodeIfPresent(AntiDPIPreset.self, forKey: .preset) ?? .off
+        preset = c.decodeLossyEnum(forKey: .preset, default: .off)
         fragmentEnabled = try c.decodeIfPresent(Bool.self, forKey: .fragmentEnabled) ?? false
         fragmentPackets = try c.decodeIfPresent(String.self, forKey: .fragmentPackets) ?? "tlshello"
-        fragmentLength = try c.decodeIfPresent(String.self, forKey: .fragmentLength) ?? "50-100"
-        fragmentDelay = try c.decodeIfPresent(String.self, forKey: .fragmentDelay) ?? "10-20"
+        fragmentLength = try c.decodeIfPresent(String.self, forKey: .fragmentLength) ?? "100-200"
+        fragmentDelay = try c.decodeIfPresent(String.self, forKey: .fragmentDelay) ?? "1-5"
         udpNoiseEnabled = try c.decodeIfPresent(Bool.self, forKey: .udpNoiseEnabled) ?? false
         udpNoiseRand = try c.decodeIfPresent(String.self, forKey: .udpNoiseRand) ?? "10-20"
         udpNoiseDelay = try c.decodeIfPresent(String.self, forKey: .udpNoiseDelay) ?? "10-16"
@@ -1351,8 +1472,8 @@ public struct AntiDPIConfig: Codable, Hashable, Sendable {
                 preset: .off,
                 fragmentEnabled: false,
                 fragmentPackets: "tlshello",
-                fragmentLength: "50-100",
-                fragmentDelay: "10-20",
+                fragmentLength: "100-200",
+                fragmentDelay: "1-5",
                 udpNoiseEnabled: false,
                 udpNoiseRand: "10-20",
                 udpNoiseDelay: "10-16"
@@ -1362,8 +1483,8 @@ public struct AntiDPIConfig: Codable, Hashable, Sendable {
                 preset: .balanced,
                 fragmentEnabled: true,
                 fragmentPackets: "tlshello",
-                fragmentLength: "50-100",
-                fragmentDelay: "10-20",
+                fragmentLength: "100-200",
+                fragmentDelay: "1-5",
                 udpNoiseEnabled: true,
                 udpNoiseRand: "10-20",
                 udpNoiseDelay: "10-16"
@@ -1372,9 +1493,9 @@ public struct AntiDPIConfig: Codable, Hashable, Sendable {
             return AntiDPIConfig(
                 preset: .aggressive,
                 fragmentEnabled: true,
-                fragmentPackets: "1-3",
-                fragmentLength: "10-30",
-                fragmentDelay: "10-20",
+                fragmentPackets: "tlshello",
+                fragmentLength: "50-100",
+                fragmentDelay: "1-5",
                 udpNoiseEnabled: true,
                 udpNoiseRand: "20-40",
                 udpNoiseDelay: "10-20"
@@ -1384,8 +1505,8 @@ public struct AntiDPIConfig: Codable, Hashable, Sendable {
                 preset: .custom,
                 fragmentEnabled: true,
                 fragmentPackets: "tlshello",
-                fragmentLength: "50-100",
-                fragmentDelay: "10-20",
+                fragmentLength: "100-200",
+                fragmentDelay: "1-5",
                 udpNoiseEnabled: false,
                 udpNoiseRand: "10-20",
                 udpNoiseDelay: "10-16"
@@ -1400,6 +1521,9 @@ public enum DNSPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     case google
     case quad9
     case adguard
+    case adguardFamily
+    case adguardUnfiltered
+    case adguardPrivate
     case nextdns
     case controld
     case custom
@@ -1412,7 +1536,10 @@ public enum DNSPreset: String, Codable, CaseIterable, Identifiable, Sendable {
         case .cloudflareMalware: return "Cloudflare Malware Block (1.1.1.2)"
         case .google: return "Google DNS"
         case .quad9: return "Quad9 Security"
-        case .adguard: return "AdGuard DNS"
+        case .adguard: return "AdGuard DNS (Default)"
+        case .adguardFamily: return "AdGuard Family"
+        case .adguardUnfiltered: return "AdGuard Unfiltered"
+        case .adguardPrivate: return "AdGuard Private"
         case .nextdns: return "NextDNS"
         case .controld: return "ControlD Malware & Ads"
         case .custom: return "Custom"
@@ -1425,14 +1552,26 @@ public enum DNSPreset: String, Codable, CaseIterable, Identifiable, Sendable {
         case .cloudflareMalware: return "Cloudflare DoH with malware blocking (1.1.1.2)"
         case .google: return "Global high-availability DoH resolver by Google"
         case .quad9: return "Threat-blocking privacy DoH resolver by Quad9"
-        case .adguard: return "DNS-level ad and tracker blocking by AdGuard"
+        case .adguard: return "AdGuard DoH blocking ads, trackers, and phishing"
+        case .adguardFamily: return "AdGuard DoH with ad blocking, SafeSearch, and adult filter"
+        case .adguardUnfiltered: return "AdGuard DoH without filtering (ideal for allowlists)"
+        case .adguardPrivate: return "Personal Private AdGuard DNS profile over DoH"
         case .nextdns: return "Personal NextDNS profile over DoH"
         case .controld: return "ControlD free malware & ad blocking DoH (p2)"
         case .custom: return "Use custom remote and direct DNS addresses"
         }
     }
 
-    public func remoteURL(nextDNSProfileID: String = "") -> String? {
+    public var isFiltering: Bool {
+        switch self {
+        case .adguard, .adguardFamily, .adguardPrivate, .cloudflareMalware, .quad9, .nextdns, .controld:
+            return true
+        case .cloudflare, .google, .adguardUnfiltered, .custom:
+            return false
+        }
+    }
+
+    public func remoteURL(nextDNSProfileID: String = "", adGuardProfileID: String = "") -> String? {
         switch self {
         case .cloudflare:
             return "https://cloudflare-dns.com/dns-query"
@@ -1444,6 +1583,15 @@ public enum DNSPreset: String, Codable, CaseIterable, Identifiable, Sendable {
             return "https://dns.quad9.net/dns-query"
         case .adguard:
             return "https://dns.adguard-dns.com/dns-query"
+        case .adguardFamily:
+            return "https://family.adguard-dns.com/dns-query"
+        case .adguardUnfiltered:
+            return "https://unfiltered.adguard-dns.com/dns-query"
+        case .adguardPrivate:
+            let cleaned = adGuardProfileID
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+            return cleaned.isEmpty ? "https://dns.adguard-dns.com/dns-query" : "https://d.adguard-dns.com/dns-query/\(cleaned)"
         case .nextdns:
             let cleaned = nextDNSProfileID
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1458,7 +1606,7 @@ public enum DNSPreset: String, Codable, CaseIterable, Identifiable, Sendable {
 
     public var directAddress: String {
         switch self {
-        case .cloudflare, .cloudflareMalware, .google, .quad9, .adguard, .nextdns, .controld, .custom:
+        case .cloudflare, .cloudflareMalware, .google, .quad9, .adguard, .adguardFamily, .adguardUnfiltered, .adguardPrivate, .nextdns, .controld, .custom:
             return "local"
         }
     }
@@ -1821,6 +1969,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     public var usageAlertsEnabled: Bool
     public var liveActivityEnabled: Bool
     public var adBlockEnabled: Bool
+    public var adBlockAllowlist: [String]
     public var blockQUIC: Bool
     public var enableFakeIP: Bool
     public var enableTCPFastOpen: Bool
@@ -1842,6 +1991,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     public var antiDPI: AntiDPIConfig
     public var dnsPreset: DNSPreset
     public var nextDNSProfileID: String
+    public var adGuardProfileID: String
     public var serviceRoutingOverrides: [String: ServiceRoutingAction]
     public var remoteRuleSets: [RemoteRuleSet]
     public var lanSharingEnabled: Bool
@@ -1852,6 +2002,8 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     public var enforceTLS12Minimum: Bool
     public var hapticFeedbackEnabled: Bool
     public var gamingModeEnabled: Bool
+    public var warpSelectiveMode: Bool
+    public var hasAcceptedVPNPrivacyConsent: Bool
     public var hasCompletedOnboarding: Bool
     public var settingsSchemaVersion: Int
 
@@ -1875,7 +2027,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         directDNS: String = "local",
         autoUpdateOnLaunch: Bool = true,
         onDemandEnabled: Bool = false,
-        logLevel: String = "info",
+        logLevel: String = "warning",
         customBypassDomains: [String] = [],
         urlTestURL: String = "https://www.gstatic.com/generate_204",
         urlTestIntervalSeconds: Int = 300,
@@ -1885,6 +2037,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         usageAlertsEnabled: Bool = true,
         liveActivityEnabled: Bool = true,
         adBlockEnabled: Bool = false,
+        adBlockAllowlist: [String] = [],
         blockQUIC: Bool = true,
         enableFakeIP: Bool = false,
         enableTCPFastOpen: Bool = false,
@@ -1906,6 +2059,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         antiDPI: AntiDPIConfig = AntiDPIConfig(),
         dnsPreset: DNSPreset = .cloudflare,
         nextDNSProfileID: String = "",
+        adGuardProfileID: String = "",
         serviceRoutingOverrides: [String: ServiceRoutingAction] = [:],
         remoteRuleSets: [RemoteRuleSet] = [],
         lanSharingEnabled: Bool = false,
@@ -1916,6 +2070,8 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         enforceTLS12Minimum: Bool = true,
         hapticFeedbackEnabled: Bool = true,
         gamingModeEnabled: Bool = false,
+        warpSelectiveMode: Bool = false,
+        hasAcceptedVPNPrivacyConsent: Bool = false,
         hasCompletedOnboarding: Bool = false,
         settingsSchemaVersion: Int = VPNSettings.currentSchemaVersion
     ) {
@@ -1943,6 +2099,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         self.usageAlertsEnabled = usageAlertsEnabled
         self.liveActivityEnabled = liveActivityEnabled
         self.adBlockEnabled = adBlockEnabled
+        self.adBlockAllowlist = adBlockAllowlist
         self.blockQUIC = blockQUIC
         self.enableFakeIP = enableFakeIP
         self.enableTCPFastOpen = enableTCPFastOpen
@@ -1964,6 +2121,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         self.antiDPI = antiDPI
         self.dnsPreset = dnsPreset
         self.nextDNSProfileID = nextDNSProfileID
+        self.adGuardProfileID = adGuardProfileID
         self.serviceRoutingOverrides = serviceRoutingOverrides
         self.remoteRuleSets = remoteRuleSets
         self.lanSharingEnabled = lanSharingEnabled
@@ -1974,6 +2132,8 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         self.enforceTLS12Minimum = enforceTLS12Minimum
         self.hapticFeedbackEnabled = hapticFeedbackEnabled
         self.gamingModeEnabled = gamingModeEnabled
+        self.warpSelectiveMode = warpSelectiveMode
+        self.hasAcceptedVPNPrivacyConsent = hasAcceptedVPNPrivacyConsent
         self.hasCompletedOnboarding = hasCompletedOnboarding
         self.settingsSchemaVersion = settingsSchemaVersion
     }
@@ -1983,7 +2143,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
         let schemaVersion = try c.decodeIfPresent(Int.self, forKey: .settingsSchemaVersion) ?? 1
 
-        routingMode = try c.decodeIfPresent(RoutingMode.self, forKey: .routingMode) ?? .rule
+        routingMode = c.decodeLossyEnum(forKey: .routingMode, default: .rule)
         autoSelectFastest = try c.decodeIfPresent(Bool.self, forKey: .autoSelectFastest) ?? false
         bypassLAN = try c.decodeIfPresent(Bool.self, forKey: .bypassLAN) ?? true
         bypassAPNs = try c.decodeIfPresent(Bool.self, forKey: .bypassAPNs) ?? true
@@ -1992,12 +2152,12 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         killSwitchEnabled = try c.decodeIfPresent(Bool.self, forKey: .killSwitchEnabled) ?? false
         enforceRoutes = try c.decodeIfPresent(Bool.self, forKey: .enforceRoutes) ?? false
         tunMTU = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 0
-        tunStack = try c.decodeIfPresent(TUNStack.self, forKey: .tunStack) ?? .system
+        tunStack = c.decodeLossyEnum(forKey: .tunStack, default: .system)
         var decodedRemoteDNS = try c.decodeIfPresent(String.self, forKey: .remoteDNS) ?? Self.defaultRemoteDNS
         directDNS = try c.decodeIfPresent(String.self, forKey: .directDNS) ?? "local"
         autoUpdateOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateOnLaunch) ?? true
         onDemandEnabled = try c.decodeIfPresent(Bool.self, forKey: .onDemandEnabled) ?? false
-        logLevel = try c.decodeIfPresent(String.self, forKey: .logLevel) ?? "info"
+        logLevel = try c.decodeIfPresent(String.self, forKey: .logLevel) ?? "warning"
         customBypassDomains = try c.decodeIfPresent([String].self, forKey: .customBypassDomains) ?? []
         var decodedURLTestURL = try c.decodeIfPresent(String.self, forKey: .urlTestURL) ?? "https://www.gstatic.com/generate_204"
         urlTestIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .urlTestIntervalSeconds) ?? 300
@@ -2009,13 +2169,14 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         adBlockEnabled = try c.decodeIfPresent(Bool.self, forKey: .adBlockEnabled)
             ?? legacy.decodeIfPresent(Bool.self, forKey: .blockAds)
             ?? false
+        adBlockAllowlist = try c.decodeIfPresent([String].self, forKey: .adBlockAllowlist) ?? []
         blockQUIC = try c.decodeIfPresent(Bool.self, forKey: .blockQUIC) ?? true
         enableFakeIP = try c.decodeIfPresent(Bool.self, forKey: .enableFakeIP) ?? false
         enableTCPFastOpen = try c.decodeIfPresent(Bool.self, forKey: .enableTCPFastOpen) ?? false
         enableMultiplex = try c.decodeIfPresent(Bool.self, forKey: .enableMultiplex) ?? false
-        regionalBypass = try c.decodeIfPresent(RegionalBypassCountry.self, forKey: .regionalBypass) ?? .none
-        customRules = try c.decodeIfPresent([CustomRoutingRule].self, forKey: .customRules) ?? []
-        onDemandPolicy = try c.decodeIfPresent(OnDemandPolicy.self, forKey: .onDemandPolicy) ?? .always
+        regionalBypass = c.decodeLossyEnum(forKey: .regionalBypass, default: .none)
+        customRules = (try? c.decodeIfPresent([LossyDecodable<CustomRoutingRule>].self, forKey: .customRules))?.compactMap(\.value) ?? []
+        onDemandPolicy = c.decodeLossyEnum(forKey: .onDemandPolicy, default: .always)
         trustedWiFiSSIDs = try c.decodeIfPresent([String].self, forKey: .trustedWiFiSSIDs)
             ?? legacy.decodeIfPresent([String].self, forKey: .trustedSSIDs)
             ?? []
@@ -2023,17 +2184,28 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         appLockEnabled = try c.decodeIfPresent(Bool.self, forKey: .appLockEnabled) ?? false
         lockSecretsOnly = try c.decodeIfPresent(Bool.self, forKey: .lockSecretsOnly) ?? false
         sendDeviceHWID = try c.decodeIfPresent(Bool.self, forKey: .sendDeviceHWID) ?? false
-        appearanceMode = try c.decodeIfPresent(AppAppearanceMode.self, forKey: .appearanceMode) ?? .system
-        accentTheme = try c.decodeIfPresent(AppAccentTheme.self, forKey: .accentTheme) ?? .cyan
-        appLanguage = try c.decodeIfPresent(AppLanguageOption.self, forKey: .appLanguage) ?? .system
-        nodeSortOrder = try c.decodeIfPresent(NodeSortOrder.self, forKey: .nodeSortOrder) ?? .default
+        appearanceMode = c.decodeLossyEnum(forKey: .appearanceMode, default: .system)
+        accentTheme = c.decodeLossyEnum(forKey: .accentTheme, default: .cyan)
+        appLanguage = c.decodeLossyEnum(forKey: .appLanguage, default: .system)
+        nodeSortOrder = c.decodeLossyEnum(forKey: .nodeSortOrder, default: .default)
         groupNodesByCountry = try c.decodeIfPresent(Bool.self, forKey: .groupNodesByCountry) ?? false
         iCloudSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .iCloudSyncEnabled) ?? false
         antiDPI = try c.decodeIfPresent(AntiDPIConfig.self, forKey: .antiDPI) ?? AntiDPIConfig()
-        dnsPreset = try c.decodeIfPresent(DNSPreset.self, forKey: .dnsPreset) ?? .cloudflare
+        dnsPreset = c.decodeLossyEnum(forKey: .dnsPreset, default: .cloudflare)
         nextDNSProfileID = try c.decodeIfPresent(String.self, forKey: .nextDNSProfileID) ?? ""
-        serviceRoutingOverrides = try c.decodeIfPresent([String: ServiceRoutingAction].self, forKey: .serviceRoutingOverrides) ?? [:]
-        remoteRuleSets = try c.decodeIfPresent([RemoteRuleSet].self, forKey: .remoteRuleSets) ?? []
+        adGuardProfileID = try c.decodeIfPresent(String.self, forKey: .adGuardProfileID) ?? ""
+        if let rawOverrides = try? c.decodeIfPresent([String: String].self, forKey: .serviceRoutingOverrides) {
+            var parsed: [String: ServiceRoutingAction] = [:]
+            for (k, v) in rawOverrides {
+                if let action = ServiceRoutingAction(rawValue: v) {
+                    parsed[k] = action
+                }
+            }
+            serviceRoutingOverrides = parsed
+        } else {
+            serviceRoutingOverrides = [:]
+        }
+        remoteRuleSets = (try? c.decodeIfPresent([LossyDecodable<RemoteRuleSet>].self, forKey: .remoteRuleSets))?.compactMap(\.value) ?? []
         lanSharingEnabled = try c.decodeIfPresent(Bool.self, forKey: .lanSharingEnabled) ?? false
         lanSharingPort = try c.decodeIfPresent(Int.self, forKey: .lanSharingPort) ?? 10808
         lanSharingUsername = try c.decodeIfPresent(String.self, forKey: .lanSharingUsername) ?? ""
@@ -2042,6 +2214,8 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         enforceTLS12Minimum = try c.decodeIfPresent(Bool.self, forKey: .enforceTLS12Minimum) ?? true
         hapticFeedbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticFeedbackEnabled) ?? true
         gamingModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .gamingModeEnabled) ?? false
+        warpSelectiveMode = try c.decodeIfPresent(Bool.self, forKey: .warpSelectiveMode) ?? false
+        hasAcceptedVPNPrivacyConsent = try c.decodeIfPresent(Bool.self, forKey: .hasAcceptedVPNPrivacyConsent) ?? false
         hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
 
         // One-time migration from legacy slow v1 defaults without overriding future intentional v2 choices.
@@ -2059,31 +2233,63 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     }
 
     /// Resolves the effective remote DNS URL while preserving explicit custom `remoteDNS` overrides.
+    /// Defaults to AdGuard DoH when `adBlockEnabled == true` (unless a custom or filtering preset is selected)
+    /// and never returns `tcp://8.8.8.8:53`.
     public var effectiveRemoteDNS: String {
         let trimmedRemote = remoteDNS.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerRemote = trimmedRemote.lowercased()
+        let isLegacyPlainTCP = lowerRemote == "tcp://8.8.8.8:53"
+
         if dnsPreset == .nextdns {
             let trimmedProfile = nextDNSProfileID.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmedRemote.isEmpty
+                || isLegacyPlainTCP
                 || trimmedRemote == Self.defaultRemoteDNS
-                || trimmedRemote.lowercased().hasPrefix("https://dns.nextdns.io")
+                || lowerRemote.hasPrefix("https://dns.nextdns.io")
             {
                 if let url = DNSPreset.nextdns.remoteURL(nextDNSProfileID: trimmedProfile) {
                     return url
                 }
             }
+        } else if dnsPreset == .adguardPrivate {
+            let trimmedProfile = adGuardProfileID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedRemote.isEmpty
+                || isLegacyPlainTCP
+                || trimmedRemote == Self.defaultRemoteDNS
+                || lowerRemote.hasPrefix("https://d.adguard-dns.com")
+            {
+                if let url = DNSPreset.adguardPrivate.remoteURL(adGuardProfileID: trimmedProfile) {
+                    return url
+                }
+            }
         } else if dnsPreset != .custom && dnsPreset != .cloudflare {
-            if trimmedRemote.isEmpty || trimmedRemote == Self.defaultRemoteDNS,
-               let url = dnsPreset.remoteURL(nextDNSProfileID: nextDNSProfileID)
+            if trimmedRemote.isEmpty || isLegacyPlainTCP || trimmedRemote == Self.defaultRemoteDNS,
+               let url = dnsPreset.remoteURL(nextDNSProfileID: nextDNSProfileID, adGuardProfileID: adGuardProfileID)
             {
                 return url
             }
         }
-        return trimmedRemote.isEmpty ? Self.defaultRemoteDNS : trimmedRemote
+
+        if adBlockEnabled
+            && dnsPreset != .custom
+            && !dnsPreset.isFiltering
+            && (trimmedRemote.isEmpty
+                || isLegacyPlainTCP
+                || trimmedRemote == Self.defaultRemoteDNS
+                || lowerRemote == "https://cloudflare-dns.com/dns-query")
+        {
+            return DNSPreset.adguard.remoteURL() ?? "https://dns.adguard-dns.com/dns-query"
+        }
+
+        if trimmedRemote.isEmpty || isLegacyPlainTCP {
+            return Self.defaultRemoteDNS
+        }
+        return trimmedRemote
     }
 
     public mutating func applyDNSPreset(_ preset: DNSPreset) {
         dnsPreset = preset
-        if let url = preset.remoteURL(nextDNSProfileID: nextDNSProfileID) {
+        if let url = preset.remoteURL(nextDNSProfileID: nextDNSProfileID, adGuardProfileID: adGuardProfileID) {
             remoteDNS = url
         }
     }
@@ -2114,11 +2320,13 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         antiDPI = fresh.antiDPI
         dnsPreset = fresh.dnsPreset
         nextDNSProfileID = fresh.nextDNSProfileID
+        adGuardProfileID = fresh.adGuardProfileID
         lanSharingEnabled = fresh.lanSharingEnabled
         lanSharingPort = fresh.lanSharingPort
         blockIPv6Leaks = fresh.blockIPv6Leaks
         enforceTLS12Minimum = fresh.enforceTLS12Minimum
         gamingModeEnabled = fresh.gamingModeEnabled
+        warpSelectiveMode = fresh.warpSelectiveMode
         settingsSchemaVersion = Self.currentSchemaVersion
     }
 }
@@ -2184,5 +2392,221 @@ public struct PersistedAppState: Codable, Sendable {
         self.activeNodeID = activeNodeID
         self.activeSubscriptionID = activeSubscriptionID
         self.settings = settings
+    }
+}
+
+/// Compact static one-tap service preset bundles without loading monolithic `geosite.dat`.
+public struct ServicePreset: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let summary: String
+    public let iconName: String
+    public let action: CustomRuleAction
+    public let domains: [String]
+    public let allowlistDomains: [String]
+
+    public init(
+        id: String,
+        title: String,
+        summary: String,
+        iconName: String,
+        action: CustomRuleAction,
+        domains: [String],
+        allowlistDomains: [String] = []
+    ) {
+        self.id = id
+        self.title = title
+        self.summary = summary
+        self.iconName = iconName
+        self.action = action
+        self.domains = domains
+        self.allowlistDomains = allowlistDomains
+    }
+
+    public static let khBanking = ServicePreset(
+        id: "kh-banking",
+        title: "KH Banking",
+        summary: "Bypass VPN & AdBlock for ABA, ACLEDA, Wing, and Canadia",
+        iconName: "building.columns.fill",
+        action: .direct,
+        domains: [
+            "ababank.com", "acledabank.com.kh", "wingbank.com.kh",
+            "canadiabank.com.kh", "bakong.nbc.gov.kh", "khqr.com.kh",
+        ],
+        allowlistDomains: [
+            "ababank.com", "acledabank.com.kh", "wingbank.com.kh",
+            "canadiabank.com.kh", "bakong.nbc.gov.kh",
+        ]
+    )
+
+    public static let localDelivery = ServicePreset(
+        id: "local-delivery",
+        title: "Local Delivery",
+        summary: "Direct & allowlisted Grab, Foodpanda, NHAM24, and WOWNOW",
+        iconName: "bicycle",
+        action: .direct,
+        domains: [
+            "grab.com", "foodpanda.com.kh", "nham24.com",
+            "wownow.com", "e-gets.com", "khmer24.com",
+        ],
+        allowlistDomains: [
+            "grab.com", "foodpanda.com.kh", "nham24.com", "wownow.com",
+        ]
+    )
+
+    public static let gaming = ServicePreset(
+        id: "gaming",
+        title: "Gaming",
+        summary: "Route Steam, Epic, Riot, PSN, Xbox, and Supercell directly for low ping",
+        iconName: "gamecontroller.fill",
+        action: .direct,
+        domains: ServiceRoutingGroup.gaming.domains
+    )
+
+    public static let aiServices = ServicePreset(
+        id: "ai-services",
+        title: "AI Services",
+        summary: "Route OpenAI, Claude, Gemini, Perplexity, and Grok via proxy",
+        iconName: "sparkles",
+        action: .proxy,
+        domains: ServiceRoutingGroup.ai.domains
+    )
+
+    public static let streaming = ServicePreset(
+        id: "streaming",
+        title: "Streaming",
+        summary: "Route Netflix, YouTube, Disney+, Twitch, and Spotify via proxy",
+        iconName: "play.tv.fill",
+        action: .proxy,
+        domains: ServiceRoutingGroup.streaming.domains
+    )
+
+    public static let allPresets: [ServicePreset] = [
+        .khBanking, .localDelivery, .gaming, .aiServices, .streaming,
+    ]
+}
+
+/// Shareable, versioned, SHA-256 checksummed Rule Pack export/import container.
+public struct RulePackDocument: Codable, Equatable, Sendable {
+    public static let currentVersion = 1
+
+    public enum RulePackError: LocalizedError, Equatable, Sendable {
+        case invalidJSON
+        case unsupportedVersion(Int)
+        case checksumMismatch
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidJSON:
+                return "Invalid XenZVPN Rule Pack format."
+            case .unsupportedVersion(let version):
+                return "Unsupported Rule Pack version (\(version))."
+            case .checksumMismatch:
+                return "Rule Pack checksum verification failed."
+            }
+        }
+    }
+
+    public var version: Int
+    public var exportedAt: Date
+    public var name: String
+    public var customRules: [CustomRoutingRule]
+    public var adBlockAllowlist: [String]
+    public var customBypassDomains: [String]
+    public var serviceRoutingOverrides: [String: ServiceRoutingAction]
+    public var sha256: String
+
+    public init(
+        version: Int = RulePackDocument.currentVersion,
+        exportedAt: Date = Date(),
+        name: String = "XenZVPN Rule Pack",
+        customRules: [CustomRoutingRule] = [],
+        adBlockAllowlist: [String] = [],
+        customBypassDomains: [String] = [],
+        serviceRoutingOverrides: [String: ServiceRoutingAction] = [:],
+        sha256: String = ""
+    ) {
+        self.version = version
+        self.exportedAt = exportedAt
+        self.name = name
+        self.customRules = customRules
+        self.adBlockAllowlist = adBlockAllowlist
+        self.customBypassDomains = customBypassDomains
+        self.serviceRoutingOverrides = serviceRoutingOverrides
+        self.sha256 = sha256
+    }
+
+    private struct ChecksumPayload: Codable {
+        var version: Int
+        var name: String
+        var customRules: [CustomRoutingRule]
+        var adBlockAllowlist: [String]
+        var customBypassDomains: [String]
+        var serviceRoutingOverrides: [String: ServiceRoutingAction]
+    }
+
+    private static func computeChecksum(for doc: RulePackDocument) throws -> String {
+        let payload = ChecksumPayload(
+            version: doc.version,
+            name: doc.name,
+            customRules: doc.customRules,
+            adBlockAllowlist: doc.adBlockAllowlist,
+            customBypassDomains: doc.customBypassDomains,
+            serviceRoutingOverrides: doc.serviceRoutingOverrides
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(payload)
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func encodeVerifiedJSON() throws -> Data {
+        var copy = self
+        copy.version = Self.currentVersion
+        copy.sha256 = try Self.computeChecksum(for: copy)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(copy)
+    }
+
+    public static func decodeAndVerify(_ data: Data) throws -> RulePackDocument {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let doc = try? decoder.decode(RulePackDocument.self, from: data) else {
+            throw RulePackError.invalidJSON
+        }
+        guard doc.version == currentVersion else {
+            throw RulePackError.unsupportedVersion(doc.version)
+        }
+        let expected = try computeChecksum(for: doc)
+        guard !doc.sha256.isEmpty,
+              doc.sha256.lowercased() == expected.lowercased()
+        else {
+            throw RulePackError.checksumMismatch
+        }
+        return doc
+    }
+}
+
+internal struct LossyDecodable<Element: Decodable>: Decodable {
+    let value: Element?
+
+    init(from decoder: Decoder) throws {
+        value = try? Element(from: decoder)
+    }
+}
+
+internal extension KeyedDecodingContainer {
+    func decodeLossyEnum<T: RawRepresentable & Decodable>(forKey key: Key, default fallback: T) -> T where T.RawValue == String {
+        if let raw = try? decodeIfPresent(String.self, forKey: key),
+           let parsed = T(rawValue: raw)
+        {
+            return parsed
+        }
+        if let direct = try? decodeIfPresent(T.self, forKey: key) {
+            return direct
+        }
+        return fallback
     }
 }

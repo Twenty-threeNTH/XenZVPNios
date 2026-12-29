@@ -1,32 +1,60 @@
 import Foundation
 
 extension XrayConfigGenerator {
+    /// Default direct DNS upstream replacing `"local"`/`"localhost"` so `NEDNSSettings.matchDomains = [""]`
+    /// never loops back through `mDNSResponder` into `tun-in`.
+    public static let defaultDirectDoHAddress = "https+local://unfiltered.adguard-dns.com/dns-query"
+    public static let defaultDirectDoHHost = "unfiltered.adguard-dns.com"
+    public static let defaultDirectIPv6UDPAddress = "udp+local://[2606:4700:4700::1111]:53"
+
     /// Normalizes a user-configured DNS address to an Xray-core v26.12.22 supported nameserver scheme.
     /// Unsupported `tls://` (DoT) and `h3://` (DoH3) schemes are normalized cleanly to `https://` (`https+local://` for direct).
+    /// When `isDirect == true`, `"local"`/`"localhost"` map to a concrete pinned upstream (never `"localhost"`).
     public static func normalizeDNSAddress(
         _ raw: String,
         isDirect: Bool,
-        fallback: String
+        fallback: String,
+        networkHasIPv4: Bool = true
     ) -> (address: String, host: String?) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let effective = trimmed.isEmpty ? fallback : trimmed
         let lowerEffective = effective.lowercased()
 
         if lowerEffective == "local" || lowerEffective == "localhost" {
-            return ("localhost", nil)
+            if isDirect {
+                return networkHasIPv4
+                    ? (defaultDirectDoHAddress, defaultDirectDoHHost)
+                    : (defaultDirectIPv6UDPAddress, nil)
+            }
+            let lowerFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lowerFallback != "local" && lowerFallback != "localhost" && !lowerFallback.isEmpty {
+                return normalizeDNSAddress(fallback, isDirect: false, fallback: VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
+            }
+            return (VPNSettings.defaultRemoteDNS, "dns.google")
         }
 
-        if effective.contains("://"),
-           let url = URL(string: effective),
-           let scheme = url.scheme?.lowercased(),
-           let rawHost = url.host,
-           !rawHost.isEmpty
-        {
+        if effective.contains("://") {
+            guard let url = URL(string: effective),
+                  let scheme = url.scheme?.lowercased(),
+                  let rawHost = url.host,
+                  !rawHost.isEmpty
+            else {
+                let lowerFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lowerFallback != lowerEffective {
+                    return normalizeDNSAddress(fallback, isDirect: isDirect, fallback: isDirect ? "local" : VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
+                }
+                return isDirect
+                    ? (networkHasIPv4 ? (defaultDirectDoHAddress, defaultDirectDoHHost) : (defaultDirectIPv6UDPAddress, nil))
+                    : (VPNSettings.defaultRemoteDNS, "dns.google")
+            }
+
             let cleanedHost = cleanHost(rawHost)
             let isIP = isIPAddress(cleanedHost)
             let hostForURL = cleanedHost.contains(":") ? "[\(cleanedHost)]" : cleanedHost
             let hostResult: String? = isIP ? nil : cleanedHost.lowercased()
-            let dohPath = (!url.path.isEmpty && url.path != "/") ? url.path : "/dns-query"
+            let basePath = (!url.path.isEmpty && url.path != "/") ? url.path : "/dns-query"
+            let querySuffix = url.query.flatMap { $0.isEmpty ? nil : "?\($0)" } ?? ""
+            let dohPath = basePath + querySuffix
 
             switch scheme {
             case "https", "doh", "h3":
@@ -39,27 +67,16 @@ extension XrayConfigGenerator {
             case "tls", "dot":
                 // Xray v26 nameserver.go does not support tls:// (DoT); normalize to DoH and strip DoT port 853.
                 let prefix = isDirect ? "https+local://" : "https://"
-                let portPart: String
-                if let port = url.port, port != 853 {
-                    portPart = ":\(port)"
-                } else {
-                    portPart = ""
-                }
+                let portPart = (url.port != nil && url.port != 853) ? ":\(url.port!)" : ""
                 return ("\(prefix)\(hostForURL)\(portPart)/dns-query", hostResult)
             case "quic", "doq", "quic+local":
                 if isDirect || scheme == "quic+local" {
                     let portPart = url.port.map { ":\($0)" } ?? ""
                     return ("quic+local://\(hostForURL)\(portPart)", hostResult)
                 }
-                // Remote quic:// without +local is not supported in Xray nameserver.go; normalize to https://.
-                let portPart: String
-                if let port = url.port, port != 853 {
-                    portPart = ":\(port)"
-                } else {
-                    portPart = ""
-                }
+                let portPart = (url.port != nil && url.port != 853) ? ":\(url.port!)" : ""
                 return ("https://\(hostForURL)\(portPart)/dns-query", hostResult)
-            case "h2c", "h2c+local":
+            case "h2c", "h2c+local", "http":
                 let prefix = (isDirect || scheme == "h2c+local") ? "h2c+local://" : "h2c://"
                 let portPart = url.port.map { ":\($0)" } ?? ""
                 return ("\(prefix)\(hostForURL)\(portPart)\(dohPath)", hostResult)
@@ -67,11 +84,26 @@ extension XrayConfigGenerator {
                 let prefix = (isDirect || scheme == "tcp+local") ? "tcp+local://" : "tcp://"
                 let port = url.port ?? 53
                 return ("\(prefix)\(hostForURL):\(port)", hostResult)
-            default:
+            case "udp", "udp+local":
                 let prefix = (isDirect || scheme == "udp+local") ? "udp+local://" : "udp://"
                 let port = url.port ?? 53
                 return ("\(prefix)\(hostForURL):\(port)", hostResult)
+            default:
+                let lowerFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lowerFallback != lowerEffective {
+                    return normalizeDNSAddress(fallback, isDirect: isDirect, fallback: isDirect ? "local" : VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
+                }
+                return isDirect
+                    ? (networkHasIPv4 ? (defaultDirectDoHAddress, defaultDirectDoHHost) : (defaultDirectIPv6UDPAddress, nil))
+                    : (VPNSettings.defaultRemoteDNS, "dns.google")
             }
+        }
+
+        // Reject whitespace or malformed bare strings before building hostname URL.
+        if effective.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "?" || $0 == "#" }) {
+            return isDirect
+                ? (networkHasIPv4 ? (defaultDirectDoHAddress, defaultDirectDoHHost) : (defaultDirectIPv6UDPAddress, nil))
+                : (VPNSettings.defaultRemoteDNS, "dns.google")
         }
 
         // Bare IP, IP:port, [IPv6]:port, or bare hostname
@@ -84,11 +116,16 @@ extension XrayConfigGenerator {
                 if remainder.isEmpty, isIPAddress(inside) {
                     serverHost = inside
                 } else if remainder.hasPrefix(":"),
+                          isIPAddress(inside),
                           let port = Int(remainder.dropFirst()),
                           (1...65535).contains(port)
                 {
                     serverHost = inside
                     serverPort = port
+                } else {
+                    return isDirect
+                        ? (networkHasIPv4 ? (defaultDirectDoHAddress, defaultDirectDoHHost) : (defaultDirectIPv6UDPAddress, nil))
+                        : (VPNSettings.defaultRemoteDNS, "dns.google")
                 }
             } else if let colonIdx = effective.lastIndex(of: ":"),
                       effective.firstIndex(of: ":") == colonIdx,
@@ -121,13 +158,13 @@ extension XrayConfigGenerator {
         var pools: [[String: Any]] = [
             [
                 "ipPool": "198.18.0.0/15",
-                "poolSize": 16384,
+                "poolSize": 4096,
             ],
         ]
         if settings.enableIPv6 {
             pools.append([
                 "ipPool": "fc00::/18",
-                "poolSize": 16384,
+                "poolSize": 4096,
             ])
         }
         return pools
@@ -141,25 +178,35 @@ extension XrayConfigGenerator {
         enabledCustomRules: [CustomRoutingRule],
         speedtestDomains: [String],
         useFakeIP: Bool,
-        geoAssets: GeoAssetAvailability
+        geoAssets: GeoAssetAvailability,
+        networkHasIPv4: Bool = true
     ) -> [String: Any] {
-        let directDNS = normalizeDNSAddress(settings.directDNS, isDirect: true, fallback: "local")
-        let remoteDNS = normalizeDNSAddress(settings.effectiveRemoteDNS, isDirect: false, fallback: VPNSettings.defaultRemoteDNS)
+        let directDNS = normalizeDNSAddress(settings.directDNS, isDirect: true, fallback: "local", networkHasIPv4: networkHasIPv4)
+        let remoteDNS = normalizeDNSAddress(settings.effectiveRemoteDNS, isDirect: false, fallback: VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
 
         var hosts = bootstrapHosts
-        for dnsHost in [remoteDNS.host, directDNS.host].compactMap({ $0 }) {
-            if hosts[dnsHost] == nil, let knownIPs = wellKnownDNSBootstrapHosts[dnsHost] {
+        let pinnedDNSNames = [
+            remoteDNS.host,
+            directDNS.host,
+            defaultDirectDoHHost,
+        ].compactMap { $0 }
+        for dnsHost in pinnedDNSNames {
+            if hosts[dnsHost] == nil, let knownIPs = wellKnownDNSBootstrapHostsForNetwork(dnsHost, includeIPv6: settings.enableIPv6 || !networkHasIPv4) {
                 hosts[dnsHost] = knownIPs
             }
         }
 
-        let queryStrategy = settings.enableIPv6 ? "UseIP" : "UseIPv4"
+        let queryStrategy = (!settings.enableIPv6 && networkHasIPv4) ? "UseIPv4" : "UseIP"
+
+        let bootstrapFallbackAddress = networkHasIPv4
+            ? "udp+local://1.1.1.1:53"
+            : defaultDirectIPv6UDPAddress
 
         if settings.routingMode == .direct {
             var servers: [Any] = []
             if let directHost = directDNS.host {
                 servers.append([
-                    "address": "localhost",
+                    "address": bootstrapFallbackAddress,
                     "tag": "dns-bootstrap",
                     "domains": ["full:\(directHost)"],
                     "skipFallback": true,
@@ -171,6 +218,7 @@ extension XrayConfigGenerator {
             ] as [String: Any])
 
             var dns: [String: Any] = [
+                "tag": "dns-internal",
                 "servers": servers,
                 "queryStrategy": queryStrategy,
                 "serveStale": true,
@@ -185,17 +233,36 @@ extension XrayConfigGenerator {
 
         var servers: [Any] = []
 
-        // 1. Protect Speedtest & Apple Mensura from FakeDNS bogons and AdBlock false positives
-        if (settings.adBlockEnabled || useFakeIP) && !speedtestDomains.isEmpty {
+        // 1. Protect Speedtest, Apple Mensura, and Exit-IP probes from FakeDNS bogons & filtering DoH
+        let protectedRemoteDomains = deduplicated(
+            ((settings.adBlockEnabled || useFakeIP) ? speedtestDomains : [])
+                + AdBlockRules.exitIPProbeDomains
+        )
+        if !protectedRemoteDomains.isEmpty {
+            let speedtestAddress = isRemoteDNSFiltering(settings: settings, resolvedRemoteHost: remoteDNS.host)
+                ? "https://unfiltered.adguard-dns.com/dns-query"
+                : remoteDNS.address
             servers.append([
-                "address": remoteDNS.address,
-                "tag": "dns-remote",
-                "domains": speedtestDomains.map { "domain:\($0)" },
+                "address": speedtestAddress,
+                "tag": "dns-speedtest",
+                "domains": protectedRemoteDomains.map { "domain:\($0)" },
                 "skipFallback": false,
             ] as [String: Any])
         }
 
-        // 2. Bootstrap proxy server hostnames + DoH hostnames directly so DNS chicken-and-egg loops are impossible
+        // 2. Unified AdBlock Allowlist routed to unfiltered DoH (unique tag `dns-allowlist`)
+        let allowlistDomains = deduplicated(settings.adBlockAllowlist.compactMap { AdBlockRules.normalizeDomain($0) })
+        if !allowlistDomains.isEmpty {
+            let unfilteredRemote = "https://unfiltered.adguard-dns.com/dns-query"
+            servers.append([
+                "address": unfilteredRemote,
+                "tag": "dns-allowlist",
+                "domains": allowlistDomains.map { "domain:\($0)" },
+                "skipFallback": true,
+            ] as [String: Any])
+        }
+
+        // 3. Bootstrap proxy server hostnames + DoH hostnames directly so DNS loops are impossible
         var bootstrapDomains: [String] = proxyServerHostnames.map { "full:\($0)" }
         if let remoteHost = remoteDNS.host {
             bootstrapDomains.append("full:\(remoteHost)")
@@ -205,7 +272,7 @@ extension XrayConfigGenerator {
         }
         let uniqueBootstrapDomains = deduplicated(bootstrapDomains)
         if !uniqueBootstrapDomains.isEmpty {
-            let bootstrapAddress = directDNS.host == nil ? directDNS.address : "localhost"
+            let bootstrapAddress = directDNS.host == nil ? directDNS.address : bootstrapFallbackAddress
             servers.append([
                 "address": bootstrapAddress,
                 "tag": "dns-bootstrap",
@@ -214,10 +281,13 @@ extension XrayConfigGenerator {
             ] as [String: Any])
         }
 
-        // 3. Direct-routed domains (Apple OTA/APNs, custom direct, service direct, remote rule-set direct, custom bypass, regional bypass)
+        // 4. Direct-routed domains (Apple OTA/APNs, FakeDNS strict bypasses, custom direct, service direct, remote rule-set direct, custom bypass, regional bypass)
         var directDomains: [String] = []
         if settings.bypassAPNs {
             directDomains.append(contentsOf: appleSystemBypassDomains.map { "domain:\($0)" })
+        }
+        if useFakeIP {
+            directDomains.append(contentsOf: fakeDNSBypassDomains.map { "domain:\($0)" })
         }
         if settings.routingMode == .rule {
             for rule in enabledCustomRules where rule.action == .direct && rule.matchType != .ipCIDR {
@@ -266,12 +336,12 @@ extension XrayConfigGenerator {
             ] as [String: Any])
         }
 
-        // 4. Optional FakeDNS for non-direct proxied domains
+        // 5. Optional FakeDNS for non-direct proxied domains
         if useFakeIP {
             servers.append("fakedns")
         }
 
-        // 5. Default fallback remote DNS (routed via proxy through dns-remote-proxy rule)
+        // 6. Default fallback remote DNS (routed via proxy through dns-remote-proxy rule)
         servers.append([
             "address": remoteDNS.address,
             "tag": "dns-remote",
@@ -297,11 +367,22 @@ extension XrayConfigGenerator {
         speedtestDomains: [String],
         enabledCustomRules: [CustomRoutingRule],
         useFakeIP: Bool,
-        geoAssets: GeoAssetAvailability
+        geoAssets: GeoAssetAvailability,
+        networkHasIPv4: Bool = true
     ) -> [String: Any] {
         var rules: [[String: Any]] = []
 
-        if !settings.enableIPv6 {
+        if !settings.enableIPv6 && networkHasIPv4 {
+            // Preserve AAAA resolution for local and Apple system domains.
+            let skipAAAADomains = deduplicated(
+                ["domain:localhost", "domain:local", "domain:lan", "domain:home.arpa", "domain:router.local"]
+                    + appleSystemBypassDomains.map { "domain:\($0)" }
+            )
+            rules.append([
+                "action": "hijack",
+                "qType": "28",
+                "domain": skipAAAADomains,
+            ])
             rules.append([
                 "action": "return",
                 "qType": "28",
@@ -318,19 +399,38 @@ extension XrayConfigGenerator {
                 ])
             }
 
-            if (settings.adBlockEnabled || useFakeIP) && !speedtestDomains.isEmpty {
+            // Unified allowlist + exit-IP probes + speedtest domains bypass blocking rules in dns-out.
+            let allowlistDomains = deduplicated(
+                settings.adBlockAllowlist.compactMap { AdBlockRules.normalizeDomain($0) }
+                    + AdBlockRules.exitIPProbeDomains
+                    + ((settings.adBlockEnabled || useFakeIP) ? speedtestDomains : [])
+            )
+            if !allowlistDomains.isEmpty {
                 rules.append([
                     "action": "hijack",
-                    "domain": speedtestDomains.map { "domain:\($0)" },
+                    "domain": allowlistDomains.map { "domain:\($0)" },
+                ])
+            }
+
+            // Custom direct/proxy rules take precedence over local AdBlock suffixes.
+            var customAllowDomains: [String] = []
+            for rule in enabledCustomRules where rule.action != .block && rule.matchType != .ipCIDR {
+                if let formatted = formatXrayDomainRule(matchType: rule.matchType, value: rule.value) {
+                    customAllowDomains.append(formatted)
+                }
+            }
+            if !customAllowDomains.isEmpty {
+                rules.append([
+                    "action": "hijack",
+                    "domain": deduplicated(customAllowDomains),
                 ])
             }
 
             var blockedDNSDomains: [String] = []
             if settings.adBlockEnabled {
-                if geoAssets.hasGeoSite {
-                    blockedDNSDomains.append("geosite:category-ads-all")
-                }
-                blockedDNSDomains.append(contentsOf: AdBlockRules.domainSuffixes.map { "domain:\($0)" })
+                // Keep AdBlock compact using local curated suffixes (no monolithic geosite:category-ads-all).
+                let effectiveAds = AdBlockRules.effectiveDomainSuffixes(excluding: settings.adBlockAllowlist)
+                blockedDNSDomains.append(contentsOf: effectiveAds.map { "domain:\($0)" })
             }
             for rule in enabledCustomRules where rule.action == .block && rule.matchType != .ipCIDR {
                 if let formatted = formatXrayDomainRule(matchType: rule.matchType, value: rule.value) {
@@ -347,7 +447,13 @@ extension XrayConfigGenerator {
                     formatCachedRuleDomain($0, geoAssets: geoAssets)
                 })
             }
-            let uniqueBlocked = deduplicated(blockedDNSDomains)
+            let normalizedAllow = settings.adBlockAllowlist.compactMap { AdBlockRules.normalizeDomain($0) }
+                + AdBlockRules.exitIPProbeDomains
+            let uniqueBlocked = deduplicated(blockedDNSDomains).filter { entry in
+                guard !normalizedAllow.isEmpty else { return true }
+                let plain = entry.replacingOccurrences(of: "domain:", with: "").replacingOccurrences(of: "full:", with: "")
+                return !AdBlockRules.isDomainAllowlisted(plain, allowlist: normalizedAllow)
+            }
             if !uniqueBlocked.isEmpty {
                 rules.append([
                     "action": "return",
@@ -361,9 +467,17 @@ extension XrayConfigGenerator {
             "action": "hijack",
             "qType": "1,28",
         ])
-        rules.append([
-            "action": "direct",
-        ])
+        if settings.routingMode == .direct {
+            rules.append([
+                "action": "direct",
+            ])
+        } else {
+            // Never leak TXT/MX/SRV/PTR/CAA queries outside the tunnel in Rule/Global mode.
+            rules.append([
+                "action": "return",
+                "rCode": 0,
+            ])
+        }
 
         return [
             "tag": "dns-out",
@@ -372,5 +486,19 @@ extension XrayConfigGenerator {
                 "rules": rules,
             ],
         ]
+    }
+
+    internal static func isRemoteDNSFiltering(settings: VPNSettings, resolvedRemoteHost: String?) -> Bool {
+        if settings.dnsPreset.isFiltering {
+            return true
+        }
+        guard let host = resolvedRemoteHost?.lowercased() else { return false }
+        return host == "dns.adguard-dns.com"
+            || host == "family.adguard-dns.com"
+            || host == "d.adguard-dns.com"
+            || host == "dns.nextdns.io"
+            || host == "freedns.controld.com"
+            || host == "dns.quad9.net"
+            || host == "1.1.1.2"
     }
 }

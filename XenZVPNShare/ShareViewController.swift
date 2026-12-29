@@ -1,15 +1,47 @@
 import CoreImage
 import Foundation
+import ImageIO
+import os
 import UIKit
 import UniformTypeIdentifiers
 import XenZCore
+
+private struct ShareSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+private final class ShareOneShotGuard<Value: Sendable>: Sendable {
+    private struct State: Sendable {
+        var resumed = false
+        var continuation: CheckedContinuation<Value, Never>?
+    }
+
+    private let state: OSAllocatedUnfairLock<State>
+
+    init(_ continuation: CheckedContinuation<Value, Never>) {
+        self.state = OSAllocatedUnfairLock(initialState: State(resumed: false, continuation: continuation))
+    }
+
+    func resume(returning value: Value) {
+        let cont = state.withLock { s -> CheckedContinuation<Value, Never>? in
+            guard !s.resumed, let existing = s.continuation else { return nil }
+            s.resumed = true
+            s.continuation = nil
+            return existing
+        }
+        cont?.resume(returning: value)
+    }
+}
 
 /// Lightweight iOS Share Extension (v2.1.0, Section 2.13).
 /// Accepts shared URLs, plain text subscription/node links, UTF-8 config files,
 /// and QR code screenshots (decoded via `CIDetectorTypeQRCode`), saves the payload
 /// into the shared App Group container, and hands off to `xenzvpn://import-pending`.
 final class ShareViewController: UIViewController {
+    nonisolated private static let logger = Logger(subsystem: "com.xenzvpn.ios.share", category: "ShareViewController")
     nonisolated private static let maxImportBytes = 5 * 1024 * 1024 // 5 MB safety cap
+    nonisolated private static let maxImageBytes = 20 * 1024 * 1024 // 20 MB image cap
+    nonisolated private static let maxQRPixelDimension: CGFloat = 2048
 
     private let statusLabel = UILabel()
     private let spinner = UIActivityIndicatorView(style: .medium)
@@ -105,11 +137,18 @@ final class ShareViewController: UIViewController {
         }
 
         statusLabel.text = "Opening XenZVPN…"
-        if let handoffURL = URL(string: "xenzvpn://import-pending") {
-            openHostApp(url: handoffURL)
+        guard let handoffURL = URL(string: "xenzvpn://import-pending") else {
+            showFailure("Saved. Open XenZVPN to finish importing.")
+            return
         }
 
-        try? await Task.sleep(nanoseconds: 200 * NSEC_PER_MSEC)
+        let launched = await openHostApp(url: handoffURL)
+        if !launched {
+            showFailure("Saved. Open XenZVPN to finish importing.")
+            return
+        }
+
+        try? await Task.sleep(nanoseconds: 150 * NSEC_PER_MSEC)
         extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
     }
 
@@ -127,27 +166,44 @@ final class ShareViewController: UIViewController {
     }
 
     @MainActor
-    private func openHostApp(url: URL) {
+    private func openHostApp(url: URL) async -> Bool {
         typealias OpenURLWithOptionsFn = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
         let modernSelector = NSSelectorFromString("openURL:options:completionHandler:")
-        let legacySelector = NSSelectorFromString("openURL:")
 
-        var responder: UIResponder? = self
-        while let current = responder {
-            if current.responds(to: modernSelector),
-               let imp = current.method(for: modernSelector)
-            {
-                let fn = unsafeBitCast(imp, to: OpenURLWithOptionsFn.self)
-                fn(current, modernSelector, url as NSURL, NSDictionary(), nil)
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let guardBox = ShareOneShotGuard(continuation)
+            let timeoutTask = Task {
+                try? await Task.sleep(nanoseconds: 1_500 * NSEC_PER_MSEC)
+                guard !Task.isCancelled else { return }
+                guardBox.resume(returning: false)
+            }
+            let completionBlock: @convention(block) (Bool) -> Void = { success in
+                timeoutTask.cancel()
+                guardBox.resume(returning: success)
+            }
+
+            var responder: UIResponder? = self
+            while let current = responder {
+                if current.responds(to: modernSelector),
+                   let imp = current.method(for: modernSelector)
+                {
+                    let fn = unsafeBitCast(imp, to: OpenURLWithOptionsFn.self)
+                    fn(current, modernSelector, url as NSURL, NSDictionary(), completionBlock as AnyObject)
+                    return
+                }
+                responder = current.next
+            }
+
+            guard let context = extensionContext else {
+                timeoutTask.cancel()
+                guardBox.resume(returning: false)
                 return
             }
-            if current.responds(to: legacySelector) {
-                _ = current.perform(legacySelector, with: url)
-                return
+            context.open(url) { success in
+                timeoutTask.cancel()
+                guardBox.resume(returning: success)
             }
-            responder = current.next
         }
-        extensionContext?.open(url, completionHandler: nil)
     }
 
     // MARK: - Payload Extraction (URL, Text, Config File, QR Image)
@@ -160,7 +216,7 @@ final class ShareViewController: UIViewController {
             }
         }
 
-        // 2. Plain text (URI list, base64 subscription, JSON/YAML config)
+        // 2. Plain text (URI list, base64 subscription, JSON/YAML config, or .txt/.conf file URL)
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
             if let text = await loadPlainText(from: provider), !text.isEmpty {
                 return text
@@ -169,16 +225,16 @@ final class ShareViewController: UIViewController {
 
         // 3. Images (screenshots / saved QR codes)
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-            if let imageData = await loadImageData(from: provider),
-               let qrPayload = await Self.decodeQRCode(from: imageData),
-               !qrPayload.isEmpty
-            {
+            if let qrPayload = await extractQRCode(from: provider), !qrPayload.isEmpty {
                 return qrPayload
             }
         }
 
-        // 4. Generic UTF-8 config files (JSON / YAML / .txt / .conf)
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.data.identifier) {
+        // 4. Generic UTF-8 config files (JSON / YAML / .txt / .conf); skip image providers already tried in step 3.
+        for provider in providers
+            where provider.hasItemConformingToTypeIdentifier(UTType.data.identifier)
+            && !provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+        {
             if let text = await loadUTF8FileData(from: provider), !text.isEmpty {
                 return text
             }
@@ -187,16 +243,39 @@ final class ShareViewController: UIViewController {
         return nil
     }
 
+    nonisolated private static func readBoundedFileData(from url: URL, maxBytes: Int) -> Data? {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+        }
+        if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+           fileSize > maxBytes
+        {
+            logger.warning("Skipping shared file exceeding size limit (\(fileSize) > \(maxBytes) bytes)")
+            return nil
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: maxBytes + 1),
+              data.count <= maxBytes
+        else {
+            logger.warning("Skipping shared file exceeding read cap (\(maxBytes) bytes)")
+            return nil
+        }
+        return data
+    }
+
     private func loadURLText(from provider: NSItemProvider) async -> String? {
         let extracted: (remoteURL: String?, fileText: String?, fileImageData: Data?) = await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
+            provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, error in
+                if let error {
+                    Self.logger.debug("URL item load failed: \(error.localizedDescription, privacy: .public)")
+                }
                 if let url = item as? URL {
                     if url.isFileURL {
-                        let accessed = url.startAccessingSecurityScopedResource()
-                        defer {
-                            if accessed { url.stopAccessingSecurityScopedResource() }
-                        }
-                        if let data = try? Data(contentsOf: url), data.count <= Self.maxImportBytes {
+                        if let data = Self.readBoundedFileData(from: url, maxBytes: Self.maxImportBytes) {
                             if let utf8 = String(data: data, encoding: .utf8)?
                                 .trimmingCharacters(in: .whitespacesAndNewlines),
                                !utf8.isEmpty
@@ -219,6 +298,14 @@ final class ShareViewController: UIViewController {
                     continuation.resume(returning: (trimmed.isEmpty ? nil : trimmed, nil, nil))
                     return
                 }
+                if let data = item as? Data,
+                   data.count <= Self.maxImportBytes,
+                   let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !str.isEmpty
+                {
+                    continuation.resume(returning: (str, nil, nil))
+                    return
+                }
                 continuation.resume(returning: (nil, nil, nil))
             }
         }
@@ -237,7 +324,10 @@ final class ShareViewController: UIViewController {
 
     private func loadPlainText(from provider: NSItemProvider) async -> String? {
         await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+            provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, error in
+                if let error {
+                    Self.logger.debug("Plain text item load failed: \(error.localizedDescription, privacy: .public)")
+                }
                 if let text = item as? String {
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     continuation.resume(returning: trimmed.isEmpty ? nil : trimmed)
@@ -248,8 +338,19 @@ final class ShareViewController: UIViewController {
                 {
                     continuation.resume(returning: text)
                 } else if let url = item as? URL {
-                    let abs = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
-                    continuation.resume(returning: abs.isEmpty ? nil : abs)
+                    if url.isFileURL {
+                        guard let data = Self.readBoundedFileData(from: url, maxBytes: Self.maxImportBytes),
+                              let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !text.isEmpty
+                        else {
+                            continuation.resume(returning: nil)
+                            return
+                        }
+                        continuation.resume(returning: text)
+                    } else {
+                        let abs = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+                        continuation.resume(returning: abs.isEmpty ? nil : abs)
+                    }
                 } else {
                     continuation.resume(returning: nil)
                 }
@@ -257,31 +358,51 @@ final class ShareViewController: UIViewController {
         }
     }
 
-    private func loadImageData(from provider: NSItemProvider) async -> Data? {
-        await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { item, _ in
+    private enum LoadedImagePayload: Sendable {
+        case uiImage(ShareSendableBox<UIImage>)
+        case data(Data)
+    }
+
+    private func extractQRCode(from provider: NSItemProvider) async -> String? {
+        let payload: LoadedImagePayload? = await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { item, error in
+                if let error {
+                    Self.logger.debug("Image item load failed: \(error.localizedDescription, privacy: .public)")
+                }
                 if let image = item as? UIImage {
-                    continuation.resume(returning: image.pngData() ?? image.jpegData(compressionQuality: 0.95))
-                } else if let data = item as? Data, data.count <= 20 * 1024 * 1024 {
-                    continuation.resume(returning: data)
+                    continuation.resume(returning: .uiImage(ShareSendableBox(value: image)))
+                } else if let data = item as? Data, data.count <= Self.maxImageBytes {
+                    continuation.resume(returning: .data(data))
                 } else if let url = item as? URL {
-                    let accessed = url.startAccessingSecurityScopedResource()
-                    defer {
-                        if accessed { url.stopAccessingSecurityScopedResource() }
+                    guard let data = Self.readBoundedFileData(from: url, maxBytes: Self.maxImageBytes) else {
+                        continuation.resume(returning: nil)
+                        return
                     }
-                    let data = try? Data(contentsOf: url)
-                    continuation.resume(returning: (data?.count ?? Int.max) <= 20 * 1024 * 1024 ? data : nil)
+                    continuation.resume(returning: .data(data))
                 } else {
                     continuation.resume(returning: nil)
                 }
             }
+        }
+
+        switch payload {
+        case let .uiImage(box):
+            return await Self.decodeQRCode(from: box)
+        case let .data(data):
+            return await Self.decodeQRCode(from: data)
+        case nil:
+            return nil
         }
     }
 
     private func loadUTF8FileData(from provider: NSItemProvider) async -> String? {
         await withCheckedContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: UTType.data.identifier) { data, _ in
-                guard let data, data.count <= Self.maxImportBytes,
+            provider.loadFileRepresentation(forTypeIdentifier: UTType.data.identifier) { url, error in
+                if let error {
+                    Self.logger.debug("File representation load failed: \(error.localizedDescription, privacy: .public)")
+                }
+                guard let url,
+                      let data = Self.readBoundedFileData(from: url, maxBytes: Self.maxImportBytes),
                       let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !text.isEmpty
                 else {
@@ -293,24 +414,62 @@ final class ShareViewController: UIViewController {
         }
     }
 
+    nonisolated private static func decodeQRCode(from imageBox: ShareSendableBox<UIImage>) async -> String? {
+        await Task.detached(priority: .userInitiated) {
+            guard let baseImage = CIImage(image: imageBox.value) else { return nil }
+            let ciImage = downscaledCIImage(baseImage, maxDimension: maxQRPixelDimension)
+            return detectQRMessage(in: ciImage)
+        }.value
+    }
+
     nonisolated private static func decodeQRCode(from imageData: Data) async -> String? {
         await Task.detached(priority: .userInitiated) {
-            guard let ciImage = CIImage(data: imageData) else { return nil }
-            let detector = CIDetector(
-                ofType: CIDetectorTypeQRCode,
-                context: nil,
-                options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
-            )
-            let features = detector?.features(in: ciImage) ?? []
-            for feature in features {
-                if let qr = feature as? CIQRCodeFeature,
-                   let message = qr.messageString?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !message.isEmpty
-                {
-                    return message
-                }
+            guard let ciImage = makeDownsampledCIImage(from: imageData, maxDimension: maxQRPixelDimension) else {
+                return nil
             }
-            return nil
+            return detectQRMessage(in: ciImage)
         }.value
+    }
+
+    nonisolated private static func makeDownsampledCIImage(from data: Data, maxDimension: CGFloat) -> CIImage? {
+        if let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: Int(maxDimension),
+                kCGImageSourceShouldCacheImmediately: false,
+            ]
+            if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return CIImage(cgImage: thumbnail)
+            }
+        }
+        guard let fallback = CIImage(data: data) else { return nil }
+        return downscaledCIImage(fallback, maxDimension: maxDimension)
+    }
+
+    nonisolated private static func downscaledCIImage(_ image: CIImage, maxDimension: CGFloat) -> CIImage {
+        let extent = image.extent
+        let maxSide = max(extent.width, extent.height)
+        guard maxSide > maxDimension, maxSide > 0 else { return image }
+        let scale = maxDimension / maxSide
+        return image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+    }
+
+    nonisolated private static func detectQRMessage(in ciImage: CIImage) -> String? {
+        let detector = CIDetector(
+            ofType: CIDetectorTypeQRCode,
+            context: nil,
+            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+        )
+        let features = detector?.features(in: ciImage) ?? []
+        for feature in features {
+            if let qr = feature as? CIQRCodeFeature,
+               let message = qr.messageString?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !message.isEmpty
+            {
+                return message
+            }
+        }
+        return nil
     }
 }

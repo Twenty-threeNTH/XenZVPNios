@@ -14,6 +14,7 @@ struct XenZVPNApp: App {
     @StateObject private var authManager = BiometricAuthManager()
     @StateObject private var liveActivityManager = LiveActivityManager()
     @StateObject private var iCloudSyncService = ICloudSyncService()
+    @State private var pendingDeepLinkURL: URL?
 
     private static var backgroundRefreshIdentifier: String {
         let bundleID = Bundle.main.bundleIdentifier ?? SharedContainerStore.shared.baseBundleIdentifier
@@ -29,8 +30,8 @@ struct XenZVPNApp: App {
         setupOptions.tempPath = store.tempDirectory.path
         setupOptions.assetPath = store.workingDirectory.path
         setupOptions.logMaxLines = 350
-        setupOptions.memoryLimitMB = 0
-        setupOptions.gcPercent = 50
+        setupOptions.memoryLimitMB = 28
+        setupOptions.gcPercent = 25
         setupOptions.crashReportSource = "app"
         if store.usesLoopbackIPC {
             setupOptions.ipcSocketPath = ""
@@ -88,13 +89,26 @@ struct XenZVPNApp: App {
                     await handleIncomingURL(url)
                 }
             }
+            .onChange(of: authManager.isLocked) { locked in
+                guard !locked else { return }
+                Task {
+                    await drainDeferredImportsAndLinks()
+                }
+            }
             .onChange(of: scenePhase) { newPhase in
                 switch newPhase {
+                case .inactive:
+                    authManager.noteInactive()
                 case .active:
-                    Task {
-                        await consumePendingShareImportIfPresent()
+                    authManager.lockIfInactiveTooLong(appLockEnabled: subscriptionService.settings.appLockEnabled)
+                    if !authManager.isLocked {
+                        Task {
+                            await drainDeferredImportsAndLinks()
+                        }
                     }
                 case .background:
+                    subscriptionService.flushPendingSave()
+                    authManager.lockIfNeeded(appLockEnabled: subscriptionService.settings.appLockEnabled)
                     scheduleNextBackgroundRefresh()
                 default:
                     break
@@ -107,7 +121,9 @@ struct XenZVPNApp: App {
                     return await manager.resyncIPCSecretFromProfile()
                 }
                 authManager.lockIfNeeded(appLockEnabled: subscriptionService.settings.appLockEnabled)
-                await consumePendingShareImportIfPresent()
+                if !authManager.isLocked {
+                    await consumePendingShareImportIfPresent()
+                }
                 if subscriptionService.settings.usageAlertsEnabled {
                     _ = await SubscriptionAlertService.shared.requestPermissionIfNeeded()
                 }
@@ -172,8 +188,11 @@ struct XenZVPNApp: App {
     @MainActor
     private func performBackgroundRefresh() async {
         scheduleNextBackgroundRefresh()
+        guard !Task.isCancelled else { return }
         await subscriptionService.refreshAllSubscriptions(onlyDue: true)
+        guard !Task.isCancelled else { return }
         await subscriptionService.downloadGeoAssetsIfDue(maxAgeDays: 7)
+        guard !Task.isCancelled else { return }
         await SubscriptionAlertService.shared.evaluateAlerts(
             subscriptions: subscriptionService.subscriptions,
             enabled: subscriptionService.settings.usageAlertsEnabled
@@ -183,7 +202,18 @@ struct XenZVPNApp: App {
     // MARK: - Share Extension & Deep-Link Handling (Section 2.13)
 
     @MainActor
+    private func drainDeferredImportsAndLinks() async {
+        guard !authManager.isLocked else { return }
+        await consumePendingShareImportIfPresent()
+        if let deferred = pendingDeepLinkURL {
+            pendingDeepLinkURL = nil
+            await handleIncomingURL(deferred)
+        }
+    }
+
+    @MainActor
     private func consumePendingShareImportIfPresent() async {
+        guard !authManager.isLocked else { return }
         guard let pending = SharedContainerStore.shared.consumePendingShareImport() else {
             return
         }
@@ -198,6 +228,11 @@ struct XenZVPNApp: App {
 
     @MainActor
     private func handleIncomingURL(_ url: URL) async {
+        if authManager.isLocked {
+            pendingDeepLinkURL = url
+            return
+        }
+
         if url.scheme?.lowercased() == "xenzvpn" {
             let action = (url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))).lowercased()
             switch action {
@@ -249,14 +284,21 @@ struct XenZVPNApp: App {
                 if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, fileSize > maxBytes {
                     return nil
                 }
+                let isBackupExt = url.pathExtension.lowercased() == "xenzbackup"
                 guard let data = try? Data(contentsOf: url), data.count <= maxBytes else {
                     return nil
                 }
-                let isBackupExt = url.pathExtension.lowercased() == "xenzbackup"
+                if isBackupExt {
+                    return data
+                }
+                let leading = data.prefix(64).drop(while: { $0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D })
+                guard leading.first == UInt8(ascii: "{") else {
+                    return nil
+                }
                 let dec = JSONDecoder()
                 dec.dateDecodingStrategy = .iso8601
                 let isBackupJSON = (try? dec.decode(EncryptedBackupEnvelope.self, from: data)) != nil
-                return (isBackupExt || isBackupJSON) ? data : nil
+                return isBackupJSON ? data : nil
             }.value
             if let backupData {
                 subscriptionService.pendingBackupImportData = backupData

@@ -9,6 +9,7 @@ struct OnDemandSettingsView: View {
 
     @State private var newSSID = ""
     @State private var isReadingSSID = false
+    @State private var showVPNPrivacyConsent = false
 
     var body: some View {
         Form {
@@ -122,12 +123,25 @@ struct OnDemandSettingsView: View {
             }
         }
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .background(XenZTheme.background)
         .navigationTitle("Kill Switch & On-Demand")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showVPNPrivacyConsent) {
+            VPNPrivacyConsentSheet {
+                subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
+                Task {
+                    _ = await vpnManager.updateOnDemand(settings: subscriptionService.settings)
+                }
+            }
+        }
     }
 
     private func applyOnDemand() {
+        if !vpnManager.hasInstalledProfile && !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
+            showVPNPrivacyConsent = true
+            return
+        }
         Task {
             _ = await vpnManager.updateOnDemand(settings: subscriptionService.settings)
         }

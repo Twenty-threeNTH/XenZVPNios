@@ -53,9 +53,20 @@ final class WARPRegistrationService: Sendable {
     static let defaultPeerPublicKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
     static let defaultEndpointHost = "engage.cloudflareclient.com"
     static let defaultEndpointPort = 2408
-    static let supportedPorts: [Int] = [2408, 500, 1701, 4500]
+    static let supportedPorts: [Int] = [2408, 500, 1701, 4500, 854, 939]
     static let defaultMTU = 1280
     static let warpTraceURL = "https://1.1.1.1/cdn-cgi/trace"
+
+    /// Representative Cloudflare WARP Anycast IPv4 addresses across `162.159.192.x–198.x` for fast scanning.
+    static let scanCandidateHosts: [String] = [
+        "162.159.192.1", "162.159.192.2", "162.159.192.6",
+        "162.159.193.1", "162.159.193.5", "162.159.193.10",
+        "162.159.194.1", "162.159.194.2",
+        "162.159.195.1", "162.159.195.2", "162.159.195.6",
+        "162.159.196.1", "162.159.196.2",
+        "162.159.197.1", "162.159.197.2",
+        "162.159.198.1", "162.159.198.2",
+    ]
 
     static let endpointPresets: [WARPEndpointPreset] = [
         WARPEndpointPreset(
@@ -141,17 +152,23 @@ final class WARPRegistrationService: Sendable {
         let data = try encoder.encode(credentials)
 
         let status: OSStatus = keychainLock.withLock { _ in
-            let baseQuery: [String: Any] = [
+            let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: Self.keychainService,
                 kSecAttrAccount as String: Self.keychainAccount,
             ]
-            SecItemDelete(baseQuery as CFDictionary)
-
-            var addQuery = baseQuery
-            addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            return SecItemAdd(addQuery as CFDictionary, nil)
+            let updateAttributes: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            ]
+            let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
+            if updateStatus == errSecItemNotFound {
+                var addQuery = query
+                addQuery[kSecValueData as String] = data
+                addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                return SecItemAdd(addQuery as CFDictionary, nil)
+            }
+            return updateStatus
         }
         guard status == errSecSuccess else {
             throw makeError("Failed to save WARP credentials to Keychain (OSStatus \(status)).")
@@ -273,9 +290,14 @@ final class WARPRegistrationService: Sendable {
                     privateKeyBase64: privateKeyBase64,
                     fallbackCreatedAt: Date()
                 )
-                try? saveCredentials(credentials)
+                try saveCredentials(credentials)
                 return credentials
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
+                if let urlErr = error as? URLError, urlErr.code == .cancelled || urlErr.code == .timedOut {
+                    throw error
+                }
                 lastError = error
                 if index + 1 < Self.apiProfiles.count {
                     continue
@@ -341,7 +363,12 @@ final class WARPRegistrationService: Sendable {
                 putResponseJSON = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
                 succeeded = true
                 break
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
+                if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                    throw CancellationError()
+                }
                 lastError = error
                 if index + 1 < Self.apiProfiles.count {
                     continue
@@ -356,7 +383,7 @@ final class WARPRegistrationService: Sendable {
 
         // Verify actual account status, addresses, and client_id via GET /reg/{id} (never fabricate "unlimited").
         if let verified = await fetchVerifiedRegistration(base: base, fallbackLicense: trimmedLicense, session: session) {
-            try? saveCredentials(verified)
+            try saveCredentials(verified)
             return verified
         }
 
@@ -375,7 +402,7 @@ final class WARPRegistrationService: Sendable {
             accountType: resolvedType,
             createdAt: base.createdAt
         )
-        try? saveCredentials(updated)
+        try saveCredentials(updated)
         return updated
     }
 

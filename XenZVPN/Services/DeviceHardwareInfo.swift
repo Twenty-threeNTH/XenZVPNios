@@ -20,33 +20,73 @@ enum DeviceHardwareInfo {
     private final class CellularProbeBox: Sendable {
         private struct State {
             var resumed = false
+            var cancelledBeforeAttach = false
             var monitor: NWPathMonitor?
             var continuation: CheckedContinuation<Bool, Never>?
+            var timeoutWorkItem: DispatchWorkItem?
         }
 
         private let state: OSAllocatedUnfairLock<State>
 
-        init(monitor: NWPathMonitor, continuation: CheckedContinuation<Bool, Never>) {
-            self.state = OSAllocatedUnfairLock(uncheckedState: State(
-                resumed: false,
-                monitor: monitor,
-                continuation: continuation
-            ))
+        init(monitor: NWPathMonitor) {
+            self.state = OSAllocatedUnfairLock(uncheckedState: State(monitor: monitor))
+        }
+
+        func attach(continuation: CheckedContinuation<Bool, Never>, timeout: TimeInterval, queue: DispatchQueue) {
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.finish(false)
+            }
+            let monitorToStart: NWPathMonitor? = state.withLockUnchecked { s in
+                if s.resumed || s.cancelledBeforeAttach || Task.isCancelled {
+                    s.resumed = true
+                    let mon = s.monitor
+                    s.monitor = nil
+                    mon?.pathUpdateHandler = nil
+                    mon?.cancel()
+                    return nil
+                }
+                s.continuation = continuation
+                s.timeoutWorkItem = workItem
+                return s.monitor
+            }
+            guard let monitorToStart else {
+                continuation.resume(returning: false)
+                return
+            }
+            monitorToStart.pathUpdateHandler = { [weak self] path in
+                let isCellular = path.usesInterfaceType(.cellular)
+                    && !path.usesInterfaceType(.wifi)
+                    && !path.usesInterfaceType(.wiredEthernet)
+                self?.finish(isCellular)
+            }
+            monitorToStart.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
+        }
+
+        func cancel() {
+            state.withLockUnchecked { s in
+                s.cancelledBeforeAttach = true
+            }
+            finish(false)
         }
 
         func finish(_ isCellular: Bool) {
-            let pending: (NWPathMonitor?, CheckedContinuation<Bool, Never>)? = state.withLockUnchecked { s in
-                guard !s.resumed, let cont = s.continuation else { return nil }
+            let pending: (NWPathMonitor?, CheckedContinuation<Bool, Never>?, DispatchWorkItem?)? = state.withLockUnchecked { s in
+                guard !s.resumed else { return nil }
                 s.resumed = true
+                let cont = s.continuation
                 s.continuation = nil
                 let mon = s.monitor
                 s.monitor = nil
-                return (mon, cont)
+                let work = s.timeoutWorkItem
+                s.timeoutWorkItem = nil
+                return (mon, cont, work)
             }
-            guard let (monitor, cont) = pending else { return }
+            guard let (monitor, cont, workItem) = pending else { return }
+            workItem?.cancel()
             monitor?.pathUpdateHandler = nil
             monitor?.cancel()
-            cont.resume(returning: isCellular)
+            cont?.resume(returning: isCellular)
         }
     }
 
@@ -123,20 +163,15 @@ enum DeviceHardwareInfo {
     }
 
     static func detectIsCellular() async -> Bool {
-        await withCheckedContinuation { continuation in
-            let monitor = NWPathMonitor()
-            let queue = DispatchQueue(label: "com.xenzvpn.ios.cellularprobe", qos: .utility)
-            let box = CellularProbeBox(monitor: monitor, continuation: continuation)
-            monitor.pathUpdateHandler = { path in
-                let isCellular = path.usesInterfaceType(.cellular)
-                    && !path.usesInterfaceType(.wifi)
-                    && !path.usesInterfaceType(.wiredEthernet)
-                box.finish(isCellular)
+        let monitor = NWPathMonitor()
+        let queue = DispatchQueue(label: "com.xenzvpn.ios.cellularprobe", qos: .utility)
+        let box = CellularProbeBox(monitor: monitor)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                box.attach(continuation: continuation, timeout: 1.5, queue: queue)
             }
-            monitor.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + 1.5) {
-                box.finish(false)
-            }
+        } onCancel: {
+            box.cancel()
         }
     }
 

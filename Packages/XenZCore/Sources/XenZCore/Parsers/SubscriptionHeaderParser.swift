@@ -116,11 +116,13 @@ public enum SubscriptionHeaderParser {
                     foundAny = true
                 }
             case "expire":
-                if let val = Double(valueStr), val > 0 {
-                    // Handle millisecond timestamps gracefully
+                if let val = Double(valueStr), val.isFinite, val > 0 {
+                    // Handle millisecond timestamps gracefully and reject absurd overflow dates.
                     let seconds = val > 10_000_000_000 ? val / 1000.0 : val
-                    expire = Date(timeIntervalSince1970: seconds)
-                    foundAny = true
+                    if seconds.isFinite && seconds < 4_102_444_800 { // < year 2100
+                        expire = Date(timeIntervalSince1970: seconds)
+                        foundAny = true
+                    }
                 }
             default:
                 break

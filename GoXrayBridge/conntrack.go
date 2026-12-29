@@ -14,12 +14,16 @@ import (
 // dialed TCP and UDP sockets so ResetNetwork() can immediately close stale
 // sockets across Wi-Fi/Cellular switches or critical Jetsam memory pressure
 // without preventing GC of finished connections.
+const minConnCompactThreshold = 64
+
 type connTracker struct {
 	base internet.DefaultSystemDialer
 
-	mu       sync.Mutex
-	tcpConns []weak.Pointer[net.TCPConn]
-	udpConns []weak.Pointer[net.UDPConn]
+	mu             sync.Mutex
+	tcpConns       []weak.Pointer[net.TCPConn]
+	udpConns       []weak.Pointer[net.UDPConn]
+	nextTCPCompact int
+	nextUDPCompact int
 }
 
 var (
@@ -68,8 +72,12 @@ func (t *connTracker) trackTCP(c *net.TCPConn) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.tcpConns) >= 64 {
+	if t.nextTCPCompact < minConnCompactThreshold {
+		t.nextTCPCompact = minConnCompactThreshold
+	}
+	if len(t.tcpConns) >= t.nextTCPCompact {
 		t.compactTCPLocked()
+		t.nextTCPCompact = max(minConnCompactThreshold, len(t.tcpConns)*2)
 	}
 	t.tcpConns = append(t.tcpConns, weak.Make(c))
 }
@@ -80,8 +88,12 @@ func (t *connTracker) trackUDP(c *net.UDPConn) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.udpConns) >= 64 {
+	if t.nextUDPCompact < minConnCompactThreshold {
+		t.nextUDPCompact = minConnCompactThreshold
+	}
+	if len(t.udpConns) >= t.nextUDPCompact {
 		t.compactUDPLocked()
+		t.nextUDPCompact = max(minConnCompactThreshold, len(t.udpConns)*2)
 	}
 	t.udpConns = append(t.udpConns, weak.Make(c))
 }
@@ -93,6 +105,7 @@ func (t *connTracker) compactTCPLocked() {
 			kept = append(kept, wp)
 		}
 	}
+	clear(t.tcpConns[len(kept):])
 	t.tcpConns = kept
 }
 
@@ -103,6 +116,7 @@ func (t *connTracker) compactUDPLocked() {
 			kept = append(kept, wp)
 		}
 	}
+	clear(t.udpConns[len(kept):])
 	t.udpConns = kept
 }
 
@@ -113,6 +127,8 @@ func (t *connTracker) CloseAll() int {
 	udps := t.udpConns
 	t.tcpConns = nil
 	t.udpConns = nil
+	t.nextTCPCompact = minConnCompactThreshold
+	t.nextUDPCompact = minConnCompactThreshold
 	t.mu.Unlock()
 
 	closed := 0

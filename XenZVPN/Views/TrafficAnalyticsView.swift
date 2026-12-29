@@ -38,8 +38,18 @@ struct TrafficAnalyticsView: View {
     private var filteredRecords: [DailyTrafficRecord] {
         let calendar = Calendar(identifier: .gregorian)
         let today = calendar.startOfDay(for: Date())
-        let formatter = Self.dateKeyFormatter()
-        let recordMap = Dictionary(uniqueKeysWithValues: records.map { ($0.dateKey, $0) })
+        let formatter = Self.cachedDateKeyFormatter
+        let recordMap = Dictionary(
+            records.map { ($0.dateKey, $0) },
+            uniquingKeysWith: { lhs, rhs in
+                DailyTrafficRecord(
+                    dateKey: lhs.dateKey,
+                    uplinkBytes: lhs.uplinkBytes &+ rhs.uplinkBytes,
+                    downlinkBytes: lhs.downlinkBytes &+ rhs.downlinkBytes,
+                    sessionSeconds: lhs.sessionSeconds &+ rhs.sessionSeconds
+                )
+            }
+        )
 
         var output: [DailyTrafficRecord] = []
         output.reserveCapacity(selectedRange.rawValue)
@@ -88,7 +98,7 @@ struct TrafficAnalyticsView: View {
     }
 
     private var chartPoints: [TrafficChartPoint] {
-        let keyFmt = Self.dateKeyFormatter()
+        let keyFmt = Self.cachedDateKeyFormatter
         var points: [TrafficChartPoint] = []
         points.reserveCapacity(filteredRecords.count * 2)
         for item in filteredRecords {
@@ -472,32 +482,35 @@ struct TrafficAnalyticsView: View {
 
     private func formatAxisDate(_ date: Date) -> String {
         if selectedRange == .sevenDays {
-            return Self.shortLabelFormatter().string(from: date)
+            return Self.cachedShortLabelFormatter.string(from: date)
         }
-        return Self.monthDayFormatter().string(from: date)
+        return Self.cachedMonthDayFormatter.string(from: date)
     }
 
-    private static func dateKeyFormatter() -> DateFormatter {
+    @MainActor
+    private static let cachedDateKeyFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter
-    }
+    }()
 
-    private static func shortLabelFormatter() -> DateFormatter {
+    @MainActor
+    private static let cachedShortLabelFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale.current
         formatter.dateFormat = "E"
         return formatter
-    }
+    }()
 
-    private static func monthDayFormatter() -> DateFormatter {
+    @MainActor
+    private static let cachedMonthDayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "M/d"
         return formatter
-    }
+    }()
 }

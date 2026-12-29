@@ -43,8 +43,11 @@ func Setup(options *SetupOptions) error {
 	if opts.LogMaxLines <= 0 {
 		opts.LogMaxLines = 350
 	}
+	if opts.MemoryLimitMB <= 0 {
+		opts.MemoryLimitMB = defaultMemoryLimitMB
+	}
 	if opts.GCPercent <= 0 {
-		opts.GCPercent = 50
+		opts.GCPercent = defaultGCPercent
 	}
 
 	for _, dir := range []string{opts.BasePath, opts.WorkingPath, opts.TempPath, opts.AssetPath} {

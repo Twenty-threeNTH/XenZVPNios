@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pion/stun/v3"
+	dnstypes "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 )
@@ -80,7 +81,7 @@ func runInTunnelSTUNTest(parentCtx context.Context, server, outboundTag string) 
 	ctx, cancel := context.WithTimeout(parentCtx, stunTotalTimeout)
 	defer cancel()
 
-	primaryAddr, err := resolveUDP4Or6(ctx, target)
+	primaryAddr, err := resolveUDP4Or6WithDNS(ctx, target, inst.DNS)
 	if err != nil {
 		return stunResult{Error: fmt.Sprintf("resolve %s: %v", target, err)}
 	}
@@ -98,11 +99,15 @@ func runInTunnelSTUNTest(parentCtx context.Context, server, outboundTag string) 
 	defer pconn.Close()
 
 	// core.DialUDP's udpPacketConn has no-op SetReadDeadline, so pass hasDeadline=false
-	// to enforce strict context timeouts via goroutine read wrapper.
+	// to use a single shared reader goroutine racing against context timeouts.
 	return runRFC5780STUN(ctx, pconn, primaryAddr, false)
 }
 
 func resolveUDP4Or6(ctx context.Context, addr string) (*net.UDPAddr, error) {
+	return resolveUDP4Or6WithDNS(ctx, addr, nil)
+}
+
+func resolveUDP4Or6WithDNS(ctx context.Context, addr string, dnsClient dnstypes.Client) (*net.UDPAddr, error) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -113,6 +118,22 @@ func resolveUDP4Or6(ctx context.Context, addr string) (*net.UDPAddr, error) {
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		return &net.UDPAddr{IP: ip, Port: port}, nil
+	}
+	if dnsClient != nil {
+		if ips, _, lErr := dnsClient.LookupIP(ctx, host, dnstypes.IPOption{
+			IPv4Enable: true,
+			IPv6Enable: false,
+			FakeEnable: false,
+		}); lErr == nil && len(ips) > 0 {
+			return &net.UDPAddr{IP: ips[0], Port: port}, nil
+		}
+		if ips, _, lErr := dnsClient.LookupIP(ctx, host, dnstypes.IPOption{
+			IPv4Enable: true,
+			IPv6Enable: true,
+			FakeEnable: false,
+		}); lErr == nil && len(ips) > 0 {
+			return &net.UDPAddr{IP: ips[0], Port: port}, nil
+		}
 	}
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
 	if err != nil || len(ips) == 0 {
@@ -130,9 +151,81 @@ type stunExchangeReply struct {
 	rttMs      int64
 }
 
+type stunReadResult struct {
+	data []byte
+	err  error
+}
+
+type stunPacketReader struct {
+	conn        net.PacketConn
+	hasDeadline bool
+	ch          chan stunReadResult
+	done        chan struct{}
+}
+
+func newSTUNPacketReader(conn net.PacketConn, hasDeadline bool) *stunPacketReader {
+	r := &stunPacketReader{
+		conn:        conn,
+		hasDeadline: hasDeadline,
+	}
+	if !hasDeadline {
+		r.ch = make(chan stunReadResult, 8)
+		r.done = make(chan struct{})
+		go func() {
+			for {
+				buf := make([]byte, 1500)
+				n, _, err := conn.ReadFrom(buf)
+				if err != nil {
+					select {
+					case r.ch <- stunReadResult{err: err}:
+					case <-r.done:
+					}
+					return
+				}
+				select {
+				case r.ch <- stunReadResult{data: buf[:n]}:
+				case <-r.done:
+					return
+				}
+			}
+		}()
+	}
+	return r
+}
+
+func (r *stunPacketReader) close() {
+	if r.done != nil {
+		close(r.done)
+	}
+}
+
+func (r *stunPacketReader) read(ctx context.Context) ([]byte, error) {
+	if r.hasDeadline {
+		if dl, ok := ctx.Deadline(); ok {
+			_ = r.conn.SetReadDeadline(dl)
+		}
+		buf := make([]byte, 1500)
+		n, _, err := r.conn.ReadFrom(buf)
+		if err != nil {
+			return nil, err
+		}
+		return buf[:n], nil
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-r.ch:
+		return res.data, res.err
+	}
+}
+
 func runRFC5780STUN(ctx context.Context, conn net.PacketConn, primary *net.UDPAddr, hasDeadline bool) stunResult {
+	reader := newSTUNPacketReader(conn, hasDeadline)
+	defer reader.close()
+
 	// Test I: basic Binding Request to primary server IP:port.
-	rep1, err := stunBindingExchange(ctx, conn, primary, 0, hasDeadline)
+	rep1, err := stunBindingExchange(ctx, conn, reader, primary, 0)
 	if err != nil {
 		return stunResult{Error: fmt.Sprintf("STUN binding failed: %v", err)}
 	}
@@ -155,15 +248,24 @@ func runRFC5780STUN(ctx context.Context, conn net.PacketConn, primary *net.UDPAd
 	// RFC 5780 Mapping Behavior:
 	// Test II: same primary IP, alternate port.
 	altPortAddr := &net.UDPAddr{IP: primary.IP, Port: rep1.otherAddr.Port}
-	rep2, err2 := stunBindingExchange(ctx, conn, altPortAddr, 0, hasDeadline)
+	rep2, err2 := stunBindingExchange(ctx, conn, reader, altPortAddr, 0)
 	if err2 != nil {
 		res.NATMapping = "Unknown"
+		if ctx.Err() != nil {
+			res.NATFiltering = "Unknown"
+			return res
+		}
 	} else if rep2.mappedAddr == rep1.mappedAddr {
 		res.NATMapping = "Endpoint-Independent"
 	} else {
 		// Test III: alternate IP and alternate port.
-		rep3, err3 := stunBindingExchange(ctx, conn, rep1.otherAddr, 0, hasDeadline)
+		rep3, err3 := stunBindingExchange(ctx, conn, reader, rep1.otherAddr, 0)
 		if err3 != nil {
+			if ctx.Err() != nil {
+				res.NATMapping = "Unknown"
+				res.NATFiltering = "Unknown"
+				return res
+			}
 			res.NATMapping = "Address and Port-Dependent"
 		} else if rep3.mappedAddr == rep2.mappedAddr {
 			res.NATMapping = "Address-Dependent"
@@ -174,10 +276,14 @@ func runRFC5780STUN(ctx context.Context, conn net.PacketConn, primary *net.UDPAd
 
 	// RFC 5780 Filtering Behavior:
 	// CHANGE-REQUEST flags: bit 2 (0x04) = change IP, bit 1 (0x02) = change port.
-	if _, err := stunBindingExchange(ctx, conn, primary, 0x06, hasDeadline); err == nil {
+	if _, err := stunBindingExchange(ctx, conn, reader, primary, 0x06); err == nil {
 		res.NATFiltering = "Endpoint-Independent"
-	} else if _, err := stunBindingExchange(ctx, conn, primary, 0x02, hasDeadline); err == nil {
+	} else if ctx.Err() != nil {
+		res.NATFiltering = "Unknown"
+	} else if _, err := stunBindingExchange(ctx, conn, reader, primary, 0x02); err == nil {
 		res.NATFiltering = "Address-Dependent"
+	} else if ctx.Err() != nil {
+		res.NATFiltering = "Unknown"
 	} else {
 		res.NATFiltering = "Address and Port-Dependent"
 	}
@@ -185,7 +291,7 @@ func runRFC5780STUN(ctx context.Context, conn net.PacketConn, primary *net.UDPAd
 	return res
 }
 
-func stunBindingExchange(ctx context.Context, conn net.PacketConn, target *net.UDPAddr, changeFlags byte, hasDeadline bool) (*stunExchangeReply, error) {
+func stunBindingExchange(ctx context.Context, conn net.PacketConn, reader *stunPacketReader, target *net.UDPAddr, changeFlags byte) (*stunExchangeReply, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, stunSingleReqTimeout)
 	defer cancel()
 
@@ -208,7 +314,7 @@ func stunBindingExchange(ctx context.Context, conn net.PacketConn, target *net.U
 	}
 
 	for {
-		raw, err := readPacketWithContext(reqCtx, conn, hasDeadline)
+		raw, err := reader.read(reqCtx)
 		if err != nil {
 			return nil, err
 		}
@@ -255,42 +361,5 @@ func stunBindingExchange(ctx context.Context, conn net.PacketConn, target *net.U
 			otherAddr:  other,
 			rttMs:      rtt,
 		}, nil
-	}
-}
-
-func readPacketWithContext(ctx context.Context, conn net.PacketConn, hasDeadline bool) ([]byte, error) {
-	if hasDeadline {
-		if dl, ok := ctx.Deadline(); ok {
-			_ = conn.SetReadDeadline(dl)
-		}
-		buf := make([]byte, 1500)
-		n, _, err := conn.ReadFrom(buf)
-		if err != nil {
-			return nil, err
-		}
-		return buf[:n], nil
-	}
-
-	// For core.DialUDP where SetReadDeadline is a no-op: race ReadFrom against ctx.Done().
-	type readRes struct {
-		data []byte
-		err  error
-	}
-	ch := make(chan readRes, 1)
-	go func() {
-		buf := make([]byte, 1500)
-		n, _, err := conn.ReadFrom(buf)
-		if err != nil {
-			ch <- readRes{err: err}
-			return
-		}
-		ch <- readRes{data: buf[:n]}
-	}()
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case res := <-ch:
-		return res.data, res.err
 	}
 }

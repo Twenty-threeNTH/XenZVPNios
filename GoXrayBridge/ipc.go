@@ -3,8 +3,10 @@ package xray
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +21,7 @@ import (
 
 const (
 	ipcMaxRequestBodyBytes = 1 << 20 // 1 MiB
+	ipcMaxHeaderBytes      = 64 << 10
 	ipcDefaultClientTimout = 5 * time.Second
 	ipcLongClientTimeout   = 30 * time.Second
 
@@ -82,27 +85,48 @@ func (l *ipcAuthLimiter) recordFailure(clientKey string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	if existing := l.clients[clientKey]; existing != nil {
+		if now.Sub(existing.windowStart) > ipcAuthFailureWindow {
+			existing.count = 1
+			existing.windowStart = now
+			existing.blockedUntil = time.Time{}
+			return
+		}
+		existing.count++
+		if existing.count >= ipcAuthMaxFailures {
+			existing.blockedUntil = now.Add(ipcAuthLockoutDuration)
+		}
+		return
+	}
+
 	if len(l.clients) >= ipcAuthMaxTrackedIPs {
 		for k, st := range l.clients {
-			if now.After(st.blockedUntil) && now.Sub(st.windowStart) > ipcAuthFailureWindow {
+			if !now.Before(st.blockedUntil) && now.Sub(st.windowStart) > ipcAuthFailureWindow {
 				delete(l.clients, k)
 			}
 		}
 	}
-
-	st := l.clients[clientKey]
-	if st == nil || now.Sub(st.windowStart) > ipcAuthFailureWindow {
-		st = &ipcAuthFailureState{
-			count:       1,
-			windowStart: now,
+	// Enforce hard cap even if all tracked keys are still inside their active window.
+	for len(l.clients) >= ipcAuthMaxTrackedIPs {
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for k, st := range l.clients {
+			if first || st.windowStart.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = st.windowStart
+				first = false
+			}
 		}
-		l.clients[clientKey] = st
-		return
+		if first {
+			break
+		}
+		delete(l.clients, oldestKey)
 	}
 
-	st.count++
-	if st.count >= ipcAuthMaxFailures {
-		st.blockedUntil = now.Add(ipcAuthLockoutDuration)
+	l.clients[clientKey] = &ipcAuthFailureState{
+		count:       1,
+		windowStart: now,
 	}
 }
 
@@ -135,8 +159,9 @@ func isAllowedLoopbackHost(hostHeader string, port int) bool {
 		return false
 	}
 	expectedIPv4 := fmt.Sprintf("127.0.0.1:%d", port)
+	expectedIPv6 := fmt.Sprintf("[::1]:%d", port)
 	expectedLocalhost := fmt.Sprintf("localhost:%d", port)
-	return host == expectedIPv4 || strings.EqualFold(host, expectedLocalhost)
+	return host == expectedIPv4 || host == expectedIPv6 || strings.EqualFold(host, expectedLocalhost)
 }
 
 type ipcServer struct {
@@ -144,6 +169,7 @@ type ipcServer struct {
 	opts       SetupOptions
 	listener   net.Listener
 	server     *http.Server
+	srvCancel  context.CancelFunc
 	socketPath string
 
 	clientMu         sync.Mutex
@@ -224,8 +250,11 @@ func (s *ipcServer) start() error {
 	limiter := newIPCAuthLimiter()
 	handler := wrapIPCSecurityMiddleware(mux, secret, isLoopbackTCP, boundPort, limiter)
 
+	srvCtx, srvCancel := context.WithCancel(context.Background())
 	srv := &http.Server{
 		Handler:           handler,
+		BaseContext:       func(net.Listener) context.Context { return srvCtx },
+		MaxHeaderBytes:    ipcMaxHeaderBytes,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      35 * time.Second,
@@ -234,6 +263,7 @@ func (s *ipcServer) start() error {
 
 	s.listener = ln
 	s.server = srv
+	s.srvCancel = srvCancel
 	s.socketPath = sockPath
 
 	go func() {
@@ -277,9 +307,19 @@ func (s *ipcServer) stop() {
 func (s *ipcServer) stopLocked() {
 	if s.server != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = s.server.Shutdown(ctx)
+		err := s.server.Shutdown(ctx)
 		cancel()
+		if s.srvCancel != nil {
+			s.srvCancel()
+			s.srvCancel = nil
+		}
+		if err != nil {
+			_ = s.server.Close()
+		}
 		s.server = nil
+	} else if s.srvCancel != nil {
+		s.srvCancel()
+		s.srvCancel = nil
 	}
 	if s.listener != nil {
 		_ = s.listener.Close()
@@ -289,6 +329,11 @@ func (s *ipcServer) stopLocked() {
 		_ = os.Remove(s.socketPath)
 		s.socketPath = ""
 	}
+	s.clientMu.Lock()
+	if s.cachedTransport != nil {
+		s.cachedTransport.CloseIdleConnections()
+	}
+	s.clientMu.Unlock()
 }
 
 func (s *ipcServer) buildMux() *http.ServeMux {
@@ -390,8 +435,8 @@ func (s *ipcServer) handleConnectionsClose(w http.ResponseWriter, r *http.Reques
 	var req struct {
 		ID string `json:"id"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if strings.TrimSpace(req.ID) == "" {
@@ -422,8 +467,8 @@ func (s *ipcServer) handleSelect(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Tag string `json:"tag"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	selected, err := globalEngine.selectOutbound(req.Tag)
@@ -445,8 +490,8 @@ func (s *ipcServer) handleMode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Mode string `json:"mode"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	active, err := globalEngine.setMode(req.Mode)
@@ -470,8 +515,8 @@ func (s *ipcServer) handleURLTest(w http.ResponseWriter, r *http.Request) {
 		TimeoutMs int      `json:"timeoutMs"`
 		Tags      []string `json:"tags"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil && err != io.EOF {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+	if err := decodeJSONBody(w, r, &req); err != nil && err != io.EOF {
+		writeDecodeError(w, err)
 		return
 	}
 	delays, err := runInTunnelURLTest(r.Context(), req.URL, req.TimeoutMs, req.Tags)
@@ -498,8 +543,8 @@ func (s *ipcServer) handleSTUN(w http.ResponseWriter, r *http.Request) {
 		Server      string `json:"server"`
 		OutboundTag string `json:"outboundTag"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil && err != io.EOF {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+	if err := decodeJSONBody(w, r, &req); err != nil && err != io.EOF {
+		writeDecodeError(w, err)
 		return
 	}
 	res := runInTunnelSTUNTest(r.Context(), req.Server, req.OutboundTag)
@@ -529,7 +574,7 @@ func (s *ipcServer) getTransport(opts SetupOptions) (*http.Transport, string, er
 		capturedPath := sockPath
 		tr = &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				var d net.Dialer
+				d := net.Dialer{Timeout: 3 * time.Second}
 				return d.DialContext(ctx, "unix", capturedPath)
 			},
 			MaxIdleConns:        4,
@@ -624,18 +669,18 @@ func authorizeBearer(headerVal, expectedSecret string) bool {
 		return false
 	}
 	provided := headerVal[len(prefix):]
-	if len(provided) != len(expectedSecret) {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(expectedSecret)) == 1
+	// Compare fixed-length SHA-256 digests so neither content nor length leaks via timing.
+	pSum := sha256.Sum256([]byte(provided))
+	eSum := sha256.Sum256([]byte(expectedSecret))
+	return subtle.ConstantTimeCompare(pSum[:], eSum[:]) == 1
 }
 
-func decodeJSONBody(r *http.Request, dst any) error {
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	if r.Body == nil {
 		return io.EOF
 	}
-	limited := io.LimitReader(r.Body, ipcMaxRequestBodyBytes)
-	data, err := io.ReadAll(limited)
+	r.Body = http.MaxBytesReader(w, r.Body, ipcMaxRequestBodyBytes)
+	data, err := io.ReadAll(r.Body)
 	if err != nil {
 		return err
 	}
@@ -644,6 +689,15 @@ func decodeJSONBody(r *http.Request, dst any) error {
 		return io.EOF
 	}
 	return json.Unmarshal(trimmed, dst)
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "request body too large"})
+		return
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

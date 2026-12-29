@@ -102,6 +102,7 @@ struct SubscriptionsView: View {
                                 Label("Fastest", systemImage: "bolt.circle")
                             }
                         }
+                        .disabled(subscriptionService.isTestingLatency)
                     }
                 }
                 ToolbarItem(placement: .primaryAction) {
@@ -657,6 +658,7 @@ struct WARPGeneratorSheet: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(XenZTheme.background)
             .navigationTitle("Cloudflare WARP")
             .navigationBarTitleDisplayMode(.inline)
@@ -864,6 +866,7 @@ private struct AddSubscriptionSheet: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(XenZTheme.background)
             .navigationTitle("Add Subscription")
             .navigationBarTitleDisplayMode(.inline)
@@ -964,6 +967,7 @@ private struct ManualImportSheet: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(XenZTheme.background)
             .navigationTitle("Import Config")
             .navigationBarTitleDisplayMode(.inline)
@@ -1085,6 +1089,7 @@ private struct EditSubscriptionSheet: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(XenZTheme.background)
             .navigationTitle("Edit Subscription")
             .navigationBarTitleDisplayMode(.inline)

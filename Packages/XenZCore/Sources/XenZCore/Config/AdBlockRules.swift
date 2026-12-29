@@ -17,4 +17,53 @@ public enum AdBlockRules {
         "ads.yahoo.com", "adtech.com", "analytics.yahoo.com", "ads.twitter.com", "ads.tiktok.com",
         "business-api.tiktok.com", "analytics.tiktok.com", "pangle.io", "pangleglobal.com",
     ]
+
+    /// Exit-IP verification endpoints that must never be blocked by AdBlock or AdGuard DoH.
+    public static let exitIPProbeDomains: [String] = [
+        "ipwho.is",
+        "api.ip.sb",
+        "api4.ipify.org",
+    ]
+
+    /// Returns AdBlock suffixes excluding any domain covered by `allowlist` or `exitIPProbeDomains`.
+    public static func effectiveDomainSuffixes(excluding allowlist: [String]) -> [String] {
+        let normalizedAllow = allowlist.compactMap(normalizeDomain) + exitIPProbeDomains
+        guard !normalizedAllow.isEmpty else { return domainSuffixes }
+        return domainSuffixes.filter { suffix in
+            !isDomainAllowlisted(suffix, allowlist: normalizedAllow)
+        }
+    }
+
+    public static func normalizeDomain(_ raw: String) -> String? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for prefix in ["full:", "domain:", "keyword:", "regexp:"] {
+            if cleaned.hasPrefix(prefix) {
+                cleaned = String(cleaned.dropFirst(prefix.count))
+            }
+        }
+        while cleaned.hasPrefix("*.") {
+            cleaned.removeFirst(2)
+        }
+        cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !cleaned.isEmpty,
+              !cleaned.contains(where: { $0.isWhitespace || $0 == ":" || $0 == "/" })
+        else {
+            return nil
+        }
+        return cleaned
+    }
+
+    public static func isDomainAllowlisted(_ domain: String, allowlist: [String]) -> Bool {
+        let lower = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !lower.isEmpty else { return false }
+        for rawEntry in allowlist {
+            guard let entry = normalizeDomain(rawEntry) else { continue }
+            if lower == entry || lower.hasSuffix("." + entry) {
+                return true
+            }
+        }
+        return false
+    }
 }

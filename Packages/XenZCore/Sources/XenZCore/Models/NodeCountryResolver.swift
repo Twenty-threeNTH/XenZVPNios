@@ -307,6 +307,18 @@ public enum NodeCountryResolver {
         ("芬兰", "FI"),
     ]
 
+    private static let enUSLocale = Locale(identifier: "en_US_POSIX")
+    private static let asciiSingleWordKeywords: [String: String] = {
+        var map: [String: String] = [:]
+        for entry in asciiKeywords where !entry.keyword.contains(" ") {
+            map[entry.keyword] = entry.code
+        }
+        return map
+    }()
+    private static let asciiMultiWordKeywords: [(keyword: String, code: String)] = {
+        asciiKeywords.filter { $0.keyword.contains(" ") }
+    }()
+
     public static func resolve(for node: VPNNode) -> CountryGroup {
         let trimmedCustom = node.customDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
@@ -319,7 +331,10 @@ public enum NodeCountryResolver {
                 || lowerCustom.contains("warp")
                 || lowerServer.contains("warp")
                 || lowerServer.contains("cloudflareclient.com")
-                || lowerServer.contains("162.159.19")
+                || lowerServer.hasPrefix("162.159.192.")
+                || lowerServer.hasPrefix("162.159.193.")
+                || lowerServer.hasPrefix("162.159.195.")
+                || lowerServer.hasPrefix("162.159.198.")
             {
                 return warpGroup
             }
@@ -357,17 +372,21 @@ public enum NodeCountryResolver {
 
     public static func flagEmoji(forRegionCode code: String) -> String {
         let normalized = normalizeRegionCode(code)
-        let scalars = Array(normalized.unicodeScalars)
-        guard scalars.count == 2 else { return "🌐" }
-        var output = String.UnicodeScalarView()
-        for scalar in scalars {
-            guard scalar.value >= 0x41 && scalar.value <= 0x5A,
-                  let indicator = UnicodeScalar(regionalIndicatorBase + (scalar.value - 0x41))
-            else {
-                return "🌐"
-            }
-            output.append(indicator)
+        let scalars = normalized.unicodeScalars
+        var iter = scalars.makeIterator()
+        guard let first = iter.next(),
+              let second = iter.next(),
+              iter.next() == nil,
+              first.value >= 0x41 && first.value <= 0x5A,
+              second.value >= 0x41 && second.value <= 0x5A,
+              let ind1 = UnicodeScalar(regionalIndicatorBase + (first.value - 0x41)),
+              let ind2 = UnicodeScalar(regionalIndicatorBase + (second.value - 0x41))
+        else {
+            return "🌐"
         }
+        var output = String.UnicodeScalarView()
+        output.append(ind1)
+        output.append(ind2)
         return String(output)
     }
 
@@ -376,7 +395,7 @@ public enum NodeCountryResolver {
     private static func makeGroup(forRegionCode rawCode: String) -> CountryGroup {
         let code = normalizeRegionCode(rawCode)
         let name = canonicalCountryNames[code]
-            ?? Locale(identifier: "en_US_POSIX").localizedString(forRegionCode: code)
+            ?? enUSLocale.localizedString(forRegionCode: code)
             ?? code
         return CountryGroup(
             code: code,
@@ -391,35 +410,58 @@ public enum NodeCountryResolver {
     }
 
     private static func extractFlagRegionCode(from text: String) -> String? {
-        let scalars = Array(text.unicodeScalars)
-        guard scalars.count >= 2 else { return nil }
-        var idx = 0
-        while idx + 1 < scalars.count {
-            let a = scalars[idx].value
-            let b = scalars[idx + 1].value
-            if (regionalIndicatorBase...regionalIndicatorEnd).contains(a),
-               (regionalIndicatorBase...regionalIndicatorEnd).contains(b),
-               let first = UnicodeScalar(0x41 + (a - regionalIndicatorBase)),
-               let second = UnicodeScalar(0x41 + (b - regionalIndicatorBase))
-            {
-                return normalizeRegionCode(String([Character(first), Character(second)]))
+        var prev: UInt32 = 0
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (regionalIndicatorBase...regionalIndicatorEnd).contains(v) {
+                if (regionalIndicatorBase...regionalIndicatorEnd).contains(prev),
+                   let first = UnicodeScalar(0x41 + (prev - regionalIndicatorBase)),
+                   let second = UnicodeScalar(0x41 + (v - regionalIndicatorBase))
+                {
+                    var out = String.UnicodeScalarView()
+                    out.append(first)
+                    out.append(second)
+                    return normalizeRegionCode(String(out))
+                }
+                prev = v
+            } else {
+                prev = 0
             }
-            idx += 1
         }
         return nil
     }
 
     private static func matchKeywordRegionCode(in text: String) -> String? {
-        for entry in nonASCIIKeywords {
-            if text.contains(entry.keyword) {
-                return entry.code
+        if text.utf8.contains(where: { $0 >= 0x80 }) {
+            for entry in nonASCIIKeywords {
+                if text.contains(entry.keyword) {
+                    return entry.code
+                }
             }
         }
 
         let lower = text.lowercased()
-        for entry in asciiKeywords {
+        // Check multi-word phrases first (small list)
+        for entry in asciiMultiWordKeywords {
             if containsWordBoundaryMatch(entry.keyword, in: lower) {
                 return entry.code
+            }
+        }
+
+        // Single-pass ASCII word token lookup
+        var idx = lower.startIndex
+        while idx < lower.endIndex {
+            if isASCIILetter(lower[idx]) {
+                let start = idx
+                while idx < lower.endIndex && isASCIILetter(lower[idx]) {
+                    idx = lower.index(after: idx)
+                }
+                let word = String(lower[start..<idx])
+                if let mapped = asciiSingleWordKeywords[word] {
+                    return mapped
+                }
+            } else {
+                idx = lower.index(after: idx)
             }
         }
         return nil
@@ -455,28 +497,29 @@ public enum NodeCountryResolver {
     }
 
     private static func matchUppercaseISO2Code(in text: String) -> String? {
-        let chars = Array(text)
-        guard chars.count >= 2 else { return nil }
-
-        var idx = 0
-        while idx < chars.count {
-            if isASCIILetter(chars[idx]) {
+        let utf8 = text.utf8
+        var idx = utf8.startIndex
+        while idx < utf8.endIndex {
+            let b = utf8[idx]
+            if isASCIIAlphaByte(b) {
                 let start = idx
-                while idx < chars.count && isASCIILetter(chars[idx]) {
-                    idx += 1
+                var len = 0
+                while idx < utf8.endIndex && isASCIIAlphaByte(utf8[idx]) {
+                    idx = utf8.index(after: idx)
+                    len += 1
                 }
-                let length = idx - start
-                if length == 2,
-                   isASCIIUppercase(chars[start]),
-                   isASCIIUppercase(chars[start + 1])
-                {
-                    let token = String([chars[start], chars[start + 1]])
-                    if let mapped = iso2TokenMap[token] {
-                        return mapped
+                if len == 2 {
+                    let b0 = utf8[start]
+                    let b1 = utf8[utf8.index(after: start)]
+                    if b0 >= 0x41 && b0 <= 0x5A && b1 >= 0x41 && b1 <= 0x5A {
+                        let token = String(decoding: [b0, b1], as: UTF8.self)
+                        if let mapped = iso2TokenMap[token] {
+                            return mapped
+                        }
                     }
                 }
             } else {
-                idx += 1
+                idx = utf8.index(after: idx)
             }
         }
         return nil
@@ -484,11 +527,10 @@ public enum NodeCountryResolver {
 
     private static func isASCIILetter(_ ch: Character) -> Bool {
         guard let ascii = ch.asciiValue else { return false }
-        return (ascii >= 0x41 && ascii <= 0x5A) || (ascii >= 0x61 && ascii <= 0x7A)
+        return isASCIIAlphaByte(ascii)
     }
 
-    private static func isASCIIUppercase(_ ch: Character) -> Bool {
-        guard let ascii = ch.asciiValue else { return false }
-        return ascii >= 0x41 && ascii <= 0x5A
+    private static func isASCIIAlphaByte(_ ascii: UInt8) -> Bool {
+        (ascii >= 0x41 && ascii <= 0x5A) || (ascii >= 0x61 && ascii <= 0x7A)
     }
 }

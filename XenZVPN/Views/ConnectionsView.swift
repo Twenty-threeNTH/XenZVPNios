@@ -126,12 +126,8 @@ struct ConnectionsContentView: View {
                         .foregroundStyle(XenZTheme.textSecondary)
                 }
                 Spacer()
-            } else if items.contains(where: \.isActive) {
-                TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                    connectionsList(items, now: ctx.date)
-                }
             } else {
-                connectionsList(items, now: Date())
+                connectionsList(items)
             }
         }
         .onAppear {
@@ -142,10 +138,10 @@ struct ConnectionsContentView: View {
         }
     }
 
-    private func connectionsList(_ items: [ActiveConnectionItem], now: Date) -> some View {
+    private func connectionsList(_ items: [ActiveConnectionItem]) -> some View {
         List {
             ForEach(items) { item in
-                connectionRow(item, now: now)
+                connectionRow(item)
                     .listRowBackground(XenZTheme.card)
                     .swipeActions(edge: .leading, allowsFullSwipe: false) {
                         Button {
@@ -216,7 +212,7 @@ struct ConnectionsContentView: View {
         .scrollContentBackground(.hidden)
     }
 
-    private func connectionRow(_ item: ActiveConnectionItem, now: Date) -> some View {
+    private func connectionRow(_ item: ActiveConnectionItem) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
                 Text(item.displayHost)
@@ -224,9 +220,7 @@ struct ConnectionsContentView: View {
                     .foregroundStyle(item.isActive ? XenZTheme.textPrimary : XenZTheme.textSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                Text(item.durationText(now: now))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(XenZTheme.textSecondary)
+                ConnectionDurationText(item: item)
             }
 
             HStack(spacing: 6) {
@@ -307,6 +301,24 @@ struct ConnectionsContentView: View {
             }
         } else {
             subscriptionService.showToast("\(actionLabel): \(host)")
+        }
+    }
+}
+
+private struct ConnectionDurationText: View {
+    let item: ActiveConnectionItem
+
+    var body: some View {
+        if item.isActive {
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                Text(item.durationText(now: ctx.date))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(XenZTheme.textSecondary)
+            }
+        } else {
+            Text(item.durationText(now: Date()))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(XenZTheme.textSecondary)
         }
     }
 }

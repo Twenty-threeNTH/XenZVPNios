@@ -13,8 +13,10 @@ struct NodeListView: View {
 
     @State private var inspectedNode: VPNNode?
     @State private var editingNode: VPNNode?
+    @State private var pendingEditNodeID: UUID?
     @State private var showWARPGenerator = false
     @State private var searchText = ""
+    @State private var debouncedSearchText = ""
     @State private var selectedProtocol: VPNProtocol?
 
     private var subscription: SubscriptionProfile? {
@@ -46,13 +48,13 @@ struct NodeListView: View {
             if let selectedProtocol, node.protocol != selectedProtocol {
                 return false
             }
-            if searchText.isEmpty {
+            if debouncedSearchText.isEmpty {
                 return true
             }
-            return node.displayName.localizedCaseInsensitiveContains(searchText) ||
-                node.name.localizedCaseInsensitiveContains(searchText) ||
-                node.server.localizedCaseInsensitiveContains(searchText) ||
-                node.protocol.displayName.localizedCaseInsensitiveContains(searchText)
+            return node.displayName.localizedCaseInsensitiveContains(debouncedSearchText) ||
+                node.name.localizedCaseInsensitiveContains(debouncedSearchText) ||
+                node.server.localizedCaseInsensitiveContains(debouncedSearchText) ||
+                node.protocol.displayName.localizedCaseInsensitiveContains(debouncedSearchText)
         }
     }
 
@@ -259,6 +261,15 @@ struct NodeListView: View {
         .background(XenZTheme.background)
         .navigationTitle(subscription?.name ?? "Nodes")
         .searchable(text: $searchText, prompt: "Search nodes")
+        .task(id: searchText) {
+            if searchText.isEmpty {
+                debouncedSearchText = ""
+                return
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            debouncedSearchText = searchText
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 12) {
@@ -312,13 +323,19 @@ struct NodeListView: View {
                             Image(systemName: "speedometer")
                         }
                     }
+                    .disabled(subscriptionService.isTestingLatency)
                     .accessibilityLabel("Test All Nodes Latency")
                 }
             }
         }
-        .sheet(item: $inspectedNode) { node in
-            NodeDetailSheet(node: node, subscriptionID: subscriptionID) {
-                editingNode = node
+        .sheet(item: $inspectedNode, onDismiss: {
+            if let editID = pendingEditNodeID {
+                pendingEditNodeID = nil
+                editingNode = subscription?.nodes.first(where: { $0.id == editID })
+            }
+        }) { node in
+            NodeDetailSheet(node: node, subscriptionID: subscriptionID) { latestNode in
+                pendingEditNodeID = latestNode.id
             }
         }
         .sheet(item: $editingNode) { node in
@@ -396,8 +413,11 @@ struct NodeListView: View {
                         }
                     }
 
-                    if node.isPostQuantum || node.isAntiDPI || node.securityWarningBadge != nil || node.quality != nil {
+                    if node.isPostQuantum || node.isAntiDPI || node.securityWarningBadge != nil || node.quality != nil || vpnManager.quarantinedNodeIDs.contains(node.id) {
                         HStack(spacing: 5) {
+                            if vpnManager.quarantinedNodeIDs.contains(node.id) {
+                                securityPill("Quarantined", icon: "pause.circle.fill", color: XenZTheme.rose)
+                            }
                             if node.isPostQuantum {
                                 securityPill("PQ", icon: "lock.shield.fill", color: XenZTheme.violet)
                             }
@@ -568,7 +588,7 @@ private struct NodeDetailSheet: View {
 
     let node: VPNNode
     let subscriptionID: UUID
-    let onEdit: () -> Void
+    let onEdit: (VPNNode) -> Void
 
     @State private var qrImage: UIImage?
     @State private var secretsUnlocked = false
@@ -883,11 +903,8 @@ private struct NodeDetailSheet: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Edit") {
+                        onEdit(activeNode)
                         dismiss()
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 150_000_000)
-                            onEdit()
-                        }
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {

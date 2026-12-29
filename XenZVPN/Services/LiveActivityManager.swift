@@ -5,10 +5,13 @@ import XenZCore
 @MainActor
 final class LiveActivityManager: ObservableObject {
     private var lastUpdateTime: Date = .distantPast
-    private let minimumUpdateInterval: TimeInterval = 2.0
+    private let minimumUpdateInterval: TimeInterval = 5.0
     private var lastProtocolTag: String = ""
     private var lastConnectedDate: Date = Date()
     private var lastAccentTheme: AppAccentTheme = .cyan
+    private var lifecycleTask: Task<Void, Never>?
+    private var lifecycleGeneration: UInt64 = 0
+    private var isEnding = false
 
     func start(
         serverName: String,
@@ -29,7 +32,10 @@ final class LiveActivityManager: ObservableObject {
         lastConnectedDate = connectedDate
         lastAccentTheme = accentTheme
 
-        if !Activity<VPNLiveActivityAttributes>.activities.isEmpty {
+        let activeActivities = Activity<VPNLiveActivityAttributes>.activities.filter { activity in
+            !isEnding && activity.activityState == .active
+        }
+        if !activeActivities.isEmpty {
             update(
                 serverName: serverName,
                 protocolTag: protocolTag,
@@ -46,6 +52,43 @@ final class LiveActivityManager: ObservableObject {
             return
         }
 
+        // Wait briefly if a previous end() is finishing before requesting a new activity.
+        if isEnding {
+            let pendingEnd = lifecycleTask
+            lifecycleGeneration &+= 1
+            let gen = lifecycleGeneration
+            lifecycleTask = Task { @MainActor [weak self] in
+                await pendingEnd?.value
+                guard let self, self.lifecycleGeneration == gen else { return }
+                self.isEnding = false
+                self.requestNewActivity(
+                    serverName: serverName,
+                    protocolTag: protocolTag,
+                    routingMode: routingMode,
+                    connectedDate: connectedDate,
+                    accentTheme: accentTheme
+                )
+            }
+            return
+        }
+
+        requestNewActivity(
+            serverName: serverName,
+            protocolTag: protocolTag,
+            routingMode: routingMode,
+            connectedDate: connectedDate,
+            accentTheme: accentTheme
+        )
+    }
+
+    @available(iOS 16.1, *)
+    private func requestNewActivity(
+        serverName: String,
+        protocolTag: String,
+        routingMode: RoutingMode,
+        connectedDate: Date,
+        accentTheme: AppAccentTheme
+    ) {
         let attributes = VPNLiveActivityAttributes(
             protocolTag: protocolTag,
             connectedSince: connectedDate
@@ -94,6 +137,8 @@ final class LiveActivityManager: ObservableObject {
             return
         }
         guard #available(iOS 16.1, *) else { return }
+        guard !isEnding else { return }
+
         if let protocolTag {
             lastProtocolTag = protocolTag
         }
@@ -108,7 +153,7 @@ final class LiveActivityManager: ObservableObject {
         if !force && showLiveSpeeds && now.timeIntervalSince(lastUpdateTime) < minimumUpdateInterval {
             return
         }
-        let activities = Activity<VPNLiveActivityAttributes>.activities
+        let activities = Activity<VPNLiveActivityAttributes>.activities.filter { $0.activityState == .active }
         guard !activities.isEmpty else { return }
         lastUpdateTime = now
 
@@ -125,8 +170,13 @@ final class LiveActivityManager: ObservableObject {
         )
 
         let staleDate: Date? = showLiveSpeeds ? Date().addingTimeInterval(45) : nil
-        Task {
-            for activity in activities {
+        let previous = lifecycleTask
+        lifecycleGeneration &+= 1
+        let gen = lifecycleGeneration
+        lifecycleTask = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, self.lifecycleGeneration == gen, !self.isEnding else { return }
+            for activity in activities where activity.activityState == .active {
                 if #available(iOS 16.2, *) {
                     await activity.update(ActivityContent(state: state, staleDate: staleDate))
                 } else {
@@ -194,8 +244,18 @@ final class LiveActivityManager: ObservableObject {
     func end() {
         guard #available(iOS 16.1, *) else { return }
         let activities = Activity<VPNLiveActivityAttributes>.activities
-        guard !activities.isEmpty else { return }
-        Task {
+        guard !activities.isEmpty else {
+            isEnding = false
+            lastUpdateTime = .distantPast
+            return
+        }
+        isEnding = true
+        lastUpdateTime = .distantPast
+        let previous = lifecycleTask
+        lifecycleGeneration &+= 1
+        let gen = lifecycleGeneration
+        lifecycleTask = Task { @MainActor [weak self] in
+            await previous?.value
             for activity in activities {
                 if #available(iOS 16.2, *) {
                     await activity.end(nil, dismissalPolicy: .immediate)
@@ -203,6 +263,9 @@ final class LiveActivityManager: ObservableObject {
                     await activity.end(dismissalPolicy: .immediate)
                 }
             }
+            guard let self, self.lifecycleGeneration == gen else { return }
+            self.isEnding = false
+            self.lifecycleTask = nil
         }
     }
 }

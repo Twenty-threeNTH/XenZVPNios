@@ -9,12 +9,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf"
 	"github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 type parsedConfigMeta struct {
@@ -49,6 +51,7 @@ type xrayEngine struct {
 	mu              sync.Mutex
 	opts            SetupOptions
 	instance        *core.Instance
+	activeInst      atomic.Pointer[core.Instance]
 	connTable       *connectionTable
 	meta            parsedConfigMeta
 	activeMode      string
@@ -230,7 +233,10 @@ func (e *xrayEngine) startLocked(configJSON string, tunFD int32) error {
 	inbounds := pbConfig.Inbound
 	pbConfig.Inbound = nil
 
+	// Lock order: engine.mu -> ephemeralTestMu (never reversed).
+	ephemeralTestMu.Lock()
 	server, err := core.New(pbConfig)
+	ephemeralTestMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("xray start: core.New: %w", err)
 	}
@@ -243,16 +249,23 @@ func (e *xrayEngine) startLocked(configJSON string, tunFD int32) error {
 	for _, ib := range inbounds {
 		if err := core.AddInboundHandler(server, ib); err != nil {
 			_ = server.Close()
+			ephemeralTestMu.Lock()
+			internet.InitSystemDialer(nil, nil)
+			ephemeralTestMu.Unlock()
 			return fmt.Errorf("xray start: add inbound %q: %w", ib.Tag, err)
 		}
 	}
 
 	if err := server.Start(); err != nil {
 		_ = server.Close()
+		ephemeralTestMu.Lock()
+		internet.InitSystemDialer(nil, nil)
+		ephemeralTestMu.Unlock()
 		return fmt.Errorf("xray start: server.Start: %w", err)
 	}
 
 	e.instance = server
+	e.activeInst.Store(server)
 	e.connTable = table
 	e.meta = meta
 	e.activeMode = meta.initialMode
@@ -276,11 +289,15 @@ func (e *xrayEngine) stop() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	err := e.stopInstanceLocked()
+	ephemeralTestMu.Lock()
+	internet.InitSystemDialer(nil, nil)
+	ephemeralTestMu.Unlock()
 	freeOSMemory()
 	return err
 }
 
 func (e *xrayEngine) stopInstanceLocked() error {
+	e.activeInst.Store(nil)
 	if e.scavengerCancel != nil {
 		e.scavengerCancel()
 		e.scavengerCancel = nil
@@ -336,12 +353,15 @@ func (e *xrayEngine) getActiveInstance() *core.Instance {
 	return nil
 }
 
-func (e *xrayEngine) recordDelays(delays map[string]int) {
+func (e *xrayEngine) recordDelays(inst *core.Instance, delays map[string]int) {
 	if len(delays) == 0 {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if inst != nil && e.instance != inst {
+		return
+	}
 	if e.measuredDelays == nil {
 		e.measuredDelays = make(map[string]int, len(delays))
 	}
@@ -409,7 +429,7 @@ func (e *xrayEngine) status() statusSnapshot {
 
 	now := time.Now()
 	e.mu.Lock()
-	if running {
+	if running && e.instance == inst {
 		if !e.lastSampleAt.IsZero() {
 			dt := now.Sub(e.lastSampleAt).Seconds()
 			if dt >= 0.1 {
@@ -432,7 +452,7 @@ func (e *xrayEngine) status() statusSnapshot {
 			e.lastUpTotal = upTotal
 			e.lastDownTotal = downTotal
 		}
-	} else {
+	} else if !running {
 		e.lastUpBps = 0
 		e.lastDownBps = 0
 	}
@@ -575,10 +595,21 @@ func (e *xrayEngine) applyRoutingLocked(mode, selectedTag string) error {
 		Script:         base.Script,
 	}
 
-	useBalancer := e.meta.balancerTag != "" && (selectedTag == "" || selectedTag == e.meta.balancerTag || strings.EqualFold(selectedTag, "auto"))
+	hasBalancer := e.meta.balancerTag != ""
+	useAutoBalancer := hasBalancer && (selectedTag == "" || selectedTag == e.meta.balancerTag || strings.EqualFold(selectedTag, "auto"))
 	targetTag := selectedTag
-	if !useBalancer && targetTag == "" && len(e.meta.proxyTags) > 0 {
+	if !hasBalancer && targetTag == "" && len(e.meta.proxyTags) > 0 {
 		targetTag = e.meta.proxyTags[0]
+	}
+
+	applyProxyTarget := func(ruleMap map[string]any) {
+		if hasBalancer {
+			delete(ruleMap, "outboundTag")
+			ruleMap["balancerTag"] = e.meta.balancerTag
+		} else if targetTag != "" {
+			delete(ruleMap, "balancerTag")
+			ruleMap["outboundTag"] = targetTag
+		}
 	}
 
 	makeCatchAll := func(ruleTag, outTag, balTag string) (json.RawMessage, error) {
@@ -606,19 +637,13 @@ func (e *xrayEngine) applyRoutingLocked(mode, selectedTag string) error {
 			}
 			rt, _ := ruleMap["ruleTag"].(string)
 			ot, _ := ruleMap["outboundTag"].(string)
-			if rt == "direct-all" {
-				// Convert initial direct-all config back to rule-mode proxy default.
+			_, hasBalRef := ruleMap["balancerTag"]
+			if rt == "direct-all" || rt == "global-proxy" {
+				// Convert initial direct-all / global-proxy config back to rule-mode proxy default.
 				ruleMap["ruleTag"] = "default-proxy"
-				if useBalancer {
-					delete(ruleMap, "outboundTag")
-					ruleMap["balancerTag"] = e.meta.balancerTag
-				} else if targetTag != "" {
-					delete(ruleMap, "balancerTag")
-					ruleMap["outboundTag"] = targetTag
-				}
-			} else if !useBalancer && targetTag != "" && (rt == "default-proxy" || rt == "dns-remote-proxy" || e.meta.proxyTagSet[ot]) {
-				delete(ruleMap, "balancerTag")
-				ruleMap["outboundTag"] = targetTag
+				applyProxyTarget(ruleMap)
+			} else if rt == "default-proxy" || rt == "dns-remote-proxy" || rt == "speedtest-allow" || hasBalRef || e.meta.proxyTagSet[ot] {
+				applyProxyTarget(ruleMap)
 			}
 			b, err := json.Marshal(ruleMap)
 			if err != nil {
@@ -636,13 +661,18 @@ func (e *xrayEngine) applyRoutingLocked(mode, selectedTag string) error {
 			}
 			rt, _ := ruleMap["ruleTag"].(string)
 			ot, _ := ruleMap["outboundTag"].(string)
+			_, hasBalRef := ruleMap["balancerTag"]
 			if shouldPreserveRuleInGlobalMode(rt, ot) {
+				if rt == "speedtest-allow" || (rt == "allowlist-bypass" && (hasBalRef || e.meta.proxyTagSet[ot])) {
+					applyProxyTarget(ruleMap)
+					if b, err := json.Marshal(ruleMap); err == nil {
+						cloned.RuleList = append(cloned.RuleList, json.RawMessage(b))
+					}
+					continue
+				}
 				cloned.RuleList = append(cloned.RuleList, rawRule)
 			} else if rt == "dns-remote-proxy" {
-				if !useBalancer && targetTag != "" {
-					delete(ruleMap, "balancerTag")
-					ruleMap["outboundTag"] = targetTag
-				}
+				applyProxyTarget(ruleMap)
 				if b, err := json.Marshal(ruleMap); err == nil {
 					cloned.RuleList = append(cloned.RuleList, json.RawMessage(b))
 				}
@@ -650,7 +680,7 @@ func (e *xrayEngine) applyRoutingLocked(mode, selectedTag string) error {
 		}
 		var catchAll json.RawMessage
 		var err error
-		if useBalancer {
+		if hasBalancer {
 			catchAll, err = makeCatchAll("global-proxy", "", e.meta.balancerTag)
 		} else {
 			if targetTag == "" {
@@ -690,8 +720,12 @@ func (e *xrayEngine) applyRoutingLocked(mode, selectedTag string) error {
 	if err := e.instance.Router.ReloadRules(built, false); err != nil {
 		return fmt.Errorf("reload router rules: %w", err)
 	}
-	if e.meta.balancerTag != "" && !useBalancer && targetTag != "" {
-		_ = e.instance.Router.SetOverrideTarget(e.meta.balancerTag, targetTag)
+	if hasBalancer {
+		override := ""
+		if !useAutoBalancer && targetTag != "" {
+			override = targetTag
+		}
+		_ = e.instance.Router.SetOverrideTarget(e.meta.balancerTag, override)
 	}
 	if e.connTable != nil {
 		e.connTable.bumpRouterEpoch()
@@ -703,6 +737,7 @@ func shouldPreserveRuleInGlobalMode(ruleTag, outboundTag string) bool {
 	switch ruleTag {
 	case "dns-hijack", "ntp-direct", "block-quic", "block-ipv6-leak",
 		"apple-ota-apns", "apns-5223", "apns-ports", "apns-ip",
+		"lan-bypass", "allowlist-bypass",
 		"adblock", "speedtest-allow":
 		return true
 	}

@@ -99,7 +99,7 @@ public enum UniversalLinkResolver {
         }
 
         var ipv4 = in_addr()
-        if inet_pton(AF_INET, host, &ipv4) == 1 {
+        if inet_pton(AF_INET, host, &ipv4) == 1 || inet_aton(host, &ipv4) == 1 {
             let bytes = withUnsafeBytes(of: &ipv4.s_addr) { Array($0) }
             if bytes.count == 4 {
                 // 127.0.0.0/8 (loopback), 0.0.0.0/8 (unspecified), 169.254.0.0/16 (link-local)
@@ -122,7 +122,8 @@ public enum UniversalLinkResolver {
                 let isV4Mapped = bytes[0..<10].allSatisfy { $0 == 0 }
                     && bytes[10] == 0xFF
                     && bytes[11] == 0xFF
-                if isV4Mapped {
+                let isV4Compatible = bytes[0..<12].allSatisfy { $0 == 0 }
+                if isV4Mapped || isV4Compatible {
                     if bytes[12] == 127 || bytes[12] == 0 || (bytes[12] == 169 && bytes[13] == 254) {
                         return true
                     }
@@ -737,7 +738,7 @@ public enum UniversalLinkResolver {
             )
         }
 
-        if let b64Decoded = Base64Helper.decodeString(bodyPart) {
+        if let b64Decoded = Base64Helper.decodeString(decodedBody) {
             let cleaned = stripBOM(b64Decoded).trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleaned.isEmpty {
                 return resolveInternal(
@@ -779,6 +780,15 @@ public enum UniversalLinkResolver {
                     if hasAnyRecognizedSchemePrefix(decoded.lowercased()) {
                         return resolveInternal(
                             decoded,
+                            explicitName: explicitName,
+                            enforceSSRFGuard: enforceSSRFGuard,
+                            depth: depth + 1
+                        )
+                    }
+                    let trimmedDecoded = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmedDecoded.hasPrefix("{") || trimmedDecoded.hasPrefix("[") {
+                        return resolveInternal(
+                            trimmedDecoded,
                             explicitName: explicitName,
                             enforceSSRFGuard: enforceSSRFGuard,
                             depth: depth + 1

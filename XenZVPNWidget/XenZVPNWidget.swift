@@ -118,7 +118,7 @@ struct XenZVPNTimelineProvider: TimelineProvider {
                 status.statusText = liveConnected ? "Connected" : "Disconnected"
             }
             let entry = XenZVPNWidgetEntry(date: Date(), status: status)
-            let nextUpdate = Calendar.current.date(byAdding: .minute, value: 15, to: Date()) ?? Date().addingTimeInterval(900)
+            let nextUpdate = Calendar.current.date(byAdding: .minute, value: 30, to: Date()) ?? Date().addingTimeInterval(1800)
             sendCompletion.call(Timeline(entries: [entry], policy: .after(nextUpdate)))
         }
     }
@@ -378,8 +378,12 @@ struct XenZVPNLiveActivityWidget: Widget {
                         }
                         Text(context.state.routingMode)
                         Text("•")
-                        Text(context.state.connectedSince, style: .timer)
-                            .monospacedDigit()
+                        if context.state.isConnected {
+                            Text(context.state.connectedSince, style: .timer)
+                                .monospacedDigit()
+                        } else {
+                            Text("Paused")
+                        }
                     }
                     .font(.caption2)
                     .foregroundStyle(WidgetTheme.textSecondary(isDark: true))
@@ -431,10 +435,16 @@ struct XenZVPNLiveActivityWidget: Widget {
                     }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text(context.state.connectedSince, style: .timer)
-                        .font(.caption2.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(accent)
-                        .multilineTextAlignment(.trailing)
+                    if context.state.isConnected {
+                        Text(context.state.connectedSince, style: .timer)
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(accent)
+                            .multilineTextAlignment(.trailing)
+                    } else {
+                        Text("Paused")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(amber)
+                    }
                 }
                 DynamicIslandExpandedRegion(.center) {
                     Text(context.state.serverName)
@@ -475,12 +485,16 @@ struct XenZVPNLiveActivityWidget: Widget {
                         .foregroundStyle(accent)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
-                } else {
+                } else if context.state.isConnected {
                     Text(context.state.connectedSince, style: .timer)
                         .font(.caption2.monospacedDigit().weight(.semibold))
                         .foregroundStyle(accent)
                         .multilineTextAlignment(.trailing)
                         .frame(maxWidth: 52)
+                } else {
+                    Text("Off")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(amber)
                 }
             } minimal: {
                 Image(systemName: "bolt.shield.fill")

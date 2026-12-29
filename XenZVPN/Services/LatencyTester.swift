@@ -10,6 +10,16 @@ enum LatencyTester {
         qos: .utility,
         attributes: .concurrent
     )
+    private static let dnsQueue = DispatchQueue(
+        label: "com.xenzvpn.ios.ping.dns",
+        qos: .utility,
+        attributes: .concurrent
+    )
+    private static let dnsSemaphore = DispatchSemaphore(value: 4)
+    private static let xrayTestQueue = DispatchQueue(
+        label: "com.xenzvpn.ios.ping.xraytest",
+        qos: .utility
+    )
 
     private struct NodeTestResultDTO: Decodable, Sendable {
         let latencyMs: Int?
@@ -162,6 +172,7 @@ enum LatencyTester {
     }
 
     private static func resolveIPForProbe(_ host: String, ipv4Only: Bool, timeout: TimeInterval) async -> String? {
+        if Task.isCancelled { return nil }
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         if ipLiteralFamily(trimmed) != nil {
@@ -233,8 +244,10 @@ enum LatencyTester {
             ipv4Only: Bool,
             timeout: TimeInterval,
             continuation: CheckedContinuation<[String], Never>,
-            queue: DispatchQueue
+            timeoutQueue: DispatchQueue,
+            dnsQueue: DispatchQueue
         ) {
+            let clampedTimeout = max(0.2, timeout)
             let workItem = DispatchWorkItem { [weak self] in
                 self?.finish([])
             }
@@ -252,10 +265,19 @@ enum LatencyTester {
                 return
             }
 
-            queue.asyncAfter(deadline: .now() + max(0.2, timeout), execute: workItem)
-            queue.async { [weak self] in
+            timeoutQueue.asyncAfter(deadline: .now() + clampedTimeout, execute: workItem)
+            dnsQueue.async { [weak self] in
+                guard let self else { return }
+                let acquireTimeout = DispatchTime.now() + clampedTimeout
+                guard LatencyTester.dnsSemaphore.wait(timeout: acquireTimeout) == .success else {
+                    self.finish([])
+                    return
+                }
+                defer { LatencyTester.dnsSemaphore.signal() }
+                let alreadyDone: Bool = self.state.withLockUnchecked { $0.finished || $0.cancelledBeforeAttach }
+                guard !alreadyDone else { return }
                 let addresses = LatencyTester.resolveHostBlocking(host, ipv4Only: ipv4Only)
-                self?.finish(addresses)
+                self.finish(addresses)
             }
         }
 
@@ -304,7 +326,8 @@ enum LatencyTester {
                     ipv4Only: ipv4Only,
                     timeout: timeout,
                     continuation: continuation,
-                    queue: sharedQueue
+                    timeoutQueue: sharedQueue,
+                    dnsQueue: dnsQueue
                 )
             }
         } onCancel: {
@@ -563,6 +586,7 @@ enum LatencyTester {
         }
 
         for hop in chainNodes {
+            if Task.isCancelled { return (nil, nil, "Cancelled") }
             let host = hop.server.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = host.lowercased()
             guard !key.isEmpty, preResolved[key] == nil else { continue }
@@ -577,6 +601,8 @@ enum LatencyTester {
                 }
             }
         }
+
+        if Task.isCancelled { return (nil, nil, "Cancelled") }
 
         let configJSON: String
         do {
@@ -599,35 +625,59 @@ enum LatencyTester {
             effectiveURL = XrayConfigGenerator.validatedHTTPURL(settings.urlTestURL)
         }
 
-        return await Task.detached(priority: .utility) {
-            var err: NSError?
-            let data = LibXrayTestNode(configJSON, effectiveURL, Int32(clampedTimeout), &err)
-            if let err {
-                return (nil, nil, err.localizedDescription)
+        let cancelledFlag = OSAllocatedUnfairLock(initialState: false)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                xrayTestQueue.async {
+                    if cancelledFlag.withLock({ $0 }) {
+                        continuation.resume(returning: (nil, nil, "Cancelled"))
+                        return
+                    }
+                    var err: NSError?
+                    let data = LibXrayTestNode(configJSON, effectiveURL, Int32(clampedTimeout), &err)
+                    if let err {
+                        continuation.resume(returning: (nil, nil, err.localizedDescription))
+                        return
+                    }
+                    guard let data, !data.isEmpty,
+                          let dto = try? JSONDecoder().decode(NodeTestResultDTO.self, from: data)
+                    else {
+                        continuation.resume(returning: (nil, nil, "Unreadable probe response from Xray-core."))
+                        return
+                    }
+                    let warp = dto.warpStatus?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanWarp = (warp?.isEmpty == false) ? warp : nil
+                    let errText = dto.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanErr = (errText?.isEmpty == false) ? errText : nil
+
+                    if let code = dto.statusCode, !(200...399).contains(code) {
+                        continuation.resume(returning: (nil, cleanWarp, cleanErr ?? "HTTP \(code)"))
+                        return
+                    }
+                    let ms = (dto.latencyMs ?? -1) > 0 ? dto.latencyMs : nil
+                    continuation.resume(returning: (ms, cleanWarp, cleanErr))
+                }
             }
-            guard let data, !data.isEmpty,
-                  let dto = try? JSONDecoder().decode(NodeTestResultDTO.self, from: data)
-            else {
-                return (nil, nil, "Unreadable probe response from Xray-core.")
-            }
-            let ms = (dto.latencyMs ?? -1) > 0 ? dto.latencyMs : nil
-            let warp = dto.warpStatus?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanWarp = (warp?.isEmpty == false) ? warp : nil
-            let errText = dto.error?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanErr = (errText?.isEmpty == false) ? errText : nil
-            return (ms, cleanWarp, cleanErr)
-        }.value
+        } onCancel: {
+            cancelledFlag.withLock { $0 = true }
+        }
     }
 
     // MARK: - Multi-Probe Node Quality Score (Section 3.7)
 
-    /// Runs 2-3 quick probes against a node to compute median latency, jitter (ms),
-    /// packet/probe loss percentage, and a 0-100 composite quality score.
+    /// Computes composite jitter/loss-weighted latency cost (lower is better):
+    /// `Median RTT + 2 * Jitter + 5 * PacketLoss%`.
+    static func weightedLatencyCost(medianLatencyMs: Int, jitterMs: Int, lossPercent: Double) -> Double {
+        Double(max(0, medianLatencyMs)) + 2.0 * Double(max(0, jitterMs)) + 5.0 * max(0.0, lossPercent)
+    }
+
+    /// Runs 4 quick probes (2 for heavy silent-UDP Xray probes) against a node to compute median latency,
+    /// jitter (ms), packet/probe loss percentage, and a 0-100 composite quality score.
     static func measureQuality(
         for node: VPNNode,
         allNodes: [VPNNode] = [],
         settings: VPNSettings = VPNSettings(),
-        probes: Int = 3,
+        probes: Int = 4,
         ipv4Only: Bool = true,
         bypassVPN: Bool = true
     ) async -> NodeQualityMetrics {
@@ -636,7 +686,7 @@ enum LatencyTester {
         }
 
         let kind = offlineProbeKind(for: node)
-        let probeCount = kind == .silentUDP ? max(2, min(2, probes)) : max(2, min(3, probes))
+        let probeCount = kind == .silentUDP ? max(2, min(2, probes)) : max(2, min(4, probes))
         let resolvedHost: String? = (kind == .silentUDP)
             ? node.server
             : await resolveIPForProbe(node.server, ipv4Only: ipv4Only, timeout: 1.5)
@@ -714,10 +764,8 @@ enum LatencyTester {
             jitter = 0
         }
 
-        let latencyPenalty = min(60.0, Double(median) / 10.0)
-        let jitterPenalty = min(20.0, Double(jitter) / 5.0)
-        let lossPenalty = min(50.0, lossPercent * 0.6)
-        let score = max(0.0, min(100.0, (100.0 - latencyPenalty - jitterPenalty - lossPenalty).rounded()))
+        let cost = weightedLatencyCost(medianLatencyMs: median, jitterMs: jitter, lossPercent: lossPercent)
+        let score = max(0.0, min(100.0, (100.0 - cost / 10.0).rounded()))
 
         return NodeQualityMetrics(
             medianLatencyMs: median,
@@ -727,8 +775,8 @@ enum LatencyTester {
         )
     }
 
-    /// Pre-resolves hostnames, probes TCP/QUIC (deduplicated by kind:ip:port) AND silent UDP protocols
-    /// (WARP+/WireGuard/obfs Hysteria2/mKCP via `LibXrayTestNode`), returning real RTT results.
+    /// Pre-resolves hostnames, probes TCP/QUIC (deduplicated by kind:ip:port, max 2 concurrent per host)
+    /// AND silent UDP protocols (WARP+/WireGuard/obfs Hysteria2/mKCP via serialized `LibXrayTestNode`).
     static func measureAll(
         nodes: [VPNNode],
         allNodes: [VPNNode] = [],
@@ -765,7 +813,7 @@ enum LatencyTester {
         var resolvedHosts: [String: String] = [:]
         if !hostnamesToResolve.isEmpty {
             var dnsIterator = hostnamesToResolve.makeIterator()
-            let dnsConcurrency = min(8, hostnamesToResolve.count)
+            let dnsConcurrency = min(4, hostnamesToResolve.count)
             await withTaskGroup(of: (String, String?).self) { group in
                 for _ in 0..<dnsConcurrency {
                     if let host = dnsIterator.next() {
@@ -821,15 +869,23 @@ enum LatencyTester {
         }
 
         var results: [UUID: Int] = [:]
-        let uniqueTargets = Array(groups.values)
+        var pendingTargets = Array(groups.values)
 
-        if !uniqueTargets.isEmpty {
-            var iterator = uniqueTargets.makeIterator()
+        if !pendingTargets.isEmpty {
             let concurrency = min(8, max(1, maxConcurrency))
+            let maxPerHost = 2
+            var activePerHost: [String: Int] = [:]
+            var inFlight = 0
 
-            await withTaskGroup(of: ([UUID], Int?).self) { group in
-                for _ in 0..<min(concurrency, uniqueTargets.count) {
-                    if let target = iterator.next() {
+            await withTaskGroup(of: (String, [UUID], Int?).self) { group in
+                func scheduleAvailable() {
+                    while inFlight < concurrency && !Task.isCancelled {
+                        guard let idx = pendingTargets.firstIndex(where: { (activePerHost[$0.ip] ?? 0) < maxPerHost }) else {
+                            break
+                        }
+                        let target = pendingTargets.remove(at: idx)
+                        activePerHost[target.ip, default: 0] += 1
+                        inFlight += 1
                         group.addTask {
                             let ms: Int?
                             if target.kind == .quic {
@@ -837,11 +893,15 @@ enum LatencyTester {
                             } else {
                                 ms = await measureTCP(host: target.ip, port: target.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
                             }
-                            return (target.nodeIDs, ms)
+                            return (target.ip, target.nodeIDs, ms)
                         }
                     }
                 }
-                while let (ids, ms) = await group.next() {
+
+                scheduleAvailable()
+                while let (hostIP, ids, ms) = await group.next() {
+                    inFlight -= 1
+                    activePerHost[hostIP] = max(0, (activePerHost[hostIP] ?? 1) - 1)
                     if Task.isCancelled {
                         group.cancelAll()
                         break
@@ -851,59 +911,24 @@ enum LatencyTester {
                             results[id] = ms
                         }
                     }
-                    if let nextTarget = iterator.next() {
-                        group.addTask {
-                            let ms: Int?
-                            if nextTarget.kind == .quic {
-                                ms = await measureQUICProbe(host: nextTarget.ip, port: nextTarget.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
-                            } else {
-                                ms = await measureTCP(host: nextTarget.ip, port: nextTarget.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
-                            }
-                            return (nextTarget.nodeIDs, ms)
-                        }
-                    }
+                    scheduleAvailable()
                 }
             }
         }
 
-        // Probe silent UDP nodes (WARP+ / WireGuard / obfs HY2 / mKCP) via ephemeral zero-TUN LibXrayTestNode.
+        // Probe silent UDP nodes sequentially because Go's ephemeralTestMu serializes LibXrayTestNode.
         if !silentUDPNodes.isEmpty && !Task.isCancelled {
             let referenceNodes = allNodes.isEmpty ? nodes : allNodes
-            let silentConcurrency = min(2, silentUDPNodes.count)
-            var silentIterator = silentUDPNodes.makeIterator()
-            await withTaskGroup(of: (UUID, Int?).self) { group in
-                for _ in 0..<silentConcurrency {
-                    if let node = silentIterator.next() {
-                        group.addTask {
-                            let probe = await measureSilentUDP(
-                                node: node,
-                                allNodes: referenceNodes,
-                                settings: settings,
-                                timeoutMs: 5500
-                            )
-                            return (node.id, probe.latencyMs)
-                        }
-                    }
-                }
-                while let (id, ms) = await group.next() {
-                    if Task.isCancelled {
-                        group.cancelAll()
-                        break
-                    }
-                    if let ms, ms > 0 {
-                        results[id] = ms
-                    }
-                    if let nextNode = silentIterator.next() {
-                        group.addTask {
-                            let probe = await measureSilentUDP(
-                                node: nextNode,
-                                allNodes: referenceNodes,
-                                settings: settings,
-                                timeoutMs: 5500
-                            )
-                            return (nextNode.id, probe.latencyMs)
-                        }
-                    }
+            for node in silentUDPNodes {
+                if Task.isCancelled { break }
+                let probe = await measureSilentUDP(
+                    node: node,
+                    allNodes: referenceNodes,
+                    settings: settings,
+                    timeoutMs: 5500
+                )
+                if let ms = probe.latencyMs, ms > 0 {
+                    results[node.id] = ms
                 }
             }
         }

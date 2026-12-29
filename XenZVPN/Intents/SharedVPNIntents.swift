@@ -33,6 +33,8 @@ public enum RoutingModeAppEnum: String, AppEnum {
 }
 
 public enum VPNIntentController {
+    private static let tcpProbeQueue = DispatchQueue(label: "com.xenzvpn.ios.intents.tcpprobe", qos: .utility)
+
     private static func loadManager() async throws -> NETunnelProviderManager {
         let store = SharedContainerStore.shared
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
@@ -49,12 +51,22 @@ public enum VPNIntentController {
         ])
     }
 
+    private static func statusSnapshot(for status: NEVPNStatus) -> (isConnected: Bool, text: String) {
+        switch status {
+        case .connected:
+            return (true, "Connected")
+        case .connecting, .reasserting:
+            return (true, "Connecting…")
+        default:
+            return (false, "Disconnected")
+        }
+    }
+
     public static func currentConnectedState() async -> Bool {
         guard let manager = try? await loadManager() else {
             return SharedContainerStore.shared.loadWidgetStatus()?.isConnected ?? false
         }
-        let s = manager.connection.status
-        return s == .connected || s == .connecting || s == .reasserting
+        return statusSnapshot(for: manager.connection.status).isConnected
     }
 
     private static func buildFreshConfig(from state: PersistedAppState, store: SharedContainerStore) throws -> String {
@@ -107,13 +119,13 @@ public enum VPNIntentController {
         let manager = try await loadManager()
         let state = store.loadAppState()
         let configJSON = try buildFreshConfig(from: state, store: store)
-        try? store.saveActiveConfig(configJSON)
 
         let options: [String: NSObject] = [
             "configContent": configJSON as NSString,
             "ipcSecret": store.loadOrCreateIPCSecret() as NSString,
         ]
         try manager.connection.startVPNTunnel(options: options)
+        try? store.saveActiveConfig(configJSON)
         persistStatus(isConnected: true, statusText: "Connecting…")
     }
 
@@ -138,13 +150,15 @@ public enum VPNIntentController {
         let manager = try await loadManager()
         let store = SharedContainerStore.shared
         let state = store.loadAppState()
+        // Validate config generation before stopping a live tunnel.
+        let configJSON = try buildFreshConfig(from: state, store: store)
+
         if manager.connection.status == .connected,
            let session = manager.connection as? NETunnelProviderSession,
-           let configJSON = try? buildFreshConfig(from: state, store: store),
            let data = configJSON.data(using: .utf8)
         {
-            try? store.saveActiveConfig(configJSON)
             try await sendProviderMessageWithTimeout(session: session, data: data, timeoutSeconds: 12)
+            try? store.saveActiveConfig(configJSON)
             persistStatus(isConnected: true, statusText: "Connected")
             return
         }
@@ -190,6 +204,7 @@ public enum VPNIntentController {
             let guardBox = OneShotIntentGuard(continuation)
             let timeoutTask = Task.detached {
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * Double(NSEC_PER_SEC)))
+                guard !Task.isCancelled else { return }
                 guardBox.resume(throwing: NSError(domain: "XenZVPNIntent", code: 2, userInfo: [
                     NSLocalizedDescriptionKey: "Tunnel update timed out.",
                 ]))
@@ -197,7 +212,9 @@ public enum VPNIntentController {
             do {
                 try session.sendProviderMessage(data) { response in
                     timeoutTask.cancel()
-                    if let response, !response.isEmpty, let errText = String(data: response, encoding: .utf8) {
+                    if let response, !response.isEmpty {
+                        let errText = String(data: response, encoding: .utf8)
+                            ?? "Tunnel returned an unreadable error response."
                         guardBox.resume(throwing: NSError(domain: "XenZVPNIntent", code: 1, userInfo: [
                             NSLocalizedDescriptionKey: errText,
                         ]))
@@ -212,28 +229,40 @@ public enum VPNIntentController {
         }
     }
 
-    private static func hotReloadIfConnected(state: PersistedAppState, store: SharedContainerStore) async throws {
-        if let manager = try? await loadManager(),
-           manager.connection.status == .connected,
-           let session = manager.connection as? NETunnelProviderSession,
-           let configJSON = try? buildFreshConfig(from: state, store: store),
-           let data = configJSON.data(using: .utf8)
-        {
-            try? store.saveActiveConfig(configJSON)
-            try await sendProviderMessageWithTimeout(session: session, data: data, timeoutSeconds: 10)
+    @discardableResult
+    private static func hotReloadIfConnected(state: PersistedAppState, store: SharedContainerStore) async throws -> NEVPNStatus? {
+        guard let manager = try? await loadManager() else {
+            return nil
         }
+        let status = manager.connection.status
+        if status == .connected,
+           let session = manager.connection as? NETunnelProviderSession
+        {
+            let configJSON = try buildFreshConfig(from: state, store: store)
+            guard let data = configJSON.data(using: .utf8) else {
+                throw NSError(domain: "XenZVPNIntent", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to encode updated VPN configuration.",
+                ])
+            }
+            try await sendProviderMessageWithTimeout(session: session, data: data, timeoutSeconds: 10)
+            try? store.saveActiveConfig(configJSON)
+        }
+        return status
     }
 
     public static func setRoutingMode(_ mode: RoutingMode) async throws {
         let store = SharedContainerStore.shared
         var state = store.loadAppState()
         state.settings.routingMode = mode
+
+        let liveStatus = try await hotReloadIfConnected(state: state, store: store)
         try? store.saveAppState(state)
 
         let existing = store.loadWidgetStatus() ?? WidgetVPNStatus()
+        let snapshot = liveStatus.map(statusSnapshot(for:))
         store.saveWidgetStatus(WidgetVPNStatus(
-            isConnected: existing.isConnected,
-            statusText: existing.statusText,
+            isConnected: snapshot?.isConnected ?? existing.isConnected,
+            statusText: snapshot?.text ?? existing.statusText,
             activeServerName: existing.activeServerName,
             activeProtocol: existing.activeProtocol,
             routingMode: mode,
@@ -242,8 +271,6 @@ public enum VPNIntentController {
             appearanceMode: state.settings.appearanceMode,
             accentTheme: state.settings.accentTheme
         ))
-
-        try await hotReloadIfConnected(state: state, store: store)
         reloadSystemSurfaces()
     }
 
@@ -296,14 +323,17 @@ public enum VPNIntentController {
             state.activeSubscriptionID = owner.id
         }
         state.settings.autoSelectFastest = false
+
+        let liveStatus = try await hotReloadIfConnected(state: state, store: store)
         try? store.saveAppState(state)
 
-        let connected = await currentConnectedState()
-        persistStatus(
-            isConnected: connected,
-            statusText: connected ? "Connected" : "Disconnected"
-        )
-        try await hotReloadIfConnected(state: state, store: store)
+        if let liveStatus {
+            let snapshot = statusSnapshot(for: liveStatus)
+            persistStatus(isConnected: snapshot.isConnected, statusText: snapshot.text)
+        } else {
+            let connected = await currentConnectedState()
+            persistStatus(isConnected: connected, statusText: connected ? "Connected" : "Disconnected")
+        }
         return best.displayName
     }
 
@@ -312,27 +342,28 @@ public enum VPNIntentController {
         var state = store.loadAppState()
         let nextValue = enabled ?? !state.settings.adBlockEnabled
         state.settings.adBlockEnabled = nextValue
-        try? store.saveAppState(state)
+
         try await hotReloadIfConnected(state: state, store: store)
+        try? store.saveAppState(state)
         reloadSystemSurfaces()
         return nextValue
     }
 
     public static func runQuickLatencyProbe() async -> String {
         let store = SharedContainerStore.shared
-        var state = store.loadAppState()
+        let initialState = store.loadAppState()
         let connected = await currentConnectedState()
 
         if connected {
-            let probeURL = XrayConfigGenerator.validatedHTTPURL(state.settings.urlTestURL)
+            let probeURL = XrayConfigGenerator.validatedHTTPURL(initialState.settings.urlTestURL)
             if let ms = await probeHTTPMillis(urlString: probeURL) {
                 return "Active VPN tunnel latency is \(ms) ms."
             }
-            return "VPN is connected, but the latency check timed out."
+            return "VPN is connected, but the latency check failed or timed out."
         }
 
-        let allNodes = state.subscriptions.flatMap(\.nodes)
-        let targetNode = state.activeNodeID.flatMap { id in
+        let allNodes = initialState.subscriptions.flatMap(\.nodes)
+        let targetNode = initialState.activeNodeID.flatMap { id in
             allNodes.first(where: { $0.id == id })
         } ?? allNodes.first
 
@@ -341,15 +372,27 @@ public enum VPNIntentController {
         }
 
         if let ms = await probeTCPMillis(host: node.server, port: node.port, timeoutSeconds: 2.5) {
-            for sIdx in state.subscriptions.indices {
-                for nIdx in state.subscriptions[sIdx].nodes.indices where state.subscriptions[sIdx].nodes[nIdx].id == node.id {
-                    state.subscriptions[sIdx].nodes[nIdx].latencyMs = ms
+            // Re-load right before saving so concurrent edits made during the probe are never clobbered.
+            var freshState = store.loadAppState()
+            var didUpdate = false
+            for sIdx in freshState.subscriptions.indices {
+                for nIdx in freshState.subscriptions[sIdx].nodes.indices where freshState.subscriptions[sIdx].nodes[nIdx].id == node.id {
+                    freshState.subscriptions[sIdx].nodes[nIdx].latencyMs = ms
+                    didUpdate = true
                 }
             }
-            try? store.saveAppState(state)
+            if didUpdate {
+                try? store.saveAppState(freshState)
+            }
             return "\(node.displayName) responded in \(ms) ms."
         }
         return "\(node.displayName) did not respond to TCP probe (connect VPN or open XenZVPN for UDP/WARP tests)."
+    }
+
+    private static func elapsedMillis(since start: ContinuousClock.Instant, clock: ContinuousClock) -> Int {
+        let elapsed = start.duration(to: clock.now)
+        let ms = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15
+        return max(1, Int(ms))
     }
 
     private static func probeHTTPMillis(urlString: String) async -> Int? {
@@ -365,58 +408,134 @@ public enum VPNIntentController {
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
 
+        let clock = ContinuousClock()
         var request = URLRequest(url: url, timeoutInterval: 4)
         request.httpMethod = "HEAD"
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        let start = CFAbsoluteTimeGetCurrent()
+
+        let headStart = clock.now
         guard let (_, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200...399).contains(http.statusCode)
+              let http = response as? HTTPURLResponse
         else {
             return nil
         }
-        return max(1, Int((CFAbsoluteTimeGetCurrent() - start) * 1000))
+        if (200...399).contains(http.statusCode) {
+            return elapsedMillis(since: headStart, clock: clock)
+        }
+        guard http.statusCode == 405 else {
+            return nil
+        }
+
+        // Fall back to a 1-byte GET when custom test endpoints reject HEAD.
+        var getRequest = URLRequest(url: url, timeoutInterval: 4)
+        getRequest.httpMethod = "GET"
+        getRequest.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        getRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let getStart = clock.now
+        guard let (_, getResponse) = try? await session.data(for: getRequest),
+              let getHTTP = getResponse as? HTTPURLResponse,
+              (200...399).contains(getHTTP.statusCode)
+        else {
+            return nil
+        }
+        return elapsedMillis(since: getStart, clock: clock)
     }
 
     private static func probeTCPMillis(host: String, port: Int, timeoutSeconds: Double) async -> Int? {
         guard (1...65535).contains(port) else { return nil }
-        return await Task.detached(priority: .utility) {
-            var hints = addrinfo()
-            hints.ai_family = AF_UNSPEC
-            hints.ai_socktype = SOCK_STREAM
-            var resPtr: UnsafeMutablePointer<addrinfo>?
-            let portStr = String(port)
-            guard getaddrinfo(host, portStr, &hints, &resPtr) == 0, let first = resPtr else {
-                return nil
+        let clampedMs = max(200, min(5000, Int(timeoutSeconds * 1000)))
+        let totalBudget = Duration.milliseconds(clampedMs)
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Int?, Never>) in
+            tcpProbeQueue.async {
+                let clock = ContinuousClock()
+                let deadline = clock.now.advanced(by: totalBudget)
+                var hints = addrinfo()
+                hints.ai_family = AF_UNSPEC
+                hints.ai_socktype = SOCK_STREAM
+                var resPtr: UnsafeMutablePointer<addrinfo>?
+                let portStr = String(port)
+                guard getaddrinfo(host, portStr, &hints, &resPtr) == 0, let first = resPtr else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                defer { freeaddrinfo(first) }
+
+                var cursor: UnsafeMutablePointer<addrinfo>? = first
+                var attempts = 0
+                let maxAttempts = 4
+
+                func remainingMillis(until end: ContinuousClock.Instant) -> Int32 {
+                    let rem = clock.now.duration(to: end)
+                    let ms = Double(rem.components.seconds) * 1000.0 + Double(rem.components.attoseconds) / 1e15
+                    return ms > 0 ? Int32(max(1, Int(ms))) : 0
+                }
+
+                while let current = cursor, attempts < maxAttempts {
+                    cursor = current.pointee.ai_next
+                    attempts += 1
+
+                    let remainingMs = remainingMillis(until: deadline)
+                    guard remainingMs > 0 else { break }
+
+                    let fd = Darwin.socket(current.pointee.ai_family, current.pointee.ai_socktype, current.pointee.ai_protocol)
+                    guard fd >= 0 else { continue }
+
+                    let flags = fcntl(fd, F_GETFL, 0)
+                    guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else {
+                        Darwin.close(fd)
+                        continue
+                    }
+
+                    let started = clock.now
+                    let rc = Darwin.connect(fd, current.pointee.ai_addr, current.pointee.ai_addrlen)
+                    if rc == 0 {
+                        let elapsedMs = elapsedMillis(since: started, clock: clock)
+                        Darwin.close(fd)
+                        continuation.resume(returning: elapsedMs)
+                        return
+                    }
+                    guard errno == EINPROGRESS else {
+                        Darwin.close(fd)
+                        continue
+                    }
+
+                    var pollRC: Int32 = -1
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    var pollDeadlineMs = remainingMs
+                    while pollDeadlineMs > 0 {
+                        pfd.revents = 0
+                        pollRC = Darwin.poll(&pfd, 1, pollDeadlineMs)
+                        if pollRC < 0 && errno == EINTR {
+                            pollDeadlineMs = remainingMillis(until: deadline)
+                            if pollDeadlineMs <= 0 {
+                                pollRC = 0
+                                break
+                            }
+                            continue
+                        }
+                        break
+                    }
+
+                    guard pollRC > 0, (pfd.revents & Int16(POLLOUT)) != 0 else {
+                        Darwin.close(fd)
+                        continue
+                    }
+
+                    var soError: Int32 = 0
+                    var soLen = socklen_t(MemoryLayout<Int32>.size)
+                    let ok = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0 && soError == 0
+                    let elapsedMs = elapsedMillis(since: started, clock: clock)
+                    Darwin.close(fd)
+                    if ok {
+                        continuation.resume(returning: elapsedMs)
+                        return
+                    }
+                }
+
+                continuation.resume(returning: nil)
             }
-            defer { freeaddrinfo(first) }
-
-            let fd = Darwin.socket(first.pointee.ai_family, first.pointee.ai_socktype, first.pointee.ai_protocol)
-            guard fd >= 0 else { return nil }
-            defer { Darwin.close(fd) }
-
-            let flags = fcntl(fd, F_GETFL, 0)
-            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-
-            let started = CFAbsoluteTimeGetCurrent()
-            let rc = Darwin.connect(fd, first.pointee.ai_addr, first.pointee.ai_addrlen)
-            if rc == 0 {
-                return max(1, Int((CFAbsoluteTimeGetCurrent() - started) * 1000))
-            }
-            guard errno == EINPROGRESS else { return nil }
-
-            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            let timeoutMs = Int32(max(200, min(5000, timeoutSeconds * 1000)))
-            let pollRC = Darwin.poll(&pfd, 1, timeoutMs)
-            guard pollRC > 0, (pfd.revents & Int16(POLLOUT)) != 0 else { return nil }
-
-            var soError: Int32 = 0
-            var soLen = socklen_t(MemoryLayout<Int32>.size)
-            guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0, soError == 0 else {
-                return nil
-            }
-            return max(1, Int((CFAbsoluteTimeGetCurrent() - started) * 1000))
-        }.value
+        }
     }
 
     private static func persistStatus(isConnected: Bool, statusText: String) {

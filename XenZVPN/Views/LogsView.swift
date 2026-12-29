@@ -27,10 +27,12 @@ struct LogsView: View {
                 } else {
                     LogsStreamContentView(
                         logStore: commandClient.logStore,
-                        commandClient: commandClient,
+                        isConnected: commandClient.isConnected,
+                        onBeginObserving: { commandClient.beginObservingLogs() },
+                        onEndObserving: { commandClient.endObservingLogs() },
                         searchText: searchText,
                         minLevelFilter: $minLevelFilter,
-                        autoScroll: autoScroll
+                        autoScroll: $autoScroll
                     )
                 }
             }
@@ -53,6 +55,7 @@ struct LogsView: View {
                             Image(systemName: "xmark.circle")
                         }
                         .disabled(commandClient.displayedConnectionCount == 0)
+                        .accessibilityLabel(String(localized: "Close All Connections"))
                     } else {
                         LogsToolbarActions(
                             logStore: commandClient.logStore,
@@ -73,6 +76,13 @@ struct LogsView: View {
     }
 }
 
+private struct LogsBottomAnchorPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 private struct LogsToolbarActions: View {
     @ObservedObject var logStore: TunnelLogStore
     let commandClient: TunnelCommandClient
@@ -83,7 +93,7 @@ private struct LogsToolbarActions: View {
     let accent: Color
 
     var body: some View {
-        let items = logStore.logs.filter { entry in
+        let hasMatches = logStore.logs.contains { entry in
             entry.level <= minLevelFilter &&
                 (searchText.isEmpty || entry.message.localizedCaseInsensitiveContains(searchText))
         }
@@ -97,19 +107,25 @@ private struct LogsToolbarActions: View {
             .accessibilityLabel(autoScroll ? "Pause Auto-Scroll" : "Resume Auto-Scroll")
 
             Button {
+                let items = logStore.logs.filter { entry in
+                    entry.level <= minLevelFilter &&
+                        (searchText.isEmpty || entry.message.localizedCaseInsensitiveContains(searchText))
+                }
                 let dump = items.map { "[\($0.levelLabel)] \($0.message)" }.joined(separator: "\n")
                 ClipboardPrivacyHelper.copyPlain(dump)
                 subscriptionService.showToast("Logs copied to clipboard")
             } label: {
                 Image(systemName: "doc.on.doc")
             }
-            .disabled(items.isEmpty)
+            .disabled(!hasMatches)
+            .accessibilityLabel(String(localized: "Copy Logs"))
 
             Button(role: .destructive) {
                 commandClient.clearLogs()
             } label: {
                 Image(systemName: "trash")
             }
+            .accessibilityLabel(String(localized: "Clear Logs"))
         }
     }
 }
@@ -117,11 +133,15 @@ private struct LogsToolbarActions: View {
 private struct LogsStreamContentView: View {
     @Environment(\.xenZAccent) private var accent
     @ObservedObject var logStore: TunnelLogStore
-    @ObservedObject var commandClient: TunnelCommandClient
 
+    let isConnected: Bool
+    let onBeginObserving: () -> Void
+    let onEndObserving: () -> Void
     let searchText: String
     @Binding var minLevelFilter: Int32
-    let autoScroll: Bool
+    @Binding var autoScroll: Bool
+
+    @State private var isNearBottom = true
 
     var body: some View {
         let items = logStore.logs.filter { entry in
@@ -147,46 +167,94 @@ private struct LogsStreamContentView: View {
                     Image(systemName: "terminal")
                         .font(.system(size: 36))
                         .foregroundStyle(.secondary)
-                    Text(commandClient.isConnected ? "No matching log entries" : "Connect VPN to stream live Xray-core logs")
+                    Text(isConnected ? "No matching log entries" : "Connect VPN to stream live Xray-core logs")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
             } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 6) {
-                            ForEach(items) { item in
-                                HStack(alignment: .top, spacing: 8) {
-                                    Text(item.levelLabel)
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(levelColor(item.level))
-                                        .frame(width: 34, alignment: .leading)
-                                    Text(item.message)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(XenZTheme.textPrimary.opacity(0.92))
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .textSelection(.enabled)
+                GeometryReader { viewportGeo in
+                    ScrollViewReader { proxy in
+                        ZStack(alignment: .bottomTrailing) {
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 6) {
+                                    ForEach(items) { item in
+                                        HStack(alignment: .top, spacing: 8) {
+                                            Text(item.levelLabel)
+                                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(levelColor(item.level))
+                                                .frame(width: 34, alignment: .leading)
+                                            Text(item.message)
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(XenZTheme.textPrimary.opacity(0.92))
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .textSelection(.enabled)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 4)
+                                        .id(item.id)
+                                    }
+
+                                    Color.clear
+                                        .frame(height: 1)
+                                        .background(
+                                            GeometryReader { anchorGeo in
+                                                Color.clear.preference(
+                                                    key: LogsBottomAnchorPreferenceKey.self,
+                                                    value: anchorGeo.frame(in: .named("logsScrollViewport")).maxY
+                                                )
+                                            }
+                                        )
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 4)
-                                .id(item.id)
+                                .padding(.vertical, 8)
+                            }
+                            .coordinateSpace(name: "logsScrollViewport")
+                            .onPreferenceChange(LogsBottomAnchorPreferenceKey.self) { bottomMaxY in
+                                let near = bottomMaxY <= viewportGeo.size.height + 64
+                                if near != isNearBottom {
+                                    isNearBottom = near
+                                    if !near && autoScroll {
+                                        autoScroll = false
+                                    }
+                                }
+                            }
+                            .onChange(of: items.last?.id) { lastID in
+                                guard autoScroll, let lastID else { return }
+                                proxy.scrollTo(lastID, anchor: .bottom)
+                            }
+
+                            if !isNearBottom {
+                                Button {
+                                    autoScroll = true
+                                    isNearBottom = true
+                                    if let lastID = items.last?.id {
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            proxy.scrollTo(lastID, anchor: .bottom)
+                                        }
+                                    }
+                                } label: {
+                                    Label("Jump to Latest", systemImage: "arrow.down.circle.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(XenZTheme.onAccent)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(accent, in: Capsule())
+                                        .shadow(radius: 6)
+                                }
+                                .padding(.trailing, 16)
+                                .padding(.bottom, 12)
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
                             }
                         }
-                        .padding(.vertical, 8)
-                    }
-                    .onChange(of: items.last?.id) { lastID in
-                        guard autoScroll, let lastID else { return }
-                        proxy.scrollTo(lastID, anchor: .bottom)
                     }
                 }
             }
         }
         .onAppear {
-            commandClient.beginObservingLogs()
+            onBeginObserving()
         }
         .onDisappear {
-            commandClient.endObservingLogs()
+            onEndObserving()
         }
     }
 

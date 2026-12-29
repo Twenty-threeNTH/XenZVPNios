@@ -76,7 +76,7 @@ type trackedConnection struct {
 	outbound      string
 	outboundType  string
 	chain         []string
-	closedAtMs    int64
+	closedAtMs    atomic.Int64
 	cancel        context.CancelFunc
 	interruptFn   func()
 	lastSampleAt  time.Time
@@ -90,15 +90,13 @@ type trackedConnection struct {
 }
 
 func (c *trackedConnection) isActive() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.closedAtMs == 0
+	return c.closedAtMs.Load() == 0
 }
 
 func (c *trackedConnection) markClosed() {
 	c.mu.Lock()
-	if c.closedAtMs == 0 {
-		c.closedAtMs = time.Now().UnixMilli()
+	if c.closedAtMs.Load() == 0 {
+		c.closedAtMs.Store(time.Now().UnixMilli())
 		c.lastUpBps = 0
 		c.lastDownBps = 0
 	}
@@ -109,7 +107,7 @@ func (c *trackedConnection) markClosed() {
 
 func (c *trackedConnection) forceClose() bool {
 	c.mu.Lock()
-	wasActive := c.closedAtMs == 0
+	wasActive := c.closedAtMs.Load() == 0
 	cancel := c.cancel
 	interrupt := c.interruptFn
 	c.mu.Unlock()
@@ -192,7 +190,7 @@ func (c *trackedConnection) snapshot(now time.Time, xrayRouter *router.Router, c
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.closedAtMs == 0 {
+	if c.closedAtMs.Load() == 0 {
 		if !c.lastSampleAt.IsZero() {
 			dt := now.Sub(c.lastSampleAt).Seconds()
 			if dt >= 0.1 {
@@ -236,7 +234,7 @@ func (c *trackedConnection) snapshot(now time.Time, xrayRouter *router.Router, c
 		OutboundType:  c.outboundType,
 		Chain:         chainCopy,
 		CreatedAtMs:   c.createdAtMs,
-		ClosedAtMs:    c.closedAtMs,
+		ClosedAtMs:    c.closedAtMs.Load(),
 		UplinkBps:     c.lastUpBps,
 		DownlinkBps:   c.lastDownBps,
 		UplinkTotal:   upTotal,
@@ -285,29 +283,26 @@ func (t *connectionTable) add(entry *trackedConnection) {
 
 func (t *connectionTable) pruneLocked(nowMs int64) {
 	cutoff := nowMs - closedConnectionRetention.Milliseconds()
-	for id, entry := range t.entries {
-		entry.mu.Lock()
-		closedAt := entry.closedAtMs
-		entry.mu.Unlock()
-		if closedAt > 0 && closedAt < cutoff {
-			delete(t.entries, id)
-		}
-	}
-	if len(t.entries) <= maxTrackedConnections {
-		return
-	}
-	type closedRec struct {
+	var closed []struct {
 		id       string
 		closedAt int64
 	}
-	var closed []closedRec
 	for id, entry := range t.entries {
-		entry.mu.Lock()
-		closedAt := entry.closedAtMs
-		entry.mu.Unlock()
-		if closedAt > 0 {
-			closed = append(closed, closedRec{id: id, closedAt: closedAt})
+		closedAt := entry.closedAtMs.Load()
+		if closedAt <= 0 {
+			continue
 		}
+		if closedAt < cutoff {
+			delete(t.entries, id)
+			continue
+		}
+		closed = append(closed, struct {
+			id       string
+			closedAt int64
+		}{id: id, closedAt: closedAt})
+	}
+	if len(t.entries) <= maxTrackedConnections || len(closed) == 0 {
+		return
 	}
 	sort.Slice(closed, func(i, j int) bool { return closed[i].closedAt < closed[j].closedAt })
 	for i := 0; i < len(closed) && len(t.entries) > maxTrackedConnections; i++ {
@@ -492,17 +487,30 @@ func (d *trackingDispatcher) buildChain(tag string) []string {
 	if tag == "" {
 		return nil
 	}
-	chain := make([]string, 0, 2)
-	visited := make(map[string]bool, 4)
-	cur := tag
-	for cur != "" && !visited[cur] && len(chain) < 8 {
-		visited[cur] = true
-		chain = append(chain, cur)
-		meta, ok := d.outboundMeta[cur]
-		if !ok {
+	meta, ok := d.outboundMeta[tag]
+	if !ok || meta.dialerProxy == "" {
+		return []string{tag}
+	}
+	chain := make([]string, 1, 4)
+	chain[0] = tag
+	cur := meta.dialerProxy
+	for cur != "" && len(chain) < 8 {
+		dup := false
+		for _, existing := range chain {
+			if existing == cur {
+				dup = true
+				break
+			}
+		}
+		if dup {
 			break
 		}
-		cur = meta.dialerProxy
+		chain = append(chain, cur)
+		nextMeta, exists := d.outboundMeta[cur]
+		if !exists {
+			break
+		}
+		cur = nextMeta.dialerProxy
 	}
 	return chain
 }
@@ -608,17 +616,40 @@ func (d *trackingDispatcher) Dispatch(ctx context.Context, dest xnet.Destination
 		onDownPayload = dnsInsp.observeResponse
 	}
 
-	var syncOnce sync.Once
-	onDownlinkActivity := func() {
-		syncOnce.Do(func() {
+	var (
+		syncOnce   atomic.Bool
+		upClosed   atomic.Bool
+		downClosed atomic.Bool
+		stopAfter  func() bool
+		closeOnce  sync.Once
+	)
+	doSync := func() {
+		if syncOnce.CompareAndSwap(false, true) {
 			d.syncEntryMetadata(entry, ob, content)
+		}
+	}
+	finalizeFlow := func() {
+		closeOnce.Do(func() {
+			if stopAfter != nil {
+				stopAfter()
+			}
+			cancel()
+			doSync()
+			if dnsInsp != nil {
+				dnsInsp.finish(nil)
+			}
+			entry.markClosed()
 		})
 	}
-	onCloseFlow := func() {
-		if dnsInsp != nil {
-			dnsInsp.finish(nil)
+	onUpClose := func() {
+		upClosed.Store(true)
+		if downClosed.Load() {
+			finalizeFlow()
 		}
-		entry.markClosed()
+	}
+	onDownEOF := func() {
+		downClosed.Store(true)
+		finalizeFlow()
 	}
 
 	// For Dispatch(), returned inboundLink.Writer is uplink (client->outbound)
@@ -629,16 +660,16 @@ func (d *trackingDispatcher) Dispatch(ctx context.Context, dest xnet.Destination
 		table:     d.table,
 		isUp:      true,
 		onPayload: onUpPayload,
-		onClose:   onCloseFlow,
+		onClose:   onUpClose,
 	}
 	downReader := &countingReader{
 		inner:      link.Reader,
 		entry:      entry,
 		table:      d.table,
 		isUp:       false,
-		onActivity: onDownlinkActivity,
+		onActivity: doSync,
 		onPayload:  onDownPayload,
-		onEOF:      onCloseFlow,
+		onEOF:      onDownEOF,
 	}
 
 	entry.mu.Lock()
@@ -649,7 +680,10 @@ func (d *trackingDispatcher) Dispatch(ctx context.Context, dest xnet.Destination
 	entry.mu.Unlock()
 
 	d.table.add(entry)
-	context.AfterFunc(flowCtx, onCloseFlow)
+	stopAfter = context.AfterFunc(flowCtx, finalizeFlow)
+	if downClosed.Load() {
+		stopAfter()
+	}
 
 	return &buf.Link{
 		Reader: downReader,

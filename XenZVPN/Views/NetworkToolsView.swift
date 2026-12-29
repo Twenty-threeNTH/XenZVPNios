@@ -8,11 +8,14 @@ struct NetworkToolsView: View {
     @EnvironmentObject private var subscriptionService: SubscriptionService
 
     @StateObject private var diagnostics = NetworkDiagnosticsService()
+    @State private var showRouteTester = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    routeMatchLinkCard
+                    warpEndpointScannerCard
                     unlockCheckerCard
                     mtuProbeCard
                     networkQualityCard
@@ -23,25 +26,145 @@ struct NetworkToolsView: View {
                 }
                 .padding(16)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(XenZTheme.background)
             .navigationTitle("Network Quality & Tools")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") {
-                        diagnostics.cancelNetworkQualityTest()
-                        diagnostics.cancelSTUNTest()
-                        diagnostics.cancelQuickSpeedTest()
+                        diagnostics.cancelAllDiagnostics()
                         dismiss()
                     }
                 }
             }
+            .sheet(isPresented: $showRouteTester) {
+                NavigationStack {
+                    RoutingRulesView()
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Close") { showRouteTester = false }
+                            }
+                        }
+                }
+            }
         }
         .onDisappear {
-            diagnostics.cancelNetworkQualityTest()
-            diagnostics.cancelSTUNTest()
-            diagnostics.cancelQuickSpeedTest()
+            diagnostics.cancelAllDiagnostics()
         }
+    }
+
+    private var routeMatchLinkCard: some View {
+        Button {
+            showRouteTester = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "magnifyingglass.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Interactive Route Match Tester")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Text("Preview routing rule, DNS layer, allowlist bypass, and outbound before connecting.")
+                        .font(.caption2)
+                        .foregroundStyle(XenZTheme.textSecondary)
+                        .multilineTextAlignment(.leading)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var warpEndpointScannerCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("WARP Endpoint Scanner", systemImage: "dot.radiowaves.left.and.right")
+                    .font(.headline)
+                    .foregroundStyle(XenZTheme.textPrimary)
+                Spacer()
+                Text("UDP")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(XenZTheme.amber)
+            }
+
+            if diagnostics.warpScanResults.isEmpty {
+                Text("Scans Cloudflare WARP endpoints (162.159.192.x–198.x) across supported UDP ports to find the lowest-latency reachable endpoint.")
+                    .font(.caption)
+                    .foregroundStyle(XenZTheme.textSecondary)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(diagnostics.warpScanResults.prefix(8)) { item in
+                        HStack {
+                            Image(systemName: item.isReachable ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                .foregroundStyle(item.isReachable ? XenZTheme.emerald : XenZTheme.rose)
+                            Text(item.endpointString)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(XenZTheme.textPrimary)
+                            Spacer()
+                            if let ms = item.latencyMs {
+                                Text("\(ms) ms")
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(ms < 150 ? XenZTheme.emerald : (ms < 350 ? XenZTheme.amber : XenZTheme.rose))
+                            } else {
+                                Text("Timeout")
+                                    .font(.caption2)
+                                    .foregroundStyle(XenZTheme.rose)
+                            }
+                            if item.isReachable {
+                                Button {
+                                    ClipboardPrivacyHelper.copyPlain(item.endpointString)
+                                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                                    subscriptionService.showToast("Copied \(item.endpointString)")
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.caption2)
+                                        .foregroundStyle(accent)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(String(localized: "Copy Endpoint"))
+                            }
+                        }
+                    }
+                }
+            }
+
+            Button {
+                if diagnostics.isScanningWARPEndpoints {
+                    diagnostics.cancelWARPEndpointScan()
+                } else {
+                    Task {
+                        await diagnostics.scanWARPEndpoints()
+                        HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                    }
+                }
+            } label: {
+                HStack {
+                    if diagnostics.isScanningWARPEndpoints {
+                        ProgressView().tint(XenZTheme.onAccent)
+                        Text("Stop WARP Scan")
+                    } else {
+                        Image(systemName: "antenna.radiowaves.left.and.right")
+                        Text("Scan WARP Endpoints")
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(XenZTheme.onAccent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(diagnostics.isScanningWARPEndpoints ? XenZTheme.rose : XenZTheme.amber, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .padding(14)
+        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
     }
 
     private var unlockCheckerCard: some View {
@@ -133,7 +256,8 @@ struct NetworkToolsView: View {
     }
 
     private var mtuProbeCard: some View {
-        let currentMTU = subscriptionService.settings.tunMTU == 0 ? 4064 : subscriptionService.settings.tunMTU
+        let currentMTU = subscriptionService.settings.tunMTU == 0 ? 1400 : subscriptionService.settings.tunMTU
+        let currentLabel = subscriptionService.settings.tunMTU == 0 ? "Auto" : "\(subscriptionService.settings.tunMTU)"
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -141,7 +265,7 @@ struct NetworkToolsView: View {
                     .font(.headline)
                     .foregroundStyle(XenZTheme.textPrimary)
                 Spacer()
-                Text("Current: \(currentMTU)")
+                Text("Current: \(currentLabel)")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(XenZTheme.textSecondary)
             }
@@ -156,7 +280,7 @@ struct NetworkToolsView: View {
                     )
                     metricBox(
                         "Active TUN MTU",
-                        "\(currentMTU)",
+                        currentLabel,
                         sub: currentMTU == recommended ? "Matched" : "Can optimize",
                         color: currentMTU == recommended ? XenZTheme.emerald : XenZTheme.amber
                     )
@@ -166,7 +290,7 @@ struct NetworkToolsView: View {
                     .font(.caption)
                     .foregroundStyle(XenZTheme.textSecondary)
             } else {
-                Text("Tests payload sizing across your current cellular or Wi-Fi link to recommend Mobile Safe (1280), Standard (1420), or High-Throughput (4064) MTU.")
+                Text("Tests payload sizing across your current cellular or Wi-Fi link to recommend Mobile Safe (1280), Cellular (1380), or Wi-Fi (1400) MTU.")
                     .font(.caption)
                     .foregroundStyle(XenZTheme.textSecondary)
             }
@@ -447,6 +571,7 @@ struct NetworkToolsView: View {
                             .foregroundStyle(accent)
                     }
                 }
+                .disabled(diagnostics.isCheckingReachability)
             }
 
             if diagnostics.reachabilityResults.isEmpty {

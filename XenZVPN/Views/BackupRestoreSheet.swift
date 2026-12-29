@@ -130,12 +130,10 @@ struct BackupRestoreSheet: View {
                 iCloudAvailable = avail
             }
             .onAppear {
-                if let incoming = subscriptionService.pendingBackupImportData {
-                    pendingImportData = incoming
-                    subscriptionService.pendingBackupImportData = nil
-                    importPassword = ""
-                    showImportPasswordAlert = true
-                }
+                consumePendingBackupIfNeeded()
+            }
+            .onChange(of: subscriptionService.pendingBackupImportData) { _ in
+                consumePendingBackupIfNeeded()
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -219,6 +217,14 @@ struct BackupRestoreSheet: View {
         }
     }
 
+    private func consumePendingBackupIfNeeded() {
+        guard let incoming = subscriptionService.pendingBackupImportData else { return }
+        pendingImportData = incoming
+        subscriptionService.pendingBackupImportData = nil
+        importPassword = ""
+        showImportPasswordAlert = true
+    }
+
     private func currentStateSnapshot() -> PersistedAppState {
         PersistedAppState(
             subscriptions: subscriptionService.subscriptions,
@@ -252,11 +258,6 @@ struct BackupRestoreSheet: View {
 
     private func saveDirectToiCloud() {
         guard !isWorking else { return }
-        guard let url = subscriptionService.iCloudBackupURL() else {
-            isError = true
-            feedbackMessage = "iCloud container is unavailable on this build. Use Export Backup to save directly to iCloud Drive in Files."
-            return
-        }
         let snapshot = currentStateSnapshot()
         let password = exportPassword
         isWorking = true
@@ -264,11 +265,22 @@ struct BackupRestoreSheet: View {
         feedbackMessage = nil
         Task {
             do {
-                try await Task.detached(priority: .userInitiated) {
+                let fileName = try await Task.detached(priority: .userInitiated) { () -> String in
+                    guard let root = FileManager.default.url(forUbiquityContainerIdentifier: nil) else {
+                        throw NSError(domain: "BackupRestoreSheet", code: 404, userInfo: [
+                            NSLocalizedDescriptionKey: "iCloud container is unavailable on this build. Use Export Backup to save directly to iCloud Drive in Files.",
+                        ])
+                    }
+                    let dir = root.appendingPathComponent("Documents", isDirectory: true)
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let url = dir.appendingPathComponent("XenZVPN.xenzbackup")
                     let encrypted = try BackupCrypto.encrypt(state: snapshot, password: password)
                     try encrypted.write(to: url, options: [.atomic])
+                    return url.lastPathComponent
                 }.value
-                feedbackMessage = "Synced encrypted backup to \(url.lastPathComponent)."
+                exportPassword = ""
+                confirmPassword = ""
+                feedbackMessage = "Synced encrypted backup to \(fileName)."
             } catch {
                 isError = true
                 feedbackMessage = error.localizedDescription
@@ -291,6 +303,7 @@ struct BackupRestoreSheet: View {
                 subscriptionService.applyRestoredState(restored)
                 feedbackMessage = "Backup restored successfully."
                 pendingImportData = nil
+                importPassword = ""
             } catch {
                 isError = true
                 feedbackMessage = error.localizedDescription

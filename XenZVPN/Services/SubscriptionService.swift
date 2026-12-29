@@ -4,6 +4,7 @@ import Foundation
 @preconcurrency import LibXray
 import os
 import Security
+import UIKit
 import XenZCore
 
 public enum ImportSource: String, Sendable {
@@ -33,10 +34,12 @@ private final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, Sen
         var securityBlockReason: String?
     }
 
+    private let initialHost: String?
     private let allowLocalHost: Bool
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    init(allowLocalHost: Bool) {
+    init(initialHost: String? = nil, allowLocalHost: Bool) {
+        self.initialHost = initialHost?.lowercased()
         self.allowLocalHost = allowLocalHost
     }
 
@@ -66,11 +69,23 @@ private final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, Sen
             return
         }
 
+        var nextRequest = request
         if let nextURL = request.url {
             if !allowLocalHost && UniversalLinkResolver.isBlockedLocalHost(nextURL) {
                 state.withLock { $0.securityBlockReason = "Blocked redirect to unsafe local/loopback address." }
                 completionHandler(nil)
                 return
+            }
+
+            // Strip device HWID headers when redirected to a different host.
+            if let initialHost,
+               let nextHost = nextURL.host?.lowercased(),
+               nextHost != initialHost
+            {
+                nextRequest.setValue(nil, forHTTPHeaderField: "x-hwid")
+                nextRequest.setValue(nil, forHTTPHeaderField: "x-device-os")
+                nextRequest.setValue(nil, forHTTPHeaderField: "x-ver-os")
+                nextRequest.setValue(nil, forHTTPHeaderField: "x-device-model")
             }
 
             if response.statusCode == 301 || response.statusCode == 308 {
@@ -82,11 +97,69 @@ private final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, Sen
             }
         }
 
-        completionHandler(request)
+        completionHandler(nextRequest)
     }
 }
 
-private final class SubscriptionSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+private final class BoundedGeoDownloadDelegate: NSObject, URLSessionDownloadDelegate, URLSessionTaskDelegate, Sendable {
+    private struct State {
+        var task: URLSessionDownloadTask?
+        var continuation: CheckedContinuation<(URL, HTTPURLResponse), Error>?
+        var finished = false
+        var exceededLimit = false
+        var downloadedURL: URL?
+    }
+
+    private let maxBytes: Int64
+    private let destinationTempURL: URL
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+
+    init(maxBytes: Int64, destinationTempURL: URL) {
+        self.maxBytes = maxBytes
+        self.destinationTempURL = destinationTempURL
+    }
+
+    func download(session: URLSession, request: URLRequest) async throws -> (URL, HTTPURLResponse) {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let taskToResume: URLSessionDownloadTask? = state.withLockUnchecked { s in
+                    if s.finished || Task.isCancelled {
+                        s.finished = true
+                        return nil
+                    }
+                    s.continuation = continuation
+                    let task = session.downloadTask(with: request)
+                    s.task = task
+                    return task
+                }
+                if let taskToResume {
+                    taskToResume.resume()
+                } else {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    private func cancel() {
+        let task: URLSessionDownloadTask? = state.withLockUnchecked { $0.task }
+        task?.cancel()
+        finish(.failure(CancellationError()))
+    }
+
+    private func finish(_ result: Result<(URL, HTTPURLResponse), Error>) {
+        let cont: CheckedContinuation<(URL, HTTPURLResponse), Error>? = state.withLockUnchecked { s in
+            guard !s.finished, let existing = s.continuation else { return nil }
+            s.finished = true
+            s.continuation = nil
+            s.task = nil
+            return existing
+        }
+        cont?.resume(with: result)
+    }
+
     func urlSession(
         _: URLSession,
         task _: URLSessionTask,
@@ -103,6 +176,214 @@ private final class SubscriptionSessionDelegate: NSObject, URLSessionTaskDelegat
             return
         }
         completionHandler(request)
+    }
+
+    func urlSession(
+        _: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData _: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        if totalBytesWritten > maxBytes || (totalBytesExpectedToWrite > 0 && totalBytesExpectedToWrite > maxBytes) {
+            state.withLockUnchecked { $0.exceededLimit = true }
+            downloadTask.cancel()
+        }
+    }
+
+    func urlSession(
+        _: URLSession,
+        downloadTask _: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: destinationTempURL)
+        do {
+            try fm.moveItem(at: location, to: destinationTempURL)
+            state.withLockUnchecked { $0.downloadedURL = destinationTempURL }
+        } catch {
+            // Fallback to copy across volumes if moveItem fails.
+            do {
+                try fm.copyItem(at: location, to: destinationTempURL)
+                state.withLockUnchecked { $0.downloadedURL = destinationTempURL }
+            } catch {
+                finish(.failure(error))
+            }
+        }
+    }
+
+    func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let snap = state.withLockUnchecked { s in
+            (exceeded: s.exceededLimit, url: s.downloadedURL, response: task.response as? HTTPURLResponse)
+        }
+        if snap.exceeded {
+            try? FileManager.default.removeItem(at: destinationTempURL)
+            finish(.failure(NSError(domain: "GeoAssetDownloader", code: 413, userInfo: [
+                NSLocalizedDescriptionKey: "Geo asset exceeds the 25 MB safety limit.",
+            ])))
+            return
+        }
+        if let error {
+            try? FileManager.default.removeItem(at: destinationTempURL)
+            finish(.failure(error))
+            return
+        }
+        guard let http = snap.response else {
+            try? FileManager.default.removeItem(at: destinationTempURL)
+            finish(.failure(NSError(domain: "GeoAssetDownloader", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid HTTP response.",
+            ])))
+            return
+        }
+        guard let fileURL = snap.url else {
+            finish(.failure(NSError(domain: "GeoAssetDownloader", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Download completed without output file.",
+            ])))
+            return
+        }
+        finish(.success((fileURL, http)))
+    }
+}
+
+private final class BoundedDataDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, Sendable {
+    private struct State {
+        var buffer = Data()
+        var task: URLSessionDataTask?
+        var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+        var finished = false
+        var exceededLimit = false
+    }
+
+    private let maxBytes: Int
+    private let redirectDelegate: FetchRedirectDelegate?
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+
+    init(maxBytes: Int, redirectDelegate: FetchRedirectDelegate? = nil) {
+        self.maxBytes = maxBytes
+        self.redirectDelegate = redirectDelegate
+    }
+
+    func fetch(session: URLSession, request: URLRequest) async throws -> (Data, URLResponse) {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let taskToResume: URLSessionDataTask? = state.withLockUnchecked { s in
+                    if s.finished || Task.isCancelled {
+                        s.finished = true
+                        return nil
+                    }
+                    s.continuation = continuation
+                    let task = session.dataTask(with: request)
+                    s.task = task
+                    return task
+                }
+                if let taskToResume {
+                    taskToResume.resume()
+                } else {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    private func cancel() {
+        let task: URLSessionDataTask? = state.withLockUnchecked { $0.task }
+        task?.cancel()
+        finish(.failure(CancellationError()))
+    }
+
+    private func finish(_ result: Result<(Data, URLResponse), Error>) {
+        let cont: CheckedContinuation<(Data, URLResponse), Error>? = state.withLockUnchecked { s in
+            guard !s.finished, let existing = s.continuation else { return nil }
+            s.finished = true
+            s.continuation = nil
+            s.task = nil
+            return existing
+        }
+        cont?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let redirectDelegate {
+            redirectDelegate.urlSession(
+                session,
+                task: task,
+                willPerformHTTPRedirection: response,
+                newRequest: request,
+                completionHandler: completionHandler
+            )
+            return
+        }
+        if let fromScheme = response.url?.scheme?.lowercased(),
+           let toScheme = request.url?.scheme?.lowercased(),
+           fromScheme == "https",
+           toScheme == "http"
+        {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
+    func urlSession(
+        _: URLSession,
+        dataTask _: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if response.expectedContentLength > Int64(maxBytes) {
+            state.withLockUnchecked { $0.exceededLimit = true }
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let exceeded: Bool = state.withLockUnchecked { s in
+            if s.buffer.count + data.count > maxBytes {
+                s.exceededLimit = true
+                s.buffer.removeAll(keepingCapacity: false)
+                return true
+            }
+            s.buffer.append(data)
+            return false
+        }
+        if exceeded {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let snap: (exceeded: Bool, data: Data) = state.withLockUnchecked { s in
+            let out = s.buffer
+            s.buffer = Data()
+            return (s.exceededLimit, out)
+        }
+        if snap.exceeded {
+            finish(.failure(NSError(domain: "SubscriptionService", code: 413, userInfo: [
+                NSLocalizedDescriptionKey: "Response exceeds the safety size limit (\(maxBytes / 1024) KB).",
+            ])))
+            return
+        }
+        if let error {
+            finish(.failure(error))
+            return
+        }
+        guard let response = task.response else {
+            finish(.failure(NSError(domain: "SubscriptionService", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid HTTP response.",
+            ])))
+            return
+        }
+        finish(.success((snap.data, response)))
     }
 }
 
@@ -176,34 +457,31 @@ final class SubscriptionService: ObservableObject {
     private(set) var activeOutboundTagMap: [UUID: String] = [:]
 
     private let store = SharedContainerStore.shared
-    private let session: URLSession
-    private let sessionDelegate = SubscriptionSessionDelegate()
     private let persistenceQueue = DispatchQueue(label: "com.xenzvpn.ios.persistence", qos: .utility)
     private let appVersion: String
+    private var activeRefreshCount = 0
+    private var refreshingProfileIDs: Set<UUID> = []
     nonisolated(unsafe) private var toastTask: Task<Void, Never>?
     nonisolated(unsafe) private var debouncedSaveTask: Task<Void, Never>?
 
     init() {
-        let resolvedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
-        self.appVersion = resolvedVersion
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.tlsMinimumSupportedProtocolVersion = .TLSv12
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 35
-        config.httpAdditionalHeaders = [
-            "User-Agent": "XenZVPN/\(resolvedVersion) (iOS; Xray \(Self.xrayCoreVersionString()))",
-        ]
-        session = URLSession(configuration: config, delegate: sessionDelegate, delegateQueue: nil)
+        self.appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.1"
         load()
     }
 
     deinit {
         toastTask?.cancel()
         debouncedSaveTask?.cancel()
+    }
+
+    private func beginRefreshActivity() {
+        activeRefreshCount += 1
+        isRefreshing = true
+    }
+
+    private func endRefreshActivity() {
+        activeRefreshCount = max(0, activeRefreshCount - 1)
+        isRefreshing = activeRefreshCount > 0
     }
 
     nonisolated private static func xrayCoreVersionString() -> String {
@@ -277,9 +555,32 @@ final class SubscriptionService: ObservableObject {
         HapticsManager.isEnabled = settings.hapticFeedbackEnabled
         let snapshot = currentAppStateSnapshot()
         let storeRef = store
+        let idBox = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
+        let endTaskIfNeeded: @Sendable () -> Void = {
+            let idToEnd = idBox.withLock { current -> UIBackgroundTaskIdentifier in
+                let old = current
+                current = .invalid
+                return old
+            }
+            if idToEnd != .invalid {
+                Task { @MainActor in
+                    UIApplication.shared.endBackgroundTask(idToEnd)
+                }
+            }
+        }
+        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "com.xenzvpn.ios.saveAppState") {
+            endTaskIfNeeded()
+        }
+        idBox.withLock { $0 = bgTaskID }
         persistenceQueue.async {
             try? storeRef.saveAppState(snapshot)
+            endTaskIfNeeded()
         }
+    }
+
+    func flushPendingSave() {
+        guard debouncedSaveTask != nil else { return }
+        save()
     }
 
     func scheduleDebouncedSave() {
@@ -386,8 +687,8 @@ final class SubscriptionService: ObservableObject {
             try importPayload(payload, name: name)
 
         case .warpImport(let endpoint, let resolvedName, let detourTag):
-            isRefreshing = true
-            defer { isRefreshing = false }
+            beginRefreshActivity()
+            defer { endRefreshActivity() }
 
             let credentials = try await WARPRegistrationService.shared.loadOrRegisterAccount()
             let parsedEndpoint = WARPRegistrationService.parseEndpoint(endpoint)
@@ -427,8 +728,8 @@ final class SubscriptionService: ObservableObject {
             )
         }
 
-        isRefreshing = true
-        defer { isRefreshing = false }
+        beginRefreshActivity()
+        defer { endRefreshActivity() }
 
         let subID = UUID()
         let initialFallbackName = customName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
@@ -472,7 +773,8 @@ final class SubscriptionService: ObservableObject {
     }
 
     func refreshSubscription(_ profileID: UUID) async {
-        guard let initialIdx = subscriptions.firstIndex(where: { $0.id == profileID }),
+        guard !refreshingProfileIDs.contains(profileID),
+              let initialIdx = subscriptions.firstIndex(where: { $0.id == profileID }),
               let urlString = subscriptions[initialIdx].url,
               let url = validateSubscriptionURL(urlString, allowLocalHost: true)
         else {
@@ -481,8 +783,12 @@ final class SubscriptionService: ObservableObject {
         let fallbackName = subscriptions[initialIdx].name
         let cachedFallback = loadFallbackURL(for: profileID)
 
-        isRefreshing = true
-        defer { isRefreshing = false }
+        refreshingProfileIDs.insert(profileID)
+        beginRefreshActivity()
+        defer {
+            refreshingProfileIDs.remove(profileID)
+            endRefreshActivity()
+        }
 
         do {
             let outcome = try await fetchWithFallback(
@@ -492,6 +798,8 @@ final class SubscriptionService: ObservableObject {
                 subscriptionID: profileID,
                 allowLocalHost: true
             )
+
+            guard !Task.isCancelled else { return }
 
             // Re-resolve index after await so concurrent add/delete never causes stale index crashes
             guard let idx = subscriptions.firstIndex(where: { $0.id == profileID }) else { return }
@@ -573,7 +881,12 @@ final class SubscriptionService: ObservableObject {
                     enabled: settings.usageAlertsEnabled
                 )
             }
+        } catch is CancellationError {
+            return
         } catch {
+            if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                return
+            }
             if let idx = subscriptions.firstIndex(where: { $0.id == profileID }) {
                 subscriptions[idx].lastError = error.localizedDescription
                 save()
@@ -587,6 +900,7 @@ final class SubscriptionService: ObservableObject {
             .filter { $0.isRemote && (!onlyDue || $0.needsAutoUpdate) }
             .map(\.id)
         for targetID in targetIDs {
+            if Task.isCancelled { break }
             await refreshSubscription(targetID)
         }
     }
@@ -638,14 +952,26 @@ final class SubscriptionService: ObservableObject {
     }
 
     func importFromFile(url: URL) throws {
-        let (text, fallbackName) = try readValidatedImportFile(url: url)
+        let (text, fallbackName) = try Self.readValidatedImportFile(url: url)
         let resolved = UniversalLinkResolver.resolve(text, enforceSSRFGuard: false)
         switch resolved {
         case .directPayload(let payload, let resolvedName):
             try importPayload(payload, name: resolvedName ?? fallbackName)
         case .unsupported(let message):
             throw makeError(message, code: 422)
-        case .remoteSubscription, .warpImport:
+        case .remoteSubscription(let urlString, _):
+            if Self.isCleartextHTTP(urlString) {
+                throw SubscriptionSecurityError.insecureCleartextHTTP(url: urlString)
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.importUniversalInput(text, customName: fallbackName, source: .file)
+                } catch {
+                    self.showToast("Import failed: \(error.localizedDescription)")
+                }
+            }
+        case .warpImport:
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 do {
@@ -657,33 +983,40 @@ final class SubscriptionService: ObservableObject {
         }
     }
 
-    func importFromFileAsync(url: URL) async throws {
-        let (text, fallbackName) = try readValidatedImportFile(url: url)
-        try await importUniversalInput(text, customName: fallbackName, source: .file)
+    func importFromFileAsync(url: URL, allowInsecureHTTP: Bool = false) async throws {
+        let (text, fallbackName) = try await Task.detached(priority: .userInitiated) {
+            try Self.readValidatedImportFile(url: url)
+        }.value
+        try await importUniversalInput(text, customName: fallbackName, source: .file, allowInsecureHTTP: allowInsecureHTTP)
     }
 
-    private func readValidatedImportFile(url: URL) throws -> (text: String, fallbackName: String) {
+    nonisolated private static func readValidatedImportFile(url: URL) throws -> (text: String, fallbackName: String) {
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
             if accessed {
                 url.stopAccessingSecurityScopedResource()
             }
         }
-        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > Self.maxPayloadBytes {
-            throw makeError("Configuration file exceeds the 10 MB safety limit.", code: 413)
+        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > maxPayloadBytes {
+            throw NSError(domain: "SubscriptionService", code: 413, userInfo: [
+                NSLocalizedDescriptionKey: "Configuration file exceeds the 10 MB safety limit.",
+            ])
         }
         let data = try Data(contentsOf: url)
-        guard data.count <= Self.maxPayloadBytes else {
-            throw makeError("Configuration file exceeds the 10 MB safety limit.", code: 413)
+        guard data.count <= maxPayloadBytes else {
+            throw NSError(domain: "SubscriptionService", code: 413, userInfo: [
+                NSLocalizedDescriptionKey: "Configuration file exceeds the 10 MB safety limit.",
+            ])
         }
         if UniversalLinkResolver.isEncryptedV2BoxFile(url: url, data: data) {
-            throw makeError(
-                "Encrypted .v2box backups cannot be decrypted by third-party apps. Export as a standard subscription URL, URI list, or Xray JSON instead.",
-                code: 422
-            )
+            throw NSError(domain: "SubscriptionService", code: 422, userInfo: [
+                NSLocalizedDescriptionKey: "Encrypted .v2box backups cannot be decrypted by third-party apps. Export as a standard subscription URL, URI list, or Xray JSON instead.",
+            ])
         }
         guard let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw makeError("Unable to read file as UTF-8 text.", code: 3)
+            throw NSError(domain: "SubscriptionService", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "Unable to read file as UTF-8 text.",
+            ])
         }
         let name = url.deletingPathExtension().lastPathComponent
         return (text, name.isEmpty ? "Imported File" : name)
@@ -753,17 +1086,26 @@ final class SubscriptionService: ObservableObject {
     }
 
     func exportEncryptedBackup(password: String) throws -> Data {
-        let state = PersistedAppState(
-            subscriptions: subscriptions,
-            activeNodeID: activeNodeID,
-            activeSubscriptionID: activeSubscriptionID,
-            settings: settings
-        )
+        let state = currentAppStateSnapshot()
         return try BackupCrypto.encrypt(state: state, password: password)
+    }
+
+    func exportEncryptedBackupAsync(password: String) async throws -> Data {
+        let state = currentAppStateSnapshot()
+        return try await Task.detached(priority: .userInitiated) {
+            try BackupCrypto.encrypt(state: state, password: password)
+        }.value
     }
 
     func importEncryptedBackup(data: Data, password: String) throws {
         let restored = try BackupCrypto.decrypt(data: data, password: password)
+        applyRestoredState(restored)
+    }
+
+    func importEncryptedBackupAsync(data: Data, password: String) async throws {
+        let restored = try await Task.detached(priority: .userInitiated) {
+            try BackupCrypto.decrypt(data: data, password: password)
+        }.value
         applyRestoredState(restored)
     }
 
@@ -777,7 +1119,7 @@ final class SubscriptionService: ObservableObject {
         showToast("Restored \(subscriptions.count) profile(s)")
     }
 
-    func iCloudBackupURL() -> URL? {
+    nonisolated func iCloudBackupURL() -> URL? {
         guard let root = FileManager.default.url(forUbiquityContainerIdentifier: nil) else {
             return nil
         }
@@ -1168,8 +1510,9 @@ final class SubscriptionService: ObservableObject {
         config.tlsMinimumSupportedProtocolVersion = .TLSv12
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 35
-        let delegate = FetchRedirectDelegate(allowLocalHost: false)
-        let ruleSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let redirectDelegate = FetchRedirectDelegate(initialHost: url.host, allowLocalHost: false)
+        let boundedDelegate = BoundedDataDelegate(maxBytes: maxRuleSetBytes, redirectDelegate: redirectDelegate)
+        let ruleSession = URLSession(configuration: config, delegate: boundedDelegate, delegateQueue: nil)
         defer { ruleSession.finishTasksAndInvalidate() }
 
         var request = URLRequest(url: url, timeoutInterval: 20)
@@ -1177,8 +1520,18 @@ final class SubscriptionService: ObservableObject {
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("text/plain, text/yaml, */*", forHTTPHeaderField: "Accept")
 
-        let (data, response) = try await ruleSession.data(for: request)
-        if let blockReason = delegate.securityBlockReason {
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await boundedDelegate.fetch(session: ruleSession, request: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if let blockReason = redirectDelegate.securityBlockReason {
+                throw NSError(domain: "RemoteRuleSet", code: 403, userInfo: [NSLocalizedDescriptionKey: blockReason])
+            }
+            throw error
+        }
+        if let blockReason = redirectDelegate.securityBlockReason {
             throw NSError(domain: "RemoteRuleSet", code: 403, userInfo: [NSLocalizedDescriptionKey: blockReason])
         }
         guard let http = response as? HTTPURLResponse else {
@@ -1328,19 +1681,20 @@ final class SubscriptionService: ObservableObject {
     }
 
     nonisolated private static func isValidIPOrCIDR(_ candidate: String) -> Bool {
-        let parts = candidate.split(separator: "/", maxSplits: 1)
+        let parts = candidate.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
         let ipPart = String(parts[0])
+        guard !ipPart.isEmpty else { return false }
         var v4 = in_addr()
         if inet_pton(AF_INET, ipPart, &v4) == 1 {
             if parts.count == 2 {
-                guard let prefix = Int(parts[1]), (0...32).contains(prefix) else { return false }
+                guard !parts[1].isEmpty, let prefix = Int(parts[1]), (0...32).contains(prefix) else { return false }
             }
             return true
         }
         var v6 = in6_addr()
         if inet_pton(AF_INET6, ipPart, &v6) == 1 {
             if parts.count == 2 {
-                guard let prefix = Int(parts[1]), (0...128).contains(prefix) else { return false }
+                guard !parts[1].isEmpty, let prefix = Int(parts[1]), (0...128).contains(prefix) else { return false }
             }
             return true
         }
@@ -1350,30 +1704,34 @@ final class SubscriptionService: ObservableObject {
     // MARK: - GeoIP / GeoSite Asset Downloader (SHA-256 + Protobuf Validated, Section 4.4)
 
     func downloadGeoAssetsIfDue(maxAgeDays: Int = 7) async {
+        guard !Task.isCancelled else { return }
         let clampedDays = max(1, maxAgeDays)
         let maxAgeSeconds = TimeInterval(clampedDays) * 86_400
-        let fm = FileManager.default
-        let now = Date()
-
-        func needsUpdate(_ url: URL) -> Bool {
-            guard fm.fileExists(atPath: url.path),
-                  let attrs = try? fm.attributesOfItem(atPath: url.path),
-                  let modDate = attrs[.modificationDate] as? Date,
-                  let size = (attrs[.size] as? NSNumber)?.int64Value,
-                  size >= Int64(Self.minGeoAssetBytes)
-            else {
-                return true
-            }
-            return now.timeIntervalSince(modDate) >= maxAgeSeconds
-        }
-
-        if needsUpdate(store.geoIPURL) || needsUpdate(store.geoSiteURL) {
-            _ = await downloadGeoAssets()
+        let needIP = geoAssetNeedsUpdate(at: store.geoIPURL, maxAgeSeconds: maxAgeSeconds)
+        let needSite = geoAssetNeedsUpdate(at: store.geoSiteURL, maxAgeSeconds: maxAgeSeconds)
+        if needIP || needSite {
+            _ = await downloadGeoAssets(downloadIP: needIP, downloadSite: needSite)
         }
     }
 
+    private func geoAssetNeedsUpdate(at url: URL, maxAgeSeconds: TimeInterval) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path),
+              let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let modDate = attrs[.modificationDate] as? Date,
+              let size = (attrs[.size] as? NSNumber)?.int64Value,
+              size >= Int64(Self.minGeoAssetBytes)
+        else {
+            return true
+        }
+        return Date().timeIntervalSince(modDate) >= maxAgeSeconds
+    }
+
     @discardableResult
-    func downloadGeoAssets() async -> Result<String, Error> {
+    func downloadGeoAssets(downloadIP: Bool = true, downloadSite: Bool = true) async -> Result<String, Error> {
+        guard downloadIP || downloadSite else {
+            return .success("Geo databases are already up to date.")
+        }
         guard !isDownloadingGeoAssets else {
             return .failure(makeError("Geo database download is already in progress.", code: 409))
         }
@@ -1398,29 +1756,40 @@ final class SubscriptionService: ObservableObject {
         ]
 
         do {
-            let ipBytes = try await Self.downloadGeoFileAtomically(
-                fileName: "geoip.dat",
-                mirrors: geoIPMirrors,
-                destinationURL: geoIPDest,
-                tempDirectory: tempDir,
-                requiredEntries: ["us", "cn", "private"],
-                userAgent: userAgent
-            )
-            let siteBytes = try await Self.downloadGeoFileAtomically(
-                fileName: "geosite.dat",
-                mirrors: geoSiteMirrors,
-                destinationURL: geoSiteDest,
-                tempDirectory: tempDir,
-                requiredEntries: ["google", "cn"],
-                userAgent: userAgent
-            )
+            var parts: [String] = []
+            if downloadIP {
+                let ipBytes = try await Self.downloadGeoFileAtomically(
+                    fileName: "geoip.dat",
+                    mirrors: geoIPMirrors,
+                    destinationURL: geoIPDest,
+                    tempDirectory: tempDir,
+                    requiredEntries: ["us", "cn", "private"],
+                    userAgent: userAgent
+                )
+                parts.append(String(format: "geoip.dat (%.1f MB)", Double(ipBytes) / (1024.0 * 1024.0)))
+            }
+            if Task.isCancelled { throw CancellationError() }
+            if downloadSite {
+                let siteBytes = try await Self.downloadGeoFileAtomically(
+                    fileName: "geosite.dat",
+                    mirrors: geoSiteMirrors,
+                    destinationURL: geoSiteDest,
+                    tempDirectory: tempDir,
+                    requiredEntries: ["google", "cn"],
+                    userAgent: userAgent
+                )
+                parts.append(String(format: "geosite.dat (%.1f MB)", Double(siteBytes) / (1024.0 * 1024.0)))
+            }
             geoAssetsUpdatedAt = Date()
-            let ipMB = String(format: "%.1f", Double(ipBytes) / (1024.0 * 1024.0))
-            let siteMB = String(format: "%.1f", Double(siteBytes) / (1024.0 * 1024.0))
-            let summary = "Updated & verified geoip.dat (\(ipMB) MB) & geosite.dat (\(siteMB) MB)"
+            let summary = "Updated & verified " + parts.joined(separator: " & ")
             showToast(summary)
             return .success(summary)
+        } catch is CancellationError {
+            return .failure(CancellationError())
         } catch {
+            if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                return .failure(CancellationError())
+            }
             showToast("Geo update failed: \(error.localizedDescription)")
             return .failure(error)
         }
@@ -1428,15 +1797,26 @@ final class SubscriptionService: ObservableObject {
 
     nonisolated private static func fetchExpectedSHA256(
         checksumURLString: String,
-        session: URLSession,
         userAgent: String
     ) async -> String? {
         guard let url = URL(string: checksumURLString) else { return nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 20
+        let bounded = BoundedDataDelegate(maxBytes: 16 * 1024)
+        let session = URLSession(configuration: config, delegate: bounded, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
 
-        guard let (data, response) = try? await session.data(for: request),
+        guard let (data, response) = try? await bounded.fetch(session: session, request: request),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let text = String(data: data, encoding: .utf8)
@@ -1478,52 +1858,53 @@ final class SubscriptionService: ObservableObject {
         requiredEntries: Set<String>,
         userAgent: String
     ) async throws -> Int64 {
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.tlsMinimumSupportedProtocolVersion = .TLSv12
-        config.timeoutIntervalForRequest = 45
-        config.timeoutIntervalForResource = 120
-
-        let delegate = SubscriptionSessionDelegate()
-        let downloadSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { downloadSession.finishTasksAndInvalidate() }
+        let fm = FileManager.default
+        try fm.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
 
         var lastError: Error = NSError(domain: "GeoAssetDownloader", code: 1, userInfo: [
             NSLocalizedDescriptionKey: "Failed to download and verify \(fileName) from all mirrors.",
         ])
 
         for mirror in mirrors {
+            if Task.isCancelled { throw CancellationError() }
             guard let url = URL(string: mirror) else { continue }
             let checksumURL = mirror + ".sha256sum"
             guard let expectedSHA256 = await fetchExpectedSHA256(
                 checksumURLString: checksumURL,
-                session: downloadSession,
                 userAgent: userAgent
             ) else {
+                if Task.isCancelled { throw CancellationError() }
                 lastError = NSError(domain: "GeoAssetDownloader", code: 424, userInfo: [
                     NSLocalizedDescriptionKey: "\(fileName): failed to fetch valid SHA-256 checksum from mirror.",
                 ])
                 continue
             }
 
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.httpCookieStorage = nil
+            config.httpShouldSetCookies = false
+            config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            config.tlsMinimumSupportedProtocolVersion = .TLSv12
+            config.timeoutIntervalForRequest = 45
+            config.timeoutIntervalForResource = 120
+
+            let verifiedTempURL = tempDirectory.appendingPathComponent(".\(fileName).verify.\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: verifiedTempURL) }
+            let delegate = BoundedGeoDownloadDelegate(
+                maxBytes: Int64(maxGeoAssetBytes),
+                destinationTempURL: verifiedTempURL
+            )
+            let downloadSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+            defer { downloadSession.finishTasksAndInvalidate() }
+
             var request = URLRequest(url: url, timeoutInterval: 45)
             request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
 
             do {
-                let (tempURL, response) = try await downloadSession.download(for: request)
-                let fm = FileManager.default
-                defer { try? fm.removeItem(at: tempURL) }
+                let (downloadedURL, http) = try await delegate.download(session: downloadSession, request: request)
 
-                guard let http = response as? HTTPURLResponse else {
-                    lastError = NSError(domain: "GeoAssetDownloader", code: 2, userInfo: [
-                        NSLocalizedDescriptionKey: "\(fileName): invalid HTTP response.",
-                    ])
-                    continue
-                }
                 guard (200...299).contains(http.statusCode) else {
                     lastError = NSError(domain: "GeoAssetDownloader", code: http.statusCode, userInfo: [
                         NSLocalizedDescriptionKey: "\(fileName): mirror returned HTTP \(http.statusCode).",
@@ -1531,14 +1912,7 @@ final class SubscriptionService: ObservableObject {
                     continue
                 }
 
-                if response.expectedContentLength > Int64(maxGeoAssetBytes) {
-                    lastError = NSError(domain: "GeoAssetDownloader", code: 413, userInfo: [
-                        NSLocalizedDescriptionKey: "\(fileName) exceeds the 25 MB safety limit.",
-                    ])
-                    continue
-                }
-
-                let attrs = try fm.attributesOfItem(atPath: tempURL.path)
+                let attrs = try fm.attributesOfItem(atPath: downloadedURL.path)
                 let byteSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
                 guard byteSize >= Int64(minGeoAssetBytes), byteSize <= Int64(maxGeoAssetBytes) else {
                     lastError = NSError(domain: "GeoAssetDownloader", code: 422, userInfo: [
@@ -1548,7 +1922,7 @@ final class SubscriptionService: ObservableObject {
                 }
 
                 // Reject HTML error pages mistakenly returned with HTTP 200.
-                if let handle = try? FileHandle(forReadingFrom: tempURL) {
+                if let handle = try? FileHandle(forReadingFrom: downloadedURL) {
                     let prefixData = (try? handle.read(upToCount: 64)) ?? Data()
                     try? handle.close()
                     if let prefixText = String(data: prefixData, encoding: .utf8)?
@@ -1563,13 +1937,8 @@ final class SubscriptionService: ObservableObject {
                     }
                 }
 
-                // Stage into App Group tempDirectory, verify SHA-256 stream digest AND protobuf structure before atomic swap.
-                try fm.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
-                let verifiedTempURL = tempDirectory.appendingPathComponent(".\(fileName).verify.\(UUID().uuidString)")
-                defer { try? fm.removeItem(at: verifiedTempURL) }
-                try fm.copyItem(at: tempURL, to: verifiedTempURL)
-
-                let actualSHA256 = try streamSHA256Hex(of: verifiedTempURL)
+                // Verify SHA-256 stream digest AND protobuf structure directly on downloaded file before atomic swap.
+                let actualSHA256 = try streamSHA256Hex(of: downloadedURL)
                 guard actualSHA256 == expectedSHA256 else {
                     lastError = NSError(domain: "GeoAssetDownloader", code: 409, userInfo: [
                         NSLocalizedDescriptionKey: "\(fileName) SHA-256 verification failed on mirror.",
@@ -1578,7 +1947,7 @@ final class SubscriptionService: ObservableObject {
                 }
 
                 guard SharedContainerStore.validateGeoDataFile(
-                    at: verifiedTempURL,
+                    at: downloadedURL,
                     minEntries: 5,
                     requiredAnyOf: requiredEntries
                 ) else {
@@ -1592,7 +1961,7 @@ final class SubscriptionService: ObservableObject {
                 try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
                 let stagedURL = parentDir.appendingPathComponent(".\(fileName).tmp.\(UUID().uuidString)")
                 defer { try? fm.removeItem(at: stagedURL) }
-                try fm.moveItem(at: verifiedTempURL, to: stagedURL)
+                try fm.moveItem(at: downloadedURL, to: stagedURL)
 
                 if fm.fileExists(atPath: destinationURL.path) {
                     _ = try fm.replaceItemAt(destinationURL, withItemAt: stagedURL)
@@ -1600,7 +1969,12 @@ final class SubscriptionService: ObservableObject {
                     try fm.moveItem(at: stagedURL, to: destinationURL)
                 }
                 return byteSize
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
+                if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                    throw CancellationError()
+                }
                 lastError = error
             }
         }
@@ -1651,7 +2025,12 @@ final class SubscriptionService: ObservableObject {
                 subscriptionID: subscriptionID,
                 allowLocalHost: allowLocalHost
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
+            if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                throw CancellationError()
+            }
             let discoveredFallback = (error as? SubscriptionFetchAttemptError)?.discoveredFallbackURL
             let candidateFallback = discoveredFallback ?? cachedFallbackURLString
             if let candidateFallback,
@@ -1689,6 +2068,7 @@ final class SubscriptionService: ObservableObject {
         var lastErrorMessage = "Failed to fetch subscription."
 
         for userAgent in userAgents {
+            if Task.isCancelled { throw CancellationError() }
             var request = URLRequest(url: url, timeoutInterval: 20)
             request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -1700,12 +2080,29 @@ final class SubscriptionService: ObservableObject {
                 request.setValue(deviceModel, forHTTPHeaderField: "x-device-model")
             }
 
-            let redirectDelegate = FetchRedirectDelegate(allowLocalHost: allowLocalHost)
+            let redirectDelegate = FetchRedirectDelegate(initialHost: url.host, allowLocalHost: allowLocalHost)
+            let boundedDelegate = BoundedDataDelegate(maxBytes: Self.maxPayloadBytes, redirectDelegate: redirectDelegate)
+            let reqConfig = URLSessionConfiguration.ephemeral
+            reqConfig.urlCache = nil
+            reqConfig.httpCookieStorage = nil
+            reqConfig.httpShouldSetCookies = false
+            reqConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            reqConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
+            reqConfig.timeoutIntervalForRequest = 20
+            reqConfig.timeoutIntervalForResource = 35
+            let reqSession = URLSession(configuration: reqConfig, delegate: boundedDelegate, delegateQueue: nil)
+            defer { reqSession.finishTasksAndInvalidate() }
+
             let data: Data
             let response: URLResponse
             do {
-                (data, response) = try await session.data(for: request, delegate: redirectDelegate)
+                (data, response) = try await boundedDelegate.fetch(session: reqSession, request: request)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
+                if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                    throw CancellationError()
+                }
                 if let blockReason = redirectDelegate.securityBlockReason {
                     throw makeError(blockReason, code: 403)
                 }
@@ -1826,11 +2223,22 @@ final class SubscriptionService: ObservableObject {
                 kSecAttrService as String: Self.hwidKeychainService,
                 kSecAttrAccount as String: Self.hwidKeychainAccount,
             ]
-            SecItemDelete(base as CFDictionary)
-            var addQuery = base
-            addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            SecItemAdd(addQuery as CFDictionary, nil)
+            let updateAttrs: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            ]
+            let updateStatus = SecItemUpdate(base as CFDictionary, updateAttrs as CFDictionary)
+            if updateStatus == errSecItemNotFound {
+                var addQuery = base
+                addQuery[kSecValueData as String] = data
+                addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+                if addStatus != errSecSuccess {
+                    return ""
+                }
+            } else if updateStatus != errSecSuccess {
+                return ""
+            }
         }
         return generated
     }

@@ -76,8 +76,17 @@ public final class SharedContainerStore: Sendable {
     public let isUsingAppGroup: Bool
     public let provisioningProfile: ProvisioningProfileInfo
 
+    private struct GeoCacheState: Sendable {
+        var geoIPSize: Int64?
+        var geoIPMTime: Date?
+        var geoSiteSize: Int64?
+        var geoSiteMTime: Date?
+        var cachedGeoAvailability: XrayConfigGenerator.GeoAssetAvailability?
+    }
+
     private let usesOverrideDirectory: Bool
     private let lock = OSAllocatedUnfairLock()
+    private let geoCacheLock = OSAllocatedUnfairLock<GeoCacheState>(initialState: GeoCacheState())
 
     public init(
         baseBundleIdentifier: String? = nil,
@@ -187,16 +196,32 @@ public final class SharedContainerStore: Sendable {
     }
 
     public var geoAssetAvailability: XrayConfigGenerator.GeoAssetAvailability {
-        lock.withLock {
+        geoCacheLock.withLock { state in
             let fileManager = FileManager.default
-            let hasGeoIP = Self.nonEmptyFileExists(at: geoIPURL, fileManager: fileManager)
-            let hasGeoSite = Self.nonEmptyFileExists(at: geoSiteURL, fileManager: fileManager)
+            let ipMeta = Self.fileStat(at: geoIPURL, fileManager: fileManager)
+            let siteMeta = Self.fileStat(at: geoSiteURL, fileManager: fileManager)
+            if let cached = state.cachedGeoAvailability,
+               state.geoIPSize == ipMeta?.size,
+               state.geoIPMTime == ipMeta?.mtime,
+               state.geoSiteSize == siteMeta?.size,
+               state.geoSiteMTime == siteMeta?.mtime
+            {
+                return cached
+            }
+            let hasGeoIP = (ipMeta?.size ?? 0) > 0
+            let hasGeoSite = (siteMeta?.size ?? 0) > 0
             let codes = hasGeoIP ? Self.scanGeoIPCountryCodes(at: geoIPURL) : nil
-            return XrayConfigGenerator.GeoAssetAvailability(
+            let result = XrayConfigGenerator.GeoAssetAvailability(
                 hasGeoIP: hasGeoIP,
                 hasGeoSite: hasGeoSite,
                 geoIPCountryCodes: codes
             )
+            state.geoIPSize = ipMeta?.size
+            state.geoIPMTime = ipMeta?.mtime
+            state.geoSiteSize = siteMeta?.size
+            state.geoSiteMTime = siteMeta?.mtime
+            state.cachedGeoAvailability = result
+            return result
         }
     }
 
@@ -235,6 +260,10 @@ public final class SharedContainerStore: Sendable {
 
     public var tunnelCrashLogURL: URL {
         workingDirectory.appendingPathComponent("CrashReport-tunnel.log")
+    }
+
+    public var tunnelStartupHistoryURL: URL {
+        baseDirectory.appendingPathComponent("tunnel_startup_history.json")
     }
 
     public var widgetStatusURL: URL {
@@ -309,22 +338,35 @@ public final class SharedContainerStore: Sendable {
 
     // MARK: - IPC Secret (Shared Keychain Access Group + 0o600 File Fallback)
 
+    private enum KeychainReadResult {
+        case found(Data)
+        case notFound
+        case unavailable(Int32)
+    }
+
+    private struct TunnelStartupHistory: Codable, Sendable {
+        var uncleanStartTimestamps: [Date]
+        var lastStartWasCleanlyStopped: Bool
+    }
+
     public func loadOrCreateIPCSecret() -> String {
         lock.withLock {
             // 1. Prefer shared Keychain Access Group on entitled iOS builds
-            if let keychainData = readSharedKeychainItemLocked(service: ipcKeychainService, account: "ipc_secret_v1"),
+            let kcResult = readSharedKeychainItemLocked(service: ipcKeychainService, account: "ipc_secret_v1")
+            if case .found(let keychainData) = kcResult,
                let text = String(data: keychainData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
                text.count >= 32
             {
                 return text
             }
 
-            // 2. Check legacy/fallback file and perform one-time migration into Keychain when available
+            // 2. Check legacy/fallback file and perform non-destructive migration into Keychain when available
             if let data = coordinatedRead(from: ipcSecretURL),
                let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
                text.count >= 32
             {
-                if let utf8 = text.data(using: .utf8),
+                if case .notFound = kcResult,
+                   let utf8 = text.data(using: .utf8),
                    writeSharedKeychainItemLocked(utf8, service: ipcKeychainService, account: "ipc_secret_v1")
                 {
                     coordinatedRemove(at: ipcSecretURL)
@@ -332,10 +374,13 @@ public final class SharedContainerStore: Sendable {
                 return text
             }
 
-            // 3. Generate new random secret
+            // 3. Generate new random secret (never overwrite Keychain if temporarily unavailable)
             let generated = Self.generateRandomSecret()
             if let data = generated.data(using: .utf8) {
-                if writeSharedKeychainItemLocked(data, service: ipcKeychainService, account: "ipc_secret_v1") {
+                if case .unavailable = kcResult {
+                    try? ensureDirectoryLocked(baseDirectory)
+                    try? coordinatedWrite(data, to: ipcSecretURL)
+                } else if writeSharedKeychainItemLocked(data, service: ipcKeychainService, account: "ipc_secret_v1") {
                     coordinatedRemove(at: ipcSecretURL)
                 } else {
                     try? ensureDirectoryLocked(baseDirectory)
@@ -356,6 +401,34 @@ public final class SharedContainerStore: Sendable {
                 try? ensureDirectoryLocked(baseDirectory)
                 try? coordinatedWrite(data, to: ipcSecretURL)
             }
+        }
+    }
+
+    /// Lazily migrates fallback file secrets (`ipc_secret.key`, `.at_rest.key`) into shared App Group Keychain
+    /// without removing fallback files until Keychain writes are confirmed successful.
+    @discardableResult
+    public func migrateSecretsToKeychainIfNeeded() -> Bool {
+        lock.withLock {
+            var migratedAny = false
+            if case .notFound = readSharedKeychainItemLocked(service: ipcKeychainService, account: "ipc_secret_v1"),
+               let data = coordinatedRead(from: ipcSecretURL),
+               let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               text.count >= 32,
+               let utf8 = text.data(using: .utf8),
+               writeSharedKeychainItemLocked(utf8, service: ipcKeychainService, account: "ipc_secret_v1")
+            {
+                coordinatedRemove(at: ipcSecretURL)
+                migratedAny = true
+            }
+            if case .notFound = readSharedKeychainItemLocked(service: atRestKeychainService, account: "v1"),
+               let fileData = coordinatedRead(from: atRestKeyURL),
+               let keyData = Self.extract32ByteKey(from: fileData),
+               writeSharedKeychainItemLocked(keyData, service: atRestKeychainService, account: "v1")
+            {
+                coordinatedRemove(at: atRestKeyURL)
+                migratedAny = true
+            }
+            return migratedAny
         }
     }
 
@@ -442,7 +515,7 @@ public final class SharedContainerStore: Sendable {
         }
     }
 
-    // MARK: - Tunnel Errors & Crash Logs
+    // MARK: - Tunnel Errors, Crash Logs & Crash-Loop Circuit Breaker
 
     public func saveLastTunnelError(_ message: String) {
         lock.withLock {
@@ -474,13 +547,78 @@ public final class SharedContainerStore: Sendable {
 
     public func loadCrashReportTail(maxBytes: Int = 8192) -> String? {
         lock.withLock {
-            guard let data = coordinatedRead(from: tunnelCrashLogURL), !data.isEmpty else {
-                return nil
+            guard maxBytes > 0 else { return nil }
+            var tailData: Data?
+            var coordinatorError: NSError?
+            var didRunAccessor = false
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(readingItemAt: tunnelCrashLogURL, options: [], error: &coordinatorError) { coordinatedURL in
+                didRunAccessor = true
+                tailData = Self.readFileTail(at: coordinatedURL, maxBytes: maxBytes)
             }
-            let slice = data.count > maxBytes ? data.suffix(maxBytes) : data[...]
-            let text = String(decoding: slice, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !didRunAccessor {
+                tailData = Self.readFileTail(at: tunnelCrashLogURL, maxBytes: maxBytes)
+            }
+            guard let data = tailData, !data.isEmpty else { return nil }
+            let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             return text.isEmpty ? nil : text
         }
+    }
+
+    private static func readFileTail(at url: URL, maxBytes: Int) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let endOffset = try? handle.seekToEnd(), endOffset > 0 else { return nil }
+        let readCount = min(endOffset, UInt64(maxBytes))
+        let startOffset = endOffset - readCount
+        guard (try? handle.seek(toOffset: startOffset)) != nil else { return nil }
+        return try? handle.read(upToCount: Int(readCount))
+    }
+
+    /// Records a Packet Tunnel startup attempt and returns `true` when at least `maxCrashes`
+    /// unclean starts occurred within `windowSeconds` (default: 3 crashes within 60 seconds).
+    @discardableResult
+    public func recordTunnelStartupAndCheckCrashLoop(
+        now: Date = Date(),
+        windowSeconds: TimeInterval = 60,
+        maxCrashes: Int = 3
+    ) -> Bool {
+        lock.withLock {
+            let cutoff = now.addingTimeInterval(-max(1, windowSeconds))
+            var history = loadTunnelStartupHistoryLocked()
+            // Keep only timestamps inside the rolling window.
+            history.uncleanStartTimestamps = history.uncleanStartTimestamps.filter { $0 >= cutoff && $0 <= now.addingTimeInterval(5) }
+            history.uncleanStartTimestamps.append(now)
+            history.lastStartWasCleanlyStopped = false
+
+            let tripped = history.uncleanStartTimestamps.count >= max(1, maxCrashes)
+            try? ensureDirectoryLocked(baseDirectory)
+            if let data = try? Self.makeEncoder(pretty: false).encode(history) {
+                try? coordinatedWrite(data, to: tunnelStartupHistoryURL)
+            }
+            return tripped
+        }
+    }
+
+    /// Marks the active tunnel session as cleanly stopped so it is not counted toward crash-loop trips.
+    public func markTunnelCleanShutdown() {
+        lock.withLock {
+            var history = TunnelStartupHistory(uncleanStartTimestamps: [], lastStartWasCleanlyStopped: true)
+            history.lastStartWasCleanlyStopped = true
+            try? ensureDirectoryLocked(baseDirectory)
+            if let data = try? Self.makeEncoder(pretty: false).encode(history) {
+                try? coordinatedWrite(data, to: tunnelStartupHistoryURL)
+            }
+        }
+    }
+
+    private func loadTunnelStartupHistoryLocked() -> TunnelStartupHistory {
+        guard let data = coordinatedRead(from: tunnelStartupHistoryURL),
+              let history = try? Self.makeDecoder().decode(TunnelStartupHistory.self, from: data)
+        else {
+            return TunnelStartupHistory(uncleanStartTimestamps: [], lastStartWasCleanlyStopped: true)
+        }
+        return history
     }
 
     // MARK: - Widget Status
@@ -546,7 +684,9 @@ public final class SharedContainerStore: Sendable {
         }
     }
 
-    // MARK: - Daily Traffic Analytics History (30-Day Rolling Window)
+    // MARK: - Daily Traffic Analytics History (30-Day Rolling Window, Gregorian Calendar)
+
+    private static let gregorianCalendar = Calendar(identifier: .gregorian)
 
     public func loadTrafficHistory() -> [DailyTrafficRecord] {
         lock.withLock {
@@ -569,9 +709,12 @@ public final class SharedContainerStore: Sendable {
             var records = loadTrafficHistoryLocked()
             let key = Self.formatDateKey(for: date)
             if let idx = records.firstIndex(where: { $0.dateKey == key }) {
-                records[idx].uplinkBytes = records[idx].uplinkBytes &+ up
-                records[idx].downlinkBytes = records[idx].downlinkBytes &+ down
-                records[idx].sessionSeconds = records[idx].sessionSeconds &+ secs
+                let (nextUp, upOverflow) = records[idx].uplinkBytes.addingReportingOverflow(up)
+                let (nextDown, downOverflow) = records[idx].downlinkBytes.addingReportingOverflow(down)
+                let (nextSecs, secsOverflow) = records[idx].sessionSeconds.addingReportingOverflow(secs)
+                records[idx].uplinkBytes = upOverflow ? Int64.max : nextUp
+                records[idx].downlinkBytes = downOverflow ? Int64.max : nextDown
+                records[idx].sessionSeconds = secsOverflow ? Int.max : nextSecs
             } else {
                 records.append(DailyTrafficRecord(
                     dateKey: key,
@@ -585,7 +728,7 @@ public final class SharedContainerStore: Sendable {
 
             let latestKey = records.last?.dateKey ?? key
             let referenceDate = Self.parseDateKey(latestKey) ?? date
-            if let cutoffDate = Calendar.current.date(byAdding: .day, value: -29, to: referenceDate) {
+            if let cutoffDate = Self.gregorianCalendar.date(byAdding: .day, value: -29, to: referenceDate) {
                 let cutoffKey = Self.formatDateKey(for: cutoffDate)
                 records = records.filter { $0.dateKey >= cutoffKey }
             }
@@ -616,7 +759,7 @@ public final class SharedContainerStore: Sendable {
     }
 
     private static func formatDateKey(for date: Date) -> String {
-        let comps = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        let comps = gregorianCalendar.dateComponents([.year, .month, .day], from: date)
         let year = comps.year ?? 1970
         let month = comps.month ?? 1
         let day = comps.day ?? 1
@@ -637,13 +780,13 @@ public final class SharedContainerStore: Sendable {
         comps.month = month
         comps.day = day
         comps.hour = 12
-        return Calendar.current.date(from: comps)
+        return gregorianCalendar.date(from: comps)
     }
 
     // MARK: - At-Rest AES-256-GCM Key & Envelope Helpers
 
     private func encryptAtRestLocked(_ plaintext: Data) throws -> Data {
-        let key = loadOrCreateAtRestKeyLocked()
+        let key = try loadOrCreateAtRestKeyLocked()
         let sealedBox = try AES.GCM.seal(plaintext, using: key)
         guard let combined = sealedBox.combined else {
             throw NSError(domain: "SharedContainerStore", code: 3, userInfo: [
@@ -658,10 +801,13 @@ public final class SharedContainerStore: Sendable {
         guard let envelope = try? JSONDecoder().decode(AtRestEncryptedEnvelope.self, from: rawData),
               !envelope.xenz_enc_v1.isEmpty
         else {
-            // Transparent legacy plaintext backward compatibility
+            // Transparent legacy plaintext backward compatibility (reject empty xenz_enc_v1 envelope)
+            if (try? JSONDecoder().decode(AtRestEncryptedEnvelope.self, from: rawData)) != nil {
+                return nil
+            }
             return rawData
         }
-        guard let key = loadExistingAtRestKeyLocked(),
+        guard let key = loadExistingAtRestKeyLocked().key,
               let combined = Data(base64Encoded: envelope.xenz_enc_v1),
               let sealedBox = try? AES.GCM.SealedBox(combined: combined),
               let plaintext = try? AES.GCM.open(sealedBox, using: key)
@@ -671,11 +817,20 @@ public final class SharedContainerStore: Sendable {
         return plaintext
     }
 
-    private func loadExistingAtRestKeyLocked() -> SymmetricKey? {
-        if let keychainData = readSharedKeychainItemLocked(service: atRestKeychainService, account: "v1"),
-           keychainData.count == 32
-        {
-            return SymmetricKey(data: keychainData)
+    private func loadExistingAtRestKeyLocked() -> (key: SymmetricKey?, keychainUnavailable: Int32?) {
+        let kcResult = readSharedKeychainItemLocked(service: atRestKeychainService, account: "v1")
+        switch kcResult {
+        case .found(let keychainData) where keychainData.count == 32:
+            return (SymmetricKey(data: keychainData), nil)
+        case .unavailable(let status):
+            if let fileData = coordinatedRead(from: atRestKeyURL),
+               let keyData = Self.extract32ByteKey(from: fileData)
+            {
+                return (SymmetricKey(data: keyData), nil)
+            }
+            return (nil, status)
+        case .found, .notFound:
+            break
         }
         if let fileData = coordinatedRead(from: atRestKeyURL),
            let keyData = Self.extract32ByteKey(from: fileData)
@@ -683,21 +838,28 @@ public final class SharedContainerStore: Sendable {
             if writeSharedKeychainItemLocked(keyData, service: atRestKeychainService, account: "v1") {
                 coordinatedRemove(at: atRestKeyURL)
             }
-            return SymmetricKey(data: keyData)
+            return (SymmetricKey(data: keyData), nil)
         }
-        return nil
+        return (nil, nil)
     }
 
-    private func loadOrCreateAtRestKeyLocked() -> SymmetricKey {
-        if let existing = loadExistingAtRestKeyLocked() {
-            return existing
+    private func loadOrCreateAtRestKeyLocked() throws -> SymmetricKey {
+        let existing = loadExistingAtRestKeyLocked()
+        if let key = existing.key {
+            return key
+        }
+        // Refuse to generate a brand-new key if Keychain is temporarily unavailable (prevents permanent data loss!).
+        if let status = existing.keychainUnavailable {
+            throw NSError(domain: "SharedContainerStore", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Keychain is temporarily unavailable (OSStatus \(status)). Refusing to overwrite existing encryption key.",
+            ])
         }
         let keyData = Data(Self.randomBytes(count: 32))
         if writeSharedKeychainItemLocked(keyData, service: atRestKeychainService, account: "v1") {
             coordinatedRemove(at: atRestKeyURL)
         } else {
-            try? ensureDirectoryLocked(baseDirectory)
-            try? coordinatedWrite(keyData, to: atRestKeyURL)
+            try ensureDirectoryLocked(baseDirectory)
+            try coordinatedWrite(keyData, to: atRestKeyURL)
         }
         return SymmetricKey(data: keyData)
     }
@@ -718,10 +880,16 @@ public final class SharedContainerStore: Sendable {
     // MARK: - Shared Keychain Access Group Helpers (App Store + TrollStore Safe)
 
     private var explicitSharedKeychainAccessGroup: String? {
-        provisioningProfile.keychainAccessGroups.first { group in
-            let trimmed = group.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !trimmed.isEmpty && !trimmed.contains("$(")
+        let candidates = provisioningProfile.keychainAccessGroups
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.contains("$(") && !$0.contains("*") }
+        if let exactShared = candidates.first(where: { $0.hasSuffix(".\(baseBundleIdentifier).shared") }) {
+            return exactShared
         }
+        if let anyShared = candidates.first(where: { $0.hasSuffix(".shared") }) {
+            return anyShared
+        }
+        return candidates.first
     }
 
     private func isExpectedSharedKeychainGroup(_ rawGroup: String?) -> Bool {
@@ -734,9 +902,9 @@ public final class SharedContainerStore: Sendable {
         return group.hasSuffix(".\(baseBundleIdentifier).shared") || group.hasSuffix(".shared")
     }
 
-    private func readSharedKeychainItemLocked(service: String, account: String) -> Data? {
+    private func readSharedKeychainItemLocked(service: String, account: String) -> KeychainReadResult {
         #if os(iOS) && canImport(Security)
-        guard !usesOverrideDirectory else { return nil }
+        guard !usesOverrideDirectory else { return .notFound }
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -750,21 +918,26 @@ public final class SharedContainerStore: Sendable {
         }
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess,
-              let dict = result as? [String: Any],
+        if status == errSecItemNotFound {
+            return .notFound
+        }
+        guard status == errSecSuccess else {
+            return .unavailable(status)
+        }
+        guard let dict = result as? [String: Any],
               let data = dict[kSecValueData as String] as? Data
         else {
-            return nil
+            return .notFound
         }
         if explicitSharedKeychainAccessGroup == nil {
             let resolvedGroup = dict[kSecAttrAccessGroup as String] as? String
             guard isExpectedSharedKeychainGroup(resolvedGroup) else {
-                return nil
+                return .notFound
             }
         }
-        return data
+        return .found(data)
         #else
-        return nil
+        return .notFound
         #endif
     }
 
@@ -772,27 +945,32 @@ public final class SharedContainerStore: Sendable {
         #if os(iOS) && canImport(Security)
         guard !usesOverrideDirectory else { return false }
 
-        var deleteQuery: [String: Any] = [
+        var matchQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
         if let accessGroup = explicitSharedKeychainAccessGroup {
-            deleteQuery[kSecAttrAccessGroup as String] = accessGroup
+            matchQuery[kSecAttrAccessGroup as String] = accessGroup
         }
-        _ = SecItemDelete(deleteQuery as CFDictionary)
 
-        var addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+        // Prefer SecItemUpdate so existing secrets are never deleted before the new write succeeds.
+        let updateAttrs: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            kSecReturnAttributes as String: true,
         ]
-        if let accessGroup = explicitSharedKeychainAccessGroup {
-            addQuery[kSecAttrAccessGroup as String] = accessGroup
+        let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
         }
+        if updateStatus != errSecItemNotFound {
+            return false
+        }
+
+        var addQuery = matchQuery
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        addQuery[kSecReturnAttributes as String] = true
 
         var result: CFTypeRef?
         let status = SecItemAdd(addQuery as CFDictionary, &result)
@@ -805,7 +983,7 @@ public final class SharedContainerStore: Sendable {
         if explicitSharedKeychainAccessGroup == nil {
             let assignedGroup = (result as? [String: Any])?[kSecAttrAccessGroup as String] as? String
             if !isExpectedSharedKeychainGroup(assignedGroup) {
-                _ = SecItemDelete(deleteQuery as CFDictionary)
+                _ = SecItemDelete(matchQuery as CFDictionary)
                 return false
             }
         }
@@ -976,14 +1154,14 @@ public final class SharedContainerStore: Sendable {
 
     // MARK: - Geo Asset Inspection & Protobuf Validation
 
-    private static func nonEmptyFileExists(at url: URL, fileManager: FileManager) -> Bool {
+    private static func fileStat(at url: URL, fileManager: FileManager) -> (size: Int64, mtime: Date?)? {
         guard fileManager.fileExists(atPath: url.path),
               let attrs = try? fileManager.attributesOfItem(atPath: url.path),
               let size = attrs[.size] as? NSNumber
         else {
-            return false
+            return nil
         }
-        return size.int64Value > 0
+        return (size: size.int64Value, mtime: attrs[.modificationDate] as? Date)
     }
 
     /// Bounds-checked protobuf structural validator for Xray `geoip.dat` (`GeoIPList`) and `geosite.dat` (`GeoSiteList`).
@@ -1022,15 +1200,18 @@ public final class SharedContainerStore: Sendable {
             return nil
         }
         return data.withUnsafeBytes { rawBuffer -> (Set<String>, Int)? in
-            guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return nil }
             let count = rawBuffer.count
+            guard count > 0 else { return nil }
 
             func readVarint(_ idx: inout Int, limit: Int) -> UInt64? {
                 var value: UInt64 = 0
                 var shift: UInt64 = 0
                 while idx < limit {
-                    let byte = base[idx]
+                    let byte = rawBuffer[idx]
                     idx += 1
+                    if shift == 63 && byte > 1 {
+                        return nil
+                    }
                     value |= UInt64(byte & 0x7F) << shift
                     if (byte & 0x80) == 0 {
                         return value
@@ -1114,7 +1295,7 @@ public final class SharedContainerStore: Sendable {
                             }
                             let len = Int(strLen)
                             if (1...128).contains(len) {
-                                let slice = UnsafeBufferPointer(start: base.advanced(by: sub), count: len)
+                                let slice = UnsafeRawBufferPointer(rebasing: rawBuffer[sub..<(sub + len)])
                                 if slice.allSatisfy(isValidCodeByte) {
                                     let code = String(decoding: slice, as: UTF8.self).lowercased()
                                     codes.insert(code)

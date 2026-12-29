@@ -20,7 +20,7 @@ extension XrayConfigGenerator {
             "settings": [
                 "name": "utun0",
                 "mtu": effectiveTUNMTU(for: settings),
-                "userLevel": 0,
+                "userLevel": settings.gamingModeEnabled ? 1 : 0,
             ] as [String: Any],
             "sniffing": [
                 "enabled": true,
@@ -31,10 +31,15 @@ extension XrayConfigGenerator {
     }
 
     /// Builds the optional `mixed` (SOCKS5 + HTTP CONNECT) LAN Sharing inbound for Wi-Fi proxy sharing.
-    internal static func buildLANInbound(settings: VPNSettings) -> [String: Any] {
+    /// Returns `nil` when only one of username/password is provided so an open `0.0.0.0` proxy is never exposed accidentally.
+    internal static func buildLANInbound(settings: VPNSettings) -> [String: Any]? {
         let port = max(1024, min(65535, settings.lanSharingPort))
         let user = settings.lanSharingUsername.trimmingCharacters(in: .whitespacesAndNewlines)
         let pass = settings.lanSharingPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if user.isEmpty != pass.isEmpty {
+            return nil
+        }
 
         var inboundSettings: [String: Any] = [
             "udp": true,

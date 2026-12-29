@@ -10,7 +10,9 @@ extension XrayConfigGenerator {
         bypassDomains: [String],
         enabledCustomRules: [CustomRoutingRule],
         speedtestDomains: [String],
-        geoAssets: GeoAssetAvailability
+        geoAssets: GeoAssetAvailability,
+        networkHasIPv4: Bool = true,
+        warpNodeTag: String? = nil
     ) -> [String: Any] {
         func applyProxyTarget(to rule: inout [String: Any]) {
             if useBalancer {
@@ -20,11 +22,12 @@ extension XrayConfigGenerator {
             }
         }
 
-        // 1. Port 53 DNS hijack from tun-in -> dns-out
+        // (1) Port 53 UDP-only DNS hijack from tun-in -> dns-out
         var rules: [[String: Any]] = [
             [
                 "ruleTag": "dns-hijack",
                 "inboundTag": ["tun-in"],
+                "network": "udp",
                 "port": "53",
                 "outboundTag": "dns-out",
             ],
@@ -43,100 +46,43 @@ extension XrayConfigGenerator {
             ]
         }
 
-        // 2. Route remote DNS queries through the active proxy / balancer
+        // (2) Route remote DNS queries (including speedtest & allowlist unfiltered DoH) through the active proxy / balancer
+        var dnsInboundTags = ["dns-remote"]
+        let protectedRemoteDomains = deduplicated(
+            ((settings.adBlockEnabled || useFakeIP) ? speedtestDomains : [])
+                + AdBlockRules.exitIPProbeDomains
+        )
+        if !protectedRemoteDomains.isEmpty {
+            dnsInboundTags.append("dns-speedtest")
+        }
+        let allowlistDomains = deduplicated(settings.adBlockAllowlist.compactMap { AdBlockRules.normalizeDomain($0) })
+        if !allowlistDomains.isEmpty {
+            dnsInboundTags.append("dns-allowlist")
+        }
         var dnsRemoteRule: [String: Any] = [
             "ruleTag": "dns-remote-proxy",
-            "inboundTag": ["dns-remote"],
+            "inboundTag": dnsInboundTags,
         ]
         applyProxyTarget(to: &dnsRemoteRule)
         rules.append(dnsRemoteRule)
 
-        // 3. NTP direct bypass so clock sync never stalls TLS handshakes
+        // (3) LAN bypass (RFC1918 + IPv6 ULA/link-local/loopback/multicast) so AirDrop/AirPlay/mDNS keep working
+        if settings.bypassLAN {
+            rules.append([
+                "ruleTag": "lan-bypass",
+                "ip": privateNetworkCIDRs,
+                "outboundTag": "direct",
+            ])
+        }
+
+        // (4) NTP direct bypass so clock sync never stalls TLS handshakes
         rules.append([
             "ruleTag": "ntp-direct",
             "port": "123",
             "outboundTag": "direct",
         ])
 
-        // 4. Optional QUIC block (forces HTTP/2 / TLS over TCP for stability & lower battery drain)
-        if settings.blockQUIC {
-            rules.append([
-                "ruleTag": "block-quic",
-                "protocol": ["quic"],
-                "outboundTag": "block",
-            ])
-        }
-
-        // 4b. IPv6 leak block when IPv6 tunnel is disabled (active in both Rule and Global modes)
-        if !settings.enableIPv6 && settings.blockIPv6Leaks {
-            rules.append([
-                "ruleTag": "block-ipv6-leak",
-                "ip": ["::/0"],
-                "outboundTag": "block",
-            ])
-        }
-
-        // 5. Custom block rules
-        for (index, rule) in enabledCustomRules.enumerated() where rule.action == .block {
-            if let built = buildCustomRoutingRule(
-                rule,
-                ruleTag: "custom-block-\(index)",
-                activeNodeTag: activeNodeTag,
-                useBalancer: useBalancer
-            ) {
-                rules.append(built)
-            }
-        }
-
-        // 5b. Per-service group block overrides (active in both Rule and Global modes)
-        for group in ServiceRoutingGroup.allCases {
-            guard settings.serviceRoutingOverrides[group.rawValue] == .block else { continue }
-            let domains = deduplicated(group.domains.compactMap { formatXrayDomainSuffix($0) })
-            if !domains.isEmpty {
-                rules.append([
-                    "ruleTag": "service-\(group.rawValue)-block",
-                    "domain": domains,
-                    "outboundTag": "block",
-                ])
-            }
-        }
-
-        // 5c. Remote rule-set block subscriptions (active in both Rule and Global modes)
-        for (index, ruleSet) in settings.remoteRuleSets.enumerated() where ruleSet.enabled && ruleSet.action == .block {
-            rules.append(contentsOf: buildRemoteRuleSetRules(
-                ruleSet,
-                index: index,
-                activeNodeTag: activeNodeTag,
-                useBalancer: useBalancer,
-                geoAssets: geoAssets
-            ))
-        }
-
-        // 6. Speedtest / Apple Mensura allowlist (before AdBlock)
-        if settings.adBlockEnabled && !speedtestDomains.isEmpty {
-            var speedtestRule: [String: Any] = [
-                "ruleTag": "speedtest-allow",
-                "domain": speedtestDomains.map { "domain:\($0)" },
-            ]
-            applyProxyTarget(to: &speedtestRule)
-            rules.append(speedtestRule)
-        }
-
-        // 7. AdBlock (conditional geosite:category-ads-all + always-on curated offline suffixes)
-        if settings.adBlockEnabled {
-            var adDomains: [String] = []
-            if geoAssets.hasGeoSite {
-                adDomains.append("geosite:category-ads-all")
-            }
-            adDomains.append(contentsOf: AdBlockRules.domainSuffixes.map { "domain:\($0)" })
-            rules.append([
-                "ruleTag": "adblock",
-                "domain": deduplicated(adDomains),
-                "outboundTag": "block",
-            ])
-        }
-
-        // 8. Apple Software Update, System Services, and APNs Push Fast-Lane bypass (active in both Rule and Global modes)
+        // (5)-(7) Apple Software Update, System Services, and APNs Push Fast-Lane bypass (active in both Rule and Global modes)
         if settings.bypassAPNs {
             rules.append([
                 "ruleTag": "apple-ota-apns",
@@ -160,7 +106,49 @@ extension XrayConfigGenerator {
             ])
         }
 
-        // 9. Rule-mode split tunneling (custom direct/proxy rules, service groups, remote rule-sets, offline LAN CIDRs, custom bypass, regional bypass)
+        // (8) Unified user AdBlock allowlist bypass (routes allowlisted domains to intended outbound above AdBlock)
+        if !allowlistDomains.isEmpty {
+            var directAllowlist: [String] = []
+            var proxyAllowlist: [String] = []
+            for domain in allowlistDomains {
+                if settings.routingMode == .rule && shouldRouteDomainDirect(domain, settings: settings, bypassDomains: bypassDomains) {
+                    directAllowlist.append("domain:\(domain)")
+                } else {
+                    proxyAllowlist.append("domain:\(domain)")
+                }
+            }
+            if !directAllowlist.isEmpty {
+                rules.append([
+                    "ruleTag": "allowlist-bypass-direct",
+                    "domain": directAllowlist,
+                    "outboundTag": "direct",
+                ])
+            }
+            if !proxyAllowlist.isEmpty {
+                var proxyRule: [String: Any] = [
+                    "ruleTag": "allowlist-bypass",
+                    "domain": proxyAllowlist,
+                ]
+                applyProxyTarget(to: &proxyRule)
+                rules.append(proxyRule)
+            }
+        }
+
+        // (9) Speedtest / Apple Mensura / Exit-IP probes allowlist (above AdBlock and regional bypass)
+        var protectedProxyDomains = AdBlockRules.exitIPProbeDomains
+        if settings.adBlockEnabled && !speedtestDomains.isEmpty {
+            protectedProxyDomains = deduplicated(speedtestDomains + protectedProxyDomains)
+        }
+        if !protectedProxyDomains.isEmpty {
+            var speedtestRule: [String: Any] = [
+                "ruleTag": "speedtest-allow",
+                "domain": protectedProxyDomains.map { "domain:\($0)" },
+            ]
+            applyProxyTarget(to: &speedtestRule)
+            rules.append(speedtestRule)
+        }
+
+        // (10) Custom rules, service overrides, remote rule-sets, AdBlock (compact suffixes only — no geosite:category-ads-all), custom bypass
         if settings.routingMode == .rule {
             for (index, rule) in enabledCustomRules.enumerated() where rule.action != .block {
                 let prefix = rule.action == .direct ? "custom-direct" : "custom-proxy"
@@ -173,7 +161,53 @@ extension XrayConfigGenerator {
                     rules.append(built)
                 }
             }
+        }
 
+        for (index, rule) in enabledCustomRules.enumerated() where rule.action == .block {
+            if let built = buildCustomRoutingRule(
+                rule,
+                ruleTag: "custom-block-\(index)",
+                activeNodeTag: activeNodeTag,
+                useBalancer: useBalancer
+            ) {
+                rules.append(built)
+            }
+        }
+
+        for group in ServiceRoutingGroup.allCases {
+            guard settings.serviceRoutingOverrides[group.rawValue] == .block else { continue }
+            let domains = deduplicated(group.domains.compactMap { formatXrayDomainSuffix($0) })
+            if !domains.isEmpty {
+                rules.append([
+                    "ruleTag": "service-\(group.rawValue)-block",
+                    "domain": domains,
+                    "outboundTag": "block",
+                ])
+            }
+        }
+
+        for (index, ruleSet) in settings.remoteRuleSets.enumerated() where ruleSet.enabled && ruleSet.action == .block {
+            rules.append(contentsOf: buildRemoteRuleSetRules(
+                ruleSet,
+                index: index,
+                activeNodeTag: activeNodeTag,
+                useBalancer: useBalancer,
+                geoAssets: geoAssets
+            ))
+        }
+
+        if settings.adBlockEnabled {
+            let effectiveAds = AdBlockRules.effectiveDomainSuffixes(excluding: settings.adBlockAllowlist)
+            if !effectiveAds.isEmpty {
+                rules.append([
+                    "ruleTag": "adblock",
+                    "domain": effectiveAds.map { "domain:\($0)" },
+                    "outboundTag": "block",
+                ])
+            }
+        }
+
+        if settings.routingMode == .rule {
             for group in ServiceRoutingGroup.allCases {
                 guard let action = settings.serviceRoutingOverrides[group.rawValue],
                       action == .direct || action == .proxy
@@ -204,14 +238,6 @@ extension XrayConfigGenerator {
                 ))
             }
 
-            if settings.bypassLAN {
-                rules.append([
-                    "ruleTag": "lan-bypass",
-                    "ip": privateNetworkCIDRs,
-                    "outboundTag": "direct",
-                ])
-            }
-
             let formattedBypass = deduplicated(bypassDomains.compactMap { formatXrayDomainSuffix($0) })
             if !formattedBypass.isEmpty {
                 rules.append([
@@ -221,6 +247,7 @@ extension XrayConfigGenerator {
                 ])
             }
 
+            // (11) Regional domain & static CIDR / geoip bypass (above block-ipv6-leak so dual-stack .kh works)
             if settings.regionalBypass != .none {
                 let code = settings.regionalBypass.rawValue
                 var regionalDomains: [String] = []
@@ -245,7 +272,14 @@ extension XrayConfigGenerator {
                         "outboundTag": "direct",
                     ])
                 }
-                if geoAssets.supportsGeoIP(countryCode: code) {
+                let staticCIDRs = settings.regionalBypass.staticRegionalIPv4CIDRs
+                if !staticCIDRs.isEmpty {
+                    rules.append([
+                        "ruleTag": "regional-\(code)-geoip",
+                        "ip": staticCIDRs,
+                        "outboundTag": "direct",
+                    ])
+                } else if geoAssets.supportsGeoIP(countryCode: code) {
                     rules.append([
                         "ruleTag": "regional-\(code)-geoip",
                         "ip": ["geoip:\(code)"],
@@ -255,7 +289,34 @@ extension XrayConfigGenerator {
             }
         }
 
-        // 10. Default proxy rule ("global-proxy" in Global mode so GoXrayBridge detects initialMode == "global")
+        // (12) Selective WARP routing (AI + Cloudflare CAPTCHA domains -> WARP outbound when enabled)
+        if settings.warpSelectiveMode, let warpNodeTag, !warpNodeTag.isEmpty {
+            rules.append([
+                "ruleTag": "selective-warp",
+                "domain": selectiveWARPDomains.map { "domain:\($0)" },
+                "outboundTag": warpNodeTag,
+            ])
+        }
+
+        // (13) IPv6 leak block when IPv6 tunnel is disabled AND the active network has IPv4
+        if !settings.enableIPv6 && settings.blockIPv6Leaks && networkHasIPv4 {
+            rules.append([
+                "ruleTag": "block-ipv6-leak",
+                "ip": ["::/0"],
+                "outboundTag": "block",
+            ])
+        }
+
+        // (14) Optional QUIC block (placed AFTER LAN & Apple bypasses)
+        if settings.blockQUIC {
+            rules.append([
+                "ruleTag": "block-quic",
+                "protocol": ["quic"],
+                "outboundTag": "block",
+            ])
+        }
+
+        // (15) Default proxy rule ("global-proxy" in Global mode so GoXrayBridge detects initialMode == "global")
         var defaultRule: [String: Any] = [
             "ruleTag": settings.routingMode == .global ? "global-proxy" : "default-proxy",
             "network": "tcp,udp",
@@ -263,9 +324,8 @@ extension XrayConfigGenerator {
         applyProxyTarget(to: &defaultRule)
         rules.append(defaultRule)
 
-        let domainStrategy = (settings.routingMode == .rule && !useFakeIP) ? "IPIfNonMatch" : "AsIs"
         var routing: [String: Any] = [
-            "domainStrategy": domainStrategy,
+            "domainStrategy": "IPIfNonMatch",
             "rules": rules,
         ]
 
@@ -283,6 +343,32 @@ extension XrayConfigGenerator {
         }
 
         return routing
+    }
+
+    internal static func shouldRouteDomainDirect(
+        _ domain: String,
+        settings: VPNSettings,
+        bypassDomains: [String]
+    ) -> Bool {
+        if AdBlockRules.isDomainAllowlisted(domain, allowlist: bypassDomains) {
+            return true
+        }
+        if settings.regionalBypass != .none {
+            if let tld = settings.regionalBypass.countryTLDSuffix,
+               AdBlockRules.isDomainAllowlisted(domain, allowlist: [tld])
+            {
+                return true
+            }
+            if AdBlockRules.isDomainAllowlisted(domain, allowlist: settings.regionalBypass.curatedBypassDomains) {
+                return true
+            }
+        }
+        for group in ServiceRoutingGroup.allCases where settings.serviceRoutingOverrides[group.rawValue] == .direct {
+            if AdBlockRules.isDomainAllowlisted(domain, allowlist: group.domains) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func buildRemoteRuleSetRules(
@@ -369,10 +455,7 @@ extension XrayConfigGenerator {
     }
 
     internal static func formatXrayDomainSuffix(_ raw: String) -> String? {
-        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        guard !cleaned.isEmpty else { return nil }
+        guard let cleaned = AdBlockRules.normalizeDomain(raw) else { return nil }
         return "domain:\(cleaned)"
     }
 
@@ -381,6 +464,7 @@ extension XrayConfigGenerator {
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("geosite:") {
             let payload = String(trimmed.dropFirst("geosite:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if payload == "category-ads-all" { return nil }
             return (geoAssets.hasGeoSite && !payload.isEmpty) ? "geosite:\(payload)" : nil
         }
         for prefix in ["full:", "domain:", "keyword:", "regexp:"] {
@@ -397,11 +481,12 @@ extension XrayConfigGenerator {
         guard !trimmed.isEmpty else { return nil }
         switch matchType {
         case .domain:
-            let cleaned = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            return cleaned.isEmpty ? nil : "full:\(cleaned)"
+            guard let cleaned = AdBlockRules.normalizeDomain(trimmed) else { return nil }
+            return "full:\(cleaned)"
         case .domainSuffix:
             return formatXrayDomainSuffix(trimmed)
         case .domainKeyword:
+            guard !trimmed.contains(where: { $0.isWhitespace }) else { return nil }
             return "keyword:\(trimmed)"
         case .ipCIDR:
             return nil

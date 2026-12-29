@@ -1,10 +1,10 @@
-# XenZVPN (`XenZVPN.ipa`) — v2.1.0 (Build 17)
+# XenZVPN (`XenZVPN.ipa`) — v2.1.1 (Build 18)
 
 Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict concurrency) powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension — featuring kernel-level Apple APNs push reliability, Anti-DPI `finalmask`, Live DNS Query Inspector, Share Extension import, 30-day Traffic Analytics, Khmer & Chinese localization, adaptive Light/Dark themes, and hardened zero-trust local IPC & encryption.
 
 ---
 
-## What's New in v2.1.0 (Build 17)
+## What's New in v2.1.1 (Build 18)
 
 ### 1. Core Reliability & Push Notifications
 - **Unbreakable Apple Push (APNs) & OTA Bypass**: Kernel-level `NEIPv4Settings`/`NEIPv6Settings` `excludedRoutes` (`17.0.0.0/8` + Apple APNs IPv6 CIDRs), `NEVPNProtocol.excludeAPNs`, Xray routing bypass for ports `2197,5223`, `10-minute` (`connIdle: 600`) persistent socket keepalive, and Global-mode rule preservation so push notifications arrive reliably in both Rule and Global modes.
@@ -53,7 +53,7 @@ Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict c
 
 ## Getting `XenZVPN.ipa` (GitHub Actions)
 
-Every push, pull request, and manual dispatch runs `.github/workflows/build-ipa.yml` on `macos-15`:
+Every push, pull request, and manual dispatch runs `.github/workflows/build-ipa.yml` on `macos-15-intel`:
 
 1. Selects the newest stable Xcode installation.
 2. Runs Go bridge unit & race tests (`cd GoXrayBridge && go test -v -race ./...`) on **Go 1.27.5**.
@@ -99,7 +99,7 @@ swift test --package-path Packages/XenZCore
 ## Repository Layout
 
 ```text
-Config/Base.xcconfig                     # Bundle ID, App Group, v2.1.0 / Build 17, Swift 6.0 complete concurrency
+Config/Base.xcconfig                     # Bundle ID, App Group, v2.1.1 / Build 18, Swift 6.0 complete concurrency
 Config/AppStore.xcconfig                 # App Store override (APP_STORE flag + XenZVPN-AppStore.entitlements)
 project.yml                              # XcodeGen spec (XenZVPN, XenZVPNTunnel, XenZVPNWidget, XenZVPNShare + 4 PrivacyInfo.xcprivacy)
 GoXrayBridge/                            # Zero-fork Go Xray-core v26.12.22 bridge (IPC hardening, DNS inspector, TestNode, runtime/metrics)

@@ -9,6 +9,8 @@ final class ICloudSyncService: ObservableObject {
         case noSnapshotFound
         case corruptedSnapshot
         case compressionFailed
+        case syncInProgress
+        case synchronizeFailed
 
         var errorDescription: String? {
             switch self {
@@ -24,6 +26,10 @@ final class ICloudSyncService: ObservableObject {
                 return "The encrypted iCloud snapshot could not be decoded."
             case .compressionFailed:
                 return "Failed to compress snapshot for iCloud sync."
+            case .syncInProgress:
+                return "An iCloud sync operation is already in progress. Please wait a moment and try again."
+            case .synchronizeFailed:
+                return "Could not queue snapshot with iCloud Key-Value Store. Verify iCloud is signed in and has available quota."
             }
         }
     }
@@ -52,18 +58,18 @@ final class ICloudSyncService: ObservableObject {
         guard entitled else { return }
 
         let kvStore = NSUbiquitousKeyValueStore.default
-        kvStore.synchronize()
-        refreshMetadata()
+        _ = kvStore.synchronize()
+        refreshMetadata(synchronizeFirst: false)
 
         externalChangeObserver = NotificationCenter.default.addObserver(
             forName: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
             object: kvStore,
             queue: .main
-        ) { @Sendable [weak self] _ in
+        ) { @Sendable [weak self] notification in
+            let reason = (notification.userInfo?[NSUbiquitousKeyValueStoreChangeReasonKey] as? NSNumber)?.intValue
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.refreshMetadata()
-                self.onExternalChange?()
+                self.handleExternalChange(reason: reason)
             }
         }
     }
@@ -74,7 +80,21 @@ final class ICloudSyncService: ObservableObject {
         }
     }
 
-    func refreshMetadata() {
+    private func handleExternalChange(reason: Int?) {
+        switch reason {
+        case NSUbiquitousKeyValueStoreQuotaViolationChange:
+            lastError = "iCloud Key-Value Store quota exceeded (1 MiB limit). Remove unused profiles or use .xenzbackup export."
+        case NSUbiquitousKeyValueStoreAccountChange:
+            lastSyncDate = nil
+            lastError = "iCloud account changed. Verify your encrypted snapshot before syncing."
+            refreshMetadata(synchronizeFirst: false)
+        default:
+            refreshMetadata(synchronizeFirst: false)
+            onExternalChange?()
+        }
+    }
+
+    func refreshMetadata(synchronizeFirst: Bool = true) {
         guard isAvailable else {
             hasRemoteSnapshot = false
             remoteSnapshotDate = nil
@@ -82,7 +102,9 @@ final class ICloudSyncService: ObservableObject {
             return
         }
         let kvStore = NSUbiquitousKeyValueStore.default
-        kvStore.synchronize()
+        if synchronizeFirst {
+            _ = kvStore.synchronize()
+        }
         if let data = kvStore.data(forKey: Self.snapshotKey), !data.isEmpty {
             hasRemoteSnapshot = true
             remoteSnapshotByteCount = data.count
@@ -105,7 +127,10 @@ final class ICloudSyncService: ObservableObject {
             lastError = SyncError.unavailable.localizedDescription
             throw SyncError.unavailable
         }
-        guard !isSyncing else { return }
+        guard !isSyncing else {
+            lastError = SyncError.syncInProgress.localizedDescription
+            throw SyncError.syncInProgress
+        }
         isSyncing = true
         lastError = nil
         defer { isSyncing = false }
@@ -138,7 +163,9 @@ final class ICloudSyncService: ObservableObject {
             let kvStore = NSUbiquitousKeyValueStore.default
             kvStore.set(encrypted, forKey: Self.snapshotKey)
             kvStore.set(now.timeIntervalSince1970, forKey: Self.updatedAtKey)
-            kvStore.synchronize()
+            guard kvStore.synchronize() else {
+                throw SyncError.synchronizeFailed
+            }
 
             lastSyncDate = now
             remoteSnapshotDate = now
@@ -156,13 +183,16 @@ final class ICloudSyncService: ObservableObject {
             lastError = SyncError.unavailable.localizedDescription
             throw SyncError.unavailable
         }
-        guard !isSyncing else { return nil }
+        guard !isSyncing else {
+            lastError = SyncError.syncInProgress.localizedDescription
+            throw SyncError.syncInProgress
+        }
         isSyncing = true
         lastError = nil
         defer { isSyncing = false }
 
         let kvStore = NSUbiquitousKeyValueStore.default
-        kvStore.synchronize()
+        _ = kvStore.synchronize()
         guard let encrypted = kvStore.data(forKey: Self.snapshotKey), !encrypted.isEmpty else {
             hasRemoteSnapshot = false
             remoteSnapshotDate = nil
@@ -195,7 +225,7 @@ final class ICloudSyncService: ObservableObject {
 
             let now = Date()
             lastSyncDate = now
-            refreshMetadata()
+            refreshMetadata(synchronizeFirst: false)
             return state
         } catch {
             lastError = error.localizedDescription
@@ -208,7 +238,7 @@ final class ICloudSyncService: ObservableObject {
         let kvStore = NSUbiquitousKeyValueStore.default
         kvStore.removeObject(forKey: Self.snapshotKey)
         kvStore.removeObject(forKey: Self.updatedAtKey)
-        kvStore.synchronize()
+        _ = kvStore.synchronize()
         hasRemoteSnapshot = false
         remoteSnapshotDate = nil
         remoteSnapshotByteCount = 0

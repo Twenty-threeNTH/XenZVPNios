@@ -18,6 +18,9 @@ struct OnboardingView: View {
     @State private var isInstallingProfile = false
     @State private var profileStatusMessage: String?
     @State private var profileError: String?
+    @State private var showVPNPrivacyConsent = false
+    @State private var pendingInsecureImport: (raw: String, source: ImportSource, url: String)?
+    @FocusState private var isImportFieldFocused: Bool
 
     private var hasAnyServer: Bool {
         !subscriptionService.allNodes.isEmpty
@@ -46,6 +49,7 @@ struct OnboardingView: View {
                     .padding(.horizontal, 20)
                     .padding(.vertical, 12)
                 }
+                .scrollDismissesKeyboard(.interactively)
 
                 footerNavigationBar
                     .padding(.horizontal, 20)
@@ -72,6 +76,7 @@ struct OnboardingView: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Skip") {
+                        isImportFieldFocused = false
                         completeOnboarding()
                     }
                     .font(.subheadline.weight(.medium))
@@ -84,10 +89,29 @@ struct OnboardingView: View {
                     importScannedCode(code)
                 }
             }
-            .onChange(of: vpnManager.status) { newStatus in
-                if newStatus == .connected {
-                    vpnManager.scheduleAutoVerifyIP(delayMs: 400)
+            .sheet(isPresented: $showVPNPrivacyConsent) {
+                VPNPrivacyConsentSheet {
+                    subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
+                    performInstallVPNProfile()
                 }
+            }
+            .alert(
+                "Unencrypted HTTP Subscription",
+                isPresented: Binding(
+                    get: { pendingInsecureImport != nil },
+                    set: { if !$0 { pendingInsecureImport = nil } }
+                )
+            ) {
+                Button("Cancel", role: .cancel) {
+                    pendingInsecureImport = nil
+                }
+                Button("Proceed Over HTTP", role: .destructive) {
+                    guard let pending = pendingInsecureImport else { return }
+                    pendingInsecureImport = nil
+                    performOnboardingImport(pending.raw, source: pending.source, allowInsecureHTTP: true)
+                }
+            } message: {
+                Text("This subscription uses cleartext http:// (\(pendingInsecureImport?.url ?? "http://")), which could be intercepted or modified in transit. Continue anyway?")
             }
         }
         .interactiveDismissDisabled(false)
@@ -191,6 +215,7 @@ struct OnboardingView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
+                    .focused($isImportFieldFocused)
                     .padding(12)
                     .background(XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(XenZTheme.cardBorder, lineWidth: 1))
@@ -460,7 +485,7 @@ struct OnboardingView: View {
                             ProgressView().tint(accent)
                         } else {
                             Button("Refresh") {
-                                Task { await vpnManager.checkExternalIP(force: true) }
+                                Task { await vpnManager.verifyExitIP(force: true) }
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(accent)
@@ -538,18 +563,8 @@ struct OnboardingView: View {
     private func importTypedLink() {
         let trimmed = importLink.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isWorkingStep1 else { return }
-        isWorkingStep1 = true
-        step1Error = nil
-        Task {
-            defer { isWorkingStep1 = false }
-            do {
-                try await subscriptionService.importUniversalInput(trimmed, customName: nil, source: .manualURL)
-                importLink = ""
-                withAnimation { currentStep = 1 }
-            } catch {
-                step1Error = error.localizedDescription
-            }
-        }
+        isImportFieldFocused = false
+        performOnboardingImport(trimmed, source: .manualURL, allowInsecureHTTP: false)
     }
 
     private func importFromClipboard() {
@@ -557,27 +572,36 @@ struct OnboardingView: View {
             step1Error = String(localized: "Clipboard is empty.")
             return
         }
-        isWorkingStep1 = true
-        step1Error = nil
-        Task {
-            defer { isWorkingStep1 = false }
-            do {
-                try await subscriptionService.importUniversalInput(text, customName: nil, source: .clipboard)
-                withAnimation { currentStep = 1 }
-            } catch {
-                step1Error = error.localizedDescription
-            }
-        }
+        isImportFieldFocused = false
+        performOnboardingImport(text, source: .clipboard, allowInsecureHTTP: false)
     }
 
     private func importScannedCode(_ code: String) {
+        isImportFieldFocused = false
+        performOnboardingImport(code, source: .qrCode, allowInsecureHTTP: false)
+    }
+
+    private func performOnboardingImport(_ raw: String, source: ImportSource, allowInsecureHTTP: Bool) {
         isWorkingStep1 = true
         step1Error = nil
         Task {
             defer { isWorkingStep1 = false }
             do {
-                try await subscriptionService.importUniversalInput(code, customName: nil, source: .qrCode)
+                try await subscriptionService.importUniversalInput(
+                    raw,
+                    customName: nil,
+                    source: source,
+                    allowInsecureHTTP: allowInsecureHTTP
+                )
+                if source == .manualURL {
+                    importLink = ""
+                }
                 withAnimation { currentStep = 1 }
+            } catch let secErr as SubscriptionSecurityError {
+                switch secErr {
+                case .insecureCleartextHTTP(let detectedURL):
+                    pendingInsecureImport = (raw: raw, source: source, url: detectedURL)
+                }
             } catch {
                 step1Error = error.localizedDescription
             }
@@ -607,6 +631,15 @@ struct OnboardingView: View {
     }
 
     private func installVPNProfile() {
+        guard !isInstallingProfile else { return }
+        if !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
+            showVPNPrivacyConsent = true
+            return
+        }
+        performInstallVPNProfile()
+    }
+
+    private func performInstallVPNProfile() {
         guard !isInstallingProfile else { return }
         isInstallingProfile = true
         profileError = nil

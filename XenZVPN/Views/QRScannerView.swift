@@ -1,11 +1,13 @@
 @preconcurrency import AVFoundation
 import CoreImage
+import ImageIO
 @preconcurrency import PhotosUI
 import SwiftUI
 import UIKit
 
 struct QRScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.xenZAccent) private var accent
     let onScan: (String) -> Void
 
@@ -14,6 +16,7 @@ struct QRScannerSheet: View {
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var isDecodingPhoto = false
     @State private var scanResetToken = 0
+    @State private var didDeliverScan = false
 
     var body: some View {
         NavigationStack {
@@ -32,8 +35,11 @@ struct QRScannerSheet: View {
                 #else
                 QRScannerRepresentable(
                     torchEnabled: $torchEnabled,
+                    isPaused: isDecodingPhoto || didDeliverScan || scenePhase != .active,
                     resetToken: scanResetToken
                 ) { code in
+                    guard !isDecodingPhoto, !didDeliverScan else { return }
+                    didDeliverScan = true
                     onScan(code)
                     dismiss()
                 } onError: { message in
@@ -131,6 +137,8 @@ struct QRScannerSheet: View {
             }
             isDecodingPhoto = false
             if let code = decoded, !code.isEmpty {
+                guard !didDeliverScan else { return }
+                didDeliverScan = true
                 let haptic = UINotificationFeedbackGenerator()
                 haptic.notificationOccurred(.success)
                 onScan(code)
@@ -143,9 +151,23 @@ struct QRScannerSheet: View {
     }
 
     private nonisolated static func decodeQRCode(from data: Data) -> String? {
-        guard let ciImage = CIImage(data: data, options: [.applyOrientationProperty: true])
-            ?? UIImage(data: data).flatMap({ CIImage(image: $0) })
-        else {
+        let maxPixelSize = 2048
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        let ciImage: CIImage?
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary)
+        {
+            ciImage = CIImage(cgImage: cgImage)
+        } else {
+            ciImage = CIImage(data: data, options: [.applyOrientationProperty: true])
+                ?? UIImage(data: data).flatMap({ CIImage(image: $0) })
+        }
+        guard let ciImage else {
             return nil
         }
         let detector = CIDetector(
@@ -171,6 +193,7 @@ private final class QRCaptureSessionController: @unchecked Sendable {
     let sessionQueue = DispatchQueue(label: "com.xenzvpn.ios.qr.session", qos: .userInitiated)
     private var isConfigured = false
     private var shouldRun = false
+    private var lastTorchEnabled: Bool?
 
     func configureAndPrepare(
         delegate: QRScannerViewController,
@@ -260,6 +283,7 @@ private final class QRCaptureSessionController: @unchecked Sendable {
     func stopRunning() {
         sessionQueue.async {
             self.shouldRun = false
+            self.lastTorchEnabled = false
             if self.session.isRunning {
                 self.session.stopRunning()
             }
@@ -267,15 +291,23 @@ private final class QRCaptureSessionController: @unchecked Sendable {
     }
 
     func setTorch(_ enabled: Bool) {
-        sessionQueue.async {
+        sessionQueue.async { [weak self] in
+            guard let self, self.lastTorchEnabled != enabled else { return }
             guard let device = AVCaptureDevice.default(for: .video),
-                  device.hasTorch,
-                  (try? device.lockForConfiguration()) != nil
+                  device.hasTorch
             else {
+                self.lastTorchEnabled = enabled
                 return
             }
+            let targetMode: AVCaptureDevice.TorchMode = enabled ? .on : .off
+            guard device.torchMode != targetMode else {
+                self.lastTorchEnabled = enabled
+                return
+            }
+            guard (try? device.lockForConfiguration()) != nil else { return }
             defer { device.unlockForConfiguration() }
-            device.torchMode = enabled ? .on : .off
+            device.torchMode = targetMode
+            self.lastTorchEnabled = enabled
         }
     }
 }
@@ -284,6 +316,8 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
     var onScan: ((String) -> Void)?
     var onError: ((String) -> Void)?
     var lastAppliedResetToken = 0
+    var lastAppliedTorchEnabled = false
+    var isPaused = false
 
     private let sessionController = QRCaptureSessionController()
     private var previewLayer: AVCaptureVideoPreviewLayer?
@@ -301,14 +335,16 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         super.viewDidLoad()
         view.backgroundColor = .black
         isViewVisible = true
-        requestPermissionAndConfigure()
+        if !isPaused {
+            requestPermissionAndConfigure()
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         isViewVisible = true
         hasDeliveredResult = false
-        if previewLayer != nil {
+        if previewLayer != nil && !isPaused {
             sessionController.resumeRunning()
         }
     }
@@ -325,13 +361,32 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
     }
 
     func setTorch(_ enabled: Bool) {
+        guard lastAppliedTorchEnabled != enabled else { return }
+        lastAppliedTorchEnabled = enabled
         sessionController.setTorch(enabled)
+    }
+
+    func setPaused(_ paused: Bool) {
+        guard isPaused != paused else { return }
+        isPaused = paused
+        if paused {
+            sessionController.stopRunning()
+        } else if isViewVisible {
+            if previewLayer != nil {
+                if !hasDeliveredResult {
+                    sessionController.resumeRunning()
+                }
+            } else {
+                requestPermissionAndConfigure()
+            }
+        }
     }
 
     func resetAndResumeScanning() {
         hasDeliveredResult = false
         lastDetectedValue = nil
         lastDetectedTime = .distantPast
+        if isPaused { return }
         if previewLayer != nil {
             sessionController.resumeRunning()
         } else {
@@ -348,7 +403,9 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if granted {
-                        self.configureCameraSession()
+                        if !self.isPaused && self.isViewVisible {
+                            self.configureCameraSession()
+                        }
                     } else {
                         self.hasDeliveredResult = false
                         self.onError?("Camera permission denied. Enable Camera access for XenZVPN in Settings.")
@@ -369,7 +426,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
             delegate: self,
             onReady: { [weak self] in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isViewVisible else { return }
+                    guard let self, self.isViewVisible, !self.isPaused else { return }
                     if self.previewLayer == nil {
                         let preview = AVCaptureVideoPreviewLayer(session: self.sessionController.session)
                         preview.frame = self.view.layer.bounds
@@ -408,6 +465,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
     }
 
     private func handleDetectedValue(_ value: String) {
+        guard !isPaused else { return }
         let now = Date()
         if value == lastDetectedValue && now.timeIntervalSince(lastDetectedTime) < duplicateDebounceInterval {
             return
@@ -426,6 +484,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
 
 private struct QRScannerRepresentable: UIViewControllerRepresentable {
     @Binding var torchEnabled: Bool
+    let isPaused: Bool
     let resetToken: Int
     let onScan: (String) -> Void
     let onError: (String) -> Void
@@ -434,6 +493,8 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
         let controller = QRScannerViewController()
         controller.onScan = onScan
         controller.onError = onError
+        controller.isPaused = isPaused
+        controller.lastAppliedTorchEnabled = torchEnabled
         controller.lastAppliedResetToken = resetToken
         return controller
     }
@@ -441,6 +502,7 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: QRScannerViewController, context: Context) {
         uiViewController.onScan = onScan
         uiViewController.onError = onError
+        uiViewController.setPaused(isPaused)
         uiViewController.setTorch(torchEnabled)
         if uiViewController.lastAppliedResetToken != resetToken {
             uiViewController.lastAppliedResetToken = resetToken

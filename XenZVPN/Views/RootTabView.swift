@@ -16,6 +16,7 @@ struct RootTabView: View {
     @State private var showOnboarding = false
     @State private var didOfferOnboardingThisLaunch = false
     @State private var previousVPNStatus: NEVPNStatus = .disconnected
+    @State private var pendingInsecureShare: (raw: String, url: String)?
 
     private var currentAccent: Color {
         XenZTheme.accentColor(for: subscriptionService.settings.accentTheme)
@@ -88,7 +89,6 @@ struct RootTabView: View {
                 }
                 commandClient.connect()
                 startFailover()
-                vpnManager.scheduleAutoVerifyIP(delayMs: 400)
                 liveActivityManager.start(
                     serverName: currentServerName,
                     protocolTag: currentProtocolTag,
@@ -158,13 +158,9 @@ struct RootTabView: View {
         .onChange(of: subscriptionService.settings.appearanceMode) { _ in
             syncWidget()
         }
-        .onChange(of: commandClient.autoSelectedNodeTag) { newTag in
+        .onChange(of: commandClient.autoSelectedNodeTag) { _ in
             syncWidget()
             pushLiveActivityMetadataIfConnected()
-            if vpnManager.isConnected && !newTag.isEmpty {
-                vpnManager.clearIPInfo()
-                vpnManager.scheduleAutoVerifyIP(delayMs: 400, force: true)
-            }
         }
         .onChange(of: authManager.isLocked) { locked in
             if locked {
@@ -209,7 +205,6 @@ struct RootTabView: View {
                     commandClient.shouldAutoReconnect = vpnManager.isConnected
                     if vpnManager.isConnected {
                         commandClient.reconnect()
-                        vpnManager.reverifyIPOnForegroundIfNeeded(delayMs: 400)
                         liveActivityManager.reconcileForeground(
                             isConnected: true,
                             serverName: currentServerName,
@@ -244,7 +239,6 @@ struct RootTabView: View {
             if vpnManager.status == .connected {
                 commandClient.connect()
                 startFailover()
-                vpnManager.reverifyIPOnForegroundIfNeeded(delayMs: 400)
                 liveActivityManager.reconcileForeground(
                     isConnected: true,
                     serverName: currentServerName,
@@ -271,6 +265,37 @@ struct RootTabView: View {
         .fullScreenCover(isPresented: $showOnboarding) {
             OnboardingView()
         }
+        .alert(
+            "Unencrypted HTTP Subscription",
+            isPresented: Binding(
+                get: { pendingInsecureShare != nil },
+                set: { if !$0 { pendingInsecureShare = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) {
+                pendingInsecureShare = nil
+            }
+            Button("Proceed Over HTTP", role: .destructive) {
+                guard let pending = pendingInsecureShare else { return }
+                pendingInsecureShare = nil
+                Task { @MainActor in
+                    do {
+                        try await subscriptionService.importUniversalInput(
+                            pending.raw,
+                            customName: nil,
+                            source: .shareExtension,
+                            allowInsecureHTTP: true
+                        )
+                        HapticsManager.connectSuccess()
+                    } catch {
+                        subscriptionService.showToast(error.localizedDescription)
+                        HapticsManager.error()
+                    }
+                }
+            }
+        } message: {
+            Text("This shared subscription uses cleartext http:// (\(pendingInsecureShare?.url ?? "http://")), which could be intercepted or modified in transit. Continue anyway?")
+        }
         .overlay(alignment: .top) {
             if let toast = subscriptionService.toastMessage {
                 Text(toast)
@@ -292,6 +317,8 @@ struct RootTabView: View {
     private func offerOnboardingIfNeeded() {
         guard !didOfferOnboardingThisLaunch,
               !authManager.isLocked,
+              !showPendingBackupRestore,
+              subscriptionService.pendingBackupImportData == nil,
               !subscriptionService.settings.hasCompletedOnboarding,
               subscriptionService.allNodes.isEmpty
         else {
@@ -310,6 +337,11 @@ struct RootTabView: View {
             do {
                 try await subscriptionService.importUniversalInput(trimmed, customName: nil, source: .shareExtension)
                 HapticsManager.connectSuccess()
+            } catch let secErr as SubscriptionSecurityError {
+                switch secErr {
+                case .insecureCleartextHTTP(let detectedURL):
+                    pendingInsecureShare = (raw: trimmed, url: detectedURL)
+                }
             } catch {
                 subscriptionService.showToast(error.localizedDescription)
                 HapticsManager.error()

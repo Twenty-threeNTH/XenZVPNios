@@ -60,6 +60,34 @@ struct UnlockCheckItem: Identifiable, Hashable, Sendable {
     let latencyMs: Int?
 }
 
+struct WARPEndpointScanResult: Identifiable, Hashable, Sendable {
+    let id: String
+    let host: String
+    let port: Int
+    let latencyMs: Int?
+    let isReachable: Bool
+
+    var endpointString: String {
+        "\(host):\(port)"
+    }
+}
+
+enum WARPChainHealthStatus: String, Sendable {
+    case healthy = "Healthy"
+    case degraded = "Degraded"
+    case failed = "Unavailable"
+}
+
+struct WARPChainHealth: Equatable, Sendable {
+    let status: WARPChainHealthStatus
+    let latencyMs: Int?
+    let warpStatus: String?
+    let entryNodeName: String?
+    let exitLabel: String
+    let detail: String
+    let checkedAt: Date
+}
+
 @MainActor
 final class NetworkDiagnosticsService: ObservableObject {
     // MARK: - Constants
@@ -81,7 +109,7 @@ final class NetworkDiagnosticsService: ObservableObject {
     private static let stunPhaseNATFiltering: Int32 = 2
     private static let stunPhaseDone: Int32 = 3
 
-    // MARK: - Leak Test, Reachability, Unlock Checker & MTU Probe State
+    // MARK: - Leak Test, Reachability, Unlock Checker, MTU Probe & WARP Diagnostics State
     @Published private(set) var isRunningLeakTest = false
     @Published private(set) var leakResult: LeakTestResult?
     @Published private(set) var isCheckingReachability = false
@@ -91,6 +119,17 @@ final class NetworkDiagnosticsService: ObservableObject {
     @Published private(set) var isProbingMTU = false
     @Published private(set) var lastRecommendedMTU: Int?
     @Published private(set) var lastMTUProbeSummary: String?
+    @Published private(set) var warpChainHealth: WARPChainHealth?
+    @Published private(set) var isScanningWARPEndpoints = false
+    @Published private(set) var warpScanResults: [WARPEndpointScanResult] = []
+    @Published private(set) var warpScanError: String?
+
+    nonisolated(unsafe) private var warpScanTask: Task<Void, Never>?
+    private var warpScanToken: UInt64 = 0
+    nonisolated(unsafe) private var leakTask: Task<Void, Never>?
+    nonisolated(unsafe) private var reachabilityTask: Task<Void, Never>?
+    nonisolated(unsafe) private var unlockTask: Task<Void, Never>?
+    nonisolated(unsafe) private var mtuTask: Task<Void, Never>?
 
     // MARK: - Pure Swift Apple-style Network Quality Test (RPM)
     @Published var nqConfigURL: String = NetworkDiagnosticsService.defaultNQConfigURL
@@ -109,8 +148,8 @@ final class NetworkDiagnosticsService: ObservableObject {
     @Published private(set) var nqUploadAccuracy: Int32 = 0
     @Published private(set) var nqError: String?
 
-    private var nqTask: Task<Void, Never>?
-    private var nqSessionRegistry: NQSessionRegistry?
+    nonisolated(unsafe) private var nqTask: Task<Void, Never>?
+    nonisolated(unsafe) private var nqSessionRegistry: NQSessionRegistry?
     private var nqRunToken: UInt64 = 0
 
     // MARK: - LibXray STUN / NAT Type Test
@@ -124,7 +163,7 @@ final class NetworkDiagnosticsService: ObservableObject {
     @Published private(set) var stunNATTypeSupported = false
     @Published private(set) var stunError: String?
 
-    private var stunTask: Task<Void, Never>?
+    nonisolated(unsafe) private var stunTask: Task<Void, Never>?
     private var stunRunToken: UInt64 = 0
 
     // MARK: - Quick Multi-Mirror Throughput Test
@@ -136,8 +175,176 @@ final class NetworkDiagnosticsService: ObservableObject {
     @Published private(set) var quickProgress: Double = 0
     @Published private(set) var quickError: String?
     @Published private(set) var quickMirrorHost: String?
-    private var quickSpeedTask: Task<Void, Never>?
+    nonisolated(unsafe) private var quickSpeedTask: Task<Void, Never>?
     private var quickSpeedToken: UInt64 = 0
+
+    deinit {
+        nqSessionRegistry?.cancelAll()
+        nqTask?.cancel()
+        stunTask?.cancel()
+        quickSpeedTask?.cancel()
+        warpScanTask?.cancel()
+        leakTask?.cancel()
+        reachabilityTask?.cancel()
+        unlockTask?.cancel()
+        mtuTask?.cancel()
+    }
+
+    func cancelAllDiagnostics() {
+        cancelNetworkQualityTest()
+        cancelSTUNTest()
+        cancelQuickSpeedTest()
+        cancelWARPEndpointScan()
+        leakTask?.cancel()
+        leakTask = nil
+        isRunningLeakTest = false
+        reachabilityTask?.cancel()
+        reachabilityTask = nil
+        isCheckingReachability = false
+        unlockTask?.cancel()
+        unlockTask = nil
+        isCheckingUnlocks = false
+        mtuTask?.cancel()
+        mtuTask = nil
+        isProbingMTU = false
+    }
+
+    func cancelWARPEndpointScan() {
+        warpScanToken &+= 1
+        warpScanTask?.cancel()
+        warpScanTask = nil
+        isScanningWARPEndpoints = false
+    }
+
+    /// Scans representative Cloudflare WARP Anycast IPs (`162.159.192.x–198.x`) across supported ports
+    /// using real ephemeral WireGuard handshakes (`LibXrayTestNode`) when WARP credentials exist.
+    func scanWARPEndpoints(ports: [Int] = WARPRegistrationService.supportedPorts) async {
+        cancelWARPEndpointScan()
+        warpScanError = nil
+        guard let creds = WARPRegistrationService.shared.loadSavedCredentials() else {
+            warpScanResults = []
+            warpScanError = "Register a Cloudflare WARP account first to scan live WireGuard endpoints."
+            return
+        }
+        let safePorts = ports.filter { (1...65535).contains($0) }
+        guard !safePorts.isEmpty else { return }
+
+        warpScanToken &+= 1
+        let token = warpScanToken
+        isScanningWARPEndpoints = true
+        warpScanResults = []
+
+        // Cover each subnet `162.159.192.x–198.x` across requested ports with a bounded cap so scanning finishes briskly.
+        let subnetPrimaryHosts = [
+            "162.159.192.1", "162.159.193.1", "162.159.194.1",
+            "162.159.195.1", "162.159.196.1", "162.159.197.1", "162.159.198.1",
+        ]
+        var targets: [(host: String, port: Int)] = []
+        for port in safePorts {
+            for host in subnetPrimaryHosts {
+                targets.append((host, port))
+                if targets.count >= 14 { break }
+            }
+            if targets.count >= 14 { break }
+        }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.warpScanToken == token {
+                    self.isScanningWARPEndpoints = false
+                    self.warpScanTask = nil
+                }
+            }
+
+            var collected: [WARPEndpointScanResult] = []
+            for target in targets {
+                if Task.isCancelled || self.warpScanToken != token { break }
+                let node = WARPRegistrationService.shared.makeNode(
+                    from: creds,
+                    endpoint: target.host,
+                    port: target.port,
+                    name: "WARP Scan \(target.host):\(target.port)"
+                )
+                let probe = await WARPRegistrationService.shared.testWARPNode(
+                    node,
+                    allNodes: [node],
+                    settings: VPNSettings(),
+                    timeoutMs: 2500
+                )
+                if Task.isCancelled || self.warpScanToken != token { break }
+                let result = WARPEndpointScanResult(
+                    id: "\(target.host):\(target.port)",
+                    host: target.host,
+                    port: target.port,
+                    latencyMs: probe.latencyMs,
+                    isReachable: probe.isSuccess
+                )
+                collected.append(result)
+                self.warpScanResults = collected.sorted { lhs, rhs in
+                    if lhs.isReachable != rhs.isReachable { return lhs.isReachable }
+                    let lVal = lhs.latencyMs ?? Int.max
+                    let rVal = rhs.latencyMs ?? Int.max
+                    if lVal != rVal { return lVal < rVal }
+                    return lhs.id < rhs.id
+                }
+            }
+        }
+        warpScanTask = task
+        await task.value
+    }
+
+    @discardableResult
+    func checkWARPChainHealth(
+        node: VPNNode,
+        allNodes: [VPNNode],
+        settings: VPNSettings
+    ) async -> WARPChainHealth {
+        let entryNodeName = node.detourNodeID.flatMap { id in
+            allNodes.first(where: { $0.id == id })?.name
+        }
+        let res = await WARPRegistrationService.shared.testWARPNode(
+            node,
+            allNodes: allNodes,
+            settings: settings,
+            timeoutMs: 6500
+        )
+        let exitLabel = res.isWarpPlus ? "Cloudflare WARP+" : (res.isWarpActive ? "Cloudflare WARP" : node.name)
+        let health: WARPChainHealth
+        if let ms = res.latencyMs, ms > 0, res.isWarpActive {
+            health = WARPChainHealth(
+                status: ms > 800 ? .degraded : .healthy,
+                latencyMs: ms,
+                warpStatus: res.warpStatus,
+                entryNodeName: entryNodeName,
+                exitLabel: exitLabel,
+                detail: entryNodeName.map { "Entry \($0) → \(exitLabel) (\(ms) ms)" } ?? "\(exitLabel) active (\(ms) ms)",
+                checkedAt: Date()
+            )
+        } else if let ms = res.latencyMs, ms > 0 {
+            health = WARPChainHealth(
+                status: .degraded,
+                latencyMs: ms,
+                warpStatus: res.warpStatus,
+                entryNodeName: entryNodeName,
+                exitLabel: exitLabel,
+                detail: "Reachable (\(ms) ms) but Cloudflare trace reported warp=\(res.warpStatus ?? "off").",
+                checkedAt: Date()
+            )
+        } else {
+            health = WARPChainHealth(
+                status: .failed,
+                latencyMs: nil,
+                warpStatus: res.warpStatus,
+                entryNodeName: entryNodeName,
+                exitLabel: exitLabel,
+                detail: res.error ?? "WARP chain probe failed.",
+                checkedAt: Date()
+            )
+        }
+        warpChainHealth = health
+        return health
+    }
 
     var nqPhaseLabel: String {
         switch nqPhase {
@@ -167,62 +374,275 @@ final class NetworkDiagnosticsService: ObservableObject {
         }
     }
 
+    // MARK: - Sequential Auto-Verify Exit IP Engine ([0.1])
+
+    /// Strictly sequential Exit IP probe (`ipwho.is` -> `api.ip.sb` -> `api4.ipify.org`)
+    /// using a fresh ephemeral URLSession (`TLS 1.2+`, HTTP/3 off, `4.5s/6.0s` timeouts,
+    /// `httpMaximumConnectionsPerHost = 1`, `waitsForConnectivity = false`),
+    /// honoring HTTP `429`/`403` immediate failover and Worker `1013` `Retry in Xs` backoff.
+    nonisolated static func probeExitIPSequential() async -> ExternalIPInfo? {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.timeoutIntervalForRequest = 4.5
+        config.timeoutIntervalForResource = 6.0
+        config.httpMaximumConnectionsPerHost = 1
+        config.waitsForConnectivity = false
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let providers: [(url: String, kind: ExitIPProviderKind)] = [
+            ("https://ipwho.is/", .ipWhois),
+            ("https://api.ip.sb/geoip", .ipSB),
+            ("https://api4.ipify.org?format=json", .ipify),
+        ]
+
+        for (index, provider) in providers.enumerated() {
+            if Task.isCancelled { return nil }
+            guard let url = URL(string: provider.url) else { continue }
+            var request = URLRequest(url: url, timeoutInterval: 4.5)
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            request.assumesHTTP3Capable = false
+
+            do {
+                let (data, response) = try await fetchBoundedBytes(session: session, request: request, maxBytes: 64 * 1024)
+                guard let http = response as? HTTPURLResponse else {
+                    continue
+                }
+                if http.statusCode == 429 || http.statusCode == 403 {
+                    // Immediate failover to the next provider without waiting.
+                    continue
+                }
+                if !(200...299).contains(http.statusCode) {
+                    if let retryDelay = parseRetryAfterSeconds(from: http, bodyData: data),
+                       index + 1 < providers.count,
+                       !Task.isCancelled
+                    {
+                        let capped = min(4.0, max(0.5, retryDelay))
+                        try? await Task.sleep(nanoseconds: UInt64(capped * Double(NSEC_PER_SEC)))
+                    } else if index + 1 < providers.count, !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: exitIPBackoffNs(attempt: index))
+                    }
+                    continue
+                }
+                if let parsed = parseExitIPResponse(kind: provider.kind, data: data) {
+                    return parsed
+                }
+            } catch is CancellationError {
+                return nil
+            } catch {
+                if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                    return nil
+                }
+                if index + 1 < providers.count && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: exitIPBackoffNs(attempt: index))
+                }
+            }
+        }
+        return nil
+    }
+
+    private enum ExitIPProviderKind: Sendable {
+        case ipWhois
+        case ipSB
+        case ipify
+    }
+
+    nonisolated private static func exitIPBackoffNs(attempt: Int) -> UInt64 {
+        let base = 1.2 * pow(1.5, Double(min(3, attempt)))
+        let jitter = Double.random(in: -0.15...0.25)
+        let seconds = max(0.5, min(4.0, base + jitter))
+        return UInt64(seconds * Double(NSEC_PER_SEC))
+    }
+
+    nonisolated private static func parseRetryAfterSeconds(from response: HTTPURLResponse, bodyData: Data) -> Double? {
+        if let header = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let secs = Double(header), secs > 0
+        {
+            return secs
+        }
+        if let text = String(data: bodyData.prefix(2048), encoding: .utf8),
+           text.contains("1013") || text.localizedCaseInsensitiveContains("retry in"),
+           let match = firstRegexCapture(pattern: #"(?i)retry\s+in\s+(\d+(?:\.\d+)?)\s*s"#, in: text),
+           let secs = Double(match), secs > 0
+        {
+            return secs
+        }
+        return nil
+    }
+
+    nonisolated private static func isValidExitIP(_ candidate: String) -> Bool {
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, trimmed, &ipv4) == 1 { return true }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, trimmed, &ipv6) == 1 { return true }
+        return false
+    }
+
+    nonisolated private static func numericDouble(_ value: Any?) -> Double? {
+        if let d = value as? Double { return d }
+        if let n = value as? NSNumber { return n.doubleValue }
+        if let s = value as? String { return Double(s) }
+        return nil
+    }
+
+    nonisolated private static func parseExitIPResponse(kind: ExitIPProviderKind, data: Data) -> ExternalIPInfo? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let ip = (json["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              isValidExitIP(ip)
+        else {
+            return nil
+        }
+
+        switch kind {
+        case .ipWhois:
+            guard (json["success"] as? Bool) != false else { return nil }
+            let country = (json["country"] as? String) ?? (json["country_code"] as? String) ?? ""
+            let conn = json["connection"] as? [String: Any]
+            let isp = (conn?["isp"] as? String) ?? (conn?["org"] as? String) ?? (json["isp"] as? String) ?? ""
+            let city = (json["city"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let countryCode = (json["country_code"] as? String).flatMap { $0.isEmpty ? nil : $0.uppercased() }
+            return ExternalIPInfo(
+                ip: ip,
+                country: country,
+                isp: isp,
+                isError: false,
+                checkedAt: Date(),
+                city: city,
+                countryCode: countryCode,
+                latitude: numericDouble(json["latitude"]),
+                longitude: numericDouble(json["longitude"])
+            )
+
+        case .ipSB:
+            let country = (json["country"] as? String) ?? (json["country_code"] as? String) ?? ""
+            let isp = (json["isp"] as? String)
+                ?? (json["organization"] as? String)
+                ?? (json["asn_organization"] as? String)
+                ?? ""
+            let city = (json["city"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let countryCode = (json["country_code"] as? String).flatMap { $0.isEmpty ? nil : $0.uppercased() }
+            return ExternalIPInfo(
+                ip: ip,
+                country: country,
+                isp: isp,
+                isError: false,
+                checkedAt: Date(),
+                city: city,
+                countryCode: countryCode,
+                latitude: numericDouble(json["latitude"]),
+                longitude: numericDouble(json["longitude"])
+            )
+
+        case .ipify:
+            // Clear stale country/flag/ISP metadata whenever ipify succeeds alone.
+            return ExternalIPInfo(
+                ip: ip,
+                country: "",
+                isp: "",
+                isError: false,
+                checkedAt: Date(),
+                city: nil,
+                countryCode: nil,
+                latitude: nil,
+                longitude: nil
+            )
+        }
+    }
+
+    nonisolated private static func fetchBoundedBytes(
+        session: URLSession,
+        request: URLRequest,
+        maxBytes: Int
+    ) async throws -> (Data, URLResponse) {
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        if response.expectedContentLength > Int64(maxBytes) {
+            throw NSError(domain: "NetworkDiagnostics", code: 413, userInfo: [
+                NSLocalizedDescriptionKey: "Response exceeded size limit.",
+            ])
+        }
+        var data = Data()
+        data.reserveCapacity(min(maxBytes, 8192))
+        for try await byte in asyncBytes {
+            if Task.isCancelled { throw CancellationError() }
+            data.append(byte)
+            if data.count >= maxBytes {
+                break
+            }
+        }
+        return (data, response)
+    }
+
     // MARK: - DNS / IP / ASN / WebRTC-style Leak Check
 
     func runLeakTest(vpnConnected: Bool, remoteDNS: String, ipv6Enabled: Bool) async {
         guard !isRunningLeakTest else { return }
         isRunningLeakTest = true
-        defer { isRunningLeakTest = false }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isRunningLeakTest = false
+                self.leakTask = nil
+            }
 
-        async let ipv4Fetch = fetchSimpleIP("https://api4.ipify.org?format=json")
-        async let ipv6Fetch = fetchSimpleIP("https://api6.ipify.org?format=json", timeout: ipv6Enabled ? 5.0 : 2.5)
-        async let geoFetch = fetchGeoASN()
-        async let dnsFetch = fetchDNSResolver()
-        async let localIPv6 = Self.detectPathSupportsIPv6()
+            async let ipv4Fetch = self.fetchSimpleIP("https://api4.ipify.org?format=json")
+            async let ipv6Fetch = self.fetchSimpleIP("https://api6.ipify.org?format=json", timeout: ipv6Enabled ? 5.0 : 2.5)
+            async let geoFetch = self.fetchGeoASN()
+            async let dnsFetch = self.fetchDNSResolver()
+            async let localIPv6 = Self.detectPathSupportsIPv6()
 
-        let (ipv4, ipv6, geo, dns, pathIPv6) = await (ipv4Fetch, ipv6Fetch, geoFetch, dnsFetch, localIPv6)
-        let protocolLabel = describeDNSProtocol(remoteDNS)
+            let (ipv4, ipv6, geo, dns, pathIPv6) = await (ipv4Fetch, ipv6Fetch, geoFetch, dnsFetch, localIPv6)
+            guard !Task.isCancelled else { return }
+            let protocolLabel = self.describeDNSProtocol(remoteDNS)
 
-        let verdict: LeakVerdict
-        let explanation: String
-        if !vpnConnected {
-            verdict = .warning
-            explanation = "VPN is disconnected. Connect to verify your exit IP, ASN, and encrypted DNS routing."
-        } else if ipv4 == nil && geo.ip == nil {
-            verdict = .warning
-            explanation = "Could not reach IP/DNS verification endpoints through the active tunnel."
-        } else if ipv6 != nil && !ipv6Enabled {
-            verdict = .leak
-            explanation = "IPv6 address was detected while IPv6 tunnel is disabled. Enable IPv6 tunnel or review routing rules."
-        } else if let dnsGeo = dns.geo, let exitCountry = geo.country,
-                  !dnsGeo.isEmpty, !exitCountry.isEmpty,
-                  !dnsGeo.localizedCaseInsensitiveContains(exitCountry) &&
-                  !exitCountry.localizedCaseInsensitiveContains(dnsGeo)
-        {
-            verdict = .warning
-            explanation = "DNS resolver region (\(dnsGeo)) differs from exit IP country (\(exitCountry)). This can occur with anycast resolvers or indicates a DNS split."
-        } else if dns.ip == nil {
-            verdict = .warning
-            explanation = "Exit IP verified, but the DNS resolver probe timed out. Your resolver may block EDNS probes."
-        } else {
-            verdict = .safe
-            explanation = "Exit IP, ASN, and DNS resolver (\(protocolLabel)) passed leak checks."
+            let verdict: LeakVerdict
+            let explanation: String
+            if !vpnConnected {
+                verdict = .warning
+                explanation = "VPN is disconnected. Connect to verify your exit IP, ASN, and encrypted DNS routing."
+            } else if ipv4 == nil && geo.ip == nil {
+                verdict = .warning
+                explanation = "Could not reach IP/DNS verification endpoints through the active tunnel."
+            } else if ipv6 != nil && !ipv6Enabled {
+                verdict = .leak
+                explanation = "IPv6 address was detected while IPv6 tunnel is disabled. Enable IPv6 tunnel or review routing rules."
+            } else if let dnsGeo = dns.geo, let exitCountry = geo.country,
+                      !dnsGeo.isEmpty, !exitCountry.isEmpty,
+                      !dnsGeo.localizedCaseInsensitiveContains(exitCountry) &&
+                      !exitCountry.localizedCaseInsensitiveContains(dnsGeo)
+            {
+                verdict = .warning
+                explanation = "DNS resolver region (\(dnsGeo)) differs from exit IP country (\(exitCountry)). This can occur with anycast resolvers or indicates a DNS split."
+            } else if dns.ip == nil {
+                verdict = .warning
+                explanation = "Exit IP verified, but the DNS resolver probe timed out. Your resolver may block EDNS probes."
+            } else {
+                verdict = .safe
+                explanation = "Exit IP, ASN, and DNS resolver (\(protocolLabel)) passed leak checks."
+            }
+
+            self.leakResult = LeakTestResult(
+                ipv4: ipv4 ?? geo.ip,
+                ipv6: ipv6,
+                country: geo.country,
+                isp: geo.isp,
+                asn: geo.asn,
+                dnsIP: dns.ip,
+                dnsGeo: dns.geo,
+                dnsProtocol: protocolLabel,
+                localIPv6Active: pathIPv6,
+                verdict: verdict,
+                explanation: explanation,
+                checkedAt: Date()
+            )
         }
-
-        leakResult = LeakTestResult(
-            ipv4: ipv4 ?? geo.ip,
-            ipv6: ipv6,
-            country: geo.country,
-            isp: geo.isp,
-            asn: geo.asn,
-            dnsIP: dns.ip,
-            dnsGeo: dns.geo,
-            dnsProtocol: protocolLabel,
-            localIPv6Active: pathIPv6,
-            verdict: verdict,
-            explanation: explanation,
-            checkedAt: Date()
-        )
+        leakTask = task
+        await task.value
     }
 
     private func describeDNSProtocol(_ remoteDNS: String) -> String {
@@ -258,7 +678,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         defer { session.finishTasksAndInvalidate() }
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        guard let (data, response) = try? await session.data(for: request),
+        guard let (data, response) = try? await Self.fetchBoundedBytes(session: session, request: request, maxBytes: 16 * 1024),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -273,7 +693,8 @@ final class NetworkDiagnosticsService: ObservableObject {
         if let url = URL(string: "https://api.ip.sb/geoip") {
             let session = makeEphemeralSession(timeout: 6)
             defer { session.finishTasksAndInvalidate() }
-            if let (data, response) = try? await session.data(from: url),
+            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 6)
+            if let (data, response) = try? await Self.fetchBoundedBytes(session: session, request: request, maxBytes: 32 * 1024),
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode),
                let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -295,7 +716,8 @@ final class NetworkDiagnosticsService: ObservableObject {
         if let url = URL(string: "https://ipwho.is/") {
             let session = makeEphemeralSession(timeout: 6)
             defer { session.finishTasksAndInvalidate() }
-            if let (data, response) = try? await session.data(from: url),
+            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 6)
+            if let (data, response) = try? await Self.fetchBoundedBytes(session: session, request: request, maxBytes: 32 * 1024),
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode),
                let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -318,7 +740,8 @@ final class NetworkDiagnosticsService: ObservableObject {
         if let url = URL(string: "https://ipinfo.io/json") {
             let session = makeEphemeralSession(timeout: 6)
             defer { session.finishTasksAndInvalidate() }
-            if let (data, response) = try? await session.data(from: url),
+            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 6)
+            if let (data, response) = try? await Self.fetchBoundedBytes(session: session, request: request, maxBytes: 32 * 1024),
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode),
                let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -337,7 +760,8 @@ final class NetworkDiagnosticsService: ObservableObject {
         guard let url = URL(string: "https://edns.ip-api.com/json") else { return (nil, nil) }
         let session = makeEphemeralSession(timeout: 6)
         defer { session.finishTasksAndInvalidate() }
-        guard let (data, response) = try? await session.data(from: url),
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 6)
+        guard let (data, response) = try? await Self.fetchBoundedBytes(session: session, request: request, maxBytes: 16 * 1024),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -351,49 +775,81 @@ final class NetworkDiagnosticsService: ObservableObject {
     private final class PathProbeState: Sendable {
         private struct State {
             var resumed = false
+            var cancelledBeforeAttach = false
             var monitor: NWPathMonitor?
             var continuation: CheckedContinuation<Bool, Never>?
+            var timeoutWorkItem: DispatchWorkItem?
         }
 
         private let state: OSAllocatedUnfairLock<State>
 
-        init(monitor: NWPathMonitor, continuation: CheckedContinuation<Bool, Never>) {
-            self.state = OSAllocatedUnfairLock(uncheckedState: State(
-                resumed: false,
-                monitor: monitor,
-                continuation: continuation
-            ))
+        init(monitor: NWPathMonitor) {
+            self.state = OSAllocatedUnfairLock(uncheckedState: State(monitor: monitor))
+        }
+
+        func attach(continuation: CheckedContinuation<Bool, Never>, timeout: TimeInterval, queue: DispatchQueue) {
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.finish(false)
+            }
+            let monitorToStart: NWPathMonitor? = state.withLockUnchecked { s in
+                if s.resumed || s.cancelledBeforeAttach || Task.isCancelled {
+                    s.resumed = true
+                    let mon = s.monitor
+                    s.monitor = nil
+                    mon?.pathUpdateHandler = nil
+                    mon?.cancel()
+                    return nil
+                }
+                s.continuation = continuation
+                s.timeoutWorkItem = workItem
+                return s.monitor
+            }
+            guard let monitorToStart else {
+                continuation.resume(returning: false)
+                return
+            }
+            monitorToStart.pathUpdateHandler = { [weak self] path in
+                self?.finish(path.supportsIPv6)
+            }
+            monitorToStart.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
+        }
+
+        func cancel() {
+            state.withLockUnchecked { $0.cancelledBeforeAttach = true }
+            finish(false)
         }
 
         func finish(_ supportsIPv6: Bool) {
-            let pending: (NWPathMonitor?, CheckedContinuation<Bool, Never>)? = state.withLockUnchecked { s in
-                guard !s.resumed, let cont = s.continuation else { return nil }
+            let pending: (NWPathMonitor?, CheckedContinuation<Bool, Never>?, DispatchWorkItem?)? = state.withLockUnchecked { s in
+                guard !s.resumed else { return nil }
                 s.resumed = true
+                let cont = s.continuation
                 s.continuation = nil
                 let mon = s.monitor
                 s.monitor = nil
-                return (mon, cont)
+                let work = s.timeoutWorkItem
+                s.timeoutWorkItem = nil
+                return (mon, cont, work)
             }
-            guard let (monitor, cont) = pending else { return }
+            guard let (monitor, cont, workItem) = pending else { return }
+            workItem?.cancel()
             monitor?.pathUpdateHandler = nil
             monitor?.cancel()
-            cont.resume(returning: supportsIPv6)
+            cont?.resume(returning: supportsIPv6)
         }
     }
 
     nonisolated private static func detectPathSupportsIPv6() async -> Bool {
-        await withCheckedContinuation { continuation in
-            let monitor = NWPathMonitor()
-            let queue = DispatchQueue(label: "com.xenzvpn.ios.ipv6probe", qos: .utility)
-            let state = PathProbeState(monitor: monitor, continuation: continuation)
-
-            monitor.pathUpdateHandler = { path in
-                state.finish(path.supportsIPv6)
+        let monitor = NWPathMonitor()
+        let queue = DispatchQueue(label: "com.xenzvpn.ios.ipv6probe", qos: .utility)
+        let state = PathProbeState(monitor: monitor)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                state.attach(continuation: continuation, timeout: 3.0, queue: queue)
             }
-            monitor.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + 3.0) {
-                state.finish(false)
-            }
+        } onCancel: {
+            state.cancel()
         }
     }
 
@@ -402,31 +858,40 @@ final class NetworkDiagnosticsService: ObservableObject {
     func runReachabilityChecks() async {
         guard !isCheckingReachability else { return }
         isCheckingReachability = true
-        defer { isCheckingReachability = false }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isCheckingReachability = false
+                self.reachabilityTask = nil
+            }
 
-        let targets: [(String, String)] = [
-            ("Cloudflare", "https://1.1.1.1/cdn-cgi/trace"),
-            ("Google 204", "https://www.gstatic.com/generate_204"),
-            ("GitHub", "https://github.com"),
-            ("YouTube", "https://www.youtube.com"),
-            ("OpenAI", "https://api.openai.com"),
-            ("Ookla Speedtest", "https://www.speedtest.net"),
-            ("Apple Mensura", "https://mensura.cdn-apple.com/api/v1/gm/config"),
-        ]
+            let targets: [(String, String)] = [
+                ("Cloudflare", "https://1.1.1.1/cdn-cgi/trace"),
+                ("Google 204", "https://www.gstatic.com/generate_204"),
+                ("GitHub", "https://github.com"),
+                ("YouTube", "https://www.youtube.com"),
+                ("OpenAI", "https://api.openai.com"),
+                ("Ookla Speedtest", "https://www.speedtest.net"),
+                ("Apple Mensura", "https://mensura.cdn-apple.com/api/v1/gm/config"),
+            ]
 
-        let items = await withTaskGroup(of: ReachabilityCheckItem.self) { group in
-            for (name, urlString) in targets {
-                group.addTask {
-                    await Self.probeService(name: name, urlString: urlString)
+            let items = await withTaskGroup(of: ReachabilityCheckItem.self) { group in
+                for (name, urlString) in targets {
+                    group.addTask {
+                        await Self.probeService(name: name, urlString: urlString)
+                    }
                 }
+                var results: [ReachabilityCheckItem] = []
+                for await item in group {
+                    results.append(item)
+                }
+                return results.sorted { $0.name < $1.name }
             }
-            var results: [ReachabilityCheckItem] = []
-            for await item in group {
-                results.append(item)
-            }
-            return results.sorted { $0.name < $1.name }
+            guard !Task.isCancelled else { return }
+            self.reachabilityResults = items
         }
-        reachabilityResults = items
+        reachabilityTask = task
+        await task.value
     }
 
     nonisolated private static func probeService(name: String, urlString: String) async -> ReachabilityCheckItem {
@@ -506,6 +971,12 @@ final class NetworkDiagnosticsService: ObservableObject {
             }
         }
 
+        func remove(_ session: URLSession) {
+            state.withLockUnchecked { s in
+                s.sessions.removeAll { $0 === session }
+            }
+        }
+
         func cancelAll() {
             let list: [URLSession] = state.withLockUnchecked { s in
                 s.cancelled = true
@@ -523,7 +994,9 @@ final class NetworkDiagnosticsService: ObservableObject {
         private struct State {
             var nextOpID: Int = 1
             var downloadBytes: Int64 = 0
-            var uploadBytes: Int64 = 0
+            var committedUploadBytes: Int64 = 0
+            var pendingUploadBytesByTaskID: [Int: Int64] = [:]
+            var uploadAcceptedByTaskID: Set<Int> = []
             var activeTasks: [Int: URLSessionTask] = [:]
             var activeContinuations: [Int: CheckedContinuation<Void, Never>] = [:]
             var taskIDToOpID: [Int: Int] = [:]
@@ -535,7 +1008,14 @@ final class NetworkDiagnosticsService: ObservableObject {
 
         func snapshotBytes() -> (download: Int64, upload: Int64) {
             state.withLockUnchecked { s in
-                (s.downloadBytes, s.uploadBytes)
+                let inFlight = s.pendingUploadBytesByTaskID.values.reduce(0, +)
+                return (s.downloadBytes, s.committedUploadBytes + inFlight)
+            }
+        }
+
+        func finalBytes() -> (download: Int64, upload: Int64) {
+            state.withLockUnchecked { s in
+                (s.downloadBytes, s.committedUploadBytes)
             }
         }
 
@@ -601,6 +1081,8 @@ final class NetworkDiagnosticsService: ObservableObject {
                 let removedCont = s.activeContinuations.removeValue(forKey: opID)
                 if let removedTask {
                     s.taskIDToOpID.removeValue(forKey: removedTask.taskIdentifier)
+                    s.pendingUploadBytesByTaskID.removeValue(forKey: removedTask.taskIdentifier)
+                    s.uploadAcceptedByTaskID.remove(removedTask.taskIdentifier)
                 } else if removedCont == nil && !s.cancelled {
                     s.cancelledOpIDs.insert(opID)
                 }
@@ -619,6 +1101,8 @@ final class NetworkDiagnosticsService: ObservableObject {
                 s.activeContinuations.removeAll()
                 s.taskIDToOpID.removeAll()
                 s.cancelledOpIDs.removeAll()
+                s.pendingUploadBytesByTaskID.removeAll()
+                s.uploadAcceptedByTaskID.removeAll()
                 return (t, c)
             }
             for task in tasks {
@@ -631,13 +1115,23 @@ final class NetworkDiagnosticsService: ObservableObject {
 
         func urlSession(
             _: URLSession,
-            dataTask _: URLSessionDataTask,
+            dataTask: URLSessionDataTask,
             didReceive response: URLResponse,
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
             if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                state.withLockUnchecked { s in
+                    s.uploadAcceptedByTaskID.insert(dataTask.taskIdentifier)
+                    if let sent = s.pendingUploadBytesByTaskID.removeValue(forKey: dataTask.taskIdentifier) {
+                        s.committedUploadBytes += sent
+                    }
+                }
                 completionHandler(.allow)
             } else {
+                state.withLockUnchecked { s in
+                    s.pendingUploadBytesByTaskID.removeValue(forKey: dataTask.taskIdentifier)
+                    s.uploadAcceptedByTaskID.remove(dataTask.taskIdentifier)
+                }
                 completionHandler(.cancel)
             }
         }
@@ -651,20 +1145,33 @@ final class NetworkDiagnosticsService: ObservableObject {
 
         func urlSession(
             _: URLSession,
-            task _: URLSessionTask,
+            task: URLSessionTask,
             didSendBodyData bytesSent: Int64,
             totalBytesSent _: Int64,
             totalBytesExpectedToSend _: Int64
         ) {
             guard bytesSent > 0 else { return }
             state.withLockUnchecked { s in
-                s.uploadBytes += bytesSent
+                if s.uploadAcceptedByTaskID.contains(task.taskIdentifier) {
+                    s.committedUploadBytes += bytesSent
+                } else {
+                    s.pendingUploadBytesByTaskID[task.taskIdentifier, default: 0] += bytesSent
+                }
             }
         }
 
-        func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError _: Error?) {
+        func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             let taskID = task.taskIdentifier
             let cont: CheckedContinuation<Void, Never>? = state.withLockUnchecked { s in
+                if error != nil {
+                    s.pendingUploadBytesByTaskID.removeValue(forKey: taskID)
+                } else if let pending = s.pendingUploadBytesByTaskID.removeValue(forKey: taskID),
+                          let http = task.response as? HTTPURLResponse,
+                          (200...299).contains(http.statusCode)
+                {
+                    s.committedUploadBytes += pending
+                }
+                s.uploadAcceptedByTaskID.remove(taskID)
                 guard let opID = s.taskIDToOpID.removeValue(forKey: taskID) else { return nil }
                 s.activeTasks.removeValue(forKey: opID)
                 return s.activeContinuations.removeValue(forKey: opID)
@@ -870,6 +1377,17 @@ final class NetworkDiagnosticsService: ObservableObject {
         let uploadAccuracy: Int32
     }
 
+    nonisolated private static func validatedNQEndpointURL(_ raw: String?, fallback: URL) -> URL {
+        guard let raw, let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty,
+              !UniversalLinkResolver.isBlockedLocalHost(url)
+        else {
+            return fallback
+        }
+        return url
+    }
+
     nonisolated private static func fetchNQEndpoints(
         configURLString: String,
         http3: Bool,
@@ -879,8 +1397,17 @@ final class NetworkDiagnosticsService: ObservableObject {
         let fallbackLarge = URL(string: "https://mensura.cdn-apple.com/api/v1/gm/large")!
         let fallbackUpload = URL(string: "https://mensura.cdn-apple.com/api/v1/gm/slurp")!
 
-        guard let configURL = URL(string: configURLString) else {
-            return NQResolvedEndpoints(smallURL: fallbackSmall, largeURL: fallbackLarge, uploadURL: fallbackUpload)
+        guard let configURL = URL(string: configURLString),
+              configURL.scheme?.lowercased() == "https",
+              let configHost = configURL.host, !configHost.isEmpty,
+              !UniversalLinkResolver.isBlockedLocalHost(configURL)
+        else {
+            if configURLString == defaultNQConfigURL {
+                return NQResolvedEndpoints(smallURL: fallbackSmall, largeURL: fallbackLarge, uploadURL: fallbackUpload)
+            }
+            throw NSError(domain: "NetworkQuality", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Custom Network Quality config URL must use https:// and a public host.",
+            ])
         }
 
         let config = URLSessionConfiguration.ephemeral
@@ -893,14 +1420,17 @@ final class NetworkDiagnosticsService: ObservableObject {
         config.timeoutIntervalForResource = 8
         let session = URLSession(configuration: config)
         registry.register(session)
-        defer { session.finishTasksAndInvalidate() }
+        defer {
+            session.finishTasksAndInvalidate()
+            registry.remove(session)
+        }
 
         var request = URLRequest(url: configURL, timeoutInterval: 6)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.assumesHTTP3Capable = http3
 
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await fetchBoundedBytes(session: session, request: request, maxBytes: 64 * 1024)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 if configURLString == defaultNQConfigURL {
                     return NQResolvedEndpoints(smallURL: fallbackSmall, largeURL: fallbackLarge, uploadURL: fallbackUpload)
@@ -910,9 +1440,9 @@ final class NetworkDiagnosticsService: ObservableObject {
                 ])
             }
             let decoded = try JSONDecoder().decode(NQConfigPayload.self, from: data)
-            let small = decoded.urls?.smallHTTPSDownloadURL.flatMap(URL.init(string:)) ?? fallbackSmall
-            let large = decoded.urls?.largeHTTPSDownloadURL.flatMap(URL.init(string:)) ?? fallbackLarge
-            let upload = decoded.urls?.httpsUploadURL.flatMap(URL.init(string:)) ?? fallbackUpload
+            let small = validatedNQEndpointURL(decoded.urls?.smallHTTPSDownloadURL, fallback: fallbackSmall)
+            let large = validatedNQEndpointURL(decoded.urls?.largeHTTPSDownloadURL, fallback: fallbackLarge)
+            let upload = validatedNQEndpointURL(decoded.urls?.httpsUploadURL, fallback: fallbackUpload)
             return NQResolvedEndpoints(smallURL: small, largeURL: large, uploadURL: upload)
         } catch {
             if Task.isCancelled { throw error }
@@ -938,7 +1468,10 @@ final class NetworkDiagnosticsService: ObservableObject {
         config.timeoutIntervalForResource = 5
         let session = URLSession(configuration: config)
         registry.register(session)
-        defer { session.finishTasksAndInvalidate() }
+        defer {
+            session.finishTasksAndInvalidate()
+            registry.remove(session)
+        }
 
         var samples: [Double] = []
         for _ in 0..<4 {
@@ -1000,6 +1533,10 @@ final class NetworkDiagnosticsService: ObservableObject {
         probeConfig.timeoutIntervalForResource = 3.5
         let probeSession = URLSession(configuration: probeConfig)
         registry.register(probeSession)
+        defer {
+            registry.remove(loadSession)
+            registry.remove(probeSession)
+        }
 
         let probeBox = NQProbeBox()
         let startTime = CFAbsoluteTimeGetCurrent()
@@ -1051,7 +1588,6 @@ final class NetworkDiagnosticsService: ObservableObject {
 
             // Concurrent responsiveness probes under active load
             group.addTask {
-                // Brief 200ms ramp-up so load streams engage before sampling loaded RTT.
                 try? await Task.sleep(nanoseconds: 200 * NSEC_PER_MSEC)
                 while !Task.isCancelled && CFAbsoluteTimeGetCurrent() < deadline {
                     var req = URLRequest(url: endpoints.smallURL, timeoutInterval: 3)
@@ -1102,14 +1638,14 @@ final class NetworkDiagnosticsService: ObservableObject {
             await group.waitForAll()
         }
 
+        let finalBytesSnapshot = loadDelegate.finalBytes()
         loadDelegate.cancelAll()
         loadSession.invalidateAndCancel()
         probeSession.invalidateAndCancel()
 
         let finalElapsed = max(0.2, CFAbsoluteTimeGetCurrent() - startTime)
-        let finalBytes = loadDelegate.snapshotBytes()
-        let finalDownloadMbps = (Double(finalBytes.download) * 8.0) / finalElapsed / 1_000_000.0
-        let finalUploadMbps = (Double(finalBytes.upload) * 8.0) / finalElapsed / 1_000_000.0
+        let finalDownloadMbps = (Double(finalBytesSnapshot.download) * 8.0) / finalElapsed / 1_000_000.0
+        let finalUploadMbps = (Double(finalBytesSnapshot.upload) * 8.0) / finalElapsed / 1_000_000.0
         let finalRPM = probeBox.computeMetrics()
         return NQPhaseResult(
             downloadMbps: finalDownloadMbps,
@@ -1231,7 +1767,11 @@ final class NetworkDiagnosticsService: ObservableObject {
             {
                 return .success(decoded)
             }
-            // Fall through to standalone LibXrayRunSTUNTest if IPC is unavailable.
+            // Never silently fall back to an un-tunneled direct STUN UDP probe while VPN is connected.
+            return .failure(NSError(domain: "XenZVPNSTUN", code: 503, userInfo: [
+                NSLocalizedDescriptionKey: ipcErr?.localizedDescription
+                    ?? "Tunnel IPC unavailable for in-tunnel STUN probe. Direct probe blocked to prevent IP leak.",
+            ]))
         }
 
         var stunErr: NSError?
@@ -1553,29 +2093,41 @@ final class NetworkDiagnosticsService: ObservableObject {
                 if Task.isCancelled || self.quickSpeedToken != token { return }
                 guard let upURL = URL(string: endpoint.url) else { continue }
                 let payload = Data(repeating: 0x58, count: endpoint.byteCount)
-                let upSession = self.makeEphemeralSession(timeout: 12)
+                let delegateQueue = OperationQueue()
+                delegateQueue.maxConcurrentOperationCount = 1
+                delegateQueue.qualityOfService = .utility
+
+                let upConfig = URLSessionConfiguration.ephemeral
+                upConfig.urlCache = nil
+                upConfig.httpCookieStorage = nil
+                upConfig.httpShouldSetCookies = false
+                upConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                upConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
+                upConfig.timeoutIntervalForRequest = 12
+                upConfig.timeoutIntervalForResource = 15
+
+                let upDelegate = UploadTimingDelegate()
+                let upSession = URLSession(configuration: upConfig, delegate: upDelegate, delegateQueue: delegateQueue)
                 defer { upSession.finishTasksAndInvalidate() }
 
                 var upReq = URLRequest(url: upURL, timeoutInterval: 12)
                 upReq.httpMethod = endpoint.method
                 upReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
                 upReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                upReq.httpBody = payload
 
-                let upStart = CFAbsoluteTimeGetCurrent()
                 do {
-                    let (_, upResp) = try await upSession.data(for: upReq)
+                    let result = try await upDelegate.run(session: upSession, request: upReq, body: payload)
                     guard self.quickSpeedToken == token, !Task.isCancelled else { return }
-                    guard let upHTTP = upResp as? HTTPURLResponse else {
+                    guard let statusCode = result.statusCode else {
                         lastUploadError = "\(upURL.host ?? "Upload server") returned an invalid response."
                         continue
                     }
-                    guard (200...299).contains(upHTTP.statusCode) else {
-                        lastUploadError = "\(upURL.host ?? "Upload server") returned HTTP \(upHTTP.statusCode)."
+                    guard (200...299).contains(statusCode) else {
+                        lastUploadError = "\(upURL.host ?? "Upload server") returned HTTP \(statusCode)."
                         continue
                     }
-                    let upElapsed = max(0.05, CFAbsoluteTimeGetCurrent() - upStart)
-                    self.quickUploadMbps = (Double(payload.count) * 8.0) / upElapsed / 1_000_000.0
+                    let measuredBytes = result.sentBytes > 0 ? result.sentBytes : Int64(payload.count)
+                    self.quickUploadMbps = (Double(measuredBytes) * 8.0) / max(0.05, result.elapsed) / 1_000_000.0
                     uploadSucceeded = true
                     break
                 } catch {
@@ -1592,6 +2144,89 @@ final class NetworkDiagnosticsService: ObservableObject {
         }
     }
 
+    private final class UploadTimingDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        private struct State {
+            var startAt: CFAbsoluteTime = 0
+            var lastSentAt: CFAbsoluteTime = 0
+            var totalSent: Int64 = 0
+            var statusCode: Int?
+            var task: URLSessionUploadTask?
+            var continuation: CheckedContinuation<Void, Error>?
+            var finished = false
+        }
+
+        private let state = OSAllocatedUnfairLock(uncheckedState: State())
+
+        func run(session: URLSession, request: URLRequest, body: Data) async throws -> (sentBytes: Int64, elapsed: TimeInterval, statusCode: Int?) {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    let taskToResume: URLSessionUploadTask? = state.withLockUnchecked { s in
+                        if s.finished || Task.isCancelled {
+                            s.finished = true
+                            return nil
+                        }
+                        let now = CFAbsoluteTimeGetCurrent()
+                        s.startAt = now
+                        s.lastSentAt = now
+                        s.continuation = cont
+                        let task = session.uploadTask(with: request, from: body)
+                        s.task = task
+                        return task
+                    }
+                    if let taskToResume {
+                        taskToResume.resume()
+                    } else {
+                        cont.resume(throwing: CancellationError())
+                    }
+                }
+            } onCancel: {
+                let t: URLSessionUploadTask? = self.state.withLockUnchecked { $0.task }
+                t?.cancel()
+                self.finish(.failure(CancellationError()))
+            }
+            return state.withLockUnchecked { s in
+                (s.totalSent, max(0.05, s.lastSentAt - s.startAt), s.statusCode)
+            }
+        }
+
+        private func finish(_ result: Result<Void, Error>) {
+            let cont: CheckedContinuation<Void, Error>? = state.withLockUnchecked { s in
+                guard !s.finished, let existing = s.continuation else { return nil }
+                s.finished = true
+                s.continuation = nil
+                s.task = nil
+                return existing
+            }
+            cont?.resume(with: result)
+        }
+
+        func urlSession(
+            _: URLSession,
+            task _: URLSessionTask,
+            didSendBodyData _: Int64,
+            totalBytesSent: Int64,
+            totalBytesExpectedToSend _: Int64
+        ) {
+            let now = CFAbsoluteTimeGetCurrent()
+            state.withLockUnchecked { s in
+                s.totalSent = totalBytesSent
+                s.lastSentAt = now
+            }
+        }
+
+        func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let code = (task.response as? HTTPURLResponse)?.statusCode
+            state.withLockUnchecked { s in
+                s.statusCode = code
+            }
+            if let error {
+                finish(.failure(error))
+            } else {
+                finish(.success(()))
+            }
+        }
+    }
+
     func cancelQuickSpeedTest() {
         quickSpeedToken &+= 1
         quickSpeedTask?.cancel()
@@ -1604,26 +2239,35 @@ final class NetworkDiagnosticsService: ObservableObject {
     func runUnlockChecks() async {
         guard !isCheckingUnlocks else { return }
         isCheckingUnlocks = true
-        defer { isCheckingUnlocks = false }
-
-        let order = ["chatgpt", "gemini", "netflix", "youtube", "tiktok", "disneyplus"]
-        let results = await withTaskGroup(of: UnlockCheckItem.self) { group in
-            group.addTask { await Self.probeChatGPTUnlock() }
-            group.addTask { await Self.probeGeminiUnlock() }
-            group.addTask { await Self.probeNetflixUnlock() }
-            group.addTask { await Self.probeYouTubeUnlock() }
-            group.addTask { await Self.probeTikTokUnlock() }
-            group.addTask { await Self.probeDisneyPlusUnlock() }
-
-            var items: [UnlockCheckItem] = []
-            for await item in group {
-                items.append(item)
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isCheckingUnlocks = false
+                self.unlockTask = nil
             }
-            return items.sorted { lhs, rhs in
-                (order.firstIndex(of: lhs.id) ?? 99) < (order.firstIndex(of: rhs.id) ?? 99)
+
+            let order = ["chatgpt", "gemini", "netflix", "youtube", "tiktok", "disneyplus"]
+            let results = await withTaskGroup(of: UnlockCheckItem.self) { group in
+                group.addTask { await Self.probeChatGPTUnlock() }
+                group.addTask { await Self.probeGeminiUnlock() }
+                group.addTask { await Self.probeNetflixUnlock() }
+                group.addTask { await Self.probeYouTubeUnlock() }
+                group.addTask { await Self.probeTikTokUnlock() }
+                group.addTask { await Self.probeDisneyPlusUnlock() }
+
+                var items: [UnlockCheckItem] = []
+                for await item in group {
+                    items.append(item)
+                }
+                return items.sorted { lhs, rhs in
+                    (order.firstIndex(of: lhs.id) ?? 99) < (order.firstIndex(of: rhs.id) ?? 99)
+                }
             }
+            guard !Task.isCancelled else { return }
+            self.unlockResults = results
         }
-        unlockResults = results
+        unlockTask = task
+        await task.value
     }
 
     nonisolated private static func makeUnlockSession(timeout: TimeInterval = 7) -> URLSession {
@@ -1655,14 +2299,13 @@ final class NetworkDiagnosticsService: ObservableObject {
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
 
         let start = CFAbsoluteTimeGetCurrent()
-        guard let (data, response) = try? await session.data(for: request),
+        guard let (data, response) = try? await fetchBoundedBytes(session: session, request: request, maxBytes: 48_000),
               let http = response as? HTTPURLResponse
         else {
             return nil
         }
         let ms = max(1, Int((CFAbsoluteTimeGetCurrent() - start) * 1000))
-        let slice = data.prefix(48_000)
-        let body = String(data: slice, encoding: .utf8) ?? String(decoding: slice, as: UTF8.self)
+        let body = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
         var normalizedHeaders: [String: String] = [:]
         for (key, value) in http.allHeaderFields {
             normalizedHeaders[String(describing: key).lowercased()] = String(describing: value)
@@ -1824,7 +2467,6 @@ final class NetworkDiagnosticsService: ObservableObject {
     }
 
     nonisolated private static func probeNetflixUnlock() async -> UnlockCheckItem {
-        // Title 81280792 tests full licensed catalog; 80018499 tests Originals-only access.
         guard let resp = await fetchUnlockProbe(urlString: "https://www.netflix.com/title/81280792", timeout: 7) else {
             return UnlockCheckItem(
                 id: "netflix",
@@ -2094,23 +2736,30 @@ final class NetworkDiagnosticsService: ObservableObject {
             return (lastRecommendedMTU ?? 1420, lastMTUProbeSummary ?? "MTU probe already running…")
         }
         isProbingMTU = true
-        defer { isProbingMTU = false }
-
-        let isCellular = await DeviceHardwareInfo.detectIsCellular()
-        let probeResult = await Task.detached(priority: .userInitiated) {
-            await Self.executeMTUPathProbe(isCellular: isCellular)
-        }.value
-
-        lastRecommendedMTU = probeResult.recommendedMTU
-        lastMTUProbeSummary = probeResult.summary
-        return probeResult
+        let task = Task { @MainActor [weak self] () -> (Int, String) in
+            guard let self else { return (1420, "Cancelled.") }
+            defer {
+                self.isProbingMTU = false
+                self.mtuTask = nil
+            }
+            let isCellular = await DeviceHardwareInfo.detectIsCellular()
+            if Task.isCancelled { return (self.lastRecommendedMTU ?? 1420, "Cancelled.") }
+            let probeResult = await Task.detached(priority: .userInitiated) {
+                await Self.executeMTUPathProbe(isCellular: isCellular)
+            }.value
+            if !Task.isCancelled {
+                self.lastRecommendedMTU = probeResult.recommendedMTU
+                self.lastMTUProbeSummary = probeResult.summary
+            }
+            return probeResult
+        }
+        mtuTask = task
+        return await task.value
     }
 
     nonisolated private static func executeMTUPathProbe(isCellular: Bool) async -> (recommendedMTU: Int, summary: String) {
-        // 1. Test UDP Don't-Fragment datagram ceilings against 1.1.1.1:53 (IPv4 header 20B + UDP 8B = 28B overhead).
         let dfMaxMTU = probeIPv4DontFragmentCeiling()
 
-        // 2. Measure small vs medium HTTPS payload latency stability over TLS 1.2+.
         let smallRTT = await measurePayloadProbeMs(urlString: "https://www.gstatic.com/generate_204", timeout: 4)
         var mediumRTT = await measurePayloadProbeMs(urlString: "https://mensura.cdn-apple.com/api/v1/gm/small", timeout: 5)
         if mediumRTT == nil {
@@ -2122,7 +2771,6 @@ final class NetworkDiagnosticsService: ObservableObject {
             return Double(m) / Double(s)
         }()
 
-        // Select canonical preset: 1280 (Mobile Safe), 1420 (Standard), or 4064 (High-Throughput)
         if dfMaxMTU < 1420 || smallRTT == nil || mediumRTT == nil || ratio > 3.2 {
             let reason = dfMaxMTU < 1420
                 ? "Path fragmented below 1420B (DF ceiling \(dfMaxMTU)B)"
@@ -2155,7 +2803,9 @@ final class NetworkDiagnosticsService: ObservableObject {
 
         var dontFrag: Int32 = 1
         let ipDontFragOption: Int32 = 28 // Darwin IP_DONTFRAG (bsd/netinet/in.h)
-        _ = Darwin.setsockopt(fd, IPPROTO_IP, ipDontFragOption, &dontFrag, socklen_t(MemoryLayout<Int32>.size))
+        guard Darwin.setsockopt(fd, IPPROTO_IP, ipDontFragOption, &dontFrag, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            return 1420
+        }
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -2163,12 +2813,10 @@ final class NetworkDiagnosticsService: ObservableObject {
         addr.sin_port = UInt16(53).bigEndian
         guard inet_pton(AF_INET, "1.1.1.1", &addr.sin_addr) == 1 else { return 1500 }
 
-        // Probe descending standard MTU ceilings (payload = MTU - 28B IPv4/UDP header).
         let candidates = [1500, 1460, 1420, 1360, 1280]
         for mtu in candidates {
             let payloadSize = max(64, mtu - 28)
             var payload = [UInt8](repeating: 0, count: payloadSize)
-            // Minimal valid DNS header bytes so intermediate firewalls don't drop malformed header length.
             payload[0] = 0x12
             payload[1] = 0x34
             payload[2] = 0x01
@@ -2183,7 +2831,6 @@ final class NetworkDiagnosticsService: ObservableObject {
             if errno == EMSGSIZE {
                 continue
             }
-            // Non-MTU socket errors (e.g. ENETUNREACH on IPv6-only/airplane) shouldn't falsely force 1280.
             return 1420
         }
         return 1280
@@ -2196,7 +2843,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         let start = CFAbsoluteTimeGetCurrent()
-        guard let (_, response) = try? await session.data(for: request),
+        guard let (_, response) = try? await fetchBoundedBytes(session: session, request: request, maxBytes: 1024),
               let http = response as? HTTPURLResponse,
               (200...399).contains(http.statusCode)
         else {
@@ -2219,8 +2866,8 @@ final class NetworkDiagnosticsService: ObservableObject {
         let store = SharedContainerStore.shared
         let profile = store.provisioningProfile
         let hw = DeviceHardwareInfo.current()
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
-        let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "17"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.1"
+        let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "18"
         let iso = ISO8601DateFormatter()
         let now = Date()
 
@@ -2284,6 +2931,15 @@ final class NetworkDiagnosticsService: ObservableObject {
             sections.append("[MTU Path Probe]\nRecommended MTU: \(mtu)\n\(mtuSummary)")
         }
 
+        if let warp = warpChainHealth {
+            sections.append("""
+            [WARP Chain Health]
+            Status: \(warp.status.rawValue)
+            Exit: \(warp.exitLabel) | Entry: \(warp.entryNodeName ?? "Direct")
+            Detail: \(Self.redactFreeformSecrets(warp.detail))
+            """)
+        }
+
         if nqDownloadMbps > 0 || nqUploadMbps > 0 || nqIdleLatencyMs > 0 {
             sections.append("""
             [Network Quality (RPM)]
@@ -2327,9 +2983,15 @@ final class NetworkDiagnosticsService: ObservableObject {
         }
 
         let reportText = sections.joined(separator: "\n\n") + "\n"
+        let tmpDir = FileManager.default.temporaryDirectory
+        // Prune previous diagnostic bundles so tmp/ does not accumulate exports.
+        if let existing = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+            for item in existing where item.lastPathComponent.hasPrefix("XenZVPN-Diagnostics-") && item.pathExtension == "txt" {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
         let stamp = Int(now.timeIntervalSince1970)
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("XenZVPN-Diagnostics-\(stamp).txt")
+        let fileURL = tmpDir.appendingPathComponent("XenZVPN-Diagnostics-\(stamp).txt")
         do {
             try Data(reportText.utf8).write(to: fileURL, options: [.atomic])
             return fileURL
@@ -2342,7 +3004,9 @@ final class NetworkDiagnosticsService: ObservableObject {
         var output = XrayConfigGenerator.redactSecrets(in: input)
         let patterns: [(String, String)] = [
             (#"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"#, "$1<REDACTED>"),
-            (#"(?i)((?:vless|vmess|trojan|ss|hy2|hysteria2|tuic|wg|wireguard)://)[^\s\"']+"#, "$1<REDACTED>"),
+            (#"(?i)((?:vless|vmess|trojan|ss|hy2|hysteria2|hysteria|tuic|wg|wireguard|anytls|shadowtls|socks|socks5|ssh)://)[^\s\"']+"#, "$1<REDACTED>"),
+            (#"(?i)(https?://)[^@\s/]+:[^@\s/]+@"#, "$1<CRED-REDACTED>@"),
+            (#"(?i)([?&](?:token|key|secret|auth|password|pass|uuid)=)[^&\s\"']+"#, "$1<REDACTED>"),
             (#"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"#, "<UUID-REDACTED>"),
         ]
         for (pattern, replacement) in patterns {

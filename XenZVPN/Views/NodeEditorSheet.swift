@@ -42,6 +42,7 @@ struct NodeEditorSheet: View {
     @State private var tlsEnabled = true
     @State private var sni = ""
     @State private var insecure = false
+    @State private var useSystemCA = false
     @State private var pinnedPeerCertSha256 = ""
     @State private var verifyPeerCertByName = ""
     @State private var alpnText = ""
@@ -59,6 +60,7 @@ struct NodeEditorSheet: View {
     @State private var wsEarlyData = ""
     @State private var xhttpMode = "auto"
     @State private var xhttpExtra = ""
+    @State private var xhttpDisableChromeParrot = false
     @State private var kcpSeed = ""
     @State private var kcpHeaderType = "none"
 
@@ -73,6 +75,14 @@ struct NodeEditorSheet: View {
 
     // Proxy Chaining (Detour)
     @State private var detourNodeID: UUID?
+
+    @State private var isTLSExpanded = false
+    @State private var isTransportExpanded = false
+    @State private var isChainExpanded = false
+    @State private var didPopulate = false
+    @State private var initialSnapshot = ""
+    @State private var showDiscardConfirm = false
+    @FocusState private var focusedField: Bool
 
     @State private var errorMessage: String?
 
@@ -196,6 +206,7 @@ struct NodeEditorSheet: View {
 
                 Section("Server") {
                     TextField("Name (e.g. Singapore 01)", text: $name)
+                        .focused($focusedField)
                     Picker("Protocol", selection: $selectedProtocol) {
                         ForEach(VPNProtocol.allCases) { proto in
                             let legacy = proto == .tuic || proto == .anytls || proto == .shadowtls || proto == .ssh
@@ -205,8 +216,10 @@ struct NodeEditorSheet: View {
                     TextField("Server Host / IP", text: $server)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .focused($focusedField)
                     TextField("Port", text: $portText)
                         .keyboardType(.numberPad)
+                        .focused($focusedField)
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -215,20 +228,26 @@ struct NodeEditorSheet: View {
                         TextField("Private Key", text: $wgPrivateKey)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .focused($focusedField)
                         TextField("Peer Public Key", text: $wgPublicKey)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .focused($focusedField)
                         TextField("Pre-Shared Key (optional)", text: $wgPSK)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .focused($focusedField)
                         TextField("Local Address (10.0.0.2/32)", text: $wgAddress)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .focused($focusedField)
                         TextField("MTU (1280)", text: $wgMTU)
                             .keyboardType(.numberPad)
+                            .focused($focusedField)
                         TextField("Reserved (optional, e.g. 1,2,3 or Base64)", text: $wgReserved)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .focused($focusedField)
                     }
                     .listRowBackground(XenZTheme.card)
                 } else {
@@ -257,21 +276,67 @@ struct NodeEditorSheet: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(XenZTheme.background)
             .navigationTitle(editingNode == nil ? "New Server" : "Edit Server")
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isDirty)
             .onAppear {
-                populateIfEditing()
+                if !didPopulate {
+                    didPopulate = true
+                    populateIfEditing()
+                    initialSnapshot = currentFormSnapshot
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        focusedField = false
+                        if isDirty {
+                            showDiscardConfirm = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { saveNode() }
+                    Button("Save") {
+                        focusedField = false
+                        saveNode()
+                    }
                 }
             }
+            .confirmationDialog(
+                "Discard Unsaved Changes?",
+                isPresented: $showDiscardConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Discard Changes", role: .destructive) {
+                    dismiss()
+                }
+                Button("Keep Editing", role: .cancel) {}
+            }
         }
+    }
+
+    private var isDirty: Bool {
+        didPopulate && currentFormSnapshot != initialSnapshot
+    }
+
+    private var currentFormSnapshot: String {
+        [
+            name, selectedProtocol.rawValue, server, portText, uuid, username, password,
+            flow, vlessEncryption, vmessSecurity, vmessAlterId, method, obfsPassword,
+            upMbps, downMbps, congestionControl, udpRelayMode, String(zeroRTTHandshake),
+            heartbeat, idleCheckInterval, idleTimeout, minIdleSession, String(shadowTLSVersion),
+            String(tlsEnabled), sni, String(insecure), String(useSystemCA),
+            pinnedPeerCertSha256, verifyPeerCertByName, alpnText, fingerprint,
+            realityPublicKey, realityShortId, realitySpiderX, realityMldsa65Verify,
+            transportType.rawValue, transportPath, transportHost, grpcServiceName,
+            wsEarlyData, xhttpMode, xhttpExtra, String(xhttpDisableChromeParrot),
+            kcpSeed, kcpHeaderType, wgPrivateKey, wgPublicKey, wgPSK, wgAddress,
+            wgMTU, wgReserved, sshPrivateKey, detourNodeID?.uuidString ?? "",
+        ].joined(separator: "\u{1F}")
     }
 
     private var authSection: some View {
@@ -380,61 +445,80 @@ struct NodeEditorSheet: View {
 
     private var tlsSection: some View {
         Section {
-            if !requiresTLS {
-                Toggle("Enable TLS", isOn: $tlsEnabled)
-            }
-            if tlsEnabled || requiresTLS {
-                TextField("SNI (defaults to server)", text: $sni)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                TextField("ALPN (comma-separated, e.g. h2,http/1.1)", text: $alpnText)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                TextField("Pinned Cert SHA-256 (pcs, optional)", text: $pinnedPeerCertSha256)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.caption.monospaced())
-                TextField("Verify Cert Name (vcn, optional)", text: $verifyPeerCertByName)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.caption.monospaced())
-                if insecure {
-                    Toggle("Legacy Allow Insecure (Removed in Xray v26)", isOn: $insecure)
-                    if pinnedPeerCertSha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Label(
-                            "Xray-core v26 removed allowInsecure=true. Set Pinned Cert SHA-256 (pcs) or Verify Cert Name (vcn) for self-signed certificates.",
-                            systemImage: "exclamationmark.triangle.fill"
-                        )
-                        .font(.caption2)
-                        .foregroundStyle(XenZTheme.amber)
+            DisclosureGroup(isExpanded: $isTLSExpanded) {
+                if !requiresTLS {
+                    Toggle("Enable TLS", isOn: $tlsEnabled)
+                }
+                if tlsEnabled || requiresTLS {
+                    TextField("SNI (defaults to server)", text: $sni)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focusedField)
+                    TextField("ALPN (comma-separated, e.g. h2,http/1.1)", text: $alpnText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focusedField)
+                    Toggle("Use System Root CAs", isOn: $useSystemCA)
+                    TextField("Pinned Cert SHA-256 (pcs, optional)", text: $pinnedPeerCertSha256)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.caption.monospaced())
+                        .focused($focusedField)
+                    TextField("Verify Cert Name (vcn, optional)", text: $verifyPeerCertByName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.caption.monospaced())
+                        .focused($focusedField)
+                    if insecure {
+                        Toggle("Legacy Allow Insecure (Removed in Xray v26)", isOn: $insecure)
+                        if pinnedPeerCertSha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Label(
+                                "Xray-core v26 removed allowInsecure=true. Set Pinned Cert SHA-256 (pcs) or Verify Cert Name (vcn) for self-signed certificates.",
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(XenZTheme.amber)
+                        }
+                    }
+                    if selectedProtocol == .vless || selectedProtocol == .vmess || selectedProtocol == .anytls || selectedProtocol == .shadowtls || selectedProtocol == .trojan {
+                        TextField("uTLS Fingerprint (chrome)", text: $fingerprint)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($focusedField)
+                    }
+                    if supportsReality {
+                        TextField("REALITY Public Key (pbk, optional)", text: $realityPublicKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.caption.monospaced())
+                            .focused($focusedField)
+                        TextField("REALITY Short ID (sid, optional)", text: $realityShortId)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.caption.monospaced())
+                            .focused($focusedField)
+                        TextField("REALITY SpiderX (spx, optional, e.g. /)", text: $realitySpiderX)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.caption.monospaced())
+                            .focused($focusedField)
+                        TextField("REALITY ML-DSA-65 Verify (pqv, optional)", text: $realityMldsa65Verify)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.caption.monospaced())
+                            .focused($focusedField)
                     }
                 }
-                if selectedProtocol == .vless || selectedProtocol == .vmess || selectedProtocol == .anytls || selectedProtocol == .shadowtls || selectedProtocol == .trojan {
-                    TextField("uTLS Fingerprint (chrome)", text: $fingerprint)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-                if supportsReality {
-                    TextField("REALITY Public Key (pbk, optional)", text: $realityPublicKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.caption.monospaced())
-                    TextField("REALITY Short ID (sid, optional)", text: $realityShortId)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.caption.monospaced())
-                    TextField("REALITY SpiderX (spx, optional, e.g. /)", text: $realitySpiderX)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.caption.monospaced())
-                    TextField("REALITY ML-DSA-65 Verify (pqv, optional)", text: $realityMldsa65Verify)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.caption.monospaced())
+            } label: {
+                HStack {
+                    Text("TLS / REALITY & Certificate Pinning")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text((tlsEnabled || requiresTLS) ? (realityPublicKey.isEmpty ? "TLS" : "REALITY") : "Off")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
-        } header: {
-            Text("TLS / REALITY & Certificate Pinning")
         } footer: {
             Text("For self-signed certificates on Xray-core v26, pin the leaf certificate SHA-256 (pcs) instead of legacy allowInsecure.")
         }
@@ -442,57 +526,77 @@ struct NodeEditorSheet: View {
     }
 
     private var transportSection: some View {
-        Section("Transport") {
-            Picker("Type", selection: $transportType) {
-                ForEach(VPNTransportType.allCases, id: \.self) { t in
-                    Text(transportLabel(t)).tag(t)
+        Section {
+            DisclosureGroup(isExpanded: $isTransportExpanded) {
+                Picker("Type", selection: $transportType) {
+                    ForEach(VPNTransportType.allCases, id: \.self) { t in
+                        Text(transportLabel(t)).tag(t)
+                    }
                 }
-            }
-            if transportType == .xhttp {
-                Picker("XHTTP Mode", selection: $xhttpMode) {
-                    Text("Auto").tag("auto")
-                    Text("Packet Up").tag("packet-up")
-                    Text("Stream Up").tag("stream-up")
-                    Text("Stream One").tag("stream-one")
+                if transportType == .xhttp {
+                    Picker("XHTTP Mode", selection: $xhttpMode) {
+                        Text("Auto").tag("auto")
+                        Text("Packet Up").tag("packet-up")
+                        Text("Stream Up").tag("stream-up")
+                        Text("Stream One").tag("stream-one")
+                    }
+                    Toggle("Disable Chrome Parrot (XHTTP)", isOn: $xhttpDisableChromeParrot)
+                    TextField("Path (/)", text: $transportPath)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focusedField)
+                    TextField("Host Header (optional)", text: $transportHost)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focusedField)
+                    TextField("XHTTP Extra JSON (optional)", text: $xhttpExtra)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.caption.monospaced())
+                        .focused($focusedField)
+                } else if transportType == .ws || transportType == .http || transportType == .httpupgrade {
+                    TextField("Path (/)", text: $transportPath)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focusedField)
+                    TextField("Host Header (optional)", text: $transportHost)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focusedField)
+                    if transportType == .ws {
+                        TextField("Max Early Data bytes (optional, e.g. 2048)", text: $wsEarlyData)
+                            .keyboardType(.numberPad)
+                            .focused($focusedField)
+                    }
+                } else if transportType == .grpc {
+                    TextField("gRPC Service Name", text: $grpcServiceName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focusedField)
+                } else if transportType == .kcp {
+                    Picker("mKCP Header", selection: $kcpHeaderType) {
+                        Text("None").tag("none")
+                        Text("SRTP").tag("srtp")
+                        Text("uTP").tag("utp")
+                        Text("WeChat Video").tag("wechat-video")
+                        Text("DTLS").tag("dtls")
+                        Text("WireGuard").tag("wireguard")
+                        Text("DNS").tag("dns")
+                    }
+                    TextField("mKCP Seed (optional)", text: $kcpSeed)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focusedField)
                 }
-                TextField("Path (/)", text: $transportPath)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                TextField("Host Header (optional)", text: $transportHost)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                TextField("XHTTP Extra JSON (optional)", text: $xhttpExtra)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.caption.monospaced())
-            } else if transportType == .ws || transportType == .http || transportType == .httpupgrade {
-                TextField("Path (/)", text: $transportPath)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                TextField("Host Header (optional)", text: $transportHost)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                if transportType == .ws {
-                    TextField("Max Early Data bytes (optional, e.g. 2048)", text: $wsEarlyData)
-                        .keyboardType(.numberPad)
+            } label: {
+                HStack {
+                    Text("Transport")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text(transportType.rawValue.uppercased())
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-            } else if transportType == .grpc {
-                TextField("gRPC Service Name", text: $grpcServiceName)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-            } else if transportType == .kcp {
-                Picker("mKCP Header", selection: $kcpHeaderType) {
-                    Text("None").tag("none")
-                    Text("SRTP").tag("srtp")
-                    Text("uTP").tag("utp")
-                    Text("WeChat Video").tag("wechat-video")
-                    Text("DTLS").tag("dtls")
-                    Text("WireGuard").tag("wireguard")
-                    Text("DNS").tag("dns")
-                }
-                TextField("mKCP Seed (optional)", text: $kcpSeed)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
             }
         }
         .listRowBackground(XenZTheme.card)
@@ -504,96 +608,106 @@ struct NodeEditorSheet: View {
             : name.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return Section {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 6) {
-                    chainHopBadge(
-                        icon: "iphone",
-                        title: "Device",
-                        subtitle: "TUN",
-                        tint: XenZTheme.textSecondary,
-                        highlighted: false
-                    )
-                    Image(systemName: "arrow.right")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(selectedDetourNode != nil ? accent : XenZTheme.textSecondary)
-
-                    if let entry = selectedDetourNode {
+            DisclosureGroup(isExpanded: $isChainExpanded) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 6) {
                         chainHopBadge(
-                            icon: "arrow.triangle.branch",
-                            title: entry.displayName,
-                            subtitle: "Entry • \(entry.protocol.shortTag)",
-                            tint: accent,
-                            highlighted: true
+                            icon: "iphone",
+                            title: "Device",
+                            subtitle: "TUN",
+                            tint: XenZTheme.textSecondary,
+                            highlighted: false
                         )
                         Image(systemName: "arrow.right")
                             .font(.caption2.weight(.bold))
-                            .foregroundStyle(accent)
+                            .foregroundStyle(selectedDetourNode != nil ? accent : XenZTheme.textSecondary)
+
+                        if let entry = selectedDetourNode {
+                            chainHopBadge(
+                                icon: "arrow.triangle.branch",
+                                title: entry.displayName,
+                                subtitle: "Entry • \(entry.protocol.shortTag)",
+                                tint: accent,
+                                highlighted: true
+                            )
+                            Image(systemName: "arrow.right")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(accent)
+                        }
+
+                        chainHopBadge(
+                            icon: "globe",
+                            title: exitTitle,
+                            subtitle: "Exit • \(selectedProtocol.shortTag)",
+                            tint: XenZTheme.emerald,
+                            highlighted: selectedDetourNode != nil
+                        )
                     }
 
-                    chainHopBadge(
-                        icon: "globe",
-                        title: exitTitle,
-                        subtitle: "Exit • \(selectedProtocol.shortTag)",
-                        tint: XenZTheme.emerald,
-                        highlighted: selectedDetourNode != nil
-                    )
-                }
-
-                if !quickPairRelays.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Quick 2-Tap Relay Pairing")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(XenZTheme.textSecondary)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                Button {
-                                    detourNodeID = nil
-                                } label: {
-                                    Text("Direct")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(detourNodeID == nil ? XenZTheme.onAccent : XenZTheme.textPrimary)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(detourNodeID == nil ? accent : XenZTheme.surfaceInset, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-
-                                ForEach(quickPairRelays) { relay in
-                                    let isChosen = detourNodeID == relay.id
-                                    let msSuffix = (relay.latencyMs ?? -1) > 0 ? " • \(relay.latencyMs ?? 0)ms" : ""
+                    if !quickPairRelays.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Quick 2-Tap Relay Pairing")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(XenZTheme.textSecondary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
                                     Button {
-                                        detourNodeID = relay.id
+                                        detourNodeID = nil
                                     } label: {
-                                        Text("\(relay.displayName)\(msSuffix)")
+                                        Text("Direct")
                                             .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(isChosen ? XenZTheme.onAccent : XenZTheme.textPrimary)
-                                            .lineLimit(1)
+                                            .foregroundStyle(detourNodeID == nil ? XenZTheme.onAccent : XenZTheme.textPrimary)
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 5)
-                                            .background(isChosen ? accent : XenZTheme.surfaceInset, in: Capsule())
-                                            .overlay(
-                                                Capsule().stroke(isChosen ? Color.clear : XenZTheme.cardBorder, lineWidth: 1)
-                                            )
+                                            .background(detourNodeID == nil ? accent : XenZTheme.surfaceInset, in: Capsule())
                                     }
                                     .buttonStyle(.plain)
+
+                                    ForEach(quickPairRelays) { relay in
+                                        let isChosen = detourNodeID == relay.id
+                                        let msSuffix = (relay.latencyMs ?? -1) > 0 ? " • \(relay.latencyMs ?? 0)ms" : ""
+                                        Button {
+                                            detourNodeID = relay.id
+                                        } label: {
+                                            Text("\(relay.displayName)\(msSuffix)")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(isChosen ? XenZTheme.onAccent : XenZTheme.textPrimary)
+                                                .lineLimit(1)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 5)
+                                                .background(isChosen ? accent : XenZTheme.surfaceInset, in: Capsule())
+                                                .overlay(
+                                                    Capsule().stroke(isChosen ? Color.clear : XenZTheme.cardBorder, lineWidth: 1)
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
+                                .padding(.vertical, 1)
                             }
-                            .padding(.vertical, 1)
                         }
                     }
                 }
-            }
-            .padding(.vertical, 4)
+                .padding(.vertical, 4)
 
-            Picker("Entry Node (Detour)", selection: $detourNodeID) {
-                Text("None (Direct)").tag(UUID?.none)
-                ForEach(candidateDetourNodes) { candidate in
-                    Text("\(candidate.displayName) (\(candidate.protocol.shortTag))")
-                        .tag(Optional(candidate.id))
+                Picker("Entry Node (Detour)", selection: $detourNodeID) {
+                    Text("None (Direct)").tag(UUID?.none)
+                    ForEach(candidateDetourNodes) { candidate in
+                        Text("\(candidate.displayName) (\(candidate.protocol.shortTag))")
+                            .tag(Optional(candidate.id))
+                    }
+                }
+            } label: {
+                HStack {
+                    Text("Visual Multi-Hop / Proxy Chain")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text(selectedDetourNode?.displayName ?? String(localized: "Direct"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
-        } header: {
-            Text("Visual Multi-Hop / Proxy Chain")
         } footer: {
             Text("Pairs an Entry Node → Exit Node via Xray dialerProxy (e.g. fast relay → Cloudflare WARP). Cycle-checked automatically.")
         }
@@ -661,6 +775,7 @@ struct NodeEditorSheet: View {
         tlsEnabled = node.tls?.enabled ?? requiresTLS
         sni = node.tls?.serverName ?? ""
         insecure = node.tls?.insecure ?? false
+        useSystemCA = node.useSystemCA ?? false
         pinnedPeerCertSha256 = node.tls?.pinnedPeerCertSha256 ?? ""
         verifyPeerCertByName = node.tls?.verifyPeerCertByName ?? ""
         alpnText = node.tls?.alpn.joined(separator: ", ") ?? ""
@@ -674,9 +789,10 @@ struct NodeEditorSheet: View {
         transportPath = node.transport?.path ?? "/"
         transportHost = node.transport?.host ?? ""
         grpcServiceName = node.transport?.serviceName ?? ""
-        wsEarlyData = node.transport?.maxEarlyData.map(String.init) ?? ""
+        wsEarlyData = (node.wsEarlyData ?? node.transport?.maxEarlyData).map(String.init) ?? ""
         xhttpMode = node.transport?.xhttpMode ?? "auto"
         xhttpExtra = node.transport?.xhttpExtra ?? ""
+        xhttpDisableChromeParrot = node.xhttpDisableChromeParrot ?? false
         kcpSeed = node.transport?.kcpSeed ?? ""
         kcpHeaderType = node.transport?.kcpHeaderType ?? "none"
 
@@ -879,6 +995,9 @@ struct NodeEditorSheet: View {
         } else {
             node.vlessEncryption = nil
         }
+        node.useSystemCA = (supportsTLS && (tlsEnabled || requiresTLS) && useSystemCA) ? true : nil
+        node.wsEarlyData = (supportsTransport && transportType == .ws && (earlyDataInt ?? 0) > 0) ? earlyDataInt : nil
+        node.xhttpDisableChromeParrot = (supportsTransport && transportType == .xhttp && xhttpDisableChromeParrot) ? true : nil
 
         if let existing = editingNode, let targetSubID = subscriptionID ?? existing.subscriptionID {
             subscriptionService.updateNode(node, in: targetSubID)

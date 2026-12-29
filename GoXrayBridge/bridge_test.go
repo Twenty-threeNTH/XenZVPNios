@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -11,7 +12,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1262,13 +1266,13 @@ func TestIPCSecurityMiddlewareHostAndRateLimit(t *testing.T) {
 		return rr
 	}
 
-	// Host validation checks
-	for _, badHost := range []string{"evil.com:18976", "127.0.0.1", "127.0.0.1:9999", "localhost.evil:18976", "[::1]:18976", ""} {
+	// Host validation checks (accept IPv4, localhost, and IPv6 [::1] on exact port)
+	for _, badHost := range []string{"evil.com:18976", "127.0.0.1", "127.0.0.1:9999", "[::1]", "[::1]:9999", "localhost.evil:18976", ""} {
 		if rr := doReq(badHost, "Bearer "+secret, "127.0.0.1:40001"); rr.Code != http.StatusForbidden {
 			t.Fatalf("Host %q status = %d, want 403", badHost, rr.Code)
 		}
 	}
-	for _, goodHost := range []string{"127.0.0.1:18976", "localhost:18976"} {
+	for _, goodHost := range []string{"127.0.0.1:18976", "[::1]:18976", "localhost:18976"} {
 		if rr := doReq(goodHost, "Bearer "+secret, "127.0.0.1:40002"); rr.Code != http.StatusOK {
 			t.Fatalf("Host %q status = %d, want 200", goodHost, rr.Code)
 		}
@@ -1290,5 +1294,315 @@ func TestIPCSecurityMiddlewareHostAndRateLimit(t *testing.T) {
 	now = now.Add(6 * time.Second)
 	if rr := doReq("127.0.0.1:18976", "Bearer "+secret, "127.0.0.1:42000"); rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 after lockout expires, got %d", rr.Code)
+	}
+}
+
+func TestIPCLimiterHardBoundAndBodySizeLimit(t *testing.T) {
+	now := time.Unix(1700001000, 0)
+	limiter := &ipcAuthLimiter{
+		clients: make(map[string]*ipcAuthFailureState),
+		nowFn:   func() time.Time { return now },
+	}
+	// Exceed ipcAuthMaxTrackedIPs inside a single active window: map size must remain capped.
+	for i := 0; i < ipcAuthMaxTrackedIPs+50; i++ {
+		limiter.recordFailure(fmt.Sprintf("127.0.0.%d", i))
+		if len(limiter.clients) > ipcAuthMaxTrackedIPs {
+			t.Fatalf("limiter map exceeded hard bound: len=%d max=%d", len(limiter.clients), ipcAuthMaxTrackedIPs)
+		}
+	}
+
+	// Oversized POST body (> 1 MiB) must return 413 Request Entity Too Large via http.MaxBytesReader.
+	srv := &ipcServer{}
+	oversized := append([]byte(`{"mode":"`), bytes.Repeat([]byte("a"), ipcMaxRequestBodyBytes+64)...)
+	oversized = append(oversized, []byte(`"}`)...)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18976/v1/mode", bytes.NewReader(oversized))
+	rr := httptest.NewRecorder()
+	srv.handleMode(rr, req)
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized POST /v1/mode status = %d, want 413 (body=%s)", rr.Code, rr.Body.String())
+	}
+}
+
+func TestHostConcurrencyLimiterCap(t *testing.T) {
+	lim := newHostConcurrencyLimiter(2)
+	var current, maxSeen atomic.Int32
+	var wg sync.WaitGroup
+
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			release, err := lim.acquire(context.Background(), "Example.COM")
+			if err != nil {
+				t.Errorf("acquire failed: %v", err)
+				return
+			}
+			n := current.Add(1)
+			for {
+				prev := maxSeen.Load()
+				if n <= prev || maxSeen.CompareAndSwap(prev, n) {
+					break
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+			current.Add(-1)
+			release()
+		}()
+	}
+	wg.Wait()
+
+	if got := maxSeen.Load(); got > 2 {
+		t.Fatalf("max concurrent probes per host = %d, want <= 2", got)
+	}
+	lim.mu.Lock()
+	remaining := len(lim.slots)
+	lim.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected host limiter map to be empty after release, got %d", remaining)
+	}
+
+	// Verify canceled context releases ref cleanly without blocking.
+	r1, _ := lim.acquire(context.Background(), "slow.example")
+	r2, _ := lim.acquire(context.Background(), "slow.example")
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := lim.acquire(cancelCtx, "slow.example"); err == nil {
+		t.Fatalf("expected timeout error when host slots saturated")
+	}
+	r1()
+	r2()
+	lim.mu.Lock()
+	remaining = len(lim.slots)
+	lim.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected host limiter cleanup after canceled acquire, got %d", remaining)
+	}
+}
+
+func TestTestNodeRejects4xxAnd5xx(t *testing.T) {
+	cfg := `{
+		"log": {"loglevel": "error"},
+		"policy": {"levels": {"0": {"handshake": 5}}},
+		"inbounds": [],
+		"outbounds": [
+			{"tag": "test-proxy", "protocol": "freedom", "settings": {}}
+		]
+	}`
+
+	for _, code := range []int{http.StatusForbidden, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable} {
+		code := code
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+		}))
+		raw, err := TestNode(cfg, srv.URL, 3000)
+		srv.Close()
+		if err != nil {
+			t.Fatalf("TestNode(%d) returned Go error: %v", code, err)
+		}
+		var res nodeTestResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatalf("unmarshal TestNode(%d): %v", code, err)
+		}
+		if res.LatencyMs != -1 || res.StatusCode != code || res.Error == "" {
+			t.Fatalf("TestNode(%d) = %+v, want LatencyMs=-1, StatusCode=%d, non-empty Error", code, res, code)
+		}
+	}
+}
+
+func TestXraySchemaFreedomFirewallAndUDPDNSHijack(t *testing.T) {
+	cfg := `{
+		"log": {"loglevel": "warning", "access": "none"},
+		"policy": {
+			"levels": {
+				"0": {"handshake": 4, "connIdle": 90, "uplinkOnly": 1, "downlinkOnly": 2, "bufferSize": 64},
+				"1": {"handshake": 4, "connIdle": 180, "uplinkOnly": 2, "downlinkOnly": 5, "bufferSize": 64}
+			},
+			"system": {"statsInboundUplink": false, "statsInboundDownlink": false, "statsOutboundUplink": true, "statsOutboundDownlink": true}
+		},
+		"fakedns": [{"ipPool": "198.18.0.0/15", "poolSize": 4096}],
+		"inbounds": [
+			{"tag": "tun-in", "protocol": "tun", "settings": {"name": "utun99", "MTU": 1400, "userLevel": 1}}
+		],
+		"outbounds": [
+			{"tag": "proxy-0", "protocol": "freedom", "settings": {}},
+			{"tag": "direct", "protocol": "freedom", "settings": {}},
+			{"tag": "block", "protocol": "freedom", "settings": {"firewall": [{"action": "block", "delay": "0", "logLevel": "none"}]}},
+			{"tag": "dns-out", "protocol": "dns", "settings": {"rules": [{"action": "hijack", "qType": "1,28"}, {"action": "direct"}]}}
+		],
+		"routing": {
+			"domainStrategy": "IPIfNonMatch",
+			"rules": [
+				{"ruleTag": "dns-hijack", "inboundTag": ["tun-in"], "network": "udp", "port": "53", "outboundTag": "dns-out"},
+				{"ruleTag": "lan-bypass", "ip": ["192.168.0.0/16", "fc00::/7", "fe80::/10"], "outboundTag": "direct"},
+				{"ruleTag": "apple-ota-apns", "domain": ["domain:push.apple.com", "domain:time.apple.com"], "outboundTag": "direct"},
+				{"ruleTag": "apns-ports", "network": "tcp", "port": "2197,5223", "outboundTag": "direct"},
+				{"ruleTag": "apns-ip", "ip": ["17.0.0.0/8"], "outboundTag": "direct"},
+				{"ruleTag": "allowlist-bypass", "domain": ["domain:example.org"], "outboundTag": "proxy-0"},
+				{"ruleTag": "speedtest-allow", "domain": ["domain:speedtest.net"], "outboundTag": "proxy-0"},
+				{"ruleTag": "adblock", "domain": ["domain:doubleclick.net"], "outboundTag": "block"},
+				{"ruleTag": "custom-block-0", "domain": ["domain:ads.invalid"], "outboundTag": "block"},
+				{"ruleTag": "default-proxy", "network": "tcp,udp", "outboundTag": "proxy-0"}
+			]
+		}
+	}`
+	if err := CheckConfig(cfg); err != nil {
+		t.Fatalf("CheckConfig(v26 freedom firewall + UDP dns-hijack) failed: %v", err)
+	}
+}
+
+func TestLiveModePreservesRulesAndKeepsBalancerWired(t *testing.T) {
+	// 1. Verify global mode preserves all required safety/bypass/block rules.
+	for _, tc := range []struct {
+		ruleTag     string
+		outboundTag string
+	}{
+		{"apple-ota-apns", "direct"},
+		{"apns-ports", "direct"},
+		{"apns-ip", "direct"},
+		{"lan-bypass", "direct"},
+		{"allowlist-bypass", "proxy-a"},
+		{"speedtest-allow", "proxy-a"},
+		{"adblock", "block"},
+		{"custom-block-0", "block"},
+	} {
+		if !shouldPreserveRuleInGlobalMode(tc.ruleTag, tc.outboundTag) {
+			t.Fatalf("shouldPreserveRuleInGlobalMode(%q, %q) = false, want true", tc.ruleTag, tc.outboundTag)
+		}
+	}
+
+	// 2. Start engine with leastPing balancer and verify pinning + mode transitions keep balancer wired.
+	cfg := `{
+		"log": {"loglevel": "error"},
+		"burstObservatory": {
+			"subjectSelector": ["proxy-a", "proxy-b"],
+			"pingConfig": {
+				"destination": "https://www.gstatic.com/generate_204",
+				"interval": "10m",
+				"sampling": 1,
+				"timeout": "1s"
+			}
+		},
+		"inbounds": [],
+		"outbounds": [
+			{"tag": "proxy-a", "protocol": "freedom", "settings": {}},
+			{"tag": "proxy-b", "protocol": "freedom", "settings": {}},
+			{"tag": "direct", "protocol": "freedom", "settings": {}},
+			{"tag": "block", "protocol": "freedom", "settings": {"firewall": [{"action": "block", "delay": "0", "logLevel": "none"}]}}
+		],
+		"routing": {
+			"domainStrategy": "IPIfNonMatch",
+			"balancers": [
+				{"tag": "proxy", "selector": ["proxy-a", "proxy-b"], "strategy": {"type": "leastPing"}, "fallbackTag": "proxy-a"}
+			],
+			"rules": [
+				{"ruleTag": "lan-bypass", "ip": ["192.168.0.0/16"], "outboundTag": "direct"},
+				{"ruleTag": "apple-ota-apns", "domain": ["domain:push.apple.com"], "outboundTag": "direct"},
+				{"ruleTag": "apns-ports", "network": "tcp", "port": "2197,5223", "outboundTag": "direct"},
+				{"ruleTag": "apns-ip", "ip": ["17.0.0.0/8"], "outboundTag": "direct"},
+				{"ruleTag": "allowlist-bypass", "domain": ["domain:allow.example"], "balancerTag": "proxy"},
+				{"ruleTag": "speedtest-allow", "domain": ["domain:speedtest.net"], "balancerTag": "proxy"},
+				{"ruleTag": "adblock", "domain": ["domain:ads.example"], "outboundTag": "block"},
+				{"ruleTag": "custom-block-0", "domain": ["domain:block.example"], "outboundTag": "block"},
+				{"ruleTag": "default-proxy", "network": "tcp,udp", "balancerTag": "proxy"}
+			]
+		}
+	}`
+	if err := Start(cfg, -1); err != nil {
+		t.Fatalf("Start(): %v", err)
+	}
+	defer func() { _ = Stop() }()
+
+	if sel, err := globalEngine.selectOutbound("proxy-b"); err != nil || sel != "proxy-b" {
+		t.Fatalf("selectOutbound(proxy-b) = %q, %v", sel, err)
+	}
+
+	if mode, err := globalEngine.setMode("global"); err != nil || mode != "global" {
+		t.Fatalf("setMode(global) = %q, %v", mode, err)
+	}
+	globalEngine.mu.Lock()
+	rGlobal := globalEngine.instance.Router
+	globalEngine.mu.Unlock()
+	if ov, err := rGlobal.GetOverrideTarget("proxy"); err != nil || ov != "proxy-b" {
+		t.Fatalf("expected balancer override proxy-b after global switch, got %q (%v)", ov, err)
+	}
+	globalRules := map[string]bool{}
+	for _, r := range rGlobal.ListRule() {
+		globalRules[r.GetRuleTag()] = true
+	}
+	for _, want := range []string{"lan-bypass", "apple-ota-apns", "apns-ports", "apns-ip", "allowlist-bypass", "speedtest-allow", "adblock", "custom-block-0", "global-proxy"} {
+		if !globalRules[want] {
+			t.Fatalf("global mode missing rule %q (got %v)", want, globalRules)
+		}
+	}
+
+	if mode, err := globalEngine.setMode("direct"); err != nil || mode != "direct" {
+		t.Fatalf("setMode(direct) = %q, %v", mode, err)
+	}
+	if mode, err := globalEngine.setMode("rule"); err != nil || mode != "rule" {
+		t.Fatalf("setMode(rule) = %q, %v", mode, err)
+	}
+	// Switching back to auto MUST clear the balancer override cleanly.
+	if sel, err := globalEngine.selectOutbound("auto"); err != nil || sel != "proxy" {
+		t.Fatalf("selectOutbound(auto) = %q, %v", sel, err)
+	}
+	globalEngine.mu.Lock()
+	rRule := globalEngine.instance.Router
+	globalEngine.mu.Unlock()
+	if ov, err := rRule.GetOverrideTarget("proxy"); err != nil || ov != "" {
+		t.Fatalf("expected cleared balancer override after auto, got %q (%v)", ov, err)
+	}
+	ruleTags := map[string]bool{}
+	for _, r := range rRule.ListRule() {
+		ruleTags[r.GetRuleTag()] = true
+	}
+	for _, want := range []string{"lan-bypass", "apple-ota-apns", "apns-ports", "apns-ip", "allowlist-bypass", "speedtest-allow", "adblock", "custom-block-0", "default-proxy"} {
+		if !ruleTags[want] {
+			t.Fatalf("rule mode failed to restore %q (got %v)", want, ruleTags)
+		}
+	}
+}
+
+func TestMemoryPolicyDefaultsAndCircularRingBuffers(t *testing.T) {
+	prevLimit := debug.SetMemoryLimit(-1)
+	prevGC := debug.SetGCPercent(-1)
+	defer func() {
+		debug.SetMemoryLimit(prevLimit)
+		debug.SetGCPercent(prevGC)
+	}()
+
+	applyMemoryPolicy(0, 0)
+	if got := debug.SetMemoryLimit(-1); got != int64(28<<20) {
+		t.Fatalf("default memory limit = %d, want %d", got, int64(28<<20))
+	}
+	if got := debug.SetGCPercent(-1); got != 25 {
+		t.Fatalf("default GOGC = %d, want 25", got)
+	}
+
+	applyMemoryPolicy(128, 50)
+	if got := debug.SetMemoryLimit(-1); got != int64(128<<20) {
+		t.Fatalf("TrollStore memory limit = %d, want %d", got, int64(128<<20))
+	}
+	if got := debug.SetGCPercent(-1); got != 50 {
+		t.Fatalf("TrollStore GOGC = %d, want 50", got)
+	}
+
+	// Verify circular log ring handles resize down/up, clear, and exact Since() deltas.
+	rb := newLogRingBuffer(50)
+	for i := 1; i <= 120; i++ {
+		rb.Append(logLevelInfo, fmt.Sprintf("line-%d", i))
+	}
+	rb.SetMaxLines(60)
+	entries, lastSeq := rb.Since(0)
+	if lastSeq != 120 || len(entries) != 50 || entries[0].Message != "line-71" || entries[49].Message != "line-120" {
+		t.Fatalf("unexpected resized ring: last=%d len=%d", lastSeq, len(entries))
+	}
+	empty, eqSeq := rb.Since(120)
+	if len(empty) != 0 || eqSeq != 120 || empty == nil {
+		t.Fatalf("expected non-nil empty delta at cursor=lastSeq, got %v %d", empty, eqSeq)
+	}
+	rb.Clear()
+	cleared, clrSeq := rb.Since(0)
+	if len(cleared) != 0 || clrSeq != 120 || cleared == nil {
+		t.Fatalf("expected cleared ring with preserved seq 120, got len=%d seq=%d", len(cleared), clrSeq)
 	}
 }

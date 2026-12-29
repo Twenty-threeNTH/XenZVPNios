@@ -26,9 +26,69 @@ import (
 const (
 	defaultURLTestTarget = "http://cp.cloudflare.com/generate_204"
 	urlTestMaxConcurrent = 4
+	urlTestMaxPerHost    = 2
 )
 
-var ephemeralTestMu sync.Mutex
+var (
+	ephemeralTestMu    sync.Mutex
+	globalHostLimiter  = newHostConcurrencyLimiter(urlTestMaxPerHost)
+)
+
+type hostSlot struct {
+	ch   chan struct{}
+	refs int
+}
+
+type hostConcurrencyLimiter struct {
+	mu      sync.Mutex
+	perHost int
+	slots   map[string]*hostSlot
+}
+
+func newHostConcurrencyLimiter(perHost int) *hostConcurrencyLimiter {
+	if perHost <= 0 {
+		perHost = urlTestMaxPerHost
+	}
+	return &hostConcurrencyLimiter{
+		perHost: perHost,
+		slots:   make(map[string]*hostSlot),
+	}
+}
+
+func (l *hostConcurrencyLimiter) acquire(ctx context.Context, host string) (func(), error) {
+	key := strings.ToLower(strings.TrimSpace(host))
+	if key == "" {
+		return func() {}, nil
+	}
+	l.mu.Lock()
+	slot := l.slots[key]
+	if slot == nil {
+		slot = &hostSlot{ch: make(chan struct{}, l.perHost)}
+		l.slots[key] = slot
+	}
+	slot.refs++
+	l.mu.Unlock()
+
+	releaseRef := func() {
+		l.mu.Lock()
+		slot.refs--
+		if slot.refs == 0 {
+			delete(l.slots, key)
+		}
+		l.mu.Unlock()
+	}
+
+	select {
+	case slot.ch <- struct{}{}:
+		return func() {
+			<-slot.ch
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+}
 
 type nodeTestResult struct {
 	LatencyMs  int    `json:"latencyMs"`
@@ -67,37 +127,43 @@ func runInTunnelURLTest(parentCtx context.Context, rawURL string, timeoutMs int,
 			validTags = append(validTags, t)
 		}
 	}
+	if len(validTags) == 0 {
+		return map[string]int{}, nil
+	}
 
 	results := make(map[string]int, len(validTags))
-	var (
-		mu  sync.Mutex
-		wg  sync.WaitGroup
-		sem = make(chan struct{}, urlTestMaxConcurrent)
-	)
-
+	tagCh := make(chan string, len(validTags))
 	for _, tag := range validTags {
-		wg.Add(1)
-		go func(outTag string) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-parentCtx.Done():
-				mu.Lock()
-				results[outTag] = -1
-				mu.Unlock()
-				return
-			}
+		tagCh <- tag
+	}
+	close(tagCh)
 
-			ms := probeOutboundHTTP(parentCtx, inst, outTag, parsed, timeout)
-			mu.Lock()
-			results[outTag] = ms
-			mu.Unlock()
-		}(tag)
+	workers := min(len(validTags), urlTestMaxConcurrent)
+	var (
+		mu sync.Mutex
+		wg sync.WaitGroup
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for outTag := range tagCh {
+				if parentCtx.Err() != nil {
+					mu.Lock()
+					results[outTag] = -1
+					mu.Unlock()
+					continue
+				}
+				ms := probeOutboundHTTP(parentCtx, inst, outTag, parsed, timeout)
+				mu.Lock()
+				results[outTag] = ms
+				mu.Unlock()
+			}
+		}()
 	}
 	wg.Wait()
 
-	globalEngine.recordDelays(results)
+	globalEngine.recordDelays(inst, results)
 	return results, nil
 }
 
@@ -134,11 +200,12 @@ func runEphemeralNodeTest(configJSON, testURL string, timeoutMs int32) nodeTestR
 	parseTrace := strings.Contains(strings.ToLower(parsed.String()), "cdn-cgi/trace")
 
 	// Serialize ephemeral core.New + internet.InitSystemDialer mutations and restore
-	// any running tunnel instance's system dialer upon exit.
+	// any running tunnel instance's system dialer upon exit without acquiring engine.mu
+	// (lock order: engine.mu -> ephemeralTestMu, never reversed).
 	ephemeralTestMu.Lock()
 	defer ephemeralTestMu.Unlock()
 	defer func() {
-		if active := globalEngine.getActiveInstance(); active != nil {
+		if active := globalEngine.activeInst.Load(); active != nil && active.IsRunning() {
 			internet.InitSystemDialer(active.DNS, active.Outbound)
 		} else {
 			internet.InitSystemDialer(nil, nil)
@@ -258,6 +325,12 @@ func probeOutboundHTTPDetailed(parentCtx context.Context, inst *core.Instance, o
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
+	releaseHost, err := globalHostLimiter.acquire(ctx, target.Hostname())
+	if err != nil {
+		return nodeTestResult{LatencyMs: -1, Error: err.Error()}
+	}
+	defer releaseHost()
+
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		TLSClientConfig: &tls.Config{
@@ -283,7 +356,7 @@ func probeOutboundHTTPDetailed(parentCtx context.Context, inst *core.Instance, o
 	if err != nil {
 		return nodeTestResult{LatencyMs: -1, Error: fmt.Sprintf("build request: %v", err)}
 	}
-	req.Header.Set("User-Agent", "XenZVPN/2.1.0")
+	req.Header.Set("User-Agent", "XenZVPN/2.1.1")
 	req.Header.Set("Connection", "close")
 
 	client := &http.Client{
@@ -307,11 +380,11 @@ func probeOutboundHTTPDetailed(parentCtx context.Context, inst *core.Instance, o
 	}
 	_ = resp.Body.Close()
 
-	if resp.StatusCode < 100 || resp.StatusCode >= 600 {
+	if resp.StatusCode < 100 || resp.StatusCode >= 400 {
 		return nodeTestResult{
 			LatencyMs:  -1,
 			StatusCode: resp.StatusCode,
-			Error:      fmt.Sprintf("unexpected HTTP status %d", resp.StatusCode),
+			Error:      fmt.Sprintf("HTTP %d", resp.StatusCode),
 		}
 	}
 

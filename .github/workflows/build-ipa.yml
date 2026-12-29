@@ -45,7 +45,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Select latest available Xcode
         run: |
@@ -97,7 +97,7 @@ jobs:
           /usr/local/bin/ldid 2>&1 | head -n 3 || true
 
       - name: Setup Go 1.27.5
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27.5'
           cache: false
@@ -113,7 +113,7 @@ jobs:
 
       - name: Cache LibXray.xcframework (Xray-core v26.12.22)
         id: cache-libxray
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: Frameworks/LibXray.xcframework
           key: libxray-v26.12.22-ios-arm64-v21-go127-${{ hashFiles('GoXrayBridge/**', 'Scripts/build_libxray.sh', 'Scripts/go_ios_cpu_features.patch') }}
@@ -126,10 +126,6 @@ jobs:
           chmod +x Scripts/build_libxray.sh
           ./Scripts/build_libxray.sh
 
-      - name: Generate Xcode project
-        run: |
-          xcodegen generate
-
       - name: Package XenZVPN.ipa
         env:
           BUNDLE_ID: ${{ inputs.bundle_id || '' }}
@@ -139,7 +135,7 @@ jobs:
           ./Scripts/package_ipa.sh
 
       - name: Upload XenZVPN.ipa artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: XenZVPN-ipa
           path: |
@@ -150,7 +146,7 @@ jobs:
 
       - name: Attach XenZVPN.ipa to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/XenZVPN.ipa

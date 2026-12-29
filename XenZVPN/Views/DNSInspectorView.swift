@@ -30,6 +30,7 @@ struct DNSInspectorView: View {
 
     @State private var queries: [DNSQueryRecord] = []
     @State private var lastSeq: Int64 = 0
+    @State private var clearGeneration: UInt64 = 0
     @State private var selectedFilter: DNSQueryFilter = .all
     @State private var searchText = ""
     @State private var isLive = true
@@ -39,19 +40,23 @@ struct DNSInspectorView: View {
 
     init() {}
 
-    private var resolvedCount: Int {
-        queries.filter { $0.action.lowercased() == "resolved" }.count
-    }
-
-    private var fakeDNSCount: Int {
-        queries.filter { $0.action.lowercased() == "fakedns" }.count
-    }
-
-    private var blockedCount: Int {
-        queries.filter {
-            let act = $0.action.lowercased()
-            return act == "blocked" || act == "dropped"
-        }.count
+    private var queryCounts: (total: Int, resolved: Int, fakeDNS: Int, blocked: Int) {
+        var resolved = 0
+        var fakeDNS = 0
+        var blocked = 0
+        for item in queries {
+            switch item.action.lowercased() {
+            case "resolved":
+                resolved += 1
+            case "fakedns":
+                fakeDNS += 1
+            case "blocked", "dropped":
+                blocked += 1
+            default:
+                break
+            }
+        }
+        return (queries.count, resolved, fakeDNS, blocked)
     }
 
     private var filteredQueries: [DNSQueryRecord] {
@@ -70,8 +75,9 @@ struct DNSInspectorView: View {
 
     var body: some View {
         let items = filteredQueries
+        let counts = queryCounts
         VStack(spacing: 0) {
-            countersBar
+            countersBar(counts: counts)
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
                 .padding(.bottom, 6)
@@ -79,7 +85,7 @@ struct DNSInspectorView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(DNSQueryFilter.allCases) { filter in
-                        filterPill(filter)
+                        filterPill(filter, counts: counts)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -171,19 +177,19 @@ struct DNSInspectorView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if Task.isCancelled { break }
-                if isLive && commandClient.isConnected {
+                if isLive && !isClearing && commandClient.isConnected {
                     await pollOnce()
                 }
             }
         }
     }
 
-    private var countersBar: some View {
+    private func countersBar(counts: (total: Int, resolved: Int, fakeDNS: Int, blocked: Int)) -> some View {
         HStack(spacing: 8) {
-            counterTile(title: "Total", count: queries.count, color: XenZTheme.textPrimary)
-            counterTile(title: "Resolved", count: resolvedCount, color: XenZTheme.emerald)
-            counterTile(title: "FakeDNS", count: fakeDNSCount, color: accent)
-            counterTile(title: "Blocked", count: blockedCount, color: XenZTheme.rose)
+            counterTile(title: "Total", count: counts.total, color: XenZTheme.textPrimary)
+            counterTile(title: "Resolved", count: counts.resolved, color: XenZTheme.emerald)
+            counterTile(title: "FakeDNS", count: counts.fakeDNS, color: accent)
+            counterTile(title: "Blocked", count: counts.blocked, color: XenZTheme.rose)
         }
     }
 
@@ -202,14 +208,17 @@ struct DNSInspectorView: View {
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.cardBorder, lineWidth: 1))
     }
 
-    private func filterPill(_ filter: DNSQueryFilter) -> some View {
+    private func filterPill(
+        _ filter: DNSQueryFilter,
+        counts: (total: Int, resolved: Int, fakeDNS: Int, blocked: Int)
+    ) -> some View {
         let isSelected = selectedFilter == filter
         let badgeCount: Int = {
             switch filter {
-            case .all: return queries.count
-            case .resolved: return resolvedCount
-            case .fakedns: return fakeDNSCount
-            case .blocked: return blockedCount
+            case .all: return counts.total
+            case .resolved: return counts.resolved
+            case .fakedns: return counts.fakeDNS
+            case .blocked: return counts.blocked
             }
         }()
 
@@ -314,8 +323,11 @@ struct DNSInspectorView: View {
 
     @MainActor
     private func pollOnce() async {
-        let result = await commandClient.fetchDNSQueries(since: lastSeq)
-        if result.lastSeq < lastSeq {
+        let gen = clearGeneration
+        let requestedSeq = lastSeq
+        let result = await commandClient.fetchDNSQueries(since: requestedSeq)
+        guard gen == clearGeneration, !isClearing else { return }
+        if result.lastSeq < requestedSeq {
             // Tunnel restarted and sequence counter reset.
             queries = []
             lastSeq = 0
@@ -341,11 +353,14 @@ struct DNSInspectorView: View {
     private func clearAll() {
         guard !isClearing else { return }
         isClearing = true
+        clearGeneration &+= 1
+        let gen = clearGeneration
         queries = []
         Task {
             _ = await commandClient.clearDNSQueries()
             let check = await commandClient.fetchDNSQueries(since: lastSeq)
-            if check.lastSeq > lastSeq {
+            guard gen == clearGeneration else { return }
+            if check.lastSeq < lastSeq || check.lastSeq > lastSeq {
                 lastSeq = check.lastSeq
             }
             isClearing = false

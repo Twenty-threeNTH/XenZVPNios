@@ -1,14 +1,23 @@
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 import Foundation
 
 public enum SubscriptionParser {
+    private static let maxPayloadBytes = 5 * 1024 * 1024
+    private static let maxNodes = 2000
+
     public enum ParserError: LocalizedError, Equatable, Sendable {
         case emptyPayload
+        case payloadTooLarge
         case noValidNodes
 
         public var errorDescription: String? {
             switch self {
             case .emptyPayload:
                 return "The subscription payload is empty."
+            case .payloadTooLarge:
+                return "The subscription payload exceeds the 5 MB safety limit."
             case .noValidNodes:
                 return "No supported VPN configurations were found in the payload."
             }
@@ -20,6 +29,9 @@ public enum SubscriptionParser {
         fallbackName: String = "Imported",
         subscriptionID: UUID? = nil
     ) throws -> ImportResult {
+        guard rawPayload.utf8.count <= maxPayloadBytes else {
+            throw ParserError.payloadTooLarge
+        }
         let initialTrimmed = stripBOM(rawPayload).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !initialTrimmed.isEmpty else {
             throw ParserError.emptyPayload
@@ -31,6 +43,9 @@ public enum SubscriptionParser {
         if Base64Helper.looksLikeBase64Payload(initialTrimmed),
            let decoded = Base64Helper.decodeString(initialTrimmed)
         {
+            guard decoded.utf8.count <= maxPayloadBytes else {
+                throw ParserError.payloadTooLarge
+            }
             let cleanedDecoded = stripBOM(decoded).trimmingCharacters(in: .whitespacesAndNewlines)
             trimmed = cleanedDecoded.isEmpty ? initialTrimmed : cleanedDecoded
         } else {
@@ -42,7 +57,7 @@ public enum SubscriptionParser {
            let data = trimmed.data(using: .utf8),
            let array = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
         {
-            let nodes = extractJSONArrayNodes(from: array, fallbackName: fallbackName, subscriptionID: subscriptionID)
+            let nodes = Array(extractJSONArrayNodes(from: array, fallbackName: fallbackName, subscriptionID: subscriptionID).prefix(maxNodes))
             guard !nodes.isEmpty else {
                 throw ParserError.noValidNodes
             }
@@ -65,12 +80,12 @@ public enum SubscriptionParser {
                         ?? stringValue(json["remark"])
                         ?? stringValue(json["name"])
                 )
-                let nodes = extractXrayNodes(
+                let nodes = Array(extractXrayNodes(
                     from: json,
                     remarksOverride: remarks,
                     fallbackName: fallbackName,
                     subscriptionID: subscriptionID
-                )
+                ).prefix(maxNodes))
                 if nodes.isEmpty && json["inbounds"] == nil && json["routing"] == nil {
                     throw ParserError.noValidNodes
                 }
@@ -78,7 +93,7 @@ public enum SubscriptionParser {
             }
 
             if json["outbounds"] != nil || json["endpoints"] != nil {
-                let nodes = extractSingBoxNodes(from: json, subscriptionID: subscriptionID)
+                let nodes = Array(extractSingBoxNodes(from: json, subscriptionID: subscriptionID).prefix(maxNodes))
                 guard !nodes.isEmpty else {
                     throw ParserError.noValidNodes
                 }
@@ -98,18 +113,18 @@ public enum SubscriptionParser {
         // 4. WireGuard .conf INI
         let lower = trimmed.lowercased()
         if lower.contains("[interface]") && lower.contains("[peer]") {
-            let wgNodes = URIProtocolParsers.parseWireGuardConf(
+            let wgNodes = Array(URIProtocolParsers.parseWireGuardConf(
                 trimmed,
                 fallbackName: fallbackName,
                 subscriptionID: subscriptionID
-            )
+            ).prefix(maxNodes))
             if !wgNodes.isEmpty {
                 return ImportResult(format: .wireGuardConf, nodes: wgNodes)
             }
         }
 
-        // 5. Plaintext or messy Telegram/chat URI list (strips #headers, happ://routing, ajk:// lines)
-        let nodes = URIProtocolParsers.extractNodes(from: trimmed, subscriptionID: subscriptionID)
+        // 5. Plaintext or messy Telegram/chat URI list (strips #headers, happ://routing lines)
+        let nodes = Array(URIProtocolParsers.extractNodes(from: trimmed, subscriptionID: subscriptionID).prefix(maxNodes))
         guard !nodes.isEmpty else {
             throw ParserError.noValidNodes
         }
@@ -240,7 +255,9 @@ public enum SubscriptionParser {
                     let rawEnc = nonEmpty(stringValue(user["encryption"]) ?? stringValue(vnext["encryption"]))
                     let vlessEnc = (rawEnc?.lowercased() == "none") ? nil : rawEnc
                     let transport = parseXrayTransport(stream)
-                    let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: transport?.host, forceTLS: false)
+                let tls = parseXrayTLS(stream, defaultServer: cleanIPv6Host(server), hostFallback: transport?.host, forceTLS: false)
+                let useSystemCA = (stream?["tlsSettings"] as? [String: Any]).flatMap { $0["useSystemCA"] != nil ? boolValue($0["useSystemCA"]) : nil }
+                let disableChromeParrot = ((stream?["finalmask"] as? [String: Any])?["quicParams"] as? [String: Any]).flatMap { boolValue($0["disableChromeParrot"]) ? true : nil }
                     let name = rawTag ?? "VLESS \(server)"
                     appendNode(VPNNode(
                         name: name,
@@ -250,6 +267,9 @@ public enum SubscriptionParser {
                         uuid: uuid,
                         flow: nonEmpty(stringValue(user["flow"]) ?? stringValue(vnext["flow"])),
                         vlessEncryption: vlessEnc,
+                        useSystemCA: useSystemCA,
+                        wsEarlyData: transport?.type == .ws ? transport?.maxEarlyData : nil,
+                        xhttpDisableChromeParrot: disableChromeParrot,
                         transport: transport,
                         tls: tls,
                         subscriptionID: subscriptionID
@@ -271,7 +291,9 @@ public enum SubscriptionParser {
                         continue
                     }
                     let transport = parseXrayTransport(stream)
-                    let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: transport?.host, forceTLS: false)
+                    let tls = parseXrayTLS(stream, defaultServer: cleanIPv6Host(server), hostFallback: transport?.host, forceTLS: false)
+                    let useSystemCA = (stream?["tlsSettings"] as? [String: Any]).flatMap { $0["useSystemCA"] != nil ? boolValue($0["useSystemCA"]) : nil }
+                    let disableChromeParrot = ((stream?["finalmask"] as? [String: Any])?["quicParams"] as? [String: Any]).flatMap { boolValue($0["disableChromeParrot"]) ? true : nil }
                     let name = rawTag ?? "VMess \(server)"
                     appendNode(VPNNode(
                         name: name,
@@ -281,6 +303,9 @@ public enum SubscriptionParser {
                         uuid: uuid,
                         security: nonEmpty(stringValue(user["security"])) ?? "auto",
                         alterId: intValue(user["alterId"]) ?? 0,
+                        useSystemCA: useSystemCA,
+                        wsEarlyData: transport?.type == .ws ? transport?.maxEarlyData : nil,
+                        xhttpDisableChromeParrot: disableChromeParrot,
                         transport: transport,
                         tls: tls,
                         subscriptionID: subscriptionID
@@ -300,10 +325,12 @@ public enum SubscriptionParser {
                     let secExplicit = (stream?["security"] as? String)?.lowercased()
                     let tls = parseXrayTLS(
                         stream,
-                        defaultServer: server,
+                        defaultServer: cleanIPv6Host(server),
                         hostFallback: transport?.host,
                         forceTLS: secExplicit != "none"
                     )
+                    let useSystemCA = (stream?["tlsSettings"] as? [String: Any]).flatMap { $0["useSystemCA"] != nil ? boolValue($0["useSystemCA"]) : nil }
+                    let disableChromeParrot = ((stream?["finalmask"] as? [String: Any])?["quicParams"] as? [String: Any]).flatMap { boolValue($0["disableChromeParrot"]) ? true : nil }
                     let name = rawTag ?? "Trojan \(server)"
                     appendNode(VPNNode(
                         name: name,
@@ -311,6 +338,9 @@ public enum SubscriptionParser {
                         server: cleanIPv6Host(server),
                         port: port,
                         password: password,
+                        useSystemCA: useSystemCA,
+                        wsEarlyData: transport?.type == .ws ? transport?.maxEarlyData : nil,
+                        xhttpDisableChromeParrot: disableChromeParrot,
                         transport: transport,
                         tls: tls,
                         subscriptionID: subscriptionID
@@ -362,7 +392,8 @@ public enum SubscriptionParser {
                 let quicParams = finalmask?["quicParams"] as? [String: Any]
                 let upMbps = parseMbps(quicParams?["brutalUp"] ?? quicParams?["up"])
                 let downMbps = parseMbps(quicParams?["brutalDown"] ?? quicParams?["down"])
-                let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: nil, forceTLS: true)
+                let tls = parseXrayTLS(stream, defaultServer: cleanIPv6Host(server), hostFallback: nil, forceTLS: true)
+                let useSystemCA = (stream?["tlsSettings"] as? [String: Any]).flatMap { $0["useSystemCA"] != nil ? boolValue($0["useSystemCA"]) : nil }
                 let name = rawTag ?? "Hysteria2 \(server)"
                 appendNode(VPNNode(
                     name: name,
@@ -374,6 +405,7 @@ public enum SubscriptionParser {
                     obfsPassword: obfsPassword,
                     upMbps: upMbps,
                     downMbps: downMbps,
+                    useSystemCA: useSystemCA,
                     tls: tls,
                     subscriptionID: subscriptionID
                 ), originalTag: rawTag, detourTag: detourTag)
@@ -421,7 +453,8 @@ public enum SubscriptionParser {
                     let user = users?.first
                     let username = nonEmpty(stringValue(user?["user"]) ?? stringValue(srv["user"]) ?? stringValue(srv["username"]))
                     let password = nonEmpty(stringValue(user?["pass"]) ?? stringValue(srv["pass"]) ?? stringValue(srv["password"]))
-                    let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: nil, forceTLS: proto == "https")
+                    let tls = parseXrayTLS(stream, defaultServer: cleanIPv6Host(server), hostFallback: nil, forceTLS: proto == "https")
+                    let useSystemCA = (stream?["tlsSettings"] as? [String: Any]).flatMap { $0["useSystemCA"] != nil ? boolValue($0["useSystemCA"]) : nil }
                     let name = rawTag ?? "HTTP \(server)"
                     appendNode(VPNNode(
                         name: name,
@@ -430,6 +463,7 @@ public enum SubscriptionParser {
                         port: port,
                         password: password,
                         username: username,
+                        useSystemCA: useSystemCA,
                         tls: tls,
                         subscriptionID: subscriptionID
                     ), originalTag: rawTag, detourTag: detourTag)
@@ -536,13 +570,15 @@ public enum SubscriptionParser {
         }
 
         if security == "tls" || forceTLS {
+            let pin = nonEmpty(stringValue(tlsSettings?["pinnedPeerCertSha256"]) ?? stringValue(tlsSettings?["pinnedPeerCertificateChainSha256"]))
+            let insecure = pin == nil && boolValue(tlsSettings?["allowInsecure"])
             return VPNTLSConfig(
                 enabled: true,
                 serverName: nonEmpty(stringValue(tlsSettings?["serverName"])) ?? hostFallback ?? defaultServer,
-                insecure: boolValue(tlsSettings?["allowInsecure"]),
+                insecure: insecure,
                 alpn: stringArray(tlsSettings?["alpn"]),
                 fingerprint: nonEmpty(stringValue(tlsSettings?["fingerprint"])),
-                pinnedPeerCertSha256: nonEmpty(stringValue(tlsSettings?["pinnedPeerCertSha256"]) ?? stringValue(tlsSettings?["pinnedPeerCertificateChainSha256"])),
+                pinnedPeerCertSha256: pin,
                 verifyPeerCertByName: nonEmpty(stringValue(tlsSettings?["verifyPeerCertByName"]))
             )
         }
@@ -610,7 +646,8 @@ public enum SubscriptionParser {
         case "ws", "websocket":
             let ws = stream["wsSettings"] as? [String: Any]
             let headers = stringDictionary(ws?["headers"])
-            let host = nonEmpty(stringValue(ws?["host"])) ?? headers?["Host"] ?? headers?["host"]
+            let host = nonEmpty(stringValue(ws?["host"]))
+                ?? headers?.first(where: { $0.key.caseInsensitiveCompare("Host") == .orderedSame })?.value
             let rawPath = nonEmpty(stringValue(ws?["path"])) ?? "/"
             let extracted = URIProtocolParsers.extractWebSocketEarlyData(from: rawPath)
             return VPNTransportConfig(
@@ -645,7 +682,8 @@ public enum SubscriptionParser {
         case "httpupgrade":
             let hu = stream["httpupgradeSettings"] as? [String: Any]
             let headers = stringDictionary(hu?["headers"])
-            let host = nonEmpty(stringValue(hu?["host"])) ?? headers?["Host"] ?? headers?["host"]
+            let host = nonEmpty(stringValue(hu?["host"]))
+                ?? headers?.first(where: { $0.key.caseInsensitiveCompare("Host") == .orderedSame })?.value
             return VPNTransportConfig(
                 type: .httpupgrade,
                 path: nonEmpty(stringValue(hu?["path"])) ?? "/",
@@ -662,7 +700,7 @@ public enum SubscriptionParser {
                 let pathVal = (request?["path"] as? [Any]).flatMap { stringValue($0.first) }
                     ?? stringValue(request?["path"])
                 let reqHeaders = request?["headers"] as? [String: Any]
-                let rawHost = reqHeaders?["Host"] ?? reqHeaders?["host"]
+                let rawHost = reqHeaders?.first(where: { $0.key.caseInsensitiveCompare("Host") == .orderedSame })?.value
                 let hostVal = (rawHost as? [Any]).flatMap { stringValue($0.first) }
                     ?? stringValue(rawHost)
                 return VPNTransportConfig(
@@ -703,7 +741,7 @@ public enum SubscriptionParser {
                 else {
                     continue
                 }
-                let server = rawServer.trimmingCharacters(in: .whitespacesAndNewlines)
+                let server = cleanIPv6Host(rawServer.trimmingCharacters(in: .whitespacesAndNewlines))
                 let tag = (outbound["tag"] as? String) ?? "\(type.uppercased()) \(server)"
                 let detourTag = outbound["detour"] as? String
                 let tls = parseSingBoxTLS(outbound["tls"] as? [String: Any])
@@ -862,7 +900,7 @@ public enum SubscriptionParser {
                 else {
                     continue
                 }
-                let server = rawServer.trimmingCharacters(in: .whitespacesAndNewlines)
+                let server = cleanIPv6Host(rawServer.trimmingCharacters(in: .whitespacesAndNewlines))
                 let tag = (endpoint["tag"] as? String) ?? "WG \(server)"
                 let detourTag = endpoint["detour"] as? String
                 appendNode(VPNNode(
@@ -910,11 +948,17 @@ public enum SubscriptionParser {
     }
 
     private static func parseSingBoxTransport(_ dict: [String: Any]?) -> VPNTransportConfig? {
-        guard let dict, let typeStr = (dict["type"] as? String)?.lowercased(),
-              let type = VPNTransportType(rawValue: typeStr)
-        else {
-            return nil
+        guard let dict, let rawType = (dict["type"] as? String)?.lowercased() else { return nil }
+        let type: VPNTransportType?
+        switch rawType {
+        case "websocket", "ws": type = .ws
+        case "h2", "http": type = .http
+        case "splithttp", "xhttp": type = .xhttp
+        case "mkcp", "kcp": type = .kcp
+        case "raw", "tcp": type = .tcp
+        default: type = VPNTransportType(rawValue: rawType)
         }
+        guard let type else { return nil }
         let headers = dict["headers"] as? [String: String]
         let hostVal: String?
         if let h = dict["host"] as? String {
@@ -922,7 +966,7 @@ public enum SubscriptionParser {
         } else if let hs = dict["host"] as? [String] {
             hostVal = hs.first
         } else {
-            hostVal = headers?["Host"] ?? headers?["host"]
+            hostVal = headers?.first(where: { $0.key.caseInsensitiveCompare("Host") == .orderedSame })?.value
         }
         return VPNTransportConfig(
             type: type,
@@ -1001,10 +1045,18 @@ public enum SubscriptionParser {
         return nil
     }
 
+    private static func isBooleanNSNumber(_ n: NSNumber) -> Bool {
+        #if canImport(CoreFoundation)
+        return CFGetTypeID(n) == CFBooleanGetTypeID()
+        #else
+        return String(cString: n.objCType) == "B" || String(cString: n.objCType) == "c"
+        #endif
+    }
+
     private static func stringValue(_ value: Any?) -> String? {
         switch value {
         case let s as String: return s
-        case let n as NSNumber: return n.stringValue
+        case let n as NSNumber: return isBooleanNSNumber(n) ? (n.boolValue ? "true" : "false") : n.stringValue
         default: return nil
         }
     }
@@ -1012,7 +1064,7 @@ public enum SubscriptionParser {
     private static func intValue(_ value: Any?) -> Int? {
         switch value {
         case let i as Int: return i
-        case let n as NSNumber: return n.intValue
+        case let n as NSNumber: return isBooleanNSNumber(n) ? nil : n.intValue
         case let s as String: return Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
         default: return nil
         }
@@ -1046,10 +1098,7 @@ public enum SubscriptionParser {
     }
 
     private static func parseMbps(_ value: Any?) -> Int? {
-        if let i = intValue(value) { return i }
-        guard let s = stringValue(value) else { return nil }
-        let digits = s.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
-        return Int(digits)
+        ClashYAMLParser.parseMbps(value)
     }
 
     private static func nonEmpty(_ value: String?) -> String? {

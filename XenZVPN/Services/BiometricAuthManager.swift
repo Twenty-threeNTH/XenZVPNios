@@ -10,7 +10,10 @@ final class BiometricAuthManager: ObservableObject {
     /// Convenience alias matching error presentation bindings.
     var authError: String? { lastError }
 
+    static let minimumInactiveLockSeconds: TimeInterval = 3.0
+
     private var isAuthenticating = false
+    private var inactiveSince: Date?
 
     init() {
         refreshBiometryType()
@@ -66,7 +69,23 @@ final class BiometricAuthManager: ObservableObject {
         biometryType = context.biometryType
     }
 
+    func noteInactive() {
+        if !isLocked && !isAuthenticating && inactiveSince == nil {
+            inactiveSince = Date()
+        }
+    }
+
+    func lockIfInactiveTooLong(appLockEnabled: Bool) {
+        defer { inactiveSince = nil }
+        guard appLockEnabled, !isLocked, !isAuthenticating, let since = inactiveSince else { return }
+        if Date().timeIntervalSince(since) >= Self.minimumInactiveLockSeconds {
+            isLocked = true
+            lastError = nil
+        }
+    }
+
     func lockIfNeeded(appLockEnabled: Bool) {
+        inactiveSince = nil
         if appLockEnabled {
             isLocked = true
             lastError = nil
@@ -76,6 +95,7 @@ final class BiometricAuthManager: ObservableObject {
     func unlock() async {
         let ok = await authenticate(reason: "Unlock XenZVPN to access your servers and settings.")
         if ok {
+            inactiveSince = nil
             isLocked = false
             lastError = nil
         }

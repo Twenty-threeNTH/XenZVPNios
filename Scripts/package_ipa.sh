@@ -13,6 +13,19 @@ PAYLOAD_DIR="${BUILD_DIR}/Payload"
 IPA_PATH="${DIST_DIR}/XenZVPN.ipa"
 
 if [[ -n "${BUNDLE_ID}" ]]; then
+  if [[ ! "${BUNDLE_ID}" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    echo "ERROR: Invalid BUNDLE_ID '${BUNDLE_ID}'. Allowed characters: A-Z, a-z, 0-9, '.', '-'." >&2
+    exit 1
+  fi
+  BASE_XCCONFIG_BACKUP="$(mktemp)"
+  cp Config/Base.xcconfig "${BASE_XCCONFIG_BACKUP}"
+  restore_base_xcconfig() {
+    if [[ -n "${BASE_XCCONFIG_BACKUP:-}" && -f "${BASE_XCCONFIG_BACKUP}" ]]; then
+      cp "${BASE_XCCONFIG_BACKUP}" Config/Base.xcconfig
+      rm -f "${BASE_XCCONFIG_BACKUP}"
+    fi
+  }
+  trap restore_base_xcconfig EXIT
   echo "==> Overriding BASE_BUNDLE_IDENTIFIER to ${BUNDLE_ID}"
   sed -i '' "s|^BASE_BUNDLE_IDENTIFIER = .*|BASE_BUNDLE_IDENTIFIER = ${BUNDLE_ID}|" Config/Base.xcconfig
 fi
@@ -145,6 +158,25 @@ echo "${SHARE_ENT_DUMP}" | grep -q "group.${RESOLVED_BUNDLE_ID}"
 ! echo "${EXT_ENT_DUMP}" | grep -q "TEAMID\."
 ! echo "${WIDGET_ENT_DUMP}" | grep -q "TEAMID\."
 ! echo "${SHARE_ENT_DUMP}" | grep -q "TEAMID\."
+echo "${EXT_ENT_DUMP}" | grep -q "com.apple.private.memorystatus"
+! echo "${APP_ENT_DUMP}" | grep -q "com.apple.private\."
+! echo "${WIDGET_ENT_DUMP}" | grep -q "com.apple.private\."
+! echo "${SHARE_ENT_DUMP}" | grep -q "com.apple.private\."
+
+# Verify standard & App Store source entitlement plists stay clean for App Store Review
+for std_ent in \
+  "XenZVPN/XenZVPN.entitlements" \
+  "XenZVPN/XenZVPN-AppStore.entitlements" \
+  "XenZVPNTunnel/XenZVPNTunnel.entitlements" \
+  "XenZVPNWidget/XenZVPNWidget.entitlements" \
+  "XenZVPNShare/XenZVPNShare.entitlements"; do
+  if [[ -f "${std_ent}" ]]; then
+    ! grep -q "com.apple.private\." "${std_ent}"
+    ! grep -q "platform-application" "${std_ent}"
+    ! grep -q "TEAMID\." "${std_ent}"
+  fi
+done
+echo "==> Verified App Store & standard entitlements contain zero private/platform/TEAMID keys"
 
 echo "==> SUCCESS: Created ${IPA_PATH}"
 cat "${IPA_PATH}.sha256"

@@ -66,6 +66,10 @@ struct SettingsView: View {
     @State private var iCloudStatusMessage: String?
     @State private var iCloudStatusIsError = false
     @State private var showClearICloudConfirm = false
+    @State private var isAuthenticatingSetting = false
+    @State private var newAllowlistDomain = ""
+    @State private var showVPNPrivacyConsent = false
+    @FocusState private var isTextFieldFocused: Bool
 
     private var activeSpeedPreset: SpeedPreset? {
         let s = subscriptionService.settings
@@ -130,6 +134,7 @@ struct SettingsView: View {
                 diagnosticsAndResetSection
             }
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(XenZTheme.background)
             .navigationTitle("Settings")
             .onAppear {
@@ -160,7 +165,12 @@ struct SettingsView: View {
                 }
             }
             .onDisappear {
+                isTextFieldFocused = false
                 subscriptionService.save()
+                if !vpnManager.isConnected && hasUnsyncedDNSSettings {
+                    _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+                    snapshotAppliedDNSSettings()
+                }
             }
             .sheet(isPresented: $showPaywall) {
                 PaywallView()
@@ -170,6 +180,11 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showBackupSheet) {
                 BackupRestoreSheet()
+            }
+            .sheet(isPresented: $showVPNPrivacyConsent) {
+                VPNPrivacyConsentSheet {
+                    subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
+                }
             }
             .fullScreenCover(isPresented: $showOnboarding) {
                 OnboardingView()
@@ -190,7 +205,7 @@ struct SettingsView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Resets Auto MTU (4064), DNS, Anti-DPI, Speed Tuning, and URLTest defaults. Keeps subscriptions, Kill Switch, On-Demand, custom rules, App Lock, and HWID preference intact.")
+                Text("Resets Auto MTU (1400/1380/1280), DNS, Anti-DPI, Speed Tuning, and URLTest defaults. Keeps subscriptions, Kill Switch, On-Demand, custom rules, App Lock, and HWID preference intact.")
             }
             .confirmationDialog(
                 "Clear iCloud Snapshot?",
@@ -446,7 +461,7 @@ struct SettingsView: View {
             } else {
                 infoRow(
                     "Effective TUN MTU",
-                    subscriptionService.settings.tunMTU == 0 ? "Auto (4064)" : "\(subscriptionService.settings.tunMTU)"
+                    subscriptionService.settings.tunMTU == 0 ? "Auto (1400/1380/1280)" : "\(subscriptionService.settings.tunMTU)"
                 )
             }
 
@@ -467,6 +482,16 @@ struct SettingsView: View {
             Toggle("Enable IPv6 Tunnel", isOn: binding(\.enableIPv6))
             if !subscriptionService.settings.enableIPv6 {
                 Toggle("Block IPv6 Leaks", isOn: binding(\.blockIPv6Leaks))
+            }
+
+            Toggle(isOn: binding(\.warpSelectiveMode)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Selective WARP Routing")
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Text("Route AI services & Cloudflare CAPTCHA domains through WARP while keeping normal traffic on your active node")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Toggle("Enforce TLS 1.2+", isOn: binding(\.enforceTLS12Minimum))
@@ -545,7 +570,7 @@ struct SettingsView: View {
         } header: {
             Text("Speed & Protocol Tuning")
         } footer: {
-            Text("Low Latency uses FakeIP (0ms DNS), MTU 1360, Block QUIC, and TCP 8.8.8.8 without TFO/Mux. Balanced uses Auto MTU (4064), Block QUIC, and Google DoH. Compat uses MTU 1280 and allows QUIC for restrictive networks.")
+            Text("Low Latency uses FakeIP (0ms DNS), MTU 1360, Block QUIC, and TCP 8.8.8.8 without TFO/Mux. Balanced uses Auto MTU (1400/1380/1280), Block QUIC, and Google DoH. Compat uses MTU 1280 and allows QUIC for restrictive networks.")
         }
         .listRowBackground(XenZTheme.card)
     }
@@ -571,6 +596,27 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
+            if subscriptionService.settings.dnsPreset == .adguardPrivate {
+                HStack {
+                    Text("AdGuard Profile ID")
+                    Spacer()
+                    TextField("abc123", text: Binding(
+                        get: { subscriptionService.settings.adGuardProfileID },
+                        set: { value in
+                            subscriptionService.updateSettingsDebounced { s in
+                                s.adGuardProfileID = value
+                                s.applyDNSPreset(.adguardPrivate)
+                            }
+                        }
+                    ))
+                    .multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($isTextFieldFocused)
+                    .font(.subheadline.monospaced())
+                }
+            }
+
             if subscriptionService.settings.dnsPreset == .nextdns {
                 HStack {
                     Text("NextDNS Profile ID")
@@ -587,6 +633,7 @@ struct SettingsView: View {
                     .multilineTextAlignment(.trailing)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .focused($isTextFieldFocused)
                     .font(.subheadline.monospaced())
                 }
             }
@@ -602,15 +649,13 @@ struct SettingsView: View {
                                 s.remoteDNS = newValue
                                 s.dnsPreset = .custom
                             }
-                            if !vpnManager.isConnected {
-                                _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
-                            }
                         }
                     }
                 ))
                 .multilineTextAlignment(.trailing)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .focused($isTextFieldFocused)
                 .font(.subheadline.monospaced())
             }
 
@@ -621,6 +666,7 @@ struct SettingsView: View {
                     .multilineTextAlignment(.trailing)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .focused($isTextFieldFocused)
                     .font(.subheadline.monospaced())
             }
 
@@ -633,6 +679,49 @@ struct SettingsView: View {
                 dnsPresetButton("1.1.1.1", value: "1.1.1.1")
                 dnsPresetButton("8.8.8.8", value: "8.8.8.8")
             }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("AdBlock Allowlist (3-Layer Bypass)")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(XenZTheme.textPrimary)
+                HStack {
+                    TextField("example.com", text: $newAllowlistDomain)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($isTextFieldFocused)
+                        .font(.subheadline.monospaced())
+                    Button("Add") {
+                        addAllowlistDomain()
+                    }
+                    .foregroundStyle(accent)
+                    .disabled(newAllowlistDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if !subscriptionService.settings.adBlockAllowlist.isEmpty {
+                    ForEach(subscriptionService.settings.adBlockAllowlist, id: \.self) { domain in
+                        HStack {
+                            Text(domain)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(XenZTheme.textPrimary)
+                            Spacer()
+                            Button(role: .destructive) {
+                                subscriptionService.updateSettings { s in
+                                    s.adBlockAllowlist.removeAll { $0 == domain }
+                                }
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .foregroundStyle(XenZTheme.rose)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(String(localized: "Remove Allowlist Domain"))
+                        }
+                    }
+                } else {
+                    Text("Domains here bypass dns-out blocking, routing blocks, and filtering DoH (sent to unfiltered DNS).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 2)
 
             NavigationLink {
                 DNSInspectorView()
@@ -919,10 +1008,15 @@ struct SettingsView: View {
                     .disabled(iCloudSyncService.isSyncing)
                 }
 
-                if let message = iCloudStatusMessage ?? iCloudSyncService.lastError {
+                if let message = iCloudStatusMessage {
                     Text(message)
                         .font(.caption)
-                        .foregroundStyle(iCloudStatusIsError || iCloudSyncService.lastError != nil ? XenZTheme.rose : XenZTheme.emerald)
+                        .foregroundStyle(iCloudStatusIsError ? XenZTheme.rose : XenZTheme.emerald)
+                }
+                if let serviceError = iCloudSyncService.lastError, serviceError != iCloudStatusMessage {
+                    Text(serviceError)
+                        .font(.caption)
+                        .foregroundStyle(XenZTheme.rose)
                 }
             } else {
                 HStack(alignment: .top, spacing: 10) {
@@ -1034,6 +1128,18 @@ struct SettingsView: View {
             ))
             Toggle("Send Device HWID to Subscription Panels", isOn: binding(\.sendDeviceHWID))
             Button {
+                showVPNPrivacyConsent = true
+            } label: {
+                HStack {
+                    Label("VPN Privacy & Data Consent", systemImage: "hand.raised.shield.fill")
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Spacer()
+                    Text(subscriptionService.settings.hasAcceptedVPNPrivacyConsent ? "Accepted" : "Review")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(subscriptionService.settings.hasAcceptedVPNPrivacyConsent ? XenZTheme.emerald : XenZTheme.amber)
+                }
+            }
+            Button {
                 showBackupSheet = true
             } label: {
                 HStack {
@@ -1138,6 +1244,28 @@ struct SettingsView: View {
                 HapticsManager.error()
             }
         }
+    }
+
+    private var hasUnsyncedDNSSettings: Bool {
+        let s = subscriptionService.settings
+        return s.remoteDNS != lastAppliedRemoteDNS ||
+            s.directDNS != lastAppliedDirectDNS ||
+            s.enableFakeIP != lastAppliedFakeIP
+    }
+
+    private func addAllowlistDomain() {
+        let cleaned = newAllowlistDomain
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !cleaned.isEmpty else { return }
+        if !subscriptionService.settings.adBlockAllowlist.contains(cleaned) {
+            subscriptionService.updateSettings { s in
+                s.adBlockAllowlist.append(cleaned)
+            }
+            HapticsManager.selection()
+        }
+        newAllowlistDomain = ""
     }
 
     private func snapshotAppliedDNSSettings() {
@@ -1283,9 +1411,6 @@ struct SettingsView: View {
             set: { newValue in
                 if newValue != subscriptionService.settings[keyPath: keyPath] {
                     subscriptionService.updateSettingsDebounced { $0[keyPath: keyPath] = newValue }
-                    if !vpnManager.isConnected {
-                        _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
-                    }
                 }
             }
         )
@@ -1298,6 +1423,7 @@ struct SettingsView: View {
         Binding(
             get: { subscriptionService.settings[keyPath: keyPath] },
             set: { newValue in
+                guard !isAuthenticatingSetting else { return }
                 if newValue {
                     let check = authManager.validateSetupAvailability()
                     if !check.allowed {
@@ -1308,7 +1434,9 @@ struct SettingsView: View {
                         return
                     }
                 }
+                isAuthenticatingSetting = true
                 Task {
+                    defer { isAuthenticatingSetting = false }
                     let ok = await authManager.authenticate(reason: reason)
                     if ok {
                         subscriptionService.updateSettings { $0[keyPath: keyPath] = newValue }
@@ -1431,5 +1559,114 @@ struct SettingsView: View {
             }
         }
         return nil
+    }
+}
+
+struct VPNPrivacyConsentSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.xenZAccent) private var accent
+    let onAccept: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(spacing: 10) {
+                        Image(systemName: "hand.raised.shield.fill")
+                            .font(.system(size: 46))
+                            .foregroundStyle(accent)
+                        Text("VPN Privacy & Data Consent")
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                            .multilineTextAlignment(.center)
+                        Text("Please review how XenZVPN handles your network traffic before installing the iOS VPN configuration.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 8)
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        consentRow(
+                            icon: "iphone.and.arrow.forward",
+                            color: accent,
+                            title: "On-Device Tunnel Only",
+                            detail: "XenZVPN runs Xray-core directly on your device inside an iOS Network Extension. No XenZVPN developer servers receive your traffic."
+                        )
+                        Divider().overlay(XenZTheme.cardBorder)
+                        consentRow(
+                            icon: "eye.slash.fill",
+                            color: XenZTheme.emerald,
+                            title: "Zero Telemetry & Zero Analytics",
+                            detail: "No browsing history, DNS queries, connection logs, or advertising identifiers are collected or transmitted to third parties."
+                        )
+                        Divider().overlay(XenZTheme.cardBorder)
+                        consentRow(
+                            icon: "server.rack",
+                            color: XenZTheme.amber,
+                            title: "Your Selected Server & DNS",
+                            detail: "Traffic is encrypted and routed strictly to the VPN server, subscription provider, or DNS resolver that you explicitly configure."
+                        )
+                        Divider().overlay(XenZTheme.cardBorder)
+                        consentRow(
+                            icon: "lock.fill",
+                            color: XenZTheme.violet,
+                            title: "Local Encrypted Storage",
+                            detail: "Profiles and active configs are protected on-device with AES-256-GCM and iOS Data Protection. Diagnostic exports automatically redact secrets."
+                        )
+                    }
+                    .padding(16)
+                    .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+
+                    Button {
+                        onAccept()
+                        dismiss()
+                    } label: {
+                        Text("I Understand & Accept")
+                            .font(.headline)
+                            .foregroundStyle(XenZTheme.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(accent, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .padding(.top, 4)
+
+                    Button("Not Now", role: .cancel) {
+                        dismiss()
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                }
+                .padding(20)
+            }
+            .background(XenZTheme.background)
+            .navigationTitle("Privacy Consent")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func consentRow(icon: String, color: Color, title: LocalizedStringKey, detail: LocalizedStringKey) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.title3)
+                .foregroundStyle(color)
+                .frame(width: 26)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(XenZTheme.textPrimary)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }

@@ -11,16 +11,27 @@ struct RoutingRulesView: View {
     @State private var bypassDomainsText = ""
     @State private var isApplying = false
     @State private var geoAssets = SharedContainerStore.shared.geoAssetAvailability
+    @State private var geoIPSizeText: String?
+    @State private var geoSiteSizeText: String?
     @State private var isDownloadingGeoAssets = false
     @State private var geoAssetMessage: String?
     @State private var geoAssetError: String?
     @State private var refreshingRuleSetIDs: Set<UUID> = []
     @State private var isRefreshingAllRuleSets = false
+    @State private var routeTestQuery = ""
+    @State private var routeTestResult: XrayConfigGenerator.RouteMatchResult?
+    @State private var rulePackDocument: BackupFileDocument?
+    @State private var showRulePackExporter = false
+    @State private var showRulePackImporter = false
+    @State private var rulePackStatus: String?
+    @State private var rulePackIsError = false
+    @FocusState private var isInputFocused: Bool
 
     var body: some View {
         Form {
+            routeMatchTesterSection
             Section {
-                Toggle("Ad & Tracker Blocker (geosite:category-ads-all)", isOn: binding(\.adBlockEnabled))
+                Toggle("Ad & Tracker Blocker", isOn: binding(\.adBlockEnabled))
                 Toggle("Block QUIC (UDP/443)", isOn: binding(\.blockQUIC))
                 Picker("Regional Direct Bypass", selection: binding(\.regionalBypass)) {
                     ForEach(RegionalBypassCountry.allCases) { country in
@@ -174,12 +185,12 @@ struct RoutingRulesView: View {
                 geoAssetStatusRow(
                     title: "GeoIP Database (geoip.dat)",
                     installed: geoAssets.hasGeoIP,
-                    url: SharedContainerStore.shared.geoIPURL
+                    sizeText: geoIPSizeText
                 )
                 geoAssetStatusRow(
                     title: "GeoSite Database (geosite.dat)",
                     installed: geoAssets.hasGeoSite,
-                    url: SharedContainerStore.shared.geoSiteURL
+                    sizeText: geoSiteSizeText
                 )
 
                 Button {
@@ -284,6 +295,7 @@ struct RoutingRulesView: View {
                 TextField("example.com, internal.local", text: $bypassDomainsText)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .focused($isInputFocused)
                     .font(.subheadline.monospaced())
                     .onChange(of: bypassDomainsText) { newValue in
                         let domains = newValue
@@ -300,6 +312,9 @@ struct RoutingRulesView: View {
                 Text("Comma-separated domain suffixes always routed direct.")
             }
             .listRowBackground(XenZTheme.card)
+
+            servicePresetsSection
+            rulePackSection
 
             if vpnManager.isConnected {
                 Section {
@@ -347,14 +362,16 @@ struct RoutingRulesView: View {
             }
         }
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .background(XenZTheme.background)
         .navigationTitle("Smart Routing & Rules")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             bypassDomainsText = subscriptionService.settings.customBypassDomains.joined(separator: ", ")
-            geoAssets = SharedContainerStore.shared.geoAssetAvailability
+            refreshGeoAssetInfo()
         }
         .onDisappear {
+            isInputFocused = false
             subscriptionService.save()
         }
         .sheet(isPresented: $showAddRule) {
@@ -362,6 +379,35 @@ struct RoutingRulesView: View {
         }
         .sheet(isPresented: $showAddRuleSet) {
             AddRemoteRuleSetSheet()
+        }
+        .fileExporter(
+            isPresented: $showRulePackExporter,
+            document: rulePackDocument,
+            contentType: .json,
+            defaultFilename: "XenZVPN-RulePack.json"
+        ) { result in
+            switch result {
+            case .success:
+                rulePackIsError = false
+                rulePackStatus = String(localized: "Rule Pack exported.")
+            case .failure(let error):
+                rulePackIsError = true
+                rulePackStatus = error.localizedDescription
+            }
+        }
+        .fileImporter(
+            isPresented: $showRulePackImporter,
+            allowedContentTypes: [.json, .data],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                importRulePack(from: url)
+            case .failure(let error):
+                rulePackIsError = true
+                rulePackStatus = error.localizedDescription
+            }
         }
     }
 
@@ -408,19 +454,276 @@ struct RoutingRulesView: View {
         }
     }
 
-    private func geoAssetStatusRow(title: LocalizedStringKey, installed: Bool, url: URL) -> some View {
-        let sizeText: String? = {
-            guard installed,
-                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let bytes = attrs[.size] as? NSNumber,
-                  bytes.int64Value > 0
-            else {
-                return nil
+    private var routeMatchTesterSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                TextField("ababank.com or youtube.com", text: $routeTestQuery)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($isInputFocused)
+                    .submitLabel(.go)
+                    .onSubmit { runRouteMatchTest() }
+                    .font(.subheadline.monospaced())
+                Button("Test") {
+                    isInputFocused = false
+                    runRouteMatchTest()
+                }
+                .foregroundStyle(accent)
+                .disabled(routeTestQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            return SubscriptionUserInfo.formatBytes(bytes.int64Value)
-        }()
 
-        return HStack {
+            if let result = routeTestResult {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(result.outboundTarget.uppercased())
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(XenZTheme.onAccent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(routeTargetColor(result.outboundTarget), in: Capsule())
+                        Text(result.ruleTag)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(XenZTheme.textPrimary)
+                            .lineLimit(1)
+                        Spacer()
+                        if result.isAllowlisted {
+                            Text("Allowlisted")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(XenZTheme.emerald)
+                        }
+                    }
+                    HStack {
+                        Text("DNS Layer")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(result.dnsLayer)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(XenZTheme.textPrimary)
+                    }
+                    Text(result.reason)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+        } header: {
+            Text("Interactive Route Match Tester")
+        } footer: {
+            Text("Previews which routing rule, DNS layer, allowlist bypass, and outbound match a domain or IP before connecting.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private func runRouteMatchTest() {
+        let activeTag = subscriptionService.activeNode?.displayName ?? "proxy"
+        let warpTag = subscriptionService.activeNodesForConfig.first(where: { $0.protocol == .wireguard })?.displayName
+        routeTestResult = XrayConfigGenerator.simulateRouteMatch(
+            input: routeTestQuery,
+            settings: subscriptionService.settings,
+            activeNodeTag: activeTag,
+            warpNodeTag: warpTag,
+            geoAssets: geoAssets
+        )
+    }
+
+    private func routeTargetColor(_ target: String) -> Color {
+        switch target.lowercased() {
+        case "direct": return XenZTheme.emerald
+        case "proxy": return accent
+        case "warp": return XenZTheme.amber
+        case "block": return XenZTheme.rose
+        default: return .secondary
+        }
+    }
+
+    private var servicePresetsSection: some View {
+        Section {
+            ForEach(ServicePreset.allPresets) { preset in
+                Button {
+                    applyServicePreset(preset)
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: preset.iconName)
+                            .font(.subheadline)
+                            .foregroundStyle(actionColor(preset.action))
+                            .frame(width: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(preset.title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(XenZTheme.textPrimary)
+                            Text(preset.summary)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(preset.action.displayName.uppercased())
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(XenZTheme.onAccent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(actionColor(preset.action), in: Capsule())
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        } header: {
+            Text("One-Tap Service Presets")
+        } footer: {
+            Text("Adds curated domain rules and AdBlock allowlist bypasses locally without loading monolithic geosite.dat.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var rulePackSection: some View {
+        Section {
+            Button {
+                exportRulePack()
+            } label: {
+                Label("Export Verified Rule Pack (.json)", systemImage: "square.and.arrow.up")
+                    .foregroundStyle(accent)
+            }
+
+            Button {
+                showRulePackImporter = true
+            } label: {
+                Label("Import Verified Rule Pack (.json)", systemImage: "square.and.arrow.down")
+                    .foregroundStyle(XenZTheme.emerald)
+            }
+
+            if let rulePackStatus {
+                Text(rulePackStatus)
+                    .font(.caption)
+                    .foregroundStyle(rulePackIsError ? XenZTheme.rose : XenZTheme.emerald)
+            }
+        } header: {
+            Text("Rule Pack Portability")
+        } footer: {
+            Text("Exports custom rules, bypass suffixes, service overrides, and AdBlock allowlist with version & SHA-256 verification.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private func applyServicePreset(_ preset: ServicePreset) {
+        var addedRules = 0
+        var addedAllowlist = 0
+        subscriptionService.updateSettings { s in
+            for domain in preset.domains {
+                let normalized = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !normalized.isEmpty else { continue }
+                let exists = s.customRules.contains {
+                    $0.matchType == .domainSuffix && $0.value.lowercased() == normalized && $0.action == preset.action
+                }
+                if !exists {
+                    s.customRules.append(CustomRoutingRule(
+                        matchType: .domainSuffix,
+                        value: normalized,
+                        action: preset.action,
+                        enabled: true
+                    ))
+                    addedRules += 1
+                }
+            }
+            for allow in preset.allowlistDomains {
+                let normalized = allow.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !normalized.isEmpty else { continue }
+                if !s.adBlockAllowlist.contains(normalized) {
+                    s.adBlockAllowlist.append(normalized)
+                    addedAllowlist += 1
+                }
+            }
+        }
+        HapticsManager.selection()
+        if addedRules == 0 && addedAllowlist == 0 {
+            subscriptionService.showToast(String(localized: "Preset already applied"))
+        } else {
+            subscriptionService.showToast("Applied \(preset.title) (+\(addedRules) rules)")
+        }
+    }
+
+    private func exportRulePack() {
+        let s = subscriptionService.settings
+        let doc = RulePackDocument(
+            name: "XenZVPN Rule Pack",
+            customRules: s.customRules,
+            adBlockAllowlist: s.adBlockAllowlist,
+            customBypassDomains: s.customBypassDomains,
+            serviceRoutingOverrides: s.serviceRoutingOverrides
+        )
+        do {
+            let data = try doc.encodeVerifiedJSON()
+            rulePackDocument = BackupFileDocument(data: data)
+            rulePackStatus = nil
+            rulePackIsError = false
+            showRulePackExporter = true
+        } catch {
+            rulePackIsError = true
+            rulePackStatus = error.localizedDescription
+        }
+    }
+
+    private func importRulePack(from url: URL) {
+        Task {
+            do {
+                let doc = try await Task.detached(priority: .userInitiated) { () -> RulePackDocument in
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if accessed { url.stopAccessingSecurityScopedResource() }
+                    }
+                    let maxBytes = 2 * 1024 * 1024
+                    if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                       fileSize > maxBytes
+                    {
+                        throw NSError(domain: "RoutingRulesView", code: 413, userInfo: [
+                            NSLocalizedDescriptionKey: "Rule Pack exceeds the 2 MB safety limit.",
+                        ])
+                    }
+                    let data = try Data(contentsOf: url)
+                    guard data.count <= maxBytes else {
+                        throw NSError(domain: "RoutingRulesView", code: 413, userInfo: [
+                            NSLocalizedDescriptionKey: "Rule Pack exceeds the 2 MB safety limit.",
+                        ])
+                    }
+                    return try RulePackDocument.decodeAndVerify(data)
+                }.value
+                subscriptionService.updateSettings { s in
+                    s.customRules = doc.customRules
+                    s.adBlockAllowlist = doc.adBlockAllowlist
+                    s.customBypassDomains = doc.customBypassDomains
+                    s.serviceRoutingOverrides = doc.serviceRoutingOverrides
+                }
+                bypassDomainsText = doc.customBypassDomains.joined(separator: ", ")
+                rulePackIsError = false
+                rulePackStatus = String(localized: "Rule Pack verified and imported.")
+                HapticsManager.connectSuccess()
+            } catch {
+                rulePackIsError = true
+                rulePackStatus = error.localizedDescription
+                HapticsManager.error()
+            }
+        }
+    }
+
+    private func refreshGeoAssetInfo() {
+        let store = SharedContainerStore.shared
+        let avail = store.geoAssetAvailability
+        geoAssets = avail
+        geoIPSizeText = avail.hasGeoIP ? Self.formattedFileSize(at: store.geoIPURL) : nil
+        geoSiteSizeText = avail.hasGeoSite ? Self.formattedFileSize(at: store.geoSiteURL) : nil
+    }
+
+    private static func formattedFileSize(at url: URL) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let bytes = attrs[.size] as? NSNumber,
+              bytes.int64Value > 0
+        else {
+            return nil
+        }
+        return SubscriptionUserInfo.formatBytes(bytes.int64Value)
+    }
+
+    private func geoAssetStatusRow(title: LocalizedStringKey, installed: Bool, sizeText: String?) -> some View {
+        HStack {
             Text(title)
                 .font(.subheadline)
                 .foregroundStyle(XenZTheme.textPrimary)
@@ -444,7 +747,7 @@ struct RoutingRulesView: View {
         Task {
             defer { isDownloadingGeoAssets = false }
             let result = await subscriptionService.downloadGeoAssets()
-            geoAssets = SharedContainerStore.shared.geoAssetAvailability
+            refreshGeoAssetInfo()
             switch result {
             case .success(let summary):
                 geoAssetMessage = summary
@@ -567,7 +870,19 @@ private struct AddRemoteRuleSetSheet: View {
         }
         isSubmitting = true
         errorMessage = nil
-        let resolvedName = trimmedName.isEmpty ? (URL(string: trimmedURL)?.lastPathComponent ?? "Rule Set") : trimmedName
+        let resolvedName: String = {
+            if !trimmedName.isEmpty { return trimmedName }
+            if let parsed = URL(string: trimmedURL) {
+                let last = parsed.lastPathComponent
+                if !last.isEmpty && last != "/" {
+                    return last
+                }
+                if let host = parsed.host, !host.isEmpty {
+                    return host
+                }
+            }
+            return "Rule Set"
+        }()
         Task {
             defer { isSubmitting = false }
             do {

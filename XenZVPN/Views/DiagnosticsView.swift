@@ -1,4 +1,5 @@
 @preconcurrency import LibXray
+import MetricKit
 @preconcurrency import Network
 import os
 import SwiftUI
@@ -17,6 +18,7 @@ struct DiagnosticsView: View {
     @State private var actionFeedback: String?
     @State private var crashLogTail: String?
     @State private var showRemoveConfirm = false
+    @State private var showVPNPrivacyConsent = false
     @State private var isTestingServer = false
     @State private var serverCheckResult: String?
     @State private var serverCheckOK: Bool?
@@ -25,6 +27,7 @@ struct DiagnosticsView: View {
     @State private var networkHardwareText = "Checking…"
     @State private var networkIsCellular = false
     @State private var diagnosticBundleURL: URL?
+    @State private var metricKitSummary = DiagnosticsView.resolveMetricKitSummary()
 
     private let store = SharedContainerStore.shared
     private var profile: ProvisioningProfileInfo { store.provisioningProfile }
@@ -69,6 +72,20 @@ struct DiagnosticsView: View {
             }
             .sheet(isPresented: $showNetworkTools) {
                 NetworkToolsView()
+            }
+            .sheet(isPresented: $showVPNPrivacyConsent) {
+                VPNPrivacyConsentSheet {
+                    subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
+                    Task {
+                        let result = await vpnManager.installOrRepairProfile(settings: subscriptionService.settings)
+                        switch result {
+                        case .success(let message):
+                            actionFeedback = message
+                        case .failure(let error):
+                            actionFeedback = error.localizedDescription
+                        }
+                    }
+                }
             }
             .confirmationDialog("Remove VPN Profile?", isPresented: $showRemoveConfirm, titleVisibility: .visible) {
                 Button("Remove Profile", role: .destructive) {
@@ -128,10 +145,56 @@ struct DiagnosticsView: View {
                         .foregroundStyle((serverCheckOK ?? false) ? XenZTheme.emerald : XenZTheme.rose)
                         .textSelection(.enabled)
                 }
+
+                if node.protocol == .wireguard || node.detourNodeID != nil {
+                    Button {
+                        Task {
+                            _ = await diagnosticsService.checkWARPChainHealth(
+                                node: node,
+                                allNodes: subscriptionService.allNodes,
+                                settings: subscriptionService.settings
+                            )
+                        }
+                    } label: {
+                        Label("Check WARP Chain Health", systemImage: "link.circle.fill")
+                            .foregroundStyle(XenZTheme.amber)
+                    }
+                    if let health = diagnosticsService.warpChainHealth {
+                        let healthColor: Color = {
+                            switch health.status {
+                            case .healthy: return XenZTheme.emerald
+                            case .degraded: return XenZTheme.amber
+                            case .failed: return XenZTheme.rose
+                            }
+                        }()
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text("WARP Chain")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(XenZTheme.textPrimary)
+                                Spacer()
+                                Text(health.status.rawValue)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(healthColor)
+                            }
+                            Text(health.detail)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(XenZTheme.textSecondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
             } else {
                 Text("No active server selected. Import a subscription or add a server first.")
                     .font(.caption)
                     .foregroundStyle(XenZTheme.textSecondary)
+            }
+
+            if let mapping = diagnosticsService.stunNATMapping {
+                diagRow("STUN NAT Mapping", mapping)
+            }
+            if let filtering = diagnosticsService.stunNATFiltering {
+                diagRow("STUN NAT Filtering", filtering)
             }
 
             Button {
@@ -367,6 +430,10 @@ struct DiagnosticsView: View {
             statusRow("iOS VPN Profile", ok: vpnManager.hasInstalledProfile, okText: "Installed", failText: "Not Installed")
 
             Button {
+                if !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
+                    showVPNPrivacyConsent = true
+                    return
+                }
                 Task {
                     let result = await vpnManager.installOrRepairProfile(settings: subscriptionService.settings)
                     switch result {
@@ -428,10 +495,11 @@ struct DiagnosticsView: View {
             diagRow("Low Power Mode", hardware.isLowPowerMode ? "On (Throttled UI)" : "Off")
             diagRow("Network Path", networkHardwareText)
             diagRow("iOS Version", UIDevice.current.systemVersion)
+            diagRow("MetricKit", metricKitSummary)
             diagRow("Core Engine", "Xray-core \(LibXrayVersion())")
             diagRow("Go Runtime", LibXrayGoVersion())
             diagRow("TUN Stack", "Xray Lightweight (kqueue)")
-            diagRow("TUN MTU", subscriptionService.settings.tunMTU == 0 ? "Auto (4064)" : "\(subscriptionService.settings.tunMTU)")
+            diagRow("TUN MTU", subscriptionService.settings.tunMTU == 0 ? "Auto (1400/1380/1280)" : "\(subscriptionService.settings.tunMTU)")
             diagRow("Direct DNS", subscriptionService.settings.directDNS)
             DiagnosticsTelemetryRows(telemetryStore: commandClient.telemetryStore)
             Button {
@@ -527,11 +595,19 @@ struct DiagnosticsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.1"
     }
 
     private var buildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "17"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "18"
+    }
+
+    private static func resolveMetricKitSummary() -> String {
+        let payloads = MXMetricManager.shared.pastDiagnosticPayloads
+        if !payloads.isEmpty {
+            return "\(payloads.count) diagnostic payload(s) (MXMetricManager)"
+        }
+        return "Active — no crash/memory reports delivered yet"
     }
 
     private final class NetworkHardwareProbeState: @unchecked Sendable {
@@ -621,7 +697,7 @@ struct DiagnosticsView: View {
 
     private func buildDiagnosticReport() -> String {
         let mtuText = subscriptionService.settings.tunMTU == 0
-            ? "Auto (4064)"
+            ? "Auto (1400/1380/1280)"
             : "\(subscriptionService.settings.tunMTU)"
         let memText = commandClient.memoryBytes > 0
             ? String(format: "%.1f MB / 50 MB", Double(commandClient.memoryBytes) / (1024.0 * 1024.0))

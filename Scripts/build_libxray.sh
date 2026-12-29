@@ -139,11 +139,206 @@ apply_ios_crypto_patch() {
   echo "==> Applied and verified Go iOS ARM64 hardware crypto patch (HasAES/HasPMULL/HasSHA1/HasSHA2 enabled)"
 }
 
+STAGED_BUILD_ROOT=""
+PATCH_TMP_FILE=""
+cleanup_tmp() {
+  if [[ -n "${PATCH_TMP_FILE}" && -f "${PATCH_TMP_FILE}" ]]; then
+    rm -f "${PATCH_TMP_FILE}"
+  fi
+  if [[ -n "${STAGED_BUILD_ROOT}" && -d "${STAGED_BUILD_ROOT}" ]]; then
+    rm -rf "${STAGED_BUILD_ROOT}"
+  fi
+}
+trap cleanup_tmp EXIT
+
+apply_ios_http2_memory_patch() {
+  local goroot_dir strict_patch=0
+  local h2_http2 h2_transport h2_bundle
+  if [[ "${CI:-false}" == "true" ]] || [[ "${STRICT_CPU_PATCH:-0}" == "1" ]] || [[ "${STRICT_HTTP2_PATCH:-0}" == "1" ]]; then
+    strict_patch=1
+  fi
+
+  fail_or_warn() {
+    local msg="$1"
+    if [[ "${strict_patch}" == "1" ]]; then
+      echo "ERROR: ${msg} (strict mode: CI=${CI:-false}, STRICT_CPU_PATCH=${STRICT_CPU_PATCH:-0}, STRICT_HTTP2_PATCH=${STRICT_HTTP2_PATCH:-0})" >&2
+      return 1
+    fi
+    echo "WARNING: ${msg}" >&2
+    return 0
+  }
+
+  goroot_dir="$(go env GOROOT)"
+  h2_http2="${goroot_dir}/src/net/http/internal/http2/http2.go"
+  h2_transport="${goroot_dir}/src/net/http/internal/http2/transport.go"
+  h2_bundle="${goroot_dir}/src/net/http/h2_bundle.go"
+
+  if [[ -f "${h2_http2}" && -f "${h2_transport}" ]]; then
+    echo "==> Clamping Go 1.27+ HTTP/2 memory limits in ${goroot_dir}/src/net/http/internal/http2/"
+    if ! python3 - "${h2_http2}" "${h2_transport}" <<'PYEOF'
+import pathlib, re, sys
+
+http2_path = pathlib.Path(sys.argv[1])
+transport_path = pathlib.Path(sys.argv[2])
+
+h2_text = http2_path.read_text(encoding="utf-8")
+tr_text = transport_path.read_text(encoding="utf-8")
+
+def clamp(text, old_pat, new_val, label):
+    if re.search(re.escape(new_val), text):
+        if re.search(old_pat, text):
+            raise RuntimeError(f"{label}: both old and clamped values found")
+        return text, False
+    new_text, count = re.subn(old_pat, new_val, text, count=2)
+    if count != 1:
+        raise RuntimeError(f"{label}: expected exactly 1 match, got {count}")
+    return new_text, True
+
+h2_new, h2_changed = clamp(
+    h2_text,
+    r'\bdefaultMaxReadFrameSize\s*=\s*1\s*<<\s*20\b',
+    'defaultMaxReadFrameSize = 16 << 10',
+    'internal/http2/http2.go defaultMaxReadFrameSize',
+)
+tr_new, tr_changed = clamp(
+    tr_text,
+    r'\bconst\s+max\s*=\s*512\s*<<\s*10\b',
+    'const max = 64 << 10',
+    'internal/http2/transport.go frameScratchBufferLen max',
+)
+
+if h2_changed:
+    http2_path.write_text(h2_new, encoding="utf-8")
+if tr_changed:
+    transport_path.write_text(tr_new, encoding="utf-8")
+
+# Post-write verification
+h2_final = http2_path.read_text(encoding="utf-8")
+tr_final = transport_path.read_text(encoding="utf-8")
+assert "defaultMaxReadFrameSize = 16 << 10" in h2_final, "missing clamped defaultMaxReadFrameSize"
+assert not re.search(r'\bdefaultMaxReadFrameSize\s*=\s*1\s*<<\s*20\b', h2_final), "unclamped defaultMaxReadFrameSize remains"
+assert "const max = 64 << 10" in tr_final, "missing clamped frameScratchBufferLen max"
+assert not re.search(r'\bconst\s+max\s*=\s*512\s*<<\s*10\b', tr_final), "unclamped 512 << 10 remains"
+state = "applied" if (h2_changed or tr_changed) else "already applied"
+print(f"==> Verified GOROOT internal/http2 memory clamp ({state}: 16 KiB frame, 64 KiB upload scratch)")
+PYEOF
+    then
+      fail_or_warn "Failed to apply/verify Go 1.27+ internal/http2 memory clamp in ${goroot_dir}."
+      return $?
+    fi
+    return 0
+  fi
+
+  if [[ -f "${h2_bundle}" ]]; then
+    echo "==> Clamping legacy Go HTTP/2 memory limits in ${h2_bundle}"
+    if ! python3 - "${h2_bundle}" <<'PYEOF'
+import pathlib, re, sys
+
+bundle_path = pathlib.Path(sys.argv[1])
+text = bundle_path.read_text(encoding="utf-8")
+
+def clamp(src, old_pat, new_val, label):
+    if re.search(re.escape(new_val), src):
+        if re.search(old_pat, src):
+            raise RuntimeError(f"{label}: both old and clamped values found")
+        return src, False
+    out, count = re.subn(old_pat, new_val, src, count=2)
+    if count != 1:
+        raise RuntimeError(f"{label}: expected exactly 1 match, got {count}")
+    return out, True
+
+text, c1 = clamp(
+    text,
+    r'\bhttp2defaultMaxReadFrameSize\s*=\s*1\s*<<\s*20\b',
+    'http2defaultMaxReadFrameSize = 16 << 10',
+    'h2_bundle.go http2defaultMaxReadFrameSize',
+)
+text, c2 = clamp(
+    text,
+    r'\bconst\s+max\s*=\s*512\s*<<\s*10\b',
+    'const max = 64 << 10',
+    'h2_bundle.go frameScratchBufferLen max',
+)
+if c1 or c2:
+    bundle_path.write_text(text, encoding="utf-8")
+
+final = bundle_path.read_text(encoding="utf-8")
+assert "http2defaultMaxReadFrameSize = 16 << 10" in final
+assert not re.search(r'\bhttp2defaultMaxReadFrameSize\s*=\s*1\s*<<\s*20\b', final)
+assert "const max = 64 << 10" in final
+assert not re.search(r'\bconst\s+max\s*=\s*512\s*<<\s*10\b', final)
+state = "applied" if (c1 or c2) else "already applied"
+print(f"==> Verified GOROOT h2_bundle.go memory clamp ({state}: 16 KiB frame, 64 KiB upload scratch)")
+PYEOF
+    then
+      fail_or_warn "Failed to apply/verify legacy h2_bundle.go memory clamp in ${goroot_dir}."
+      return $?
+    fi
+    return 0
+  fi
+
+  fail_or_warn "Neither internal/http2 nor h2_bundle.go found in ${goroot_dir}."
+  return $?
+}
+
+prepare_staged_http2_bridge() {
+  local xnet_src xray_src xnet_dst xray_dst bridge_dst
+  xnet_src="$(go list -m -f '{{.Dir}}' golang.org/x/net)"
+  xray_src="$(go list -m -f '{{.Dir}}' github.com/xtls/xray-core)"
+
+  STAGED_BUILD_ROOT="$(mktemp -d)"
+  bridge_dst="${STAGED_BUILD_ROOT}/GoXrayBridge"
+  xnet_dst="${STAGED_BUILD_ROOT}/xnet"
+  xray_dst="${STAGED_BUILD_ROOT}/xray-core"
+
+  cp -R "${BRIDGE_DIR}" "${bridge_dst}"
+  cp -R "${xnet_src}" "${xnet_dst}"
+  cp -R "${xray_src}" "${xray_dst}"
+  chmod -R u+w "${STAGED_BUILD_ROOT}"
+
+  # Clamp golang.org/x/net/http2 (used by masque & nameserver_quic) and
+  # github.com/xtls/xray-core/common/http2 (used by splithttp / XHTTP).
+  # Note: xray-core/common/http2/transport.go already clamps streaming scratch
+  # buffers to minMaxFrameSize - frameHeaderLen (~16 KiB) and known-length to 128 KiB.
+  python3 - "${xnet_dst}/http2/http2.go" "${xnet_dst}/http2/transport.go" "${xray_dst}/common/http2/http2.go" "${bridge_dst}/go.mod" "${xnet_dst}" "${xray_dst}" <<'PYEOF'
+import pathlib, re, sys
+
+xnet_h2 = pathlib.Path(sys.argv[1])
+xnet_tr = pathlib.Path(sys.argv[2])
+xray_h2 = pathlib.Path(sys.argv[3])
+gomod = pathlib.Path(sys.argv[4])
+xnet_dst, xray_dst = sys.argv[5], sys.argv[6]
+
+def clamp_exact(path: pathlib.Path, old_pat: str, new_val: str, label: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    new_text, count = re.subn(old_pat, new_val, text, count=2)
+    if count != 1:
+        raise RuntimeError(f"{label}: expected 1 match, got {count}")
+    path.write_text(new_text, encoding="utf-8")
+    final = path.read_text(encoding="utf-8")
+    assert new_val in final and not re.search(old_pat, final), f"{label}: post-write check failed"
+
+clamp_exact(xnet_h2, r'\bdefaultMaxReadFrameSize\s*=\s*1\s*<<\s*20\b', 'defaultMaxReadFrameSize = 16 << 10', 'x/net/http2/http2.go')
+clamp_exact(xnet_tr, r'\bconst\s+max\s*=\s*512\s*<<\s*10\b', 'const max = 64 << 10', 'x/net/http2/transport.go')
+clamp_exact(xray_h2, r'\bdefaultMaxReadFrameSize\s*=\s*1\s*<<\s*20\b', 'defaultMaxReadFrameSize = 16 << 10', 'xray-core/common/http2/http2.go')
+
+gomod_text = gomod.read_text(encoding="utf-8")
+gomod_text += f"\nreplace golang.org/x/net => {xnet_dst}\nreplace github.com/xtls/xray-core => {xray_dst}\n"
+gomod.write_text(gomod_text, encoding="utf-8")
+print("==> Clamped staged x/net/http2 (16 KiB frame, 64 KiB scratch) and xray-core/common/http2 (16 KiB frame)")
+PYEOF
+
+  STAGED_BRIDGE_DIR="${bridge_dst}"
+}
+
 apply_ios_crypto_patch
+apply_ios_http2_memory_patch
+prepare_staged_http2_bridge
 
 rm -rf "${OUT_XCFRAMEWORK}"
 
 echo "==> Running gomobile bind for ${TARGET} (release: -trimpath, -s -w -buildid=)"
+cd "${STAGED_BRIDGE_DIR}"
 GOTOOLCHAIN=local gomobile bind -v \
   -target "${TARGET}" \
   -iosversion "${IOS_VERSION}" \

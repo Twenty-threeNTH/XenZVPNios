@@ -23,10 +23,14 @@ type logEntry struct {
 	Message     string `json:"message"`
 }
 
+const maxLogMessageBytes = 4096
+
 type logRingBuffer struct {
 	mu       sync.Mutex
 	maxLines int
 	entries  []logEntry
+	head     int
+	count    int
 	lastSeq  int64
 }
 
@@ -36,7 +40,7 @@ func newLogRingBuffer(maxLines int) *logRingBuffer {
 	}
 	return &logRingBuffer{
 		maxLines: maxLines,
-		entries:  make([]logEntry, 0, maxLines),
+		entries:  make([]logEntry, maxLines),
 	}
 }
 
@@ -49,11 +53,19 @@ func (b *logRingBuffer) SetMaxLines(n int) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.maxLines = n
-	if len(b.entries) > b.maxLines {
-		drop := len(b.entries) - b.maxLines
-		b.entries = append([]logEntry(nil), b.entries[drop:]...)
+	if n == b.maxLines && len(b.entries) == n {
+		return
 	}
+	next := make([]logEntry, n)
+	keep := min(b.count, n)
+	startOffset := b.count - keep
+	for i := 0; i < keep; i++ {
+		next[i] = b.entries[(b.head+startOffset+i)%len(b.entries)]
+	}
+	b.entries = next
+	b.maxLines = n
+	b.head = 0
+	b.count = keep
 }
 
 func (b *logRingBuffer) Append(level int32, msg string) {
@@ -61,8 +73,14 @@ func (b *logRingBuffer) Append(level int32, msg string) {
 	if cleaned == "" {
 		return
 	}
+	if len(cleaned) > maxLogMessageBytes {
+		cleaned = cleaned[:maxLogMessageBytes] + "..."
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if len(b.entries) == 0 {
+		b.entries = make([]logEntry, b.maxLines)
+	}
 	b.lastSeq++
 	entry := logEntry{
 		Seq:         b.lastSeq,
@@ -70,25 +88,39 @@ func (b *logRingBuffer) Append(level int32, msg string) {
 		TimestampMs: time.Now().UnixMilli(),
 		Message:     cleaned,
 	}
-	if len(b.entries) >= b.maxLines {
-		copy(b.entries, b.entries[1:])
-		b.entries[len(b.entries)-1] = entry
+	if b.count < len(b.entries) {
+		idx := (b.head + b.count) % len(b.entries)
+		b.entries[idx] = entry
+		b.count++
 	} else {
-		b.entries = append(b.entries, entry)
+		b.entries[b.head] = entry
+		b.head = (b.head + 1) % len(b.entries)
 	}
 }
 
 func (b *logRingBuffer) Since(since int64) ([]logEntry, int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.count == 0 {
+		return []logEntry{}, b.lastSeq
+	}
 	if since < 0 || since > b.lastSeq {
 		since = 0
 	}
-	out := make([]logEntry, 0, len(b.entries))
-	for _, entry := range b.entries {
-		if entry.Seq > since {
-			out = append(out, entry)
+	firstSeq := b.lastSeq - int64(b.count) + 1
+	startOffset := 0
+	if since >= firstSeq {
+		delta := since - firstSeq + 1
+		if delta >= int64(b.count) {
+			return []logEntry{}, b.lastSeq
 		}
+		startOffset = int(delta)
+	}
+	n := b.count - startOffset
+	out := make([]logEntry, n)
+	capLen := len(b.entries)
+	for i := 0; i < n; i++ {
+		out[i] = b.entries[(b.head+startOffset+i)%capLen]
 	}
 	return out, b.lastSeq
 }
@@ -96,7 +128,9 @@ func (b *logRingBuffer) Since(since int64) ([]logEntry, int64) {
 func (b *logRingBuffer) Clear() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.entries = b.entries[:0]
+	clear(b.entries)
+	b.head = 0
+	b.count = 0
 }
 
 var (

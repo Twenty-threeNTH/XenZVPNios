@@ -1,8 +1,32 @@
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 import Foundation
 import Yams
 
 public enum ClashYAMLParser {
+    private static let maxPayloadBytes = 5 * 1024 * 1024
+    private static let maxNodes = 2000
+    private static let maxYAMLAliases = 256
+
     public static func parse(yamlString: String, subscriptionID: UUID? = nil) -> [VPNNode] {
+        guard yamlString.utf8.count <= maxPayloadBytes else { return [] }
+        // Guard against YAML billion-laughs / anchor-alias amplification bombs before invoking libyaml.
+        var aliasCount = 0
+        var depthEstimate = 0
+        var maxDepth = 0
+        for byte in yamlString.utf8 {
+            if byte == 0x2A || byte == 0x26 { // '*' or '&'
+                aliasCount += 1
+                if aliasCount > maxYAMLAliases { return [] }
+            } else if byte == 0x7B || byte == 0x5B { // '{' or '['
+                depthEstimate += 1
+                if depthEstimate > maxDepth { maxDepth = depthEstimate }
+                if maxDepth > 64 { return [] }
+            } else if byte == 0x7D || byte == 0x5D { // '}' or ']'
+                depthEstimate = max(0, depthEstimate - 1)
+            }
+        }
         var cleaned = yamlString
         while cleaned.hasPrefix("\u{FEFF}") {
             cleaned.removeFirst()
@@ -15,7 +39,7 @@ public enum ClashYAMLParser {
 
         var nodes: [VPNNode] = []
         var dialerProxyLinks: [(index: Int, targetName: String)] = []
-        for proxy in proxies {
+        for proxy in proxies.prefix(maxNodes) {
             guard let node = parseProxy(proxy, subscriptionID: subscriptionID) else { continue }
             let index = nodes.count
             nodes.append(node)
@@ -38,14 +62,24 @@ public enum ClashYAMLParser {
         return nodes
     }
 
+    private static func cleanIPv6Host(_ host: String) -> String {
+        host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    }
+
     private static func parseProxy(_ dict: [String: Any], subscriptionID: UUID?) -> VPNNode? {
         guard let type = stringValue(dict["type"])?.lowercased(),
               let name = nonEmpty(stringValue(dict["name"])),
-              let server = nonEmpty(stringValue(dict["server"])),
+              let rawServer = nonEmpty(stringValue(dict["server"])),
               let port = validatedPort(intValue(dict["port"]))
         else {
             return nil
         }
+        let server = cleanIPv6Host(rawServer)
+        let useSystemCA = dict["use-system-ca"] != nil || dict["useSystemCA"] != nil
+            ? (boolValue(dict["use-system-ca"]) || boolValue(dict["useSystemCA"]))
+            : nil
+        let xhttpOpts = (dict["xhttp-opts"] as? [String: Any]) ?? (dict["splithttp-opts"] as? [String: Any])
+        let disableChromeParrot = (boolValue(dict["disable-chrome-parrot"]) || boolValue(xhttpOpts?["disable-chrome-parrot"])) ? true : nil
 
         switch type {
         case "vless":
@@ -56,17 +90,20 @@ public enum ClashYAMLParser {
             let tlsEnabled = boolValue(dict["tls"]) || realityPubKey != nil
             let rawEnc = nonEmpty(stringValue(dict["encryption"]))
             let vlessEnc = (rawEnc?.lowercased() == "none") ? nil : rawEnc
+            let pin = nonEmpty(stringValue(dict["fingerprint"]) ?? stringValue(dict["pcs"]))
+            let insecure = pin == nil && realityPubKey == nil && boolValue(dict["skip-cert-verify"])
             let tls = tlsEnabled ? VPNTLSConfig(
                 enabled: true,
                 serverName: nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(transport?.host) ?? server,
-                insecure: boolValue(dict["skip-cert-verify"]),
+                insecure: insecure,
                 alpn: stringArray(dict["alpn"]),
                 fingerprint: nonEmpty(stringValue(dict["client-fingerprint"])),
                 realityPublicKey: realityPubKey,
                 realityShortId: nonEmpty(stringValue(realityOpts?["short-id"])),
-                pinnedPeerCertSha256: nonEmpty(stringValue(dict["fingerprint"]) ?? stringValue(dict["pcs"])),
+                pinnedPeerCertSha256: pin,
                 verifyPeerCertByName: nonEmpty(stringValue(dict["vcn"])),
-                realitySpiderX: nonEmpty(stringValue(realityOpts?["spider-x"]) ?? stringValue(realityOpts?["spiderX"]))
+                realitySpiderX: nonEmpty(stringValue(realityOpts?["spider-x"]) ?? stringValue(realityOpts?["spiderX"])),
+                realityMldsa65Verify: nonEmpty(stringValue(realityOpts?["mldsa65-verify"]) ?? stringValue(realityOpts?["pqv"]))
             ) : nil
             return VPNNode(
                 name: name,
@@ -77,6 +114,9 @@ public enum ClashYAMLParser {
                 flow: nonEmpty(stringValue(dict["flow"])),
                 vlessEncryption: vlessEnc,
                 packetEncoding: nonEmpty(stringValue(dict["packet-encoding"])),
+                useSystemCA: useSystemCA,
+                wsEarlyData: transport?.type == .ws ? transport?.maxEarlyData : nil,
+                xhttpDisableChromeParrot: disableChromeParrot,
                 transport: transport,
                 tls: tls,
                 subscriptionID: subscriptionID
@@ -86,12 +126,16 @@ public enum ClashYAMLParser {
             guard let uuid = nonEmpty(stringValue(dict["uuid"])) else { return nil }
             let tlsEnabled = boolValue(dict["tls"])
             let transport = parseClashTransport(dict)
+            let pin = nonEmpty(stringValue(dict["fingerprint"]) ?? stringValue(dict["pcs"]))
+            let insecure = pin == nil && boolValue(dict["skip-cert-verify"])
             let tls = tlsEnabled ? VPNTLSConfig(
                 enabled: true,
                 serverName: nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(transport?.host) ?? server,
-                insecure: boolValue(dict["skip-cert-verify"]),
+                insecure: insecure,
                 alpn: stringArray(dict["alpn"]),
-                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"]))
+                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"])),
+                pinnedPeerCertSha256: pin,
+                verifyPeerCertByName: nonEmpty(stringValue(dict["vcn"]))
             ) : nil
             return VPNNode(
                 name: name,
@@ -101,6 +145,9 @@ public enum ClashYAMLParser {
                 uuid: uuid,
                 security: nonEmpty(stringValue(dict["cipher"])) ?? "auto",
                 alterId: intValue(dict["alterId"]) ?? 0,
+                useSystemCA: useSystemCA,
+                wsEarlyData: transport?.type == .ws ? transport?.maxEarlyData : nil,
+                xhttpDisableChromeParrot: disableChromeParrot,
                 transport: transport,
                 tls: tls,
                 subscriptionID: subscriptionID
@@ -109,12 +156,16 @@ public enum ClashYAMLParser {
         case "trojan":
             guard let password = nonEmpty(stringValue(dict["password"])) else { return nil }
             let transport = parseClashTransport(dict)
+            let pin = nonEmpty(stringValue(dict["fingerprint"]) ?? stringValue(dict["pcs"]))
+            let insecure = pin == nil && boolValue(dict["skip-cert-verify"])
             let tls = VPNTLSConfig(
                 enabled: true,
                 serverName: nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(transport?.host) ?? server,
-                insecure: boolValue(dict["skip-cert-verify"]),
+                insecure: insecure,
                 alpn: stringArray(dict["alpn"]),
-                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"]))
+                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"])),
+                pinnedPeerCertSha256: pin,
+                verifyPeerCertByName: nonEmpty(stringValue(dict["vcn"]))
             )
             return VPNNode(
                 name: name,
@@ -122,6 +173,9 @@ public enum ClashYAMLParser {
                 server: server,
                 port: port,
                 password: password,
+                useSystemCA: useSystemCA,
+                wsEarlyData: transport?.type == .ws ? transport?.maxEarlyData : nil,
+                xhttpDisableChromeParrot: disableChromeParrot,
                 transport: transport,
                 tls: tls,
                 subscriptionID: subscriptionID
@@ -145,11 +199,16 @@ public enum ClashYAMLParser {
 
         case "hysteria2", "hy2":
             guard let password = stringValue(dict["password"]) else { return nil }
+            let pin = nonEmpty(stringValue(dict["fingerprint"]) ?? stringValue(dict["pcs"]))
+            let insecure = pin == nil && boolValue(dict["skip-cert-verify"])
             let tls = VPNTLSConfig(
                 enabled: true,
                 serverName: nonEmpty(stringValue(dict["sni"])) ?? server,
-                insecure: boolValue(dict["skip-cert-verify"]),
-                alpn: stringArray(dict["alpn"])
+                insecure: insecure,
+                alpn: stringArray(dict["alpn"]),
+                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"])),
+                pinnedPeerCertSha256: pin,
+                verifyPeerCertByName: nonEmpty(stringValue(dict["vcn"]))
             )
             return VPNNode(
                 name: name,
@@ -161,6 +220,7 @@ public enum ClashYAMLParser {
                 obfsPassword: nonEmpty(stringValue(dict["obfs-password"])),
                 upMbps: parseMbps(dict["up"]),
                 downMbps: parseMbps(dict["down"]),
+                useSystemCA: useSystemCA,
                 tls: tls,
                 subscriptionID: subscriptionID
             )
@@ -322,7 +382,8 @@ public enum ClashYAMLParser {
             let headers = opts?["headers"] as? [String: Any]
             var strHeaders: [String: String] = [:]
             headers?.forEach { strHeaders[$0.key] = String(describing: $0.value) }
-            let host = strHeaders["Host"] ?? strHeaders["host"]
+            let host = strHeaders.first(where: { $0.key.caseInsensitiveCompare("Host") == .orderedSame })?.value
+                ?? stringValue(opts?["host"])
             let rawPath = nonEmpty(stringValue(opts?["path"])) ?? "/"
             var maxEarlyData = intValue(opts?["max-early-data"])
             var earlyDataHeader = nonEmpty(stringValue(opts?["early-data-header-name"]))
@@ -397,7 +458,8 @@ public enum ClashYAMLParser {
             let headers = opts?["headers"] as? [String: Any]
             var strHeaders: [String: String] = [:]
             headers?.forEach { strHeaders[$0.key] = String(describing: $0.value) }
-            let host = nonEmpty(stringValue(opts?["host"])) ?? strHeaders["Host"] ?? strHeaders["host"]
+            let host = nonEmpty(stringValue(opts?["host"]))
+                ?? strHeaders.first(where: { $0.key.caseInsensitiveCompare("Host") == .orderedSame })?.value
             let rawPath = nonEmpty(stringValue(opts?["path"])) ?? "/"
             return VPNTransportConfig(
                 type: .httpupgrade,
@@ -433,10 +495,18 @@ public enum ClashYAMLParser {
         return nil
     }
 
+    private static func isBooleanNSNumber(_ n: NSNumber) -> Bool {
+        #if canImport(CoreFoundation)
+        return CFGetTypeID(n) == CFBooleanGetTypeID()
+        #else
+        return String(cString: n.objCType) == "B" || String(cString: n.objCType) == "c"
+        #endif
+    }
+
     private static func stringValue(_ value: Any?) -> String? {
         switch value {
         case let s as String: return s
-        case let n as NSNumber: return n.stringValue
+        case let n as NSNumber: return isBooleanNSNumber(n) ? (n.boolValue ? "true" : "false") : n.stringValue
         default: return nil
         }
     }
@@ -444,7 +514,7 @@ public enum ClashYAMLParser {
     private static func intValue(_ value: Any?) -> Int? {
         switch value {
         case let i as Int: return i
-        case let n as NSNumber: return n.intValue
+        case let n as NSNumber: return isBooleanNSNumber(n) ? nil : n.intValue
         case let s as String: return Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
         default: return nil
         }
@@ -466,11 +536,28 @@ public enum ClashYAMLParser {
         return arr.compactMap { nonEmpty(stringValue($0)) }
     }
 
-    private static func parseMbps(_ value: Any?) -> Int? {
+    internal static func parseMbps(_ value: Any?) -> Int? {
         if let i = intValue(value) { return i }
-        guard let s = stringValue(value) else { return nil }
-        let digits = s.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
-        return Int(digits)
+        guard let raw = stringValue(value)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        let numberPart = lower.prefix(while: { $0.isNumber || $0 == "." })
+        guard let numeric = Double(numberPart), numeric.isFinite, numeric > 0 else {
+            return nil
+        }
+        let unit = lower.dropFirst(numberPart.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        let mbps: Double
+        if unit.hasPrefix("g") {
+            mbps = numeric * 1000.0
+        } else if unit.hasPrefix("k") {
+            mbps = numeric / 1000.0
+        } else if unit == "bps" || unit == "b/s" {
+            mbps = numeric / 1_000_000.0
+        } else {
+            mbps = numeric
+        }
+        return max(1, Int(mbps.rounded()))
     }
 
     private static func nonEmpty(_ value: String?) -> String? {

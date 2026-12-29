@@ -63,15 +63,15 @@ enum XenZTheme {
         dark: (0.024, 0.063, 0.106, 1.0)
     )
 
-    /// Brand cyan matching XenZ logo core — Light #0094C6 / Dark #25C9F8
+    /// Brand cyan matching XenZ logo core — Light #00729E / Dark #25C9F8 (≥4.9:1 on Light)
     static let cyan = adaptive(
-        light: (0.000, 0.580, 0.776, 1.0),
+        light: (0.000, 0.447, 0.620, 1.0),
         dark: (0.145, 0.788, 0.973, 1.0)
     )
 
-    /// Semantic emerald (connected / healthy / good latency)
+    /// Semantic emerald (connected / healthy / good latency) — Light #047857 / Dark #29DB96 (≥5.0:1 on Light)
     static let emerald = adaptive(
-        light: (0.039, 0.588, 0.412, 1.0),
+        light: (0.016, 0.471, 0.341, 1.0),
         dark: (0.160, 0.860, 0.590, 1.0)
     )
 
@@ -81,9 +81,9 @@ enum XenZTheme {
         dark: (0.655, 0.545, 0.980, 1.0)
     )
 
-    /// Semantic amber (transitioning / caution / medium latency)
+    /// Semantic amber (transitioning / caution / medium latency) — Light #A15D00 / Dark #FABD38 (≥4.7:1 on Light)
     static let amber = adaptive(
-        light: (0.780, 0.471, 0.020, 1.0),
+        light: (0.631, 0.365, 0.000, 1.0),
         dark: (0.980, 0.740, 0.220, 1.0)
     )
 

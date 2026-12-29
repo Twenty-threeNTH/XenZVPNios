@@ -110,8 +110,10 @@ final class SubscriptionAlertService {
         guard authorized else { return }
 
         for item in pending {
-            defaults.set(true, forKey: item.key)
-            _ = await postNotification(id: item.key, title: item.title, body: item.body)
+            let posted = await postNotification(id: item.key, title: item.title, body: item.body)
+            if posted {
+                defaults.set(true, forKey: item.key)
+            }
         }
     }
 
@@ -119,7 +121,7 @@ final class SubscriptionAlertService {
         let authorized = await requestPermissionIfNeeded()
         guard authorized else { return }
         _ = await postNotification(
-            id: "failover.\(Int(Date().timeIntervalSince1970))",
+            id: "failover.\(Int(Date().timeIntervalSince1970)).\(UUID().uuidString.prefix(6))",
             title: "Auto-Failover Activated",
             body: "Switched from \(oldNode) to \(newNode) after connection checks failed."
         )

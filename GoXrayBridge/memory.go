@@ -2,7 +2,6 @@ package xray
 
 import (
 	"context"
-	"math"
 	"os"
 	"runtime/debug"
 	"runtime/metrics"
@@ -11,13 +10,15 @@ import (
 )
 
 const (
-	idleScavengeInterval  = 15 * time.Second
-	idleHeapThresholdByte = 4 * 1024 * 1024 // 4 MiB
+	defaultMemoryLimitMB  int32 = 28
+	defaultGCPercent      int32 = 25
+	idleScavengeInterval        = 60 * time.Second
+	idleHeapThresholdByte       = 4 * 1024 * 1024 // 4 MiB
+	scavengeMinProgress         = 512 * 1024      // 512 KiB
 )
 
 var (
 	crashFileMu sync.Mutex
-	crashFile   *os.File
 )
 
 type memoryMetricsSnapshot struct {
@@ -73,15 +74,14 @@ func shouldScavengeMemory(heapFreeBytes, physicalBytes, limitBytes uint64) bool 
 
 func applyMemoryPolicy(memoryLimitMB int32, gcPercent int32) {
 	if gcPercent <= 0 {
-		gcPercent = 50
+		gcPercent = defaultGCPercent
 	}
 	debug.SetGCPercent(int(gcPercent))
 
-	if memoryLimitMB > 0 {
-		debug.SetMemoryLimit(int64(memoryLimitMB) * 1024 * 1024)
-	} else {
-		debug.SetMemoryLimit(math.MaxInt64)
+	if memoryLimitMB <= 0 {
+		memoryLimitMB = defaultMemoryLimitMB
 	}
+	debug.SetMemoryLimit(int64(memoryLimitMB) * 1024 * 1024)
 }
 
 func freeOSMemory() {
@@ -96,21 +96,20 @@ func setupCrashOutput(path string) {
 	if err != nil {
 		return
 	}
-	if err := debug.SetCrashOutput(f, debug.CrashOptions{}); err != nil {
-		_ = f.Close()
-		return
-	}
-	if crashFile != nil {
-		_ = crashFile.Close()
-	}
-	crashFile = f
+	// debug.SetCrashOutput duplicates f's fd internally (Go 1.23+), so closing f
+	// immediately avoids retaining an extra descriptor inside the iOS NE process.
+	_ = debug.SetCrashOutput(f, debug.CrashOptions{})
+	_ = f.Close()
 }
 
+// startMemoryScavenger runs a lightweight idle watcher that avoids periodic
+// stop-the-world runtime.GC()/FreeOSMemory() storms on battery. Go's soft
+// GOMEMLIMIT and iOS phys_footprint warnings drive proactive trims; this loop
+// only returns unused heap pages when substantial free heap accumulates.
 func startMemoryScavenger(parent context.Context, memoryLimitMB int32) context.CancelFunc {
 	if memoryLimitMB <= 0 {
 		return func() {}
 	}
-	limitBytes := uint64(memoryLimitMB) * 1024 * 1024
 	ctx, cancel := context.WithCancel(parent)
 
 	go func() {
@@ -122,6 +121,7 @@ func startMemoryScavenger(parent context.Context, memoryLimitMB int32) context.C
 			{Name: "/memory/classes/heap/released:bytes"},
 			{Name: "/memory/classes/total:bytes"},
 		}
+		var lastNoProgressHeapFree uint64
 		for {
 			select {
 			case <-ctx.Done():
@@ -135,8 +135,25 @@ func startMemoryScavenger(parent context.Context, memoryLimitMB int32) context.C
 				if total > heapReleased {
 					physical = total - heapReleased
 				}
-				if shouldScavengeMemory(heapFree, physical, limitBytes) {
-					debug.FreeOSMemory()
+				if heapFree <= idleHeapThresholdByte {
+					lastNoProgressHeapFree = 0
+					continue
+				}
+				if lastNoProgressHeapFree > 0 && heapFree <= lastNoProgressHeapFree+scavengeMinProgress {
+					continue
+				}
+				debug.FreeOSMemory()
+				metrics.Read(samples[:])
+				afterReleased := sampleUint64(samples[1])
+				afterTotal := sampleUint64(samples[2])
+				var afterPhysical uint64
+				if afterTotal > afterReleased {
+					afterPhysical = afterTotal - afterReleased
+				}
+				if physical > afterPhysical && physical-afterPhysical >= scavengeMinProgress {
+					lastNoProgressHeapFree = 0
+				} else {
+					lastNoProgressHeapFree = sampleUint64(samples[0])
 				}
 			}
 		}

@@ -1,5 +1,6 @@
 import Foundation
 @preconcurrency import LibXray
+import UIKit
 import XenZCore
 
 typealias TunnelLogEntry = TunnelLogItem
@@ -372,15 +373,22 @@ final class TunnelCommandClient: ObservableObject {
     private var isPausedForBackground = false
     private var lastLogSeq: Int64 = 0
     private var logClearGeneration: UInt64 = 0
+    private var logFetchEpoch: UInt64 = 0
+    private var latestAppliedLogEpoch: UInt64 = 0
+    nonisolated(unsafe) private var clearLogsTask: Task<Void, Never>?
     private var isClearingLogs = false
+    private var needsLogResetOnNextConnect = false
     private var logObserversCount = 0
     private let maxLogCount = 350
+
+    private var modeGeneration: UInt64 = 0
+    private var urlTestActiveCount = 0
 
     private var connectionObserversCount = 0
     private var hasConnectionsSnapshot = false
     private let maxConnections = 250
     private var lastTelemetryPublishAt: Date = .distantPast
-    nonisolated(unsafe) private var powerObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var lifecycleObservers: [NSObjectProtocol] = []
 
     // Traffic analytics delta tracking (Section 6.8)
     private let trafficPersistQueue = DispatchQueue(label: "com.xenzvpn.ios.traffic.persist", qos: .utility)
@@ -392,24 +400,35 @@ final class TunnelCommandClient: ObservableObject {
     init() {
         refreshPowerSavingState()
         let center = NotificationCenter.default
-        let names: [Notification.Name] = [
+        let powerNames: [Notification.Name] = [
             ProcessInfo.thermalStateDidChangeNotification,
             Notification.Name.NSProcessInfoPowerStateDidChange,
         ]
-        for name in names {
+        for name in powerNames {
             let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.refreshPowerSavingState()
                 }
             }
-            powerObservers.append(observer)
+            lifecycleObservers.append(observer)
         }
+        let bgObserver = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pauseForBackground()
+            }
+        }
+        lifecycleObservers.append(bgObserver)
     }
 
     deinit {
         pollTask?.cancel()
         reconnectTask?.cancel()
-        for observer in powerObservers {
+        clearLogsTask?.cancel()
+        for observer in lifecycleObservers {
             NotificationCenter.default.removeObserver(observer)
         }
     }
@@ -529,13 +548,16 @@ final class TunnelCommandClient: ObservableObject {
             var didAttemptSteadyAuthResync = false
 
             // Hydrate initial logs ONLY if a log view is actively observing.
-            let (observeLogsInitial, initialLogSeq, initialClearGen, clearingInitial) = await MainActor.run {
-                (
-                    self.connectionToken == token && self.logObserversCount > 0 && !self.isPausedForBackground,
-                    self.lastLogSeq,
-                    self.logClearGeneration,
-                    self.isClearingLogs
-                )
+            let (observeLogsInitial, initialLogSeq, initialClearGen, clearingInitial, initialEpoch) = await MainActor.run {
+                let active = self.connectionToken == token && self.logObserversCount > 0 && !self.isPausedForBackground
+                let epoch: UInt64
+                if active && !self.isClearingLogs {
+                    self.logFetchEpoch &+= 1
+                    epoch = self.logFetchEpoch
+                } else {
+                    epoch = 0
+                }
+                return (active, self.lastLogSeq, self.logClearGeneration, self.isClearingLogs, epoch)
             }
             if observeLogsInitial && !clearingInitial,
                let logResult = Self.fetchLogsSync(since: initialLogSeq, decoder: decoder)
@@ -544,6 +566,8 @@ final class TunnelCommandClient: ObservableObject {
                     self.applyLogs(
                         logResult.items,
                         lastSeq: logResult.lastSeq,
+                        requestedSeq: initialLogSeq,
+                        epoch: initialEpoch,
                         generation: initialClearGen,
                         token: token
                     )
@@ -562,12 +586,20 @@ final class TunnelCommandClient: ObservableObject {
                 }
             }
 
-            // Steady-state 1s (or 2s under Low Power / Serious Thermal) polling loop.
+            // Steady-state 1s (or 2s under Low Power / Serious Thermal) polling loop (paused off-foreground).
             while !Task.isCancelled {
-                let (stillValid, paused, powerSaving) = await MainActor.run {
-                    (self.connectionToken == token, self.isPausedForBackground, self.isPowerSavingActive)
+                let (stillValid, paused, powerSaving, isForeground) = await MainActor.run {
+                    (
+                        self.connectionToken == token,
+                        self.isPausedForBackground,
+                        self.isPowerSavingActive,
+                        UIApplication.shared.applicationState == .active
+                    )
                 }
-                if !stillValid || paused {
+                if !stillValid || paused || !isForeground {
+                    if !isForeground && stillValid && !paused {
+                        await MainActor.run { self.pauseForBackground() }
+                    }
                     break
                 }
 
@@ -576,16 +608,31 @@ final class TunnelCommandClient: ObservableObject {
                 if Task.isCancelled { break }
 
                 let snapshot = await MainActor.run {
-                    (
+                    let fg = UIApplication.shared.applicationState == .active
+                    let shouldLogs = fg && self.logObserversCount > 0 && !self.isClearingLogs
+                    let epoch: UInt64
+                    if shouldLogs {
+                        self.logFetchEpoch &+= 1
+                        epoch = self.logFetchEpoch
+                    } else {
+                        epoch = 0
+                    }
+                    return (
                         valid: self.connectionToken == token,
                         paused: self.isPausedForBackground,
-                        observeLogs: self.logObserversCount > 0 && !self.isClearingLogs,
-                        observeConns: self.connectionObserversCount > 0,
+                        foreground: fg,
+                        observeLogs: shouldLogs,
+                        observeConns: fg && self.connectionObserversCount > 0,
                         logSeq: self.lastLogSeq,
+                        logEpoch: epoch,
                         clearGen: self.logClearGeneration
                     )
                 }
                 if !snapshot.valid || snapshot.paused {
+                    break
+                }
+                if !snapshot.foreground {
+                    await MainActor.run { self.pauseForBackground() }
                     break
                 }
 
@@ -635,6 +682,8 @@ final class TunnelCommandClient: ObservableObject {
                         self.applyLogs(
                             logResult.items,
                             lastSeq: logResult.lastSeq,
+                            requestedSeq: snapshot.logSeq,
+                            epoch: snapshot.logEpoch,
                             generation: snapshot.clearGen,
                             token: token
                         )
@@ -697,6 +746,9 @@ final class TunnelCommandClient: ObservableObject {
         shouldAutoReconnect = vpnConnected
         guard vpnConnected else {
             isPausedForBackground = false
+            // Clear stale traffic baseline so offline background duration is never billed as session time.
+            hasTrafficBaseline = false
+            lastPersistedTrafficAt = nil
             return
         }
         isPausedForBackground = false
@@ -725,14 +777,18 @@ final class TunnelCommandClient: ObservableObject {
             telemetryStore.resetAll()
             lastLogSeq = 0
             logClearGeneration &+= 1
+            logFetchEpoch &+= 1
+            latestAppliedLogEpoch = logFetchEpoch
             isClearingLogs = false
+            needsLogResetOnNextConnect = !logStore.logs.isEmpty
             autoSelectedNodeTag = ""
             selectedGroupTag = ""
             groupItemDelays.removeAll()
             lastTelemetryPublishAt = .distantPast
+            urlTestActiveCount = 0
             isRunningURLTest = false
-            connections.removeAll()
-            activeConnectionCount = 0
+            if !connections.isEmpty { connections.removeAll() }
+            if activeConnectionCount != 0 { activeConnectionCount = 0 }
             hasTrafficBaseline = false
             lastPersistedUplinkTotal = 0
             lastPersistedDownlinkTotal = 0
@@ -766,6 +822,28 @@ final class TunnelCommandClient: ObservableObject {
 
     // MARK: - Sync Helpers (Detached Thread)
 
+    private func performIPCWithAuthRetry(method: String, path: String, bodyJSON: String = "") async -> Data? {
+        let first: Result<Data, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try Self.performIPCRequest(method: method, path: path, bodyJSON: bodyJSON))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch first {
+        case .success(let data):
+            return data
+        case .failure(let error):
+            guard Self.isUnauthorizedError(error), await attemptAuthResync() else {
+                return nil
+            }
+            return await Task.detached(priority: .userInitiated) {
+                try? Self.performIPCRequest(method: method, path: path, bodyJSON: bodyJSON)
+            }.value
+        }
+    }
+
     nonisolated private static func fetchLogsSync(
         since seq: Int64,
         decoder: JSONDecoder
@@ -798,7 +876,7 @@ final class TunnelCommandClient: ObservableObject {
                 timestamp: date
             ))
         }
-        // Handle tunnel restart where server sequence resets below our cursor.
+        // Handle tunnel restart where server sequence resets below our requested cursor.
         if let serverLastSeq = resp.lastSeq, serverLastSeq < seq {
             maxSeq = serverLastSeq
         }
@@ -826,31 +904,37 @@ final class TunnelCommandClient: ObservableObject {
 
     // MARK: - Commands
 
-    /// Generation-fenced log clear: keeps `lastLogSeq` at its monotonic high-water mark
-    /// and awaits `POST /v1/logs/clear` so concurrent polls cannot re-fetch cleared entries.
+    /// Generation-fenced, serialized log clear: keeps `lastLogSeq` at its monotonic high-water mark
+    /// and chains `POST /v1/logs/clear` sequentially so overlapping taps cannot wipe newer logs.
     func clearLogs() {
         logClearGeneration &+= 1
+        logFetchEpoch &+= 1
+        latestAppliedLogEpoch = logFetchEpoch
         let gen = logClearGeneration
         isClearingLogs = true
+        needsLogResetOnNextConnect = false
         logStore.clear()
 
-        Task { @MainActor [weak self] in
-            await Task.detached(priority: .userInitiated) {
-                _ = try? Self.performIPCRequest(method: "POST", path: "/v1/logs/clear", bodyJSON: "{}")
-            }.value
-            guard let self, self.logClearGeneration == gen else { return }
+        let previousClear = clearLogsTask
+        clearLogsTask = Task { @MainActor [weak self] in
+            await previousClear?.value
+            guard let self else { return }
+            _ = await self.performIPCWithAuthRetry(method: "POST", path: "/v1/logs/clear", bodyJSON: "{}")
+            guard self.logClearGeneration == gen else { return }
             self.isClearingLogs = false
+            self.clearLogsTask = nil
         }
     }
 
     /// Fetches live DNS query telemetry from `GET /v1/dns-queries?since=<seq>` (Section 6.3).
     func fetchDNSQueries(since seq: Int64 = 0) async -> (queries: [DNSQueryRecord], lastSeq: Int64) {
         let clampedSeq = max(0, seq)
+        guard let data = await performIPCWithAuthRetry(method: "GET", path: "/v1/dns-queries?since=\(clampedSeq)") else {
+            return ([], clampedSeq)
+        }
         return await Task.detached(priority: .utility) {
             let decoder = JSONDecoder()
-            guard let data = try? Self.performIPCRequest(method: "GET", path: "/v1/dns-queries?since=\(clampedSeq)"),
-                  let resp = try? decoder.decode(IPCDNSQueriesResponse.self, from: data)
-            else {
+            guard let resp = try? decoder.decode(IPCDNSQueriesResponse.self, from: data) else {
                 return ([], clampedSeq)
             }
             let records = resp.queries ?? []
@@ -868,23 +952,24 @@ final class TunnelCommandClient: ObservableObject {
     /// Clears the Go bridge's DNS query ring buffer via `POST /v1/dns-queries/clear`.
     @discardableResult
     func clearDNSQueries() async -> Bool {
-        await Task.detached(priority: .userInitiated) {
-            (try? Self.performIPCRequest(method: "POST", path: "/v1/dns-queries/clear", bodyJSON: "{}")) != nil
-        }.value
+        await performIPCWithAuthRetry(method: "POST", path: "/v1/dns-queries/clear", bodyJSON: "{}") != nil
     }
 
     func setRoutingMode(_ mode: RoutingMode) {
         activeMode = mode.rawValue
+        modeGeneration &+= 1
+        let gen = modeGeneration
         let body = Self.encodeJSONBody(["mode": mode.rawValue])
-        Task.detached(priority: .userInitiated) { [weak self] in
-            if let data = try? Self.performIPCRequest(method: "POST", path: "/v1/mode", bodyJSON: body),
-               let resp = try? JSONDecoder().decode(IPCModeResponse.self, from: data),
-               let confirmed = resp.activeMode, !confirmed.isEmpty
-            {
-                await MainActor.run { [weak self] in
-                    self?.activeMode = confirmed
-                }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let data = await self.performIPCWithAuthRetry(method: "POST", path: "/v1/mode", bodyJSON: body),
+                  let resp = try? JSONDecoder().decode(IPCModeResponse.self, from: data),
+                  let confirmed = resp.activeMode, !confirmed.isEmpty,
+                  self.modeGeneration == gen
+            else {
+                return
             }
+            self.activeMode = confirmed
         }
     }
 
@@ -896,23 +981,17 @@ final class TunnelCommandClient: ObservableObject {
     @discardableResult
     func selectOutbound(groupTag: String = "proxy", outboundTag: String) async -> Bool {
         let body = Self.encodeJSONBody(["tag": outboundTag])
-        let selected: String? = await Task.detached(priority: .userInitiated) {
-            guard let data = try? Self.performIPCRequest(method: "POST", path: "/v1/select", bodyJSON: body),
-                  let resp = try? JSONDecoder().decode(IPCSelectResponse.self, from: data),
-                  resp.ok != false
-            else {
-                return nil
-            }
-            return resp.selectedTag?.isEmpty == false ? resp.selectedTag : outboundTag
-        }.value
-
-        if let selected {
-            if groupTag == "proxy" {
-                selectedGroupTag = selected
-            }
-            return true
+        guard let data = await performIPCWithAuthRetry(method: "POST", path: "/v1/select", bodyJSON: body),
+              let resp = try? JSONDecoder().decode(IPCSelectResponse.self, from: data),
+              resp.ok != false
+        else {
+            return false
         }
-        return false
+        let selected = resp.selectedTag?.isEmpty == false ? resp.selectedTag! : outboundTag
+        if groupTag == "proxy" {
+            selectedGroupTag = selected
+        }
+        return true
     }
 
     @discardableResult
@@ -923,8 +1002,12 @@ final class TunnelCommandClient: ObservableObject {
         tags: [String]? = nil
     ) async -> [String: Int] {
         guard isConnected else { return groupItemDelays }
+        urlTestActiveCount += 1
         isRunningURLTest = true
-        defer { isRunningURLTest = false }
+        defer {
+            urlTestActiveCount = max(0, urlTestActiveCount - 1)
+            isRunningURLTest = urlTestActiveCount > 0
+        }
 
         var payload: [String: Any] = [
             "timeoutMs": max(1000, min(15_000, timeoutMs)),
@@ -937,24 +1020,23 @@ final class TunnelCommandClient: ObservableObject {
         }
         let body = Self.encodeJSONBody(payload)
 
-        let measured: [String: Int]? = await Task.detached(priority: .userInitiated) {
-            guard let data = try? Self.performIPCRequest(method: "POST", path: "/v1/urltest", bodyJSON: body),
-                  let resp = try? JSONDecoder().decode(IPCURLTestResponse.self, from: data)
-            else {
-                return nil
-            }
-            return resp.delays
-        }.value
+        guard let data = await performIPCWithAuthRetry(method: "POST", path: "/v1/urltest", bodyJSON: body),
+              let resp = try? JSONDecoder().decode(IPCURLTestResponse.self, from: data),
+              let measured = resp.delays, !measured.isEmpty
+        else {
+            return groupItemDelays
+        }
 
-        if let measured, !measured.isEmpty {
-            var updated = groupItemDelays
-            for (tag, ms) in measured {
-                if ms > 0 && ms <= Self.maxValidDelayMs {
-                    updated[tag] = ms
-                } else {
-                    updated[tag] = -1
-                }
+        var updated = groupItemDelays
+        var changed = false
+        for (tag, ms) in measured {
+            let normalized = (ms > 0 && ms <= Self.maxValidDelayMs) ? ms : -1
+            if updated[tag] != normalized {
+                updated[tag] = normalized
+                changed = true
             }
+        }
+        if changed {
             groupItemDelays = updated
         }
         return groupItemDelays
@@ -962,20 +1044,18 @@ final class TunnelCommandClient: ObservableObject {
 
     func closeConnection(id: String) {
         let body = Self.encodeJSONBody(["id": id])
-        Task.detached(priority: .userInitiated) { [weak self] in
-            _ = try? Self.performIPCRequest(method: "POST", path: "/v1/connections/close", bodyJSON: body)
-            await MainActor.run { [weak self] in
-                self?.triggerImmediateConnectionsRefresh()
-            }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.performIPCWithAuthRetry(method: "POST", path: "/v1/connections/close", bodyJSON: body)
+            self.triggerImmediateConnectionsRefresh()
         }
     }
 
     func closeAllConnections() {
-        Task.detached(priority: .userInitiated) { [weak self] in
-            _ = try? Self.performIPCRequest(method: "POST", path: "/v1/connections/close-all", bodyJSON: "{}")
-            await MainActor.run { [weak self] in
-                self?.triggerImmediateConnectionsRefresh()
-            }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.performIPCWithAuthRetry(method: "POST", path: "/v1/connections/close-all", bodyJSON: "{}")
+            self.triggerImmediateConnectionsRefresh()
         }
     }
 
@@ -984,17 +1064,12 @@ final class TunnelCommandClient: ObservableObject {
             "server": server,
             "outboundTag": outboundTag,
         ])
-        return await Task.detached(priority: .userInitiated) {
-            var err: NSError?
-            guard let data = LibXrayIPCRequest("POST", "/v1/stun", body, &err),
-                  err == nil,
-                  !data.isEmpty,
-                  let text = String(data: data, encoding: .utf8)
-            else {
-                return nil
-            }
-            return text
-        }.value
+        guard let data = await performIPCWithAuthRetry(method: "POST", path: "/v1/stun", bodyJSON: body),
+              !data.isEmpty
+        else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
     }
 
     // MARK: - On-Demand Log Observing
@@ -1024,11 +1099,20 @@ final class TunnelCommandClient: ObservableObject {
         let token = connectionToken
         let seq = lastLogSeq
         let clearGen = logClearGeneration
+        logFetchEpoch &+= 1
+        let epoch = logFetchEpoch
         Task.detached(priority: .utility) { [weak self] in
             let decoder = JSONDecoder()
             guard let result = Self.fetchLogsSync(since: seq, decoder: decoder) else { return }
             await MainActor.run { [weak self] in
-                self?.applyLogs(result.items, lastSeq: result.lastSeq, generation: clearGen, token: token)
+                self?.applyLogs(
+                    result.items,
+                    lastSeq: result.lastSeq,
+                    requestedSeq: seq,
+                    epoch: epoch,
+                    generation: clearGen,
+                    token: token
+                )
             }
         }
     }
@@ -1046,8 +1130,8 @@ final class TunnelCommandClient: ObservableObject {
         connectionObserversCount = max(0, connectionObserversCount - 1)
         if connectionObserversCount == 0 {
             hasConnectionsSnapshot = false
-            connections.removeAll()
-            activeConnectionCount = 0
+            if !connections.isEmpty { connections.removeAll() }
+            if activeConnectionCount != 0 { activeConnectionCount = 0 }
         }
     }
 
@@ -1143,6 +1227,13 @@ final class TunnelCommandClient: ObservableObject {
 
     private func handleConnected(token: UInt64) {
         guard isCurrent(token: token) else { return }
+        if needsLogResetOnNextConnect {
+            needsLogResetOnNextConnect = false
+            logStore.clear()
+            lastLogSeq = 0
+            logFetchEpoch &+= 1
+            latestAppliedLogEpoch = logFetchEpoch
+        }
         isConnected = true
         reconnectAttempt = 0
         reconnectTask?.cancel()
@@ -1221,10 +1312,28 @@ final class TunnelCommandClient: ObservableObject {
         telemetryStore.update(snapshot)
     }
 
-    private func applyLogs(_ entries: [TunnelLogItem], lastSeq: Int64, generation: UInt64, token: UInt64) {
-        guard isCurrent(token: token), generation == logClearGeneration, !isClearingLogs else { return }
-        if lastSeq < lastLogSeq {
-            // Log buffer reset on server (e.g., tunnel restarted)
+    private func applyLogs(
+        _ entries: [TunnelLogItem],
+        lastSeq: Int64,
+        requestedSeq: Int64,
+        epoch: UInt64,
+        generation: UInt64,
+        token: UInt64
+    ) {
+        guard isCurrent(token: token),
+              generation == logClearGeneration,
+              !isClearingLogs,
+              epoch >= latestAppliedLogEpoch
+        else {
+            return
+        }
+        let serverRestarted = lastSeq < requestedSeq
+        if !serverRestarted && lastSeq < lastLogSeq {
+            // Stale out-of-order response; never rewind cursor or wipe newer logs.
+            return
+        }
+        latestAppliedLogEpoch = epoch
+        if serverRestarted {
             logStore.clear()
         }
         lastLogSeq = lastSeq
@@ -1242,7 +1351,12 @@ final class TunnelCommandClient: ObservableObject {
         guard isCurrent(token: token), connectionObserversCount > 0 else { return }
         hasConnectionsSnapshot = true
         let capped = items.count > maxConnections ? Array(items.prefix(maxConnections)) : items
-        connections = capped
-        activeConnectionCount = max(0, activeCount)
+        if connections != capped {
+            connections = capped
+        }
+        let clampedActive = max(0, activeCount)
+        if activeConnectionCount != clampedActive {
+            activeConnectionCount = clampedActive
+        }
     }
 }
