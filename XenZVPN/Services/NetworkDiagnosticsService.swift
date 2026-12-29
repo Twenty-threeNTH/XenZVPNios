@@ -1690,9 +1690,11 @@ final class NetworkDiagnosticsService: ObservableObject {
             detectedRegion = parseTraceField("loc", in: trace.body)?.uppercased()
         }
 
-        guard let resp = await fetchUnlockProbe(urlString: "https://api.openai.com/v1/models", timeout: 7)
-            ?? await fetchUnlockProbe(urlString: "https://chatgpt.com/", timeout: 7)
-        else {
+        var fetchedResp = await fetchUnlockProbe(urlString: "https://api.openai.com/v1/models", timeout: 7)
+        if fetchedResp == nil {
+            fetchedResp = await fetchUnlockProbe(urlString: "https://chatgpt.com/", timeout: 7)
+        }
+        guard let resp = fetchedResp else {
             return UnlockCheckItem(
                 id: "chatgpt",
                 name: "ChatGPT",
@@ -2110,8 +2112,10 @@ final class NetworkDiagnosticsService: ObservableObject {
 
         // 2. Measure small vs medium HTTPS payload latency stability over TLS 1.2+.
         let smallRTT = await measurePayloadProbeMs(urlString: "https://www.gstatic.com/generate_204", timeout: 4)
-        let mediumRTT = await measurePayloadProbeMs(urlString: "https://mensura.cdn-apple.com/api/v1/gm/small", timeout: 5)
-            ?? (await measurePayloadProbeMs(urlString: "https://1.1.1.1/cdn-cgi/trace", timeout: 5))
+        var mediumRTT = await measurePayloadProbeMs(urlString: "https://mensura.cdn-apple.com/api/v1/gm/small", timeout: 5)
+        if mediumRTT == nil {
+            mediumRTT = await measurePayloadProbeMs(urlString: "https://1.1.1.1/cdn-cgi/trace", timeout: 5)
+        }
 
         let ratio: Double = {
             guard let s = smallRTT, let m = mediumRTT, s > 0 else { return 1.0 }

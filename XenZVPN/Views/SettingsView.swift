@@ -1424,7 +1424,7 @@ struct SettingsView: View {
                 NI_NUMERICHOST
             )
             if result == 0 {
-                let ip = String(cString: hostBuffer)
+                let ip = String(decoding: hostBuffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
                 if !ip.isEmpty {
                     return ip
                 }
