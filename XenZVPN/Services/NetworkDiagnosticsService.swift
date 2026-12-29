@@ -129,7 +129,7 @@ final class NetworkDiagnosticsService: ObservableObject {
     nonisolated(unsafe) private var leakTask: Task<Void, Never>?
     nonisolated(unsafe) private var reachabilityTask: Task<Void, Never>?
     nonisolated(unsafe) private var unlockTask: Task<Void, Never>?
-    nonisolated(unsafe) private var mtuTask: Task<Void, Never>?
+    nonisolated(unsafe) private var mtuTask: Task<(Int, String), Never>?
 
     // MARK: - Pure Swift Apple-style Network Quality Test (RPM)
     @Published var nqConfigURL: String = NetworkDiagnosticsService.defaultNQConfigURL

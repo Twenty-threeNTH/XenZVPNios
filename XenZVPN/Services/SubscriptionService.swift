@@ -403,7 +403,7 @@ private struct SubscriptionFetchAttemptError: Error, LocalizedError {
 
 @MainActor
 final class SubscriptionService: ObservableObject {
-    private static let maxPayloadBytes = 10 * 1024 * 1024 // 10 MB hard safety cap
+    nonisolated private static let maxPayloadBytes = 10 * 1024 * 1024 // 10 MB hard safety cap
     nonisolated private static let maxRuleSetBytes = 5 * 1024 * 1024 // 5 MB hard safety cap for remote rule-sets
     nonisolated private static let maxGeoAssetBytes = 25 * 1024 * 1024 // 25 MB hard safety cap per .dat file
     nonisolated private static let minGeoAssetBytes = 64 * 1024 // Reject tiny HTML/error pages
