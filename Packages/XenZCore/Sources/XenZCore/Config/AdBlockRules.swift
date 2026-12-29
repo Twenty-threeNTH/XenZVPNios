@@ -22,6 +22,8 @@ public enum AdBlockRules {
     public static let exitIPProbeDomains: [String] = [
         "ipwho.is",
         "api.ip.sb",
+        "ipinfo.io",
+        "api64.ipify.org",
         "api4.ipify.org",
     ]
 

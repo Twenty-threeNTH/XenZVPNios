@@ -2377,6 +2377,28 @@
         }
       }
     },
+    "Direct Mode (Local ISP)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Direct Mode (Local ISP)"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "របៀបផ្ទាល់ (ISP ក្នុងស្រុក)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直连模式（本地 ISP）"
+          }
+        }
+      }
+    },
     "Disable Chrome Parrot (XHTTP)": {
       "localizations": {
         "en": {
@@ -3253,6 +3275,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "出口 IP 已验证"
+          }
+        }
+      }
+    },
+    "Exit IP verified (location unavailable)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exit IP verified (location unavailable)"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បានផ្ទៀងផ្ទាត់ IP ចេញ (មិនមានទីតាំង)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "出口 IP 已验证（位置不可用）"
           }
         }
       }

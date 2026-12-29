@@ -599,7 +599,7 @@ struct DiagnosticsView: View {
     }
 
     private var buildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "18"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "19"
     }
 
     private static func resolveMetricKitSummary() -> String {

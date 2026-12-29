@@ -706,7 +706,8 @@ struct DashboardView: View {
         let accessibilitySummary: String = {
             if isChecking { return String(localized: "Verifying exit IP address") }
             if let info, !info.isError {
-                return "\(info.ip), \(info.country), \(info.isp)"
+                let parts = [info.ip, info.country, info.isp, vpnManager.exitNodeLabel ?? ""].filter { !$0.isEmpty }
+                return parts.joined(separator: ", ")
             }
             if isErrorState { return String(localized: "Exit IP verification failed") }
             return String(localized: "Tunnel active")
@@ -724,9 +725,14 @@ struct DashboardView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(XenZTheme.textPrimary)
                     if let info, !info.isError {
-                        Text("\(info.ip) • \(info.country)")
+                        Text(info.country.isEmpty ? info.ip : "\(info.ip) • \(info.country)")
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if let exitLabel = vpnManager.exitNodeLabel, !exitLabel.isEmpty {
+                        Text(exitLabel)
+                            .font(.caption2)
+                            .foregroundStyle(vpnManager.isWARPExitActive ? accent : .secondary)
                             .lineLimit(1)
                     } else {
                         Text("Checking public IP & route through active tunnel")
@@ -748,10 +754,33 @@ struct DashboardView: View {
                         .font(.subheadline.monospaced().weight(.semibold))
                         .foregroundStyle(XenZTheme.textPrimary)
                         .lineLimit(1)
-                    Text(info.isp.isEmpty ? String(localized: "Exit IP verified") : info.isp)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    if !info.isp.isEmpty {
+                        Text(info.isp)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if info.country.isEmpty {
+                        Text(String(localized: "Exit IP verified (location unavailable)"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text(String(localized: "Exit IP verified"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if let exitLabel = vpnManager.exitNodeLabel, !exitLabel.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: vpnManager.isWARPExitActive ? "bolt.shield.fill" : "arrow.triangle.branch")
+                                .font(.caption2)
+                                .accessibilityHidden(true)
+                            Text(exitLabel)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(vpnManager.isWARPExitActive ? accent : .secondary)
+                    }
                 } else {
                     Text("Tunnel Active")
                         .font(.subheadline.weight(.semibold))

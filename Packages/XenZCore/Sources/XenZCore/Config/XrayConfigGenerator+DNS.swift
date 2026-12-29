@@ -185,10 +185,13 @@ extension XrayConfigGenerator {
         let remoteDNS = normalizeDNSAddress(settings.effectiveRemoteDNS, isDirect: false, fallback: VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
 
         var hosts = bootstrapHosts
+        let useGoogleForSpeedtest = isRemoteDNSFiltering(settings: settings, resolvedRemoteHost: remoteDNS.host)
+            || isCloudflareDNS(address: remoteDNS.address, host: remoteDNS.host)
         let pinnedDNSNames = [
             remoteDNS.host,
             directDNS.host,
             defaultDirectDoHHost,
+            useGoogleForSpeedtest ? "dns.google" : nil,
         ].compactMap { $0 }
         for dnsHost in pinnedDNSNames {
             if hosts[dnsHost] == nil, let knownIPs = wellKnownDNSBootstrapHostsForNetwork(dnsHost, includeIPv6: settings.enableIPv6 || !networkHasIPv4) {
@@ -239,8 +242,8 @@ extension XrayConfigGenerator {
                 + AdBlockRules.exitIPProbeDomains
         )
         if !protectedRemoteDomains.isEmpty {
-            let speedtestAddress = isRemoteDNSFiltering(settings: settings, resolvedRemoteHost: remoteDNS.host)
-                ? "https://unfiltered.adguard-dns.com/dns-query"
+            let speedtestAddress = useGoogleForSpeedtest
+                ? "https://dns.google/dns-query"
                 : remoteDNS.address
             servers.append([
                 "address": speedtestAddress,
@@ -269,6 +272,9 @@ extension XrayConfigGenerator {
         }
         if let directHost = directDNS.host {
             bootstrapDomains.append("full:\(directHost)")
+        }
+        if useGoogleForSpeedtest {
+            bootstrapDomains.append("full:dns.google")
         }
         let uniqueBootstrapDomains = deduplicated(bootstrapDomains)
         if !uniqueBootstrapDomains.isEmpty {
@@ -500,5 +506,27 @@ extension XrayConfigGenerator {
             || host == "freedns.controld.com"
             || host == "dns.quad9.net"
             || host == "1.1.1.2"
+    }
+
+    internal static func isCloudflareDNS(address: String, host: String?) -> Bool {
+        if let lowerHost = host?.lowercased(),
+           lowerHost == "cloudflare-dns.com"
+            || lowerHost == "one.one.one.one"
+            || lowerHost == "security.cloudflare-dns.com"
+        {
+            return true
+        }
+        let lowerAddress = address.lowercased()
+        let cloudflareIPs = [
+            "1.1.1.1",
+            "1.0.0.1",
+            "1.1.1.2",
+            "1.0.0.2",
+            "2606:4700:4700::1111",
+            "2606:4700:4700::1001",
+            "2606:4700:4700::1112",
+            "2606:4700:4700::1002",
+        ]
+        return cloudflareIPs.contains { lowerAddress.contains($0) }
     }
 }

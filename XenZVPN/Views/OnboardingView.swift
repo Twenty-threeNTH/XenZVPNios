@@ -492,7 +492,11 @@ struct OnboardingView: View {
                         }
                     }
 
-                    if let info = vpnManager.ipInfo, !info.isError {
+                    if vpnManager.isCheckingIP {
+                        Text("Verifying Exit IP…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if let info = vpnManager.ipInfo, !info.isError {
                         Text(info.country.isEmpty ? info.ip : "\(info.ip) • \(info.country)")
                             .font(.subheadline.monospaced().weight(.semibold))
                             .foregroundStyle(XenZTheme.emerald)

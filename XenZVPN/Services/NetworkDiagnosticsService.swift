@@ -376,10 +376,19 @@ final class NetworkDiagnosticsService: ObservableObject {
 
     // MARK: - Sequential Auto-Verify Exit IP Engine ([0.1])
 
-    /// Strictly sequential Exit IP probe (`ipwho.is` -> `api.ip.sb` -> `api4.ipify.org`)
-    /// using a fresh ephemeral URLSession (`TLS 1.2+`, HTTP/3 off, `4.5s/6.0s` timeouts,
+    nonisolated private static func makeExitIPRequest(url: URL, timeout: TimeInterval) -> URLRequest {
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.assumesHTTP3Capable = false
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("XenZVPN/2.1 (iOS)", forHTTPHeaderField: "User-Agent")
+        return request
+    }
+
+    /// Strictly sequential Exit IP probe (`ipwho.is` -> `api.ip.sb` -> `ipinfo.io` -> `api64.ipify.org` -> `api4.ipify.org`)
+    /// using a fresh ephemeral URLSession (`TLS 1.2+`, HTTP/3 off, `5.5s/8.0s` timeouts,
     /// `httpMaximumConnectionsPerHost = 1`, `waitsForConnectivity = false`),
-    /// honoring HTTP `429`/`403` immediate failover and Worker `1013` `Retry in Xs` backoff.
+    /// honoring HTTP `429`/`403` immediate failover before reading body bytes and Worker `1013` `Retry in Xs` backoff.
     nonisolated static func probeExitIPSequential() async -> ExternalIPInfo? {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
@@ -387,8 +396,8 @@ final class NetworkDiagnosticsService: ObservableObject {
         config.httpShouldSetCookies = false
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.tlsMinimumSupportedProtocolVersion = .TLSv12
-        config.timeoutIntervalForRequest = 4.5
-        config.timeoutIntervalForResource = 6.0
+        config.timeoutIntervalForRequest = 5.5
+        config.timeoutIntervalForResource = 8.0
         config.httpMaximumConnectionsPerHost = 1
         config.waitsForConnectivity = false
         let session = URLSession(configuration: config)
@@ -397,23 +406,23 @@ final class NetworkDiagnosticsService: ObservableObject {
         let providers: [(url: String, kind: ExitIPProviderKind)] = [
             ("https://ipwho.is/", .ipWhois),
             ("https://api.ip.sb/geoip", .ipSB),
+            ("https://ipinfo.io/json", .ipInfo),
+            ("https://api64.ipify.org?format=json", .ipify),
             ("https://api4.ipify.org?format=json", .ipify),
         ]
 
         for (index, provider) in providers.enumerated() {
             if Task.isCancelled { return nil }
             guard let url = URL(string: provider.url) else { continue }
-            var request = URLRequest(url: url, timeoutInterval: 4.5)
-            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-            request.assumesHTTP3Capable = false
+            let request = makeExitIPRequest(url: url, timeout: 5.5)
 
             do {
-                let (data, response) = try await fetchBoundedBytes(session: session, request: request, maxBytes: 64 * 1024)
-                guard let http = response as? HTTPURLResponse else {
+                let (data, http) = try await fetchExitIPResponse(session: session, request: request, maxBytes: 64 * 1024)
+                guard let http else {
                     continue
                 }
                 if http.statusCode == 429 || http.statusCode == 403 {
-                    // Immediate failover to the next provider without waiting.
+                    // Immediate failover to the next provider without waiting or draining body bytes.
                     continue
                 }
                 if !(200...299).contains(http.statusCode) {
@@ -424,7 +433,7 @@ final class NetworkDiagnosticsService: ObservableObject {
                         let capped = min(4.0, max(0.5, retryDelay))
                         try? await Task.sleep(nanoseconds: UInt64(capped * Double(NSEC_PER_SEC)))
                     } else if index + 1 < providers.count, !Task.isCancelled {
-                        try? await Task.sleep(nanoseconds: exitIPBackoffNs(attempt: index))
+                        try? await Task.sleep(nanoseconds: exitIPFailoverStaggerNs())
                     }
                     continue
                 }
@@ -438,7 +447,7 @@ final class NetworkDiagnosticsService: ObservableObject {
                     return nil
                 }
                 if index + 1 < providers.count && !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: exitIPBackoffNs(attempt: index))
+                    try? await Task.sleep(nanoseconds: exitIPFailoverStaggerNs())
                 }
             }
         }
@@ -448,14 +457,13 @@ final class NetworkDiagnosticsService: ObservableObject {
     private enum ExitIPProviderKind: Sendable {
         case ipWhois
         case ipSB
+        case ipInfo
         case ipify
     }
 
-    nonisolated private static func exitIPBackoffNs(attempt: Int) -> UInt64 {
-        let base = 1.2 * pow(1.5, Double(min(3, attempt)))
-        let jitter = Double.random(in: -0.15...0.25)
-        let seconds = max(0.5, min(4.0, base + jitter))
-        return UInt64(seconds * Double(NSEC_PER_SEC))
+    nonisolated private static func exitIPFailoverStaggerNs() -> UInt64 {
+        let ms = Double.random(in: 250...450)
+        return UInt64(ms * Double(NSEC_PER_MSEC))
     }
 
     nonisolated private static func parseRetryAfterSeconds(from response: HTTPURLResponse, bodyData: Data) -> Double? {
@@ -539,6 +547,42 @@ final class NetworkDiagnosticsService: ObservableObject {
                 longitude: numericDouble(json["longitude"])
             )
 
+        case .ipInfo:
+            let rawCountry = (json["country"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let countryCode: String? = rawCountry.flatMap { code in
+                code.count == 2 ? code.uppercased() : nil
+            }
+            let country = countryCode.flatMap { Locale.current.localizedString(forRegionCode: $0) }
+                ?? rawCountry
+                ?? ""
+            let city = (json["city"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .flatMap { $0.isEmpty ? nil : $0 }
+            let isp = (json["org"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var latitude: Double?
+            var longitude: Double?
+            if let loc = json["loc"] as? String {
+                let parts = loc.split(separator: ",", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                if parts.count == 2,
+                   let lat = Double(parts[0]), lat.isFinite, (-90.0...90.0).contains(lat),
+                   let lon = Double(parts[1]), lon.isFinite, (-180.0...180.0).contains(lon)
+                {
+                    latitude = lat
+                    longitude = lon
+                }
+            }
+            return ExternalIPInfo(
+                ip: ip,
+                country: country,
+                isp: isp,
+                isError: false,
+                checkedAt: Date(),
+                city: city,
+                countryCode: countryCode,
+                latitude: latitude,
+                longitude: longitude
+            )
+
         case .ipify:
             // Clear stale country/flag/ISP metadata whenever ipify succeeds alone.
             return ExternalIPInfo(
@@ -553,6 +597,48 @@ final class NetworkDiagnosticsService: ObservableObject {
                 longitude: nil
             )
         }
+    }
+
+    nonisolated private static func fetchExitIPResponse(
+        session: URLSession,
+        request: URLRequest,
+        maxBytes: Int
+    ) async throws -> (Data, HTTPURLResponse?) {
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            return (Data(), nil)
+        }
+        if http.statusCode == 403 || http.statusCode == 429 {
+            return (Data(), http)
+        }
+        if !(200...299).contains(http.statusCode) {
+            let errorLimit = min(maxBytes, 4096)
+            var errorData = Data()
+            errorData.reserveCapacity(min(errorLimit, 2048))
+            for try await byte in asyncBytes {
+                if Task.isCancelled { throw CancellationError() }
+                errorData.append(byte)
+                if errorData.count >= errorLimit {
+                    break
+                }
+            }
+            return (errorData, http)
+        }
+        if response.expectedContentLength > Int64(maxBytes) {
+            throw NSError(domain: "NetworkDiagnostics", code: 413, userInfo: [
+                NSLocalizedDescriptionKey: "Response exceeded size limit.",
+            ])
+        }
+        var data = Data()
+        data.reserveCapacity(min(maxBytes, 8192))
+        for try await byte in asyncBytes {
+            if Task.isCancelled { throw CancellationError() }
+            data.append(byte)
+            if data.count >= maxBytes {
+                break
+            }
+        }
+        return (data, http)
     }
 
     nonisolated private static func fetchBoundedBytes(
@@ -676,8 +762,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         guard let url = URL(string: urlString) else { return nil }
         let session = makeEphemeralSession(timeout: timeout)
         defer { session.finishTasksAndInvalidate() }
-        var request = URLRequest(url: url, timeoutInterval: timeout)
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let request = Self.makeExitIPRequest(url: url, timeout: timeout)
         guard let (data, response) = try? await Self.fetchBoundedBytes(session: session, request: request, maxBytes: 16 * 1024),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
@@ -693,7 +778,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         if let url = URL(string: "https://api.ip.sb/geoip") {
             let session = makeEphemeralSession(timeout: 6)
             defer { session.finishTasksAndInvalidate() }
-            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 6)
+            let request = Self.makeExitIPRequest(url: url, timeout: 6)
             if let (data, response) = try? await Self.fetchBoundedBytes(session: session, request: request, maxBytes: 32 * 1024),
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode),
@@ -716,7 +801,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         if let url = URL(string: "https://ipwho.is/") {
             let session = makeEphemeralSession(timeout: 6)
             defer { session.finishTasksAndInvalidate() }
-            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 6)
+            let request = Self.makeExitIPRequest(url: url, timeout: 6)
             if let (data, response) = try? await Self.fetchBoundedBytes(session: session, request: request, maxBytes: 32 * 1024),
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode),
@@ -740,14 +825,19 @@ final class NetworkDiagnosticsService: ObservableObject {
         if let url = URL(string: "https://ipinfo.io/json") {
             let session = makeEphemeralSession(timeout: 6)
             defer { session.finishTasksAndInvalidate() }
-            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 6)
+            let request = Self.makeExitIPRequest(url: url, timeout: 6)
             if let (data, response) = try? await Self.fetchBoundedBytes(session: session, request: request, maxBytes: 32 * 1024),
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode),
                let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                let ip = json["ip"] as? String, !ip.isEmpty
             {
-                let country = json["country"] as? String
+                let rawCountry = (json["country"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let country: String? = rawCountry.flatMap { code in
+                    code.count == 2
+                        ? (Locale.current.localizedString(forRegionCode: code.uppercased()) ?? code.uppercased())
+                        : (code.isEmpty ? nil : code)
+                }
                 let org = json["org"] as? String
                 let asn: String? = (org?.hasPrefix("AS") == true) ? org : nil
                 return (ip, country, org, asn)
@@ -760,7 +850,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         guard let url = URL(string: "https://edns.ip-api.com/json") else { return (nil, nil) }
         let session = makeEphemeralSession(timeout: 6)
         defer { session.finishTasksAndInvalidate() }
-        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 6)
+        let request = Self.makeExitIPRequest(url: url, timeout: 6)
         guard let (data, response) = try? await Self.fetchBoundedBytes(session: session, request: request, maxBytes: 16 * 1024),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
@@ -2867,7 +2957,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         let profile = store.provisioningProfile
         let hw = DeviceHardwareInfo.current()
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.1"
-        let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "18"
+        let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "19"
         let iso = ISO8601DateFormatter()
         let now = Date()
 

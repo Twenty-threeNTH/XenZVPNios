@@ -323,6 +323,7 @@ final class VPNConnectionManager: ObservableObject {
     nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
     nonisolated(unsafe) private var powerObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) private var pathMonitor: NWPathMonitor?
+    nonisolated(unsafe) private var pathHandoffDebounceTask: Task<Void, Never>?
     private var lastObservedPathKind: String?
     private var previousStatus: NEVPNStatus = .disconnected
     private var userInitiatedStop = false
@@ -389,6 +390,7 @@ final class VPNConnectionManager: ObservableObject {
         failoverTask?.cancel()
         activeExitIPTask?.cancel()
         captivePauseTask?.cancel()
+        pathHandoffDebounceTask?.cancel()
         pathMonitor?.pathUpdateHandler = nil
         pathMonitor?.cancel()
         if let statusObserver {
@@ -507,7 +509,11 @@ final class VPNConnectionManager: ObservableObject {
                 connectedDate = existing.connection.connectedDate
                 if status == .connected {
                     syncLoadedStateFromStore()
+                    startPathHandoffMonitor()
                     _ = await resyncIPCSecretFromProfile()
+                    if status == .connected, verifiedExitIP == nil, activeExitIPTask == nil {
+                        scheduleExitIPVerification(delayMs: 400, force: false)
+                    }
                 }
             } else {
                 hasInstalledProfile = false
@@ -700,6 +706,7 @@ final class VPNConnectionManager: ObservableObject {
         isBusy = false
         cancelPendingTunnelUpdates()
         cancelIPCheck()
+        exitIPCooldownUntil = .distantPast
         stopPathHandoffMonitor()
         watchdogTask?.cancel()
         watchdogTask = nil
@@ -762,7 +769,6 @@ final class VPNConnectionManager: ObservableObject {
         )
 
         guard status == .connected else { return true }
-        ipInfo = nil
         let reloaded = await hotReload(
             nodes: nodes,
             activeNodeID: activeNodeID,
@@ -869,6 +875,11 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     private func updateWARPExitMetadata(nodes: [VPNNode], activeNodeID: UUID?, settings: VPNSettings) {
+        if settings.routingMode == .direct {
+            isWARPExitActive = false
+            exitNodeLabel = String(localized: "Direct Mode (Local ISP)")
+            return
+        }
         let activeNode = activeNodeID.flatMap { id in nodes.first(where: { $0.id == id }) } ?? nodes.first
         let nodesByID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         if settings.warpSelectiveMode,
@@ -924,6 +935,7 @@ final class VPNConnectionManager: ObservableObject {
                         connectionGeneration &+= 1
                         loadedActiveNodeID = activeNodeID
                         updateWARPExitMetadata(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
+                        exitIPCooldownUntil = .distantPast
                         ipInfo = nil
                         if let id = targetNode?.id {
                             recordNodeSuccess(id)
@@ -1005,6 +1017,7 @@ final class VPNConnectionManager: ObservableObject {
             if let mgr = manager, mgr.isOnDemandEnabled {
                 await syncPersistedConfigToProfileIfNeeded(mgr: mgr, configJSON: configJSON)
             }
+            exitIPCooldownUntil = .distantPast
             ipInfo = nil
             scheduleExitIPVerification(delayMs: Self.exitIPSettleDelayMs, force: true)
             return true
@@ -1419,7 +1432,7 @@ final class VPNConnectionManager: ObservableObject {
 
     private func startPathHandoffMonitor() {
         guard pathMonitor == nil else { return }
-        let monitor = NWPathMonitor()
+        let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other, .loopback])
         let queue = DispatchQueue(label: "com.xenzvpn.ios.pathhandoff", qos: .utility)
         monitor.pathUpdateHandler = { [weak self] path in
             let kind: String
@@ -1443,6 +1456,8 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     private func stopPathHandoffMonitor() {
+        pathHandoffDebounceTask?.cancel()
+        pathHandoffDebounceTask = nil
         pathMonitor?.pathUpdateHandler = nil
         pathMonitor?.cancel()
         pathMonitor = nil
@@ -1450,17 +1465,34 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     private func handleNetworkPathChange(kind: String) {
+        guard kind != "other" else { return }
         guard status == .connected else {
+            pathHandoffDebounceTask?.cancel()
+            pathHandoffDebounceTask = nil
             lastObservedPathKind = kind
+            return
+        }
+        guard kind != "offline" else {
+            pathHandoffDebounceTask?.cancel()
+            pathHandoffDebounceTask = nil
+            lastObservedPathKind = "offline"
             return
         }
         let previous = lastObservedPathKind
         lastObservedPathKind = kind
-        guard let previous, previous != kind, kind != "offline" else { return }
-        // Real interface handoff (e.g. Wi-Fi <-> 5G): bump generation & re-verify Exit IP after settle delay.
-        connectionGeneration &+= 1
-        ipInfo = nil
-        scheduleExitIPVerification(delayMs: Self.exitIPSettleDelayMs, force: true)
+        guard let previous, previous != kind else { return }
+
+        // Debounce real interface handoffs (e.g. Wi-Fi <-> 5G) so transient flaps don't cancel in-flight probes.
+        pathHandoffDebounceTask?.cancel()
+        pathHandoffDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600 * NSEC_PER_MSEC)
+            guard let self, !Task.isCancelled, self.status == .connected else { return }
+            self.pathHandoffDebounceTask = nil
+            self.connectionGeneration &+= 1
+            self.exitIPCooldownUntil = .distantPast
+            self.ipInfo = nil
+            self.scheduleExitIPVerification(delayMs: Self.exitIPSettleDelayMs, force: true)
+        }
     }
 
     // MARK: - Idle-Aware Active-Screen Watchdog & Failover (Section 3.5 & 3.8)
@@ -1628,6 +1660,7 @@ final class VPNConnectionManager: ObservableObject {
                     self.loadedActiveNodeID = replacement.id
                     self.updateWARPExitMetadata(nodes: nodesProvider(), activeNodeID: replacement.id, settings: latestSettings)
                     self.recordNodeSuccess(replacement.id)
+                    self.exitIPCooldownUntil = .distantPast
                     self.ipInfo = nil
                     HapticsManager.nodeSwitched(enabled: latestSettings.hapticFeedbackEnabled)
                     onFailover(replacement.id, activeNode.name, replacement.name)
@@ -1785,8 +1818,14 @@ final class VPNConnectionManager: ObservableObject {
                 syncLoadedStateFromStore()
             }
             _ = await resyncIPCSecretFromProfile()
+            if status == .connected, verifiedExitIP == nil, activeExitIPTask == nil {
+                scheduleExitIPVerification(delayMs: 400, force: false)
+            }
         } else if liveStatus == .disconnected || liveStatus == .invalid {
             stopPathHandoffMonitor()
+            cancelIPCheck()
+            ipInfo = nil
+            exitIPCooldownUntil = .distantPast
             loadedSubscriptionID = nil
             loadedActiveNodeID = nil
             loadedNodeTagMap.removeAll()
@@ -1876,6 +1915,7 @@ final class VPNConnectionManager: ObservableObject {
             stopPathHandoffMonitor()
             cancelPendingTunnelUpdates()
             cancelIPCheck()
+            exitIPCooldownUntil = .distantPast
             cancelCaptivePauseTimer(clearBanner: true)
             isBusy = false
             isPreparingConnection = false
@@ -1904,26 +1944,26 @@ final class VPNConnectionManager: ObservableObject {
     // MARK: - Single-Flight Sequential Exit IP Verification ([0.1])
 
     /// Sole Exit IP verification entrypoint. Coalesces onto an active single-flight task,
-    /// honors a 15s session cooldown unless `force == true`, waits 1500ms settle on automatic
-    /// triggers, and queries `ipwho.is` -> `api.ip.sb` -> `api4.ipify.org` strictly sequentially.
+    /// honors a 15s session cooldown after a successful check unless `force == true`, waits 1500ms settle on automatic
+    /// triggers, and queries `ipwho.is` -> `api.ip.sb` -> `ipinfo.io` -> `api64.ipify.org` -> `api4.ipify.org` strictly sequentially.
     func verifyExitIP(force: Bool = false) async {
+        guard status == .connected else { return }
         if let existing = activeExitIPTask {
             if !force {
                 await existing.value
                 return
             }
-            cancelIPCheck()
+            existing.cancel()
+            activeExitIPTask = nil
         }
         guard force || Date() >= exitIPCooldownUntil else { return }
 
         ipCheckToken &+= 1
         let token = ipCheckToken
         let connGen = connectionGeneration
-        if !force {
-            exitIPCooldownUntil = Date().addingTimeInterval(Self.exitIPCooldownSeconds)
-        }
+        isCheckingIP = true
         let task = Task { @MainActor [weak self] in
-            guard let self, !Task.isCancelled, self.ipCheckToken == token else { return }
+            guard let self else { return }
             await self.performExternalIPCheck(token: token, connGen: connGen, settleDelayMs: 0)
         }
         activeExitIPTask = task
@@ -1933,13 +1973,12 @@ final class VPNConnectionManager: ObservableObject {
     func scheduleExitIPVerification(delayMs: UInt64 = VPNConnectionManager.exitIPSettleDelayMs, force: Bool = false) {
         guard status == .connected else { return }
         if !force && (activeExitIPTask != nil || Date() < exitIPCooldownUntil) { return }
-        cancelIPCheck()
+        activeExitIPTask?.cancel()
+        activeExitIPTask = nil
         ipCheckToken &+= 1
         let token = ipCheckToken
         let connGen = connectionGeneration
-        if !force {
-            exitIPCooldownUntil = Date().addingTimeInterval(Self.exitIPCooldownSeconds)
-        }
+        isCheckingIP = true
         activeExitIPTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.performExternalIPCheck(token: token, connGen: connGen, settleDelayMs: delayMs)
@@ -1974,19 +2013,20 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     private func performExternalIPCheck(token: UInt64, connGen: UInt64, settleDelayMs: UInt64) async {
-        isCheckingIP = true
         defer {
             if ipCheckToken == token {
                 isCheckingIP = false
                 activeExitIPTask = nil
             }
         }
+        guard !Task.isCancelled, status == .connected, ipCheckToken == token, connectionGeneration == connGen else { return }
+        isCheckingIP = true
         if settleDelayMs > 0 {
             try? await Task.sleep(nanoseconds: settleDelayMs * NSEC_PER_MSEC)
         }
-        guard !Task.isCancelled, ipCheckToken == token, connectionGeneration == connGen else { return }
+        guard !Task.isCancelled, status == .connected, ipCheckToken == token, connectionGeneration == connGen else { return }
         let info = await NetworkDiagnosticsService.probeExitIPSequential()
-        guard !Task.isCancelled, ipCheckToken == token, connectionGeneration == connGen else { return }
+        guard !Task.isCancelled, status == .connected, ipCheckToken == token, connectionGeneration == connGen else { return }
         if let info {
             ipInfo = info
             exitIPCooldownUntil = Date().addingTimeInterval(Self.exitIPCooldownSeconds)
@@ -2394,6 +2434,7 @@ final class VPNConnectionManager: ObservableObject {
                     self.startPathHandoffMonitor()
                     if oldStatus != .connected {
                         self.connectionGeneration &+= 1
+                        self.exitIPCooldownUntil = .distantPast
                         self.ipInfo = nil
                         self.syncLoadedStateFromStore()
                         HapticsManager.connectSuccess()
@@ -2410,6 +2451,7 @@ final class VPNConnectionManager: ObservableObject {
                     self.watchdogTask = nil
                     self.cancelPendingTunnelUpdates()
                     self.cancelIPCheck()
+                    self.exitIPCooldownUntil = .distantPast
                     self.stopFailoverMonitor()
                     self.stopPathHandoffMonitor()
                     self.ipInfo = nil

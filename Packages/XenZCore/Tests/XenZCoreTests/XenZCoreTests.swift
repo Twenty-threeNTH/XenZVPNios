@@ -2148,6 +2148,7 @@ final class XenZCoreTests: XCTestCase {
         let dnsHosts = try XCTUnwrap(dns["hosts"] as? [String: [String]])
         XCTAssertEqual(dnsHosts["d.adguard-dns.com"], ["94.140.14.14", "94.140.15.15"])
         XCTAssertEqual(dnsHosts["unfiltered.adguard-dns.com"], ["94.140.140.140", "94.140.140.141"])
+        XCTAssertEqual(dnsHosts["dns.google"], ["8.8.8.8", "8.8.4.4"])
         let dnsServers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
         let tags = dnsServers.compactMap { $0["tag"] as? String }
         XCTAssertEqual(tags.count, Set(tags).count)
@@ -2156,6 +2157,13 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertTrue(tags.contains("dns-bootstrap"))
         XCTAssertTrue(tags.contains("dns-direct"))
         XCTAssertTrue(tags.contains("dns-remote"))
+        XCTAssertEqual(AdBlockRules.exitIPProbeDomains, ["ipwho.is", "api.ip.sb", "ipinfo.io", "api64.ipify.org", "api4.ipify.org"])
+        let speedtestServer = try XCTUnwrap(dnsServers.first(where: { $0["tag"] as? String == "dns-speedtest" }))
+        XCTAssertEqual(speedtestServer["address"] as? String, "https://dns.google/dns-query")
+        let speedtestDomains = try XCTUnwrap(speedtestServer["domains"] as? [String])
+        for probeDomain in AdBlockRules.exitIPProbeDomains {
+            XCTAssertTrue(speedtestDomains.contains("domain:\(probeDomain)"))
+        }
         let redacted = XrayConfigGenerator.redactSecrets(in: cfgStr)
         XCTAssertFalse(redacted.contains("my-ag-profile-42"))
         XCTAssertTrue(redacted.contains("https://d.adguard-dns.com/dns-query/••••••••"))
@@ -2327,9 +2335,34 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "push.apple.com", settings: simSettings).ruleTag, "apple-ota-apns")
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "doubleclick.net", settings: simSettings).ruleTag, "allowlist-bypass")
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "ipwho.is", settings: simSettings).ruleTag, "speedtest-allow")
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "ipinfo.io", settings: simSettings).ruleTag, "speedtest-allow")
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "ipinfo.io", settings: simSettings).dnsLayer, "dns-speedtest")
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "api64.ipify.org", settings: simSettings).ruleTag, "speedtest-allow")
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "api64.ipify.org", settings: simSettings).dnsLayer, "dns-speedtest")
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "ababank.com", settings: simSettings).ruleTag, "regional-kh-domain")
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "chatgpt.com", settings: simSettings, warpNodeTag: "WARP+").outboundTarget, "warp")
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "2001:db8::1", settings: simSettings, networkHasIPv4: false).ruleTag, "default-proxy")
+
+        // Cloudflare DoH must also route dns-speedtest via dns.google with pinned bootstrap host.
+        var cfSettings = VPNSettings()
+        cfSettings.adBlockEnabled = false
+        cfSettings.applyDNSPreset(.cloudflare)
+        let cfNode = VPNNode(name: "CF Test", protocol: .vless, server: "example.com", port: 443, uuid: "11111111-1111-1111-1111-111111111111", tls: VPNTLSConfig(enabled: true))
+        let cfCfgStr = try XrayConfigGenerator.generate(nodes: [cfNode], activeNodeID: cfNode.id, settings: cfSettings, geoAssets: .none)
+        let cfRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(cfCfgStr.utf8)) as? [String: Any])
+        let cfDNS = try XCTUnwrap(cfRoot["dns"] as? [String: Any])
+        let cfHosts = try XCTUnwrap(cfDNS["hosts"] as? [String: [String]])
+        XCTAssertEqual(cfHosts["dns.google"], ["8.8.8.8", "8.8.4.4"])
+        XCTAssertEqual(cfHosts["unfiltered.adguard-dns.com"], ["94.140.140.140", "94.140.140.141"])
+        let cfServers = try XCTUnwrap(cfDNS["servers"] as? [[String: Any]])
+        let cfSpeedtest = try XCTUnwrap(cfServers.first(where: { $0["tag"] as? String == "dns-speedtest" }))
+        XCTAssertEqual(cfSpeedtest["address"] as? String, "https://dns.google/dns-query")
+        let cfSpeedtestDomains = try XCTUnwrap(cfSpeedtest["domains"] as? [String])
+        XCTAssertTrue(cfSpeedtestDomains.contains("domain:ipinfo.io"))
+        XCTAssertTrue(cfSpeedtestDomains.contains("domain:api64.ipify.org"))
+        let cfBootstrap = try XCTUnwrap(cfServers.first(where: { $0["tag"] as? String == "dns-bootstrap" }))
+        let cfBootstrapDomains = try XCTUnwrap(cfBootstrap["domains"] as? [String])
+        XCTAssertTrue(cfBootstrapDomains.contains("full:dns.google"))
 
         // RulePackDocument round-trip & tamper rejection + ServicePreset
         XCTAssertFalse(ServicePreset.allPresets.isEmpty)
