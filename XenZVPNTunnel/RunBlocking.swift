@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct RunBlockingTimeoutError: LocalizedError, Sendable {
     let timeout: TimeInterval
@@ -16,20 +17,17 @@ struct UncheckedSendable<Value>: @unchecked Sendable {
     }
 }
 
-private final class ResultBox<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storedResult: Result<T, Error>?
+private final class ResultBox<T: Sendable>: Sendable {
+    private let state = OSAllocatedUnfairLock<Result<T, Error>?>(initialState: nil)
 
     func store(_ result: Result<T, Error>) {
-        lock.lock()
-        storedResult = result
-        lock.unlock()
+        state.withLock { stored in
+            stored = result
+        }
     }
 
     func load() -> Result<T, Error>? {
-        lock.lock()
-        defer { lock.unlock() }
-        return storedResult
+        state.withLock { $0 }
     }
 }
 

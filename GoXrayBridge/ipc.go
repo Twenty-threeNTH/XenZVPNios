@@ -21,7 +21,123 @@ const (
 	ipcMaxRequestBodyBytes = 1 << 20 // 1 MiB
 	ipcDefaultClientTimout = 5 * time.Second
 	ipcLongClientTimeout   = 30 * time.Second
+
+	ipcAuthMaxFailures     = 5
+	ipcAuthFailureWindow   = 30 * time.Second
+	ipcAuthLockoutDuration = 5 * time.Second
+	ipcAuthMaxTrackedIPs   = 64
 )
+
+type ipcAuthFailureState struct {
+	count        int
+	windowStart  time.Time
+	blockedUntil time.Time
+}
+
+type ipcAuthLimiter struct {
+	mu      sync.Mutex
+	clients map[string]*ipcAuthFailureState
+	nowFn   func() time.Time
+}
+
+func newIPCAuthLimiter() *ipcAuthLimiter {
+	return &ipcAuthLimiter{
+		clients: make(map[string]*ipcAuthFailureState),
+		nowFn:   time.Now,
+	}
+}
+
+func (l *ipcAuthLimiter) now() time.Time {
+	if l != nil && l.nowFn != nil {
+		return l.nowFn()
+	}
+	return time.Now()
+}
+
+func (l *ipcAuthLimiter) isBlocked(clientKey string) bool {
+	if l == nil {
+		return false
+	}
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	st := l.clients[clientKey]
+	if st == nil {
+		return false
+	}
+	if now.Before(st.blockedUntil) {
+		return true
+	}
+	if !st.windowStart.IsZero() && now.Sub(st.windowStart) > ipcAuthFailureWindow {
+		delete(l.clients, clientKey)
+	}
+	return false
+}
+
+func (l *ipcAuthLimiter) recordFailure(clientKey string) {
+	if l == nil {
+		return
+	}
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if len(l.clients) >= ipcAuthMaxTrackedIPs {
+		for k, st := range l.clients {
+			if now.After(st.blockedUntil) && now.Sub(st.windowStart) > ipcAuthFailureWindow {
+				delete(l.clients, k)
+			}
+		}
+	}
+
+	st := l.clients[clientKey]
+	if st == nil || now.Sub(st.windowStart) > ipcAuthFailureWindow {
+		st = &ipcAuthFailureState{
+			count:       1,
+			windowStart: now,
+		}
+		l.clients[clientKey] = st
+		return
+	}
+
+	st.count++
+	if st.count >= ipcAuthMaxFailures {
+		st.blockedUntil = now.Add(ipcAuthLockoutDuration)
+	}
+}
+
+func (l *ipcAuthLimiter) recordSuccess(clientKey string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	delete(l.clients, clientKey)
+	l.mu.Unlock()
+}
+
+func ipcClientKey(r *http.Request, isLoopbackTCP bool) string {
+	if !isLoopbackTCP {
+		return "unix"
+	}
+	remote := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(remote); err == nil && host != "" {
+		return host
+	}
+	if remote == "" {
+		return "tcp-unknown"
+	}
+	return remote
+}
+
+func isAllowedLoopbackHost(hostHeader string, port int) bool {
+	host := strings.TrimSpace(hostHeader)
+	if host == "" || port <= 0 {
+		return false
+	}
+	expectedIPv4 := fmt.Sprintf("127.0.0.1:%d", port)
+	expectedLocalhost := fmt.Sprintf("localhost:%d", port)
+	return host == expectedIPv4 || strings.EqualFold(host, expectedLocalhost)
+}
 
 type ipcServer struct {
 	mu         sync.Mutex
@@ -60,11 +176,17 @@ func (s *ipcServer) start() error {
 	}
 
 	opts := s.opts
+	secret := strings.TrimSpace(opts.IPCSecret)
+	if secret == "" {
+		return fmt.Errorf("ipc start: non-empty ipcSecret is required for both unix socket and loopback TCP")
+	}
+
 	var (
-		ln          net.Listener
-		err         error
-		sockPath    string
-		requireAuth bool
+		ln            net.Listener
+		err           error
+		sockPath      string
+		isLoopbackTCP bool
+		boundPort     int
 	)
 
 	if strings.TrimSpace(opts.IPCSocketPath) != "" {
@@ -82,30 +204,25 @@ func (s *ipcServer) start() error {
 			_ = os.Remove(sockPath)
 			return fmt.Errorf("ipc start: chmod socket: %w", chmodErr)
 		}
-		requireAuth = strings.TrimSpace(opts.IPCSecret) != ""
 	} else if opts.IPCListenPort > 0 {
-		if strings.TrimSpace(opts.IPCSecret) == "" {
-			return fmt.Errorf("ipc start: loopback TCP requires non-empty ipcSecret")
-		}
 		addr := fmt.Sprintf("127.0.0.1:%d", opts.IPCListenPort)
 		ln, err = net.Listen("tcp", addr)
 		if err != nil {
 			return fmt.Errorf("ipc start: listen tcp %s: %w", addr, err)
 		}
-		requireAuth = true
+		isLoopbackTCP = true
+		if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+			boundPort = tcpAddr.Port
+		} else {
+			boundPort = int(opts.IPCListenPort)
+		}
 	} else {
 		return fmt.Errorf("ipc start: neither ipcSocketPath nor ipcListenPort is configured")
 	}
 
-	secret := opts.IPCSecret
 	mux := s.buildMux()
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if requireAuth && !authorizeBearer(r.Header.Get("Authorization"), secret) {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
-			return
-		}
-		mux.ServeHTTP(w, r)
-	})
+	limiter := newIPCAuthLimiter()
+	handler := wrapIPCSecurityMiddleware(mux, secret, isLoopbackTCP, boundPort, limiter)
 
 	srv := &http.Server{
 		Handler:           handler,
@@ -124,6 +241,31 @@ func (s *ipcServer) start() error {
 	}()
 
 	return nil
+}
+
+func wrapIPCSecurityMiddleware(next http.Handler, secret string, isLoopbackTCP bool, boundPort int, limiter *ipcAuthLimiter) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isLoopbackTCP && !isAllowedLoopbackHost(r.Host, boundPort) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "forbidden host"})
+			return
+		}
+
+		clientKey := ipcClientKey(r, isLoopbackTCP)
+		if limiter.isBlocked(clientKey) {
+			w.Header().Set("Retry-After", strconv.Itoa(int(ipcAuthLockoutDuration/time.Second)))
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "too many unauthorized requests"})
+			return
+		}
+
+		if !authorizeBearer(r.Header.Get("Authorization"), secret) {
+			limiter.recordFailure(clientKey)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
+			return
+		}
+
+		limiter.recordSuccess(clientKey)
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *ipcServer) stop() {
@@ -154,6 +296,8 @@ func (s *ipcServer) buildMux() *http.ServeMux {
 	mux.HandleFunc("/v1/status", s.handleStatus)
 	mux.HandleFunc("/v1/logs", s.handleLogs)
 	mux.HandleFunc("/v1/logs/clear", s.handleLogsClear)
+	mux.HandleFunc("/v1/dns-queries", s.handleDNSQueries)
+	mux.HandleFunc("/v1/dns-queries/clear", s.handleDNSQueriesClear)
 	mux.HandleFunc("/v1/connections", s.handleConnections)
 	mux.HandleFunc("/v1/connections/close", s.handleConnectionsClose)
 	mux.HandleFunc("/v1/connections/close-all", s.handleConnectionsCloseAll)
@@ -196,6 +340,33 @@ func (s *ipcServer) handleLogsClear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	globalLogBuffer.Clear()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *ipcServer) handleDNSQueries(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w)
+		return
+	}
+	var since int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("since")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed >= 0 {
+			since = parsed
+		}
+	}
+	queries, lastSeq := globalDNSQueryBuffer.Since(since)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"queries": queries,
+		"lastSeq": lastSeq,
+	})
+}
+
+func (s *ipcServer) handleDNSQueriesClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w)
+		return
+	}
+	globalDNSQueryBuffer.Clear()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -423,8 +594,8 @@ func (s *ipcServer) request(method, path, bodyJSON string) ([]byte, error) {
 	if bodyJSON != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if strings.TrimSpace(opts.IPCSecret) != "" {
-		req.Header.Set("Authorization", "Bearer "+opts.IPCSecret)
+	if secret := strings.TrimSpace(opts.IPCSecret); secret != "" {
+		req.Header.Set("Authorization", "Bearer "+secret)
 	}
 
 	client := &http.Client{Transport: tr}

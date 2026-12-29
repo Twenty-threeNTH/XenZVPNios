@@ -5,7 +5,8 @@ go 1.27.5
 require (
 	github.com/pion/stun/v3 v3.1.7
 	github.com/sagernet/gomobile v0.1.13
-	github.com/xtls/xray-core v1.260327.1-0.20261222153708-cb0b20ee851d
+	github.com/xtls/xray-core v1.260327.1-0.20261222153708-cb0b20ee851d // git tag v26.12.22 (commit cb0b20ee851d; XTLS go.mod has no /v26 suffix)
+	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 )
 
@@ -43,7 +44,6 @@ require (
 	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/crypto/x509roots/fallback v0.0.0-20261020153306-9f2b28d4331a // indirect
 	golang.org/x/exp v0.0.0-20240506185415-9bf2ced13842 // indirect
-	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect

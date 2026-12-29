@@ -2,7 +2,7 @@ import Foundation
 import UserNotifications
 import XenZCore
 
-private final class ForegroundNotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+private final class ForegroundNotificationDelegate: NSObject, UNUserNotificationCenterDelegate, Sendable {
     func userNotificationCenter(
         _: UNUserNotificationCenter,
         willPresent _: UNNotification,

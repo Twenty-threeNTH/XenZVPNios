@@ -144,7 +144,7 @@ extension XrayConfigGenerator {
         geoAssets: GeoAssetAvailability
     ) -> [String: Any] {
         let directDNS = normalizeDNSAddress(settings.directDNS, isDirect: true, fallback: "local")
-        let remoteDNS = normalizeDNSAddress(settings.remoteDNS, isDirect: false, fallback: "https://dns.google/dns-query")
+        let remoteDNS = normalizeDNSAddress(settings.effectiveRemoteDNS, isDirect: false, fallback: VPNSettings.defaultRemoteDNS)
 
         var hosts = bootstrapHosts
         for dnsHost in [remoteDNS.host, directDNS.host].compactMap({ $0 }) {
@@ -214,7 +214,7 @@ extension XrayConfigGenerator {
             ] as [String: Any])
         }
 
-        // 3. Direct-routed domains (Apple OTA/APNs, custom direct, custom bypass, regional bypass)
+        // 3. Direct-routed domains (Apple OTA/APNs, custom direct, service direct, remote rule-set direct, custom bypass, regional bypass)
         var directDomains: [String] = []
         if settings.bypassAPNs {
             directDomains.append(contentsOf: appleSystemBypassDomains.map { "domain:\($0)" })
@@ -224,6 +224,16 @@ extension XrayConfigGenerator {
                 if let formatted = formatXrayDomainRule(matchType: rule.matchType, value: rule.value) {
                     directDomains.append(formatted)
                 }
+            }
+            for group in ServiceRoutingGroup.allCases {
+                if settings.serviceRoutingOverrides[group.rawValue] == .direct {
+                    directDomains.append(contentsOf: group.domains.compactMap { formatXrayDomainSuffix($0) })
+                }
+            }
+            for ruleSet in settings.remoteRuleSets where ruleSet.enabled && ruleSet.action == .direct {
+                directDomains.append(contentsOf: ruleSet.cachedDomains.compactMap {
+                    formatCachedRuleDomain($0, geoAssets: geoAssets)
+                })
             }
             for domain in bypassDomains {
                 if let formatted = formatXrayDomainSuffix(domain) {
@@ -326,6 +336,16 @@ extension XrayConfigGenerator {
                 if let formatted = formatXrayDomainRule(matchType: rule.matchType, value: rule.value) {
                     blockedDNSDomains.append(formatted)
                 }
+            }
+            for group in ServiceRoutingGroup.allCases {
+                if settings.serviceRoutingOverrides[group.rawValue] == .block {
+                    blockedDNSDomains.append(contentsOf: group.domains.compactMap { formatXrayDomainSuffix($0) })
+                }
+            }
+            for ruleSet in settings.remoteRuleSets where ruleSet.enabled && ruleSet.action == .block {
+                blockedDNSDomains.append(contentsOf: ruleSet.cachedDomains.compactMap {
+                    formatCachedRuleDomain($0, geoAssets: geoAssets)
+                })
             }
             let uniqueBlocked = deduplicated(blockedDNSDomains)
             if !uniqueBlocked.isEmpty {

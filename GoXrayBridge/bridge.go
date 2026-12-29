@@ -166,6 +166,15 @@ func RunSTUNTest(server string) ([]byte, error) {
 	return runDirectSTUNTestJSON(server)
 }
 
+// TestNode runs an ephemeral zero-TUN Xray-core probe against testURL through the
+// outbound configured in configJSON (supporting WireGuard/WARP+, obfs Hysteria2,
+// mKCP, and multi-hop dialerProxy chains) without disturbing any running engine
+// or global log handlers. Returns JSON bytes:
+// {"latencyMs":int,"statusCode":int,"warpStatus":string,"error":string}.
+func TestNode(configJSON, testURL string, timeoutMs int32) ([]byte, error) {
+	return runEphemeralNodeTestJSON(configJSON, testURL, timeoutMs)
+}
+
 func sanitizeFileComponent(raw string) string {
 	var b strings.Builder
 	for _, r := range raw {

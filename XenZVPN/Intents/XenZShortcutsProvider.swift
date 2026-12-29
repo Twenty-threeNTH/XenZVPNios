@@ -38,12 +38,40 @@ struct XenZShortcutsProvider: AppShortcutsProvider {
             systemImageName: "arrow.clockwise.circle"
         )
         AppShortcut(
-            intent: SetRoutingModeIntent(),
+            intent: SwitchRoutingModeIntent(),
             phrases: [
+                "Switch \(.applicationName) routing mode",
                 "Set \(.applicationName) mode",
             ],
             shortTitle: "Routing Mode",
             systemImageName: "point.3.connected.trianglepath.dotted"
+        )
+        AppShortcut(
+            intent: SelectServerByCountryIntent(),
+            phrases: [
+                "Select \(.applicationName) server by country",
+                "Switch \(.applicationName) server location",
+            ],
+            shortTitle: "Select Country",
+            systemImageName: "globe.asia.australia.fill"
+        )
+        AppShortcut(
+            intent: ToggleAdBlockIntent(),
+            phrases: [
+                "Toggle \(.applicationName) ad block",
+                "Switch \(.applicationName) ad blocker",
+            ],
+            shortTitle: "Toggle Ad Block",
+            systemImageName: "hand.raised.shield.fill"
+        )
+        AppShortcut(
+            intent: RunLatencyTestIntent(),
+            phrases: [
+                "Run \(.applicationName) latency test",
+                "Ping \(.applicationName) server",
+            ],
+            shortTitle: "Latency Test",
+            systemImageName: "gauge.with.dots.needle.67percent"
         )
     }
 }

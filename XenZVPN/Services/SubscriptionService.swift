@@ -1,5 +1,8 @@
+import CryptoKit
+import Darwin
 import Foundation
-import LibXray
+@preconcurrency import LibXray
+import os
 import Security
 import XenZCore
 
@@ -10,28 +13,39 @@ public enum ImportSource: String, Sendable {
     case manualURL
     case manualText
     case file
+    case shareExtension
 }
 
-private final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+enum SubscriptionSecurityError: LocalizedError, Equatable, Sendable {
+    case insecureCleartextHTTP(url: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .insecureCleartextHTTP(let url):
+            return "This subscription link uses unencrypted HTTP (\(url)), which can expose your VPN credentials to network interception. Confirm explicitly if you still want to add it."
+        }
+    }
+}
+
+private final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    private struct State: Sendable {
+        var permanentRedirectURL: String?
+        var securityBlockReason: String?
+    }
+
     private let allowLocalHost: Bool
-    private let lock = NSLock()
-    private var storedPermanentRedirectURL: String?
-    private var storedSecurityBlockReason: String?
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     init(allowLocalHost: Bool) {
         self.allowLocalHost = allowLocalHost
     }
 
     var permanentRedirectURL: String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return storedPermanentRedirectURL
+        state.withLock { $0.permanentRedirectURL }
     }
 
     var securityBlockReason: String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return storedSecurityBlockReason
+        state.withLock { $0.securityBlockReason }
     }
 
     func urlSession(
@@ -47,18 +61,14 @@ private final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, @un
            fromScheme == "https",
            toScheme == "http"
         {
-            lock.lock()
-            storedSecurityBlockReason = "Blocked insecure HTTPS → HTTP redirect."
-            lock.unlock()
+            state.withLock { $0.securityBlockReason = "Blocked insecure HTTPS → HTTP redirect." }
             completionHandler(nil)
             return
         }
 
         if let nextURL = request.url {
             if !allowLocalHost && UniversalLinkResolver.isBlockedLocalHost(nextURL) {
-                lock.lock()
-                storedSecurityBlockReason = "Blocked redirect to unsafe local/loopback address."
-                lock.unlock()
+                state.withLock { $0.securityBlockReason = "Blocked redirect to unsafe local/loopback address." }
                 completionHandler(nil)
                 return
             }
@@ -66,9 +76,8 @@ private final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, @un
             if response.statusCode == 301 || response.statusCode == 308 {
                 let scheme = nextURL.scheme?.lowercased()
                 if scheme == "https" || scheme == "http" {
-                    lock.lock()
-                    storedPermanentRedirectURL = nextURL.absoluteString
-                    lock.unlock()
+                    let nextStr = nextURL.absoluteString
+                    state.withLock { $0.permanentRedirectURL = nextStr }
                 }
             }
         }
@@ -77,7 +86,7 @@ private final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, @un
     }
 }
 
-private final class SubscriptionSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private final class SubscriptionSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     func urlSession(
         _: URLSession,
         task _: URLSessionTask,
@@ -114,11 +123,41 @@ private struct SubscriptionFetchAttemptError: Error, LocalizedError {
 @MainActor
 final class SubscriptionService: ObservableObject {
     private static let maxPayloadBytes = 10 * 1024 * 1024 // 10 MB hard safety cap
+    nonisolated private static let maxRuleSetBytes = 5 * 1024 * 1024 // 5 MB hard safety cap for remote rule-sets
     nonisolated private static let maxGeoAssetBytes = 25 * 1024 * 1024 // 25 MB hard safety cap per .dat file
     nonisolated private static let minGeoAssetBytes = 64 * 1024 // Reject tiny HTML/error pages
     private static let hwidKeychainService = "com.xenzvpn.ios.hwid"
     private static let hwidKeychainAccount = "device_hwid_v1"
     private static let fallbackURLDefaultsPrefix = "xenz.sub.fallback."
+
+    nonisolated static func isCleartextHTTP(_ urlString: String) -> Bool {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased() {
+            return scheme == "http"
+        }
+        return trimmed.lowercased().hasPrefix("http://")
+    }
+
+    nonisolated static func endpointDedupKey(for node: VPNNode) -> String {
+        let proto = node.protocol.rawValue.lowercased()
+        let host = node.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cred = (node.uuid ?? node.password ?? node.privateKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = (node.transport?.path ?? node.transport?.serviceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(proto):\(host):\(node.port):\(cred):\(path)"
+    }
+
+    nonisolated static func deduplicateNodes(_ nodes: [VPNNode]) -> [VPNNode] {
+        var seen = Set<String>()
+        var result: [VPNNode] = []
+        result.reserveCapacity(nodes.count)
+        for node in nodes {
+            if seen.insert(endpointDedupKey(for: node)).inserted {
+                result.append(node)
+            }
+        }
+        return result
+    }
 
     @Published var subscriptions: [SubscriptionProfile] = [] {
         didSet { recomputeActiveTagMap() }
@@ -141,11 +180,11 @@ final class SubscriptionService: ObservableObject {
     private let sessionDelegate = SubscriptionSessionDelegate()
     private let persistenceQueue = DispatchQueue(label: "com.xenzvpn.ios.persistence", qos: .utility)
     private let appVersion: String
-    private var toastTask: Task<Void, Never>?
-    private var debouncedSaveTask: Task<Void, Never>?
+    nonisolated(unsafe) private var toastTask: Task<Void, Never>?
+    nonisolated(unsafe) private var debouncedSaveTask: Task<Void, Never>?
 
     init() {
-        let resolvedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.0"
+        let resolvedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
         self.appVersion = resolvedVersion
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
@@ -162,9 +201,14 @@ final class SubscriptionService: ObservableObject {
         load()
     }
 
+    deinit {
+        toastTask?.cancel()
+        debouncedSaveTask?.cancel()
+    }
+
     nonisolated private static func xrayCoreVersionString() -> String {
         let version = LibXrayVersion().trimmingCharacters(in: .whitespacesAndNewlines)
-        return version.isEmpty ? "2.0.0" : version
+        return version.isEmpty ? "26.12.22" : version
     }
 
     var allNodes: [VPNNode] {
@@ -214,18 +258,24 @@ final class SubscriptionService: ObservableObject {
         settings = state.settings
         activeSubscriptionID = state.activeSubscriptionID
         activeNodeID = state.activeNodeID
+        HapticsManager.isEnabled = settings.hapticFeedbackEnabled
         normalizeSelection()
     }
 
-    func save() {
-        debouncedSaveTask?.cancel()
-        debouncedSaveTask = nil
-        let snapshot = PersistedAppState(
+    func currentAppStateSnapshot() -> PersistedAppState {
+        PersistedAppState(
             subscriptions: subscriptions,
             activeNodeID: activeNodeID,
             activeSubscriptionID: activeSubscriptionID,
             settings: settings
         )
+    }
+
+    func save() {
+        debouncedSaveTask?.cancel()
+        debouncedSaveTask = nil
+        HapticsManager.isEnabled = settings.hapticFeedbackEnabled
+        let snapshot = currentAppStateSnapshot()
         let storeRef = store
         persistenceQueue.async {
             try? storeRef.saveAppState(snapshot)
@@ -233,6 +283,7 @@ final class SubscriptionService: ObservableObject {
     }
 
     func scheduleDebouncedSave() {
+        HapticsManager.isEnabled = settings.hapticFeedbackEnabled
         debouncedSaveTask?.cancel()
         debouncedSaveTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 350_000_000)
@@ -244,6 +295,7 @@ final class SubscriptionService: ObservableObject {
 
     func updateSettings(_ update: (inout VPNSettings) -> Void) {
         update(&settings)
+        HapticsManager.isEnabled = settings.hapticFeedbackEnabled
         save()
     }
 
@@ -263,6 +315,37 @@ final class SubscriptionService: ObservableObject {
         save()
     }
 
+    func toggleFavorite(nodeID: UUID) {
+        var updated = subscriptions
+        var toggled = false
+        for sIdx in updated.indices {
+            for nIdx in updated[sIdx].nodes.indices where updated[sIdx].nodes[nIdx].id == nodeID {
+                updated[sIdx].nodes[nIdx].isFavorite.toggle()
+                toggled = true
+            }
+        }
+        if toggled {
+            subscriptions = updated
+            save()
+        }
+    }
+
+    func updateNodeCustomName(nodeID: UUID, name: String?) {
+        let cleaned = name?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        var updated = subscriptions
+        var changed = false
+        for sIdx in updated.indices {
+            for nIdx in updated[sIdx].nodes.indices where updated[sIdx].nodes[nIdx].id == nodeID {
+                updated[sIdx].nodes[nIdx].customDisplayName = cleaned
+                changed = true
+            }
+        }
+        if changed {
+            subscriptions = updated
+            save()
+        }
+    }
+
     func selectSubscription(_ subscription: SubscriptionProfile) {
         activeSubscriptionID = subscription.id
         if let first = subscription.nodes.first {
@@ -273,7 +356,12 @@ final class SubscriptionService: ObservableObject {
 
     // MARK: - Universal Import
 
-    func importUniversalInput(_ raw: String, customName: String? = nil, source: ImportSource) async throws {
+    func importUniversalInput(
+        _ raw: String,
+        customName: String? = nil,
+        source: ImportSource,
+        allowInsecureHTTP: Bool = false
+    ) async throws {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             let err = makeError("Import input is empty.", code: 400)
@@ -289,7 +377,8 @@ final class SubscriptionService: ObservableObject {
             try await addRemoteSubscription(
                 urlString: urlString,
                 customName: overrideName ?? resolvedName,
-                allowLocalHost: source != .deepLink
+                allowLocalHost: source != .deepLink,
+                allowInsecureHTTP: allowInsecureHTTP
             )
 
         case .directPayload(let payload, let resolvedName):
@@ -322,9 +411,13 @@ final class SubscriptionService: ObservableObject {
     func addRemoteSubscription(
         urlString: String,
         customName: String?,
-        allowLocalHost: Bool = true
+        allowLocalHost: Bool = true,
+        allowInsecureHTTP: Bool = false
     ) async throws {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Self.isCleartextHTTP(trimmed) && !allowInsecureHTTP {
+            throw SubscriptionSecurityError.insecureCleartextHTTP(url: trimmed)
+        }
         guard let url = validateSubscriptionURL(trimmed, allowLocalHost: allowLocalHost) else {
             throw makeError(
                 allowLocalHost
@@ -354,6 +447,7 @@ final class SubscriptionService: ObservableObject {
             ?? outcome.metadata.title
             ?? initialFallbackName
         let persistedURL = outcome.permanentRedirectURL ?? trimmed
+        let dedupedNodes = Self.deduplicateNodes(outcome.parsed.nodes)
 
         let profile = SubscriptionProfile(
             id: subID,
@@ -362,7 +456,7 @@ final class SubscriptionService: ObservableObject {
             autoUpdateIntervalHours: outcome.metadata.updateIntervalHours ?? 24,
             lastUpdated: Date(),
             userInfo: outcome.metadata.userInfo,
-            nodes: outcome.parsed.nodes,
+            nodes: dedupedNodes,
             rawXrayConfig: outcome.parsed.rawXrayConfig,
             useRawConfig: false,
             webPageURL: outcome.metadata.webPageURL,
@@ -402,20 +496,37 @@ final class SubscriptionService: ObservableObject {
             // Re-resolve index after await so concurrent add/delete never causes stale index crashes
             guard let idx = subscriptions.firstIndex(where: { $0.id == profileID }) else { return }
 
-            // Preserve previous latency safely even when duplicate server:port:name nodes exist
-            let previousLatencies = Dictionary(
-                subscriptions[idx].nodes.compactMap { node in
-                    node.latencyMs.map { ("\(node.server):\(node.port):\(node.name)", $0) }
-                },
+            let previousNodes = subscriptions[idx].nodes
+            let previousByEndpoint = Dictionary(
+                previousNodes.map { (Self.endpointDedupKey(for: $0), $0) },
                 uniquingKeysWith: { first, _ in first }
             )
-            let updatedNodes = outcome.parsed.nodes.map { node -> VPNNode in
+            let previousByLegacyKey = Dictionary(
+                previousNodes.map { ("\($0.server):\($0.port):\($0.name)", $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+
+            let dedupedIncoming = Self.deduplicateNodes(outcome.parsed.nodes)
+            let updatedNodes = dedupedIncoming.map { node -> VPNNode in
                 var copy = node
-                copy.latencyMs = previousLatencies["\(node.server):\(node.port):\(node.name)"]
+                let prior = previousByEndpoint[Self.endpointDedupKey(for: node)]
+                    ?? previousByLegacyKey["\(node.server):\(node.port):\(node.name)"]
+                if let prior {
+                    copy.latencyMs = prior.latencyMs
+                    copy.quality = prior.quality
+                    copy.isFavorite = prior.isFavorite
+                    copy.customDisplayName = prior.customDisplayName
+                }
                 return copy
             }
 
-            let previousActiveKey = activeNode.map { "\($0.server):\($0.port):\($0.name)" }
+            let oldKeys = Set(previousNodes.map { Self.endpointDedupKey(for: $0) })
+            let newKeys = Set(updatedNodes.map { Self.endpointDedupKey(for: $0) })
+            let addedCount = newKeys.subtracting(oldKeys).count
+            let removedCount = oldKeys.subtracting(newKeys).count
+
+            let previousActiveEndpointKey = activeNode.map { Self.endpointDedupKey(for: $0) }
+            let previousActiveLegacyKey = activeNode.map { "\($0.server):\($0.port):\($0.name)" }
             subscriptions[idx].nodes = updatedNodes
             subscriptions[idx].rawXrayConfig = outcome.parsed.rawXrayConfig
             subscriptions[idx].lastUpdated = Date()
@@ -438,8 +549,12 @@ final class SubscriptionService: ObservableObject {
             persistFallbackURL(outcome.metadata.fallbackURL, for: profileID)
 
             if activeSubscriptionID == profileID {
-                if let previousActiveKey,
-                   let match = updatedNodes.first(where: { "\($0.server):\($0.port):\($0.name)" == previousActiveKey })
+                if let previousActiveEndpointKey,
+                   let match = updatedNodes.first(where: { Self.endpointDedupKey(for: $0) == previousActiveEndpointKey })
+                {
+                    activeNodeID = match.id
+                } else if let previousActiveLegacyKey,
+                          let match = updatedNodes.first(where: { "\($0.server):\($0.port):\($0.name)" == previousActiveLegacyKey })
                 {
                     activeNodeID = match.id
                 } else {
@@ -447,7 +562,11 @@ final class SubscriptionService: ObservableObject {
                 }
             }
             save()
-            showToast("Updated \"\(subscriptions[idx].name)\" (\(updatedNodes.count) nodes)")
+            if addedCount > 0 || removedCount > 0 {
+                showToast("Updated \"\(subscriptions[idx].name)\": +\(addedCount) added, -\(removedCount) removed")
+            } else {
+                showToast("Updated \"\(subscriptions[idx].name)\" (\(updatedNodes.count) nodes)")
+            }
             Task {
                 await SubscriptionAlertService.shared.evaluateAlerts(
                     subscriptions: subscriptions,
@@ -490,10 +609,11 @@ final class SubscriptionService: ObservableObject {
 
         let subID = UUID()
         let parsed = try SubscriptionParser.parse(rawPayload: trimmed, fallbackName: effectiveName, subscriptionID: subID)
+        let dedupedNodes = Self.deduplicateNodes(parsed.nodes)
 
-        if parsed.nodes.count == 1 && parsed.format == .uriList && bodyMeta.userInfo == nil {
-            appendManualNodes(parsed.nodes, groupName: effectiveName)
-            showToast("Imported \(parsed.nodes[0].name)")
+        if dedupedNodes.count == 1 && parsed.format == .uriList && bodyMeta.userInfo == nil {
+            appendManualNodes(dedupedNodes, groupName: effectiveName)
+            showToast("Imported \(dedupedNodes[0].name)")
             return
         }
 
@@ -504,7 +624,7 @@ final class SubscriptionService: ObservableObject {
             autoUpdateIntervalHours: bodyMeta.updateIntervalHours,
             lastUpdated: Date(),
             userInfo: bodyMeta.userInfo,
-            nodes: parsed.nodes,
+            nodes: dedupedNodes,
             rawXrayConfig: parsed.rawXrayConfig,
             webPageURL: bodyMeta.webPageURL,
             supportURL: bodyMeta.supportURL
@@ -514,7 +634,7 @@ final class SubscriptionService: ObservableObject {
         activeSubscriptionID = profile.id
         activeNodeID = profile.nodes.first?.id
         save()
-        showToast("Imported \"\(effectiveName)\" (\(parsed.nodes.count) nodes)")
+        showToast("Imported \"\(effectiveName)\" (\(dedupedNodes.count) nodes)")
     }
 
     func importFromFile(url: URL) throws {
@@ -723,6 +843,115 @@ final class SubscriptionService: ObservableObject {
         save()
     }
 
+    @discardableResult
+    func testNode(
+        _ node: VPNNode,
+        commandClient: TunnelCommandClient? = nil,
+        isVPNConnected: Bool = false
+    ) async -> Int? {
+        guard node.isXraySupported else {
+            showToast(node.xrayCompatibilityWarning ?? "Protocol unsupported by Xray-core.")
+            return nil
+        }
+
+        // Prefer fresh in-tunnel URLTest when connected and node is loaded in the active Xray instance.
+        if isVPNConnected,
+           let commandClient,
+           let activeSub = activeSubscription,
+           !activeSub.useRawConfig,
+           let tag = activeOutboundTagMap[node.id]
+        {
+            let testURL = XrayConfigGenerator.validatedHTTPURL(settings.urlTestURL)
+            let delays = await commandClient.runURLTest(groupTag: "auto", url: testURL, tags: [tag])
+            if let ms = delays[tag], ms > 0, ms <= TunnelCommandClient.maxValidDelayMs {
+                updateNodeLatency(nodeID: node.id, latencyMs: ms)
+                return ms
+            }
+            updateNodeLatency(nodeID: node.id, latencyMs: -1)
+            return nil
+        }
+
+        if isVPNConnected && settings.killSwitchEnabled {
+            showToast("Disconnect or disable Kill Switch to test nodes outside the active tunnel.")
+            return nil
+        }
+
+        let ipv4Only = !settings.enableIPv6
+        let kind = LatencyTester.offlineProbeKind(for: node)
+        let measured: Int?
+        switch kind {
+        case .silentUDP:
+            let probe = await LatencyTester.measureSilentUDP(
+                node: node,
+                allNodes: allNodes,
+                settings: settings,
+                timeoutMs: 5500
+            )
+            measured = probe.latencyMs
+            if measured == nil, let err = probe.error, !err.isEmpty {
+                showToast("\(node.name): \(err)")
+            }
+        case .quic:
+            measured = await LatencyTester.measureQUICProbe(
+                host: node.server,
+                port: node.port,
+                ipv4Only: ipv4Only,
+                bypassVPN: true
+            )
+        case .tcp:
+            measured = await LatencyTester.measureTCP(
+                host: node.server,
+                port: node.port,
+                ipv4Only: ipv4Only,
+                bypassVPN: true
+            )
+        }
+
+        updateNodeLatency(nodeID: node.id, latencyMs: measured ?? -1)
+        return measured
+    }
+
+    @discardableResult
+    func testNodeQuality(_ node: VPNNode) async -> NodeQualityMetrics {
+        let metrics = await LatencyTester.measureQuality(
+            for: node,
+            allNodes: allNodes,
+            settings: settings,
+            probes: 3,
+            ipv4Only: !settings.enableIPv6,
+            bypassVPN: true
+        )
+        var updated = subscriptions
+        var found = false
+        for sIdx in updated.indices {
+            for nIdx in updated[sIdx].nodes.indices where updated[sIdx].nodes[nIdx].id == node.id {
+                updated[sIdx].nodes[nIdx].quality = metrics
+                updated[sIdx].nodes[nIdx].latencyMs = metrics.medianLatencyMs ?? -1
+                found = true
+            }
+        }
+        if found {
+            subscriptions = updated
+            save()
+        }
+        return metrics
+    }
+
+    private func updateNodeLatency(nodeID: UUID, latencyMs: Int) {
+        var updated = subscriptions
+        var changed = false
+        for sIdx in updated.indices {
+            for nIdx in updated[sIdx].nodes.indices where updated[sIdx].nodes[nIdx].id == nodeID {
+                updated[sIdx].nodes[nIdx].latencyMs = latencyMs
+                changed = true
+            }
+        }
+        if changed {
+            subscriptions = updated
+            save()
+        }
+    }
+
     func testLatency(
         for subscriptionID: UUID? = nil,
         commandClient: TunnelCommandClient? = nil,
@@ -794,6 +1023,8 @@ final class SubscriptionService: ObservableObject {
 
         let (results, probedIDs) = await LatencyTester.measureAll(
             nodes: probeNodes,
+            allNodes: allNodes,
+            settings: settings,
             ipv4Only: !settings.enableIPv6,
             bypassVPN: true
         )
@@ -828,7 +1059,12 @@ final class SubscriptionService: ObservableObject {
             candidates = allNodes
         }
         let reachable = candidates.filter { $0.isXraySupported && ($0.latencyMs ?? -1) > 0 }
-        guard let fastest = reachable.min(by: { ($0.latencyMs ?? .max) < ($1.latencyMs ?? .max) }) else {
+        guard let fastest = reachable.min(by: { lhs, rhs in
+            if let lq = lhs.quality?.qualityScore, let rq = rhs.quality?.qualityScore, abs(lq - rq) >= 5.0 {
+                return lq > rq
+            }
+            return (lhs.latencyMs ?? .max) < (rhs.latencyMs ?? .max)
+        }) else {
             return nil
         }
         selectNode(fastest)
@@ -836,7 +1072,305 @@ final class SubscriptionService: ObservableObject {
         return fastest
     }
 
-    // MARK: - GeoIP / GeoSite Asset Downloader
+    // MARK: - Remote Rule-Set Subscriptions (Section 6.5)
+
+    func addRemoteRuleSet(
+        name: String,
+        url: String,
+        action: CustomRuleAction,
+        allowInsecureHTTP: Bool = false
+    ) async throws {
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Self.isCleartextHTTP(trimmedURL) && !allowInsecureHTTP {
+            throw SubscriptionSecurityError.insecureCleartextHTTP(url: trimmedURL)
+        }
+        guard let parsedURL = validateSubscriptionURL(trimmedURL, allowLocalHost: false) else {
+            throw makeError("Please enter a valid https:// rule-set URL.", code: 400)
+        }
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            ?? parsedURL.deletingPathExtension().lastPathComponent.nonEmpty
+            ?? parsedURL.host
+            ?? "Rule-Set"
+
+        let (domains, cidrs) = try await Self.fetchAndParseRemoteRuleSet(
+            url: parsedURL,
+            userAgent: "XenZVPN/\(appVersion) (iOS; Xray \(Self.xrayCoreVersionString()))"
+        )
+        let ruleSet = RemoteRuleSet(
+            id: UUID(),
+            name: trimmedName,
+            url: trimmedURL,
+            action: action,
+            enabled: true,
+            lastUpdated: Date(),
+            ruleCount: domains.count + cidrs.count,
+            cachedDomains: domains,
+            cachedCIDRs: cidrs
+        )
+        settings.remoteRuleSets.insert(ruleSet, at: 0)
+        save()
+        showToast("Added rule-set \"\(trimmedName)\" (\(ruleSet.ruleCount) rules)")
+    }
+
+    func refreshRemoteRuleSet(id: UUID) async {
+        guard let initialIdx = settings.remoteRuleSets.firstIndex(where: { $0.id == id }) else { return }
+        let target = settings.remoteRuleSets[initialIdx]
+        guard let parsedURL = validateSubscriptionURL(target.url, allowLocalHost: false) else {
+            showToast("Invalid rule-set URL for \"\(target.name)\"")
+            return
+        }
+
+        do {
+            let (domains, cidrs) = try await Self.fetchAndParseRemoteRuleSet(
+                url: parsedURL,
+                userAgent: "XenZVPN/\(appVersion) (iOS; Xray \(Self.xrayCoreVersionString()))"
+            )
+            guard let idx = settings.remoteRuleSets.firstIndex(where: { $0.id == id }) else { return }
+            settings.remoteRuleSets[idx].cachedDomains = domains
+            settings.remoteRuleSets[idx].cachedCIDRs = cidrs
+            settings.remoteRuleSets[idx].ruleCount = domains.count + cidrs.count
+            settings.remoteRuleSets[idx].lastUpdated = Date()
+            save()
+            showToast("Updated \"\(settings.remoteRuleSets[idx].name)\" (\(domains.count + cidrs.count) rules)")
+        } catch {
+            showToast("Rule-set refresh failed: \(error.localizedDescription)")
+        }
+    }
+
+    func refreshAllRemoteRuleSets() async {
+        let enabledIDs = settings.remoteRuleSets.filter(\.enabled).map(\.id)
+        for id in enabledIDs {
+            await refreshRemoteRuleSet(id: id)
+        }
+    }
+
+    func toggleRemoteRuleSet(id: UUID) {
+        guard let idx = settings.remoteRuleSets.firstIndex(where: { $0.id == id }) else { return }
+        settings.remoteRuleSets[idx].enabled.toggle()
+        save()
+    }
+
+    func removeRemoteRuleSet(id: UUID) {
+        settings.remoteRuleSets.removeAll { $0.id == id }
+        save()
+    }
+
+    nonisolated private static func fetchAndParseRemoteRuleSet(
+        url: URL,
+        userAgent: String
+    ) async throws -> (domains: [String], cidrs: [String]) {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 35
+        let delegate = FetchRedirectDelegate(allowLocalHost: false)
+        let ruleSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { ruleSession.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("text/plain, text/yaml, */*", forHTTPHeaderField: "Accept")
+
+        let (data, response) = try await ruleSession.data(for: request)
+        if let blockReason = delegate.securityBlockReason {
+            throw NSError(domain: "RemoteRuleSet", code: 403, userInfo: [NSLocalizedDescriptionKey: blockReason])
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw NSError(domain: "RemoteRuleSet", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid HTTP response."])
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw NSError(domain: "RemoteRuleSet", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "Rule-set server returned HTTP \(http.statusCode).",
+            ])
+        }
+        guard data.count <= maxRuleSetBytes else {
+            throw NSError(domain: "RemoteRuleSet", code: 413, userInfo: [
+                NSLocalizedDescriptionKey: "Rule-set exceeds the 5 MB safety limit.",
+            ])
+        }
+        guard let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw NSError(domain: "RemoteRuleSet", code: 422, userInfo: [
+                NSLocalizedDescriptionKey: "Rule-set payload is empty or non-UTF8.",
+            ])
+        }
+        let parsed = parseRuleSetContent(text)
+        guard !parsed.domains.isEmpty || !parsed.cidrs.isEmpty else {
+            throw NSError(domain: "RemoteRuleSet", code: 422, userInfo: [
+                NSLocalizedDescriptionKey: "No valid domain or IP CIDR rules found in rule-set.",
+            ])
+        }
+        return parsed
+    }
+
+    /// Parses plain text, Clash rule-provider YAML (`payload:` list), Surge (`DOMAIN-SUFFIX,...`, `IP-CIDR,...`),
+    /// and AdGuard (`||example.com^`) lists into normalized Xray `domain` and `ip` entries.
+    nonisolated static func parseRuleSetContent(_ text: String) -> (domains: [String], cidrs: [String]) {
+        let maxTotalRules = 25_000
+        var domains: [String] = []
+        var cidrs: [String] = []
+        var seenDomains = Set<String>()
+        var seenCIDRs = Set<String>()
+
+        func addDomain(_ value: String) {
+            guard domains.count + cidrs.count < maxTotalRules else { return }
+            let clean = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !clean.isEmpty, clean.count <= 255, !clean.contains(" ") else { return }
+            if seenDomains.insert(clean).inserted {
+                domains.append(clean)
+            }
+        }
+
+        func addCIDR(_ value: String) {
+            guard domains.count + cidrs.count < maxTotalRules else { return }
+            let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, isValidIPOrCIDR(clean) else { return }
+            if seenCIDRs.insert(clean).inserted {
+                cidrs.append(clean)
+            }
+        }
+
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            if domains.count + cidrs.count >= maxTotalRules { break }
+            var line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") || line.hasPrefix("!") || line.hasPrefix(";") {
+                continue
+            }
+            if line.lowercased() == "payload:" { continue }
+
+            // Strip Clash YAML list bullet + quotes: `- 'DOMAIN-SUFFIX,example.com'` or `- '+.example.com'`
+            if line.hasPrefix("- ") {
+                line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if (line.hasPrefix("'") && line.hasSuffix("'")) || (line.hasPrefix("\"") && line.hasSuffix("\"")) {
+                line = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if line.isEmpty { continue }
+
+            // AdGuard / hosts syntax: `||example.com^` (skip exception rules `@@...`)
+            if line.hasPrefix("@@") { continue }
+            if line.hasPrefix("||") {
+                var host = String(line.dropFirst(2))
+                if let caret = host.firstIndex(of: "^") {
+                    host = String(host[..<caret])
+                }
+                if let dollar = host.firstIndex(of: "$") {
+                    host = String(host[..<dollar])
+                }
+                if host.contains(".") && !host.contains("/") && !host.contains("*") {
+                    addDomain("domain:\(host)")
+                }
+                continue
+            }
+
+            // Surge / Clash rule-provider CSV syntax: `TYPE,VALUE[,no-resolve]`
+            if line.contains(",") {
+                let parts = line.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                guard parts.count >= 2 else { continue }
+                let ruleType = parts[0].uppercased()
+                let value = parts[1]
+                switch ruleType {
+                case "DOMAIN":
+                    addDomain("full:\(value)")
+                case "DOMAIN-SUFFIX":
+                    addDomain("domain:\(value)")
+                case "DOMAIN-KEYWORD":
+                    addDomain("keyword:\(value)")
+                case "IP-CIDR", "IP-CIDR6":
+                    addCIDR(value)
+                default:
+                    break
+                }
+                continue
+            }
+
+            // Clash domain-behavior wildcard prefixes: `+.example.com`, `.example.com`
+            if line.hasPrefix("+.") {
+                let suffix = String(line.dropFirst(2))
+                if suffix.contains(".") { addDomain("domain:\(suffix)") }
+                continue
+            }
+            if line.hasPrefix(".") {
+                let suffix = String(line.dropFirst())
+                if suffix.contains(".") { addDomain("domain:\(suffix)") }
+                continue
+            }
+
+            // Already Xray-prefixed rules
+            if line.hasPrefix("domain:") || line.hasPrefix("full:") || line.hasPrefix("keyword:") || line.hasPrefix("geosite:") {
+                addDomain(line)
+                continue
+            }
+
+            // Plain IP / CIDR or plain domain / hosts line (`0.0.0.0 ad.example.com`)
+            if isValidIPOrCIDR(line) {
+                addCIDR(line)
+                continue
+            }
+
+            let tokens = line.split(whereSeparator: \.isWhitespace)
+            if tokens.count >= 2 && (tokens[0] == "0.0.0.0" || tokens[0] == "127.0.0.1") {
+                let host = String(tokens[1])
+                if host.contains(".") && host != "localhost" {
+                    addDomain("domain:\(host)")
+                }
+            } else if tokens.count == 1 && line.contains(".") && !line.contains("/") && !line.contains(":") {
+                addDomain("domain:\(line)")
+            }
+        }
+
+        return (domains, cidrs)
+    }
+
+    nonisolated private static func isValidIPOrCIDR(_ candidate: String) -> Bool {
+        let parts = candidate.split(separator: "/", maxSplits: 1)
+        let ipPart = String(parts[0])
+        var v4 = in_addr()
+        if inet_pton(AF_INET, ipPart, &v4) == 1 {
+            if parts.count == 2 {
+                guard let prefix = Int(parts[1]), (0...32).contains(prefix) else { return false }
+            }
+            return true
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, ipPart, &v6) == 1 {
+            if parts.count == 2 {
+                guard let prefix = Int(parts[1]), (0...128).contains(prefix) else { return false }
+            }
+            return true
+        }
+        return false
+    }
+
+    // MARK: - GeoIP / GeoSite Asset Downloader (SHA-256 + Protobuf Validated, Section 4.4)
+
+    func downloadGeoAssetsIfDue(maxAgeDays: Int = 7) async {
+        let clampedDays = max(1, maxAgeDays)
+        let maxAgeSeconds = TimeInterval(clampedDays) * 86_400
+        let fm = FileManager.default
+        let now = Date()
+
+        func needsUpdate(_ url: URL) -> Bool {
+            guard fm.fileExists(atPath: url.path),
+                  let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  let modDate = attrs[.modificationDate] as? Date,
+                  let size = (attrs[.size] as? NSNumber)?.int64Value,
+                  size >= Int64(Self.minGeoAssetBytes)
+            else {
+                return true
+            }
+            return now.timeIntervalSince(modDate) >= maxAgeSeconds
+        }
+
+        if needsUpdate(store.geoIPURL) || needsUpdate(store.geoSiteURL) {
+            _ = await downloadGeoAssets()
+        }
+    }
 
     @discardableResult
     func downloadGeoAssets() async -> Result<String, Error> {
@@ -849,6 +1383,7 @@ final class SubscriptionService: ObservableObject {
         store.ensureDirectories()
         let geoIPDest = store.geoIPURL
         let geoSiteDest = store.geoSiteURL
+        let tempDir = store.tempDirectory
         let userAgent = "XenZVPN/\(appVersion) (iOS; Xray \(Self.xrayCoreVersionString()))"
 
         let geoIPMirrors = [
@@ -867,18 +1402,22 @@ final class SubscriptionService: ObservableObject {
                 fileName: "geoip.dat",
                 mirrors: geoIPMirrors,
                 destinationURL: geoIPDest,
+                tempDirectory: tempDir,
+                requiredEntries: ["us", "cn", "private"],
                 userAgent: userAgent
             )
             let siteBytes = try await Self.downloadGeoFileAtomically(
                 fileName: "geosite.dat",
                 mirrors: geoSiteMirrors,
                 destinationURL: geoSiteDest,
+                tempDirectory: tempDir,
+                requiredEntries: ["google", "cn"],
                 userAgent: userAgent
             )
             geoAssetsUpdatedAt = Date()
             let ipMB = String(format: "%.1f", Double(ipBytes) / (1024.0 * 1024.0))
             let siteMB = String(format: "%.1f", Double(siteBytes) / (1024.0 * 1024.0))
-            let summary = "Updated geoip.dat (\(ipMB) MB) & geosite.dat (\(siteMB) MB)"
+            let summary = "Updated & verified geoip.dat (\(ipMB) MB) & geosite.dat (\(siteMB) MB)"
             showToast(summary)
             return .success(summary)
         } catch {
@@ -887,10 +1426,56 @@ final class SubscriptionService: ObservableObject {
         }
     }
 
+    nonisolated private static func fetchExpectedSHA256(
+        checksumURLString: String,
+        session: URLSession,
+        userAgent: String
+    ) async -> String? {
+        guard let url = URL(string: checksumURLString) else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8)
+        else {
+            return nil
+        }
+        let firstToken = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isWhitespace)
+            .first
+            .map { String($0).lowercased() } ?? ""
+        guard firstToken.count == 64,
+              firstToken.allSatisfy({ $0.isHexDigit })
+        else {
+            return nil
+        }
+        return firstToken
+    }
+
+    nonisolated private static func streamSHA256Hex(of fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        let chunkSize = 64 * 1024
+        while true {
+            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     nonisolated private static func downloadGeoFileAtomically(
         fileName: String,
         mirrors: [String],
         destinationURL: URL,
+        tempDirectory: URL,
+        requiredEntries: Set<String>,
         userAgent: String
     ) async throws -> Int64 {
         let config = URLSessionConfiguration.ephemeral
@@ -907,11 +1492,23 @@ final class SubscriptionService: ObservableObject {
         defer { downloadSession.finishTasksAndInvalidate() }
 
         var lastError: Error = NSError(domain: "GeoAssetDownloader", code: 1, userInfo: [
-            NSLocalizedDescriptionKey: "Failed to download \(fileName) from all mirrors.",
+            NSLocalizedDescriptionKey: "Failed to download and verify \(fileName) from all mirrors.",
         ])
 
         for mirror in mirrors {
             guard let url = URL(string: mirror) else { continue }
+            let checksumURL = mirror + ".sha256sum"
+            guard let expectedSHA256 = await fetchExpectedSHA256(
+                checksumURLString: checksumURL,
+                session: downloadSession,
+                userAgent: userAgent
+            ) else {
+                lastError = NSError(domain: "GeoAssetDownloader", code: 424, userInfo: [
+                    NSLocalizedDescriptionKey: "\(fileName): failed to fetch valid SHA-256 checksum from mirror.",
+                ])
+                continue
+            }
+
             var request = URLRequest(url: url, timeoutInterval: 45)
             request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -966,11 +1563,36 @@ final class SubscriptionService: ObservableObject {
                     }
                 }
 
+                // Stage into App Group tempDirectory, verify SHA-256 stream digest AND protobuf structure before atomic swap.
+                try fm.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+                let verifiedTempURL = tempDirectory.appendingPathComponent(".\(fileName).verify.\(UUID().uuidString)")
+                defer { try? fm.removeItem(at: verifiedTempURL) }
+                try fm.copyItem(at: tempURL, to: verifiedTempURL)
+
+                let actualSHA256 = try streamSHA256Hex(of: verifiedTempURL)
+                guard actualSHA256 == expectedSHA256 else {
+                    lastError = NSError(domain: "GeoAssetDownloader", code: 409, userInfo: [
+                        NSLocalizedDescriptionKey: "\(fileName) SHA-256 verification failed on mirror.",
+                    ])
+                    continue
+                }
+
+                guard SharedContainerStore.validateGeoDataFile(
+                    at: verifiedTempURL,
+                    minEntries: 5,
+                    requiredAnyOf: requiredEntries
+                ) else {
+                    lastError = NSError(domain: "GeoAssetDownloader", code: 422, userInfo: [
+                        NSLocalizedDescriptionKey: "\(fileName) failed protobuf structural validation.",
+                    ])
+                    continue
+                }
+
                 let parentDir = destinationURL.deletingLastPathComponent()
                 try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
                 let stagedURL = parentDir.appendingPathComponent(".\(fileName).tmp.\(UUID().uuidString)")
                 defer { try? fm.removeItem(at: stagedURL) }
-                try fm.copyItem(at: tempURL, to: stagedURL)
+                try fm.moveItem(at: verifiedTempURL, to: stagedURL)
 
                 if fm.fileExists(atPath: destinationURL.path) {
                     _ = try fm.replaceItemAt(destinationURL, withItemAt: stagedURL)
@@ -1254,6 +1876,7 @@ final class SubscriptionService: ObservableObject {
         case .manualURL: return "Subscription"
         case .manualText: return "Manual Import"
         case .file: return "Imported File"
+        case .shareExtension: return "Shared Import"
         }
     }
 

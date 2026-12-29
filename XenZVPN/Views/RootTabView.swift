@@ -4,6 +4,7 @@ import XenZCore
 
 struct RootTabView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var commandClient: TunnelCommandClient
@@ -12,15 +13,22 @@ struct RootTabView: View {
 
     @State private var hasAutoPromptedLock = false
     @State private var showPendingBackupRestore = false
+    @State private var showOnboarding = false
+    @State private var didOfferOnboardingThisLaunch = false
+    @State private var previousVPNStatus: NEVPNStatus = .disconnected
+
+    private var currentAccent: Color {
+        XenZTheme.accentColor(for: subscriptionService.settings.accentTheme)
+    }
 
     private var currentServerName: String {
         if subscriptionService.settings.autoSelectFastest {
             if !commandClient.autoSelectedNodeTag.isEmpty {
                 return "Auto → \(commandClient.autoSelectedNodeTag)"
             }
-            return "Auto (Fastest)"
+            return String(localized: "Auto (Fastest Server)")
         }
-        return subscriptionService.activeNode?.name ?? "XenZVPN"
+        return subscriptionService.activeNode?.displayName ?? "XenZVPN"
     }
 
     private var currentProtocolTag: String {
@@ -61,7 +69,7 @@ struct RootTabView: View {
                         Label("Settings", systemImage: "slider.horizontal.3")
                     }
             }
-            .tint(Color("AccentColor"))
+            .tint(currentAccent)
 
             if authManager.isLocked {
                 lockOverlay
@@ -69,23 +77,30 @@ struct RootTabView: View {
                     .zIndex(10)
             }
         }
+        .environment(\.xenZAccent, currentAccent)
         .onChange(of: vpnManager.status) { newStatus in
+            let wasConnected = previousVPNStatus == .connected
+            previousVPNStatus = newStatus
             commandClient.shouldAutoReconnect = (newStatus == .connected)
             if newStatus == .connected {
+                if !wasConnected {
+                    HapticsManager.connectSuccess()
+                }
                 commandClient.connect()
                 startFailover()
-                vpnManager.scheduleAutoVerifyIP(
-                    enabled: subscriptionService.settings.autoVerifyIP,
-                    delayMs: 800
-                )
+                vpnManager.scheduleAutoVerifyIP(delayMs: 400)
                 liveActivityManager.start(
                     serverName: currentServerName,
                     protocolTag: currentProtocolTag,
                     routingMode: subscriptionService.settings.routingMode,
                     connectedDate: vpnManager.connectedDate ?? Date(),
+                    accentTheme: subscriptionService.settings.accentTheme,
                     enabled: subscriptionService.settings.liveActivityEnabled
                 )
             } else if newStatus == .disconnected || newStatus == .invalid {
+                if wasConnected {
+                    HapticsManager.disconnect()
+                }
                 commandClient.disconnect()
                 vpnManager.stopFailoverMonitor()
                 liveActivityManager.end()
@@ -96,10 +111,14 @@ struct RootTabView: View {
             guard vpnManager.isConnected else { return }
             liveActivityManager.update(
                 serverName: currentServerName,
+                protocolTag: currentProtocolTag,
                 routingMode: subscriptionService.settings.routingMode,
+                connectedDate: vpnManager.connectedDate ?? Date(),
                 downlinkBps: telemetry.downlinkBps,
                 uplinkBps: telemetry.uplinkBps,
                 isConnected: true,
+                showLiveSpeeds: scenePhase == .active,
+                accentTheme: subscriptionService.settings.accentTheme,
                 enabled: subscriptionService.settings.liveActivityEnabled
             )
         }
@@ -110,22 +129,41 @@ struct RootTabView: View {
                     protocolTag: currentProtocolTag,
                     routingMode: subscriptionService.settings.routingMode,
                     connectedDate: vpnManager.connectedDate ?? Date(),
+                    accentTheme: subscriptionService.settings.accentTheme,
                     enabled: true
                 )
             } else {
                 liveActivityManager.end()
             }
         }
-        .onChange(of: subscriptionService.activeNodeID) { _ in syncWidget() }
-        .onChange(of: subscriptionService.settings.routingMode) { _ in syncWidget() }
-        .onChange(of: subscriptionService.settings.autoSelectFastest) { _ in syncWidget() }
+        .onChange(of: subscriptionService.settings.hapticFeedbackEnabled) { enabled in
+            HapticsManager.isEnabled = enabled
+        }
+        .onChange(of: subscriptionService.activeNodeID) { _ in
+            syncWidget()
+            pushLiveActivityMetadataIfConnected()
+        }
+        .onChange(of: subscriptionService.settings.routingMode) { _ in
+            syncWidget()
+            pushLiveActivityMetadataIfConnected()
+        }
+        .onChange(of: subscriptionService.settings.autoSelectFastest) { _ in
+            syncWidget()
+            pushLiveActivityMetadataIfConnected()
+        }
+        .onChange(of: subscriptionService.settings.accentTheme) { _ in
+            syncWidget()
+            pushLiveActivityMetadataIfConnected()
+        }
+        .onChange(of: subscriptionService.settings.appearanceMode) { _ in
+            syncWidget()
+        }
         .onChange(of: commandClient.autoSelectedNodeTag) { newTag in
             syncWidget()
+            pushLiveActivityMetadataIfConnected()
             if vpnManager.isConnected && !newTag.isEmpty {
-                vpnManager.scheduleAutoVerifyIP(
-                    enabled: subscriptionService.settings.autoVerifyIP,
-                    delayMs: 800
-                )
+                vpnManager.clearIPInfo()
+                vpnManager.scheduleAutoVerifyIP(delayMs: 400, force: true)
             }
         }
         .onChange(of: authManager.isLocked) { locked in
@@ -134,8 +172,12 @@ struct RootTabView: View {
                 if scenePhase == .active {
                     promptUnlockIfNeeded()
                 }
-            } else if subscriptionService.pendingBackupImportData != nil {
-                showPendingBackupRestore = true
+            } else {
+                if subscriptionService.pendingBackupImportData != nil {
+                    showPendingBackupRestore = true
+                }
+                offerOnboardingIfNeeded()
+                consumePendingShareImportIfNeeded()
             }
         }
         .onChange(of: subscriptionService.pendingBackupImportData) { incoming in
@@ -147,20 +189,38 @@ struct RootTabView: View {
             switch newPhase {
             case .background:
                 commandClient.pauseForBackground()
+                if vpnManager.isConnected {
+                    liveActivityManager.markBackgrounded(
+                        serverName: currentServerName,
+                        protocolTag: currentProtocolTag,
+                        routingMode: subscriptionService.settings.routingMode,
+                        connectedDate: vpnManager.connectedDate ?? Date(),
+                        accentTheme: subscriptionService.settings.accentTheme,
+                        enabled: subscriptionService.settings.liveActivityEnabled
+                    )
+                }
                 hasAutoPromptedLock = false
                 authManager.lockIfNeeded(appLockEnabled: subscriptionService.settings.appLockEnabled)
             case .active:
                 promptUnlockIfNeeded()
+                consumePendingShareImportIfNeeded()
                 Task { @MainActor in
                     await vpnManager.refreshStatus()
                     commandClient.shouldAutoReconnect = vpnManager.isConnected
                     if vpnManager.isConnected {
                         commandClient.reconnect()
-                        if vpnManager.ipInfo == nil {
-                            vpnManager.scheduleAutoVerifyIP(
-                                enabled: subscriptionService.settings.autoVerifyIP,
-                                delayMs: 800
-                            )
+                        vpnManager.reverifyIPOnForegroundIfNeeded(delayMs: 400)
+                        liveActivityManager.reconcileForeground(
+                            isConnected: true,
+                            serverName: currentServerName,
+                            protocolTag: currentProtocolTag,
+                            routingMode: subscriptionService.settings.routingMode,
+                            connectedDate: vpnManager.connectedDate ?? Date(),
+                            accentTheme: subscriptionService.settings.accentTheme,
+                            enabled: subscriptionService.settings.liveActivityEnabled
+                        )
+                        if subscriptionService.settings.captivePortalBypassEnabled {
+                            await vpnManager.checkCaptivePortal()
                         }
                     } else {
                         commandClient.disconnect()
@@ -173,43 +233,53 @@ struct RootTabView: View {
             }
         }
         .onAppear {
+            previousVPNStatus = vpnManager.status
+            HapticsManager.isEnabled = subscriptionService.settings.hapticFeedbackEnabled
+            let managerRef = vpnManager
+            commandClient.onAuthFailure = { [weak managerRef] in
+                guard let managerRef else { return false }
+                return await managerRef.resyncIPCSecretFromProfile()
+            }
             commandClient.shouldAutoReconnect = (vpnManager.status == .connected)
             if vpnManager.status == .connected {
                 commandClient.connect()
                 startFailover()
-                if vpnManager.ipInfo == nil {
-                    vpnManager.scheduleAutoVerifyIP(
-                        enabled: subscriptionService.settings.autoVerifyIP,
-                        delayMs: 800
-                    )
-                }
-                liveActivityManager.start(
+                vpnManager.reverifyIPOnForegroundIfNeeded(delayMs: 400)
+                liveActivityManager.reconcileForeground(
+                    isConnected: true,
                     serverName: currentServerName,
                     protocolTag: currentProtocolTag,
                     routingMode: subscriptionService.settings.routingMode,
                     connectedDate: vpnManager.connectedDate ?? Date(),
+                    accentTheme: subscriptionService.settings.accentTheme,
                     enabled: subscriptionService.settings.liveActivityEnabled
                 )
             } else {
                 liveActivityManager.end()
             }
             syncWidget()
+            consumePendingShareImportIfNeeded()
             if authManager.isLocked {
                 promptUnlockIfNeeded()
+            } else {
+                offerOnboardingIfNeeded()
             }
         }
         .sheet(isPresented: $showPendingBackupRestore) {
             BackupRestoreSheet()
         }
+        .fullScreenCover(isPresented: $showOnboarding) {
+            OnboardingView()
+        }
         .overlay(alignment: .top) {
             if let toast = subscriptionService.toastMessage {
                 Text(toast)
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(XenZTheme.textPrimary)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
                     .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(Color.cyan.opacity(0.45), lineWidth: 1))
+                    .overlay(Capsule().stroke(currentAccent.opacity(0.45), lineWidth: 1))
                     .shadow(radius: 10)
                     .padding(.top, 12)
                     .transition(.move(edge: .top).combined(with: .opacity))
@@ -217,6 +287,51 @@ struct RootTabView: View {
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.8), value: subscriptionService.toastMessage)
         .animation(.easeInOut(duration: 0.2), value: authManager.isLocked)
+    }
+
+    private func offerOnboardingIfNeeded() {
+        guard !didOfferOnboardingThisLaunch,
+              !authManager.isLocked,
+              !subscriptionService.settings.hasCompletedOnboarding,
+              subscriptionService.allNodes.isEmpty
+        else {
+            return
+        }
+        didOfferOnboardingThisLaunch = true
+        showOnboarding = true
+    }
+
+    private func consumePendingShareImportIfNeeded() {
+        guard !authManager.isLocked else { return }
+        guard let pending = SharedContainerStore.shared.consumePendingShareImport() else { return }
+        let trimmed = pending.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        Task { @MainActor in
+            do {
+                try await subscriptionService.importUniversalInput(trimmed, customName: nil, source: .shareExtension)
+                HapticsManager.connectSuccess()
+            } catch {
+                subscriptionService.showToast(error.localizedDescription)
+                HapticsManager.error()
+            }
+        }
+    }
+
+    private func pushLiveActivityMetadataIfConnected() {
+        guard vpnManager.isConnected else { return }
+        liveActivityManager.update(
+            serverName: currentServerName,
+            protocolTag: currentProtocolTag,
+            routingMode: subscriptionService.settings.routingMode,
+            connectedDate: vpnManager.connectedDate ?? Date(),
+            downlinkBps: commandClient.telemetryStore.downlinkBps,
+            uplinkBps: commandClient.telemetryStore.uplinkBps,
+            isConnected: true,
+            showLiveSpeeds: scenePhase == .active,
+            accentTheme: subscriptionService.settings.accentTheme,
+            enabled: subscriptionService.settings.liveActivityEnabled,
+            force: true
+        )
     }
 
     private func promptUnlockIfNeeded() {
@@ -229,17 +344,27 @@ struct RootTabView: View {
         ZStack {
             XenZTheme.background.ignoresSafeArea()
             VStack(spacing: 18) {
+                Image("AppLogo")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 72, height: 72)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .shadow(color: currentAccent.opacity(0.35), radius: 14)
+
                 Image(systemName: authManager.biometryIcon)
-                    .font(.system(size: 54))
-                    .foregroundStyle(XenZTheme.cyan)
+                    .font(.system(size: 36))
+                    .foregroundStyle(currentAccent)
+
                 Text("XenZVPN Locked")
                     .font(.title2.weight(.bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(XenZTheme.textPrimary)
+
                 Text("Authenticate with \(authManager.biometryDisplayName) to continue.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
+
                 if let err = authManager.lastError {
                     Text(err)
                         .font(.caption)
@@ -247,15 +372,16 @@ struct RootTabView: View {
                         .padding(.horizontal, 24)
                         .multilineTextAlignment(.center)
                 }
+
                 Button {
                     Task { await authManager.unlock() }
                 } label: {
                     Label("Unlock", systemImage: authManager.biometryIcon)
                         .font(.headline)
-                        .foregroundStyle(.black)
+                        .foregroundStyle(XenZTheme.onAccent)
                         .padding(.horizontal, 28)
                         .padding(.vertical, 12)
-                        .background(XenZTheme.cyan, in: Capsule())
+                        .background(currentAccent, in: Capsule())
                 }
             }
         }
@@ -271,6 +397,7 @@ struct RootTabView: View {
                 if let match = subscriptionService.activeNodesForConfig.first(where: { $0.id == newNodeID }) {
                     subscriptionService.selectNode(match)
                 }
+                HapticsManager.nodeSwitched()
                 subscriptionService.showToast("Failover: \(oldName) → \(newName)")
             }
         )
@@ -281,17 +408,9 @@ struct RootTabView: View {
             activeServerName: currentServerName,
             activeProtocol: currentProtocolTag,
             routingMode: subscriptionService.settings.routingMode,
-            quotaSummary: currentQuotaSummary
+            quotaSummary: currentQuotaSummary,
+            appearanceMode: subscriptionService.settings.appearanceMode,
+            accentTheme: subscriptionService.settings.accentTheme
         )
     }
-}
-
-enum XenZTheme {
-    static let background = Color(red: 0.043, green: 0.067, blue: 0.125)
-    static let card = Color(red: 0.075, green: 0.114, blue: 0.196)
-    static let cardBorder = Color(red: 0.16, green: 0.27, blue: 0.42).opacity(0.6)
-    static let cyan = Color(red: 0.145, green: 0.788, blue: 0.973)
-    static let emerald = Color(red: 0.16, green: 0.86, blue: 0.59)
-    static let amber = Color(red: 0.98, green: 0.74, blue: 0.22)
-    static let rose = Color(red: 0.96, green: 0.33, blue: 0.44)
 }

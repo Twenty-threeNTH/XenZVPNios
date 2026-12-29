@@ -1,0 +1,27 @@
+import Foundation
+import UIKit
+import UniformTypeIdentifiers
+
+/// Privacy-hardened pasteboard helper (v2.1.0, Section 4.7).
+/// Copies credentials, share URIs, and unredacted configs as local-only items
+/// (blocking Handoff / Universal Clipboard sync) with automatic iOS expiration.
+@MainActor
+enum ClipboardPrivacyHelper {
+    static let defaultSensitiveExpiration: TimeInterval = 60
+
+    static func copySensitive(_ value: String, expireAfter seconds: TimeInterval = defaultSensitiveExpiration) {
+        let clampedSeconds = max(10, min(600, seconds))
+        let item: [String: Any] = [
+            UTType.plainText.identifier: value,
+        ]
+        let options: [UIPasteboard.OptionsKey: Any] = [
+            .localOnly: true,
+            .expirationDate: Date().addingTimeInterval(clampedSeconds),
+        ]
+        UIPasteboard.general.setItems([item], options: options)
+    }
+
+    static func copyPlain(_ value: String) {
+        UIPasteboard.general.string = value
+    }
+}

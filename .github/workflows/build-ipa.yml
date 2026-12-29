@@ -75,13 +75,19 @@ jobs:
         uses: actions/cache@v4
         with:
           path: Frameworks/LibXray.xcframework
-          key: libxray-v26.12.22-ios-arm64-xcode263-go127-${{ hashFiles('GoXrayBridge/**', 'Scripts/build_libxray.sh', 'Scripts/go_ios_cpu_features.patch') }}
+          key: libxray-v26.12.22-ios-arm64-v21-go127-${{ hashFiles('GoXrayBridge/**', 'Scripts/build_libxray.sh', 'Scripts/go_ios_cpu_features.patch') }}
 
       - name: Build LibXray.xcframework
         if: steps.cache-libxray.outputs.cache-hit != 'true'
+        env:
+          STRICT_CPU_PATCH: "1"
         run: |
           chmod +x Scripts/build_libxray.sh
           ./Scripts/build_libxray.sh
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate
 
       - name: Package XenZVPN.ipa
         env:

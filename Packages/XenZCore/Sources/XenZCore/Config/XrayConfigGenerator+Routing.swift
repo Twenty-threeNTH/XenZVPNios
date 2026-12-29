@@ -67,6 +67,15 @@ extension XrayConfigGenerator {
             ])
         }
 
+        // 4b. IPv6 leak block when IPv6 tunnel is disabled (active in both Rule and Global modes)
+        if !settings.enableIPv6 && settings.blockIPv6Leaks {
+            rules.append([
+                "ruleTag": "block-ipv6-leak",
+                "ip": ["::/0"],
+                "outboundTag": "block",
+            ])
+        }
+
         // 5. Custom block rules
         for (index, rule) in enabledCustomRules.enumerated() where rule.action == .block {
             if let built = buildCustomRoutingRule(
@@ -77,6 +86,30 @@ extension XrayConfigGenerator {
             ) {
                 rules.append(built)
             }
+        }
+
+        // 5b. Per-service group block overrides (active in both Rule and Global modes)
+        for group in ServiceRoutingGroup.allCases {
+            guard settings.serviceRoutingOverrides[group.rawValue] == .block else { continue }
+            let domains = deduplicated(group.domains.compactMap { formatXrayDomainSuffix($0) })
+            if !domains.isEmpty {
+                rules.append([
+                    "ruleTag": "service-\(group.rawValue)-block",
+                    "domain": domains,
+                    "outboundTag": "block",
+                ])
+            }
+        }
+
+        // 5c. Remote rule-set block subscriptions (active in both Rule and Global modes)
+        for (index, ruleSet) in settings.remoteRuleSets.enumerated() where ruleSet.enabled && ruleSet.action == .block {
+            rules.append(contentsOf: buildRemoteRuleSetRules(
+                ruleSet,
+                index: index,
+                activeNodeTag: activeNodeTag,
+                useBalancer: useBalancer,
+                geoAssets: geoAssets
+            ))
         }
 
         // 6. Speedtest / Apple Mensura allowlist (before AdBlock)
@@ -103,7 +136,7 @@ extension XrayConfigGenerator {
             ])
         }
 
-        // 8. Apple Software Update, System Services, and APNs bypass (active in both Rule and Global modes)
+        // 8. Apple Software Update, System Services, and APNs Push Fast-Lane bypass (active in both Rule and Global modes)
         if settings.bypassAPNs {
             rules.append([
                 "ruleTag": "apple-ota-apns",
@@ -111,14 +144,23 @@ extension XrayConfigGenerator {
                 "outboundTag": "direct",
             ])
             rules.append([
-                "ruleTag": "apns-5223",
+                "ruleTag": "apns-ports",
                 "network": "tcp",
-                "port": "5223",
+                "port": "2197,5223",
+                "outboundTag": "direct",
+            ])
+            var apnsIPs = appleAPNsIPv4CIDRs
+            if settings.enableIPv6 {
+                apnsIPs.append(contentsOf: appleAPNsIPv6CIDRs)
+            }
+            rules.append([
+                "ruleTag": "apns-ip",
+                "ip": apnsIPs,
                 "outboundTag": "direct",
             ])
         }
 
-        // 9. Rule-mode split tunneling (custom direct/proxy rules, offline LAN CIDRs, custom bypass, regional bypass)
+        // 9. Rule-mode split tunneling (custom direct/proxy rules, service groups, remote rule-sets, offline LAN CIDRs, custom bypass, regional bypass)
         if settings.routingMode == .rule {
             for (index, rule) in enabledCustomRules.enumerated() where rule.action != .block {
                 let prefix = rule.action == .direct ? "custom-direct" : "custom-proxy"
@@ -130,6 +172,36 @@ extension XrayConfigGenerator {
                 ) {
                     rules.append(built)
                 }
+            }
+
+            for group in ServiceRoutingGroup.allCases {
+                guard let action = settings.serviceRoutingOverrides[group.rawValue],
+                      action == .direct || action == .proxy
+                else {
+                    continue
+                }
+                let domains = deduplicated(group.domains.compactMap { formatXrayDomainSuffix($0) })
+                guard !domains.isEmpty else { continue }
+                var entry: [String: Any] = [
+                    "ruleTag": "service-\(group.rawValue)-\(action.rawValue)",
+                    "domain": domains,
+                ]
+                if action == .direct {
+                    entry["outboundTag"] = "direct"
+                } else {
+                    applyProxyTarget(to: &entry)
+                }
+                rules.append(entry)
+            }
+
+            for (index, ruleSet) in settings.remoteRuleSets.enumerated() where ruleSet.enabled && ruleSet.action != .block {
+                rules.append(contentsOf: buildRemoteRuleSetRules(
+                    ruleSet,
+                    index: index,
+                    activeNodeTag: activeNodeTag,
+                    useBalancer: useBalancer,
+                    geoAssets: geoAssets
+                ))
             }
 
             if settings.bypassLAN {
@@ -213,6 +285,55 @@ extension XrayConfigGenerator {
         return routing
     }
 
+    private static func buildRemoteRuleSetRules(
+        _ ruleSet: RemoteRuleSet,
+        index: Int,
+        activeNodeTag: String,
+        useBalancer: Bool,
+        geoAssets: GeoAssetAvailability
+    ) -> [[String: Any]] {
+        let domains = deduplicated(ruleSet.cachedDomains.compactMap {
+            formatCachedRuleDomain($0, geoAssets: geoAssets)
+        })
+        let cidrs = deduplicated(ruleSet.cachedCIDRs.compactMap { validatedCIDR($0) })
+        let baseTag = "ruleset-\(index)-\(ruleSet.action.rawValue)"
+
+        func attachAction(to entry: inout [String: Any]) {
+            switch ruleSet.action {
+            case .block:
+                entry["outboundTag"] = "block"
+            case .direct:
+                entry["outboundTag"] = "direct"
+            case .proxy:
+                if useBalancer {
+                    entry["balancerTag"] = "proxy"
+                } else {
+                    entry["outboundTag"] = activeNodeTag
+                }
+            }
+        }
+
+        // Emit separate domain and IP rules because combining domain + ip in one Xray rule acts as logical AND.
+        var emitted: [[String: Any]] = []
+        if !domains.isEmpty {
+            var domainRule: [String: Any] = [
+                "ruleTag": baseTag,
+                "domain": domains,
+            ]
+            attachAction(to: &domainRule)
+            emitted.append(domainRule)
+        }
+        if !cidrs.isEmpty {
+            var ipRule: [String: Any] = [
+                "ruleTag": domains.isEmpty ? baseTag : "\(baseTag)-ip",
+                "ip": cidrs,
+            ]
+            attachAction(to: &ipRule)
+            emitted.append(ipRule)
+        }
+        return emitted
+    }
+
     private static func buildCustomRoutingRule(
         _ rule: CustomRoutingRule,
         ruleTag: String,
@@ -253,6 +374,22 @@ extension XrayConfigGenerator {
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
         guard !cleaned.isEmpty else { return nil }
         return "domain:\(cleaned)"
+    }
+
+    internal static func formatCachedRuleDomain(_ raw: String, geoAssets: GeoAssetAvailability) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("geosite:") {
+            let payload = String(trimmed.dropFirst("geosite:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (geoAssets.hasGeoSite && !payload.isEmpty) ? "geosite:\(payload)" : nil
+        }
+        for prefix in ["full:", "domain:", "keyword:", "regexp:"] {
+            if trimmed.hasPrefix(prefix) {
+                let payload = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                return payload.isEmpty ? nil : "\(prefix)\(payload)"
+            }
+        }
+        return formatXrayDomainSuffix(trimmed)
     }
 
     internal static func formatXrayDomainRule(matchType: CustomRuleMatchType, value: String) -> String? {

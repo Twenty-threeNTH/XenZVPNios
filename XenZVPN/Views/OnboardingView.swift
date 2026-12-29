@@ -1,0 +1,640 @@
+import NetworkExtension
+import SwiftUI
+import UIKit
+import XenZCore
+
+struct OnboardingView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.xenZAccent) private var accent
+    @EnvironmentObject private var subscriptionService: SubscriptionService
+    @EnvironmentObject private var vpnManager: VPNConnectionManager
+
+    @State private var currentStep = 0
+    @State private var importLink = ""
+    @State private var isWorkingStep1 = false
+    @State private var step1Error: String?
+    @State private var showQRScanner = false
+
+    @State private var isInstallingProfile = false
+    @State private var profileStatusMessage: String?
+    @State private var profileError: String?
+
+    private var hasAnyServer: Bool {
+        !subscriptionService.allNodes.isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                stepProgressBar
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
+                    .padding(.bottom, 8)
+
+                ScrollView {
+                    VStack(spacing: 22) {
+                        brandHeader
+                        switch currentStep {
+                        case 0:
+                            step1ImportCard
+                        case 1:
+                            step2PermissionCard
+                        default:
+                            step3ConnectVerifyCard
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                }
+
+                footerNavigationBar
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 14)
+                    .background(XenZTheme.card.opacity(0.92))
+                    .overlay(alignment: .top) {
+                        Divider().overlay(XenZTheme.cardBorder)
+                    }
+            }
+            .background(
+                LinearGradient(
+                    colors: [XenZTheme.background, XenZTheme.backgroundSecondary],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
+            )
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Text(stepCounterLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Skip") {
+                        completeOnboarding()
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(String(localized: "Skip"))
+                }
+            }
+            .sheet(isPresented: $showQRScanner) {
+                QRScannerSheet { code in
+                    importScannedCode(code)
+                }
+            }
+            .onChange(of: vpnManager.status) { newStatus in
+                if newStatus == .connected {
+                    vpnManager.scheduleAutoVerifyIP(delayMs: 400)
+                }
+            }
+        }
+        .interactiveDismissDisabled(false)
+    }
+
+    private var stepCounterLabel: String {
+        switch currentStep {
+        case 0: return String(localized: "Step 1 of 3")
+        case 1: return String(localized: "Step 2 of 3")
+        default: return String(localized: "Step 3 of 3")
+        }
+    }
+
+    private var stepProgressBar: some View {
+        HStack(spacing: 8) {
+            ForEach(0..<3, id: \.self) { idx in
+                Capsule()
+                    .fill(idx <= currentStep ? accent : XenZTheme.cardBorder.opacity(0.55))
+                    .frame(height: 5)
+                    .animation(.easeInOut(duration: 0.25), value: currentStep)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(stepCounterLabel)
+    }
+
+    private var brandHeader: some View {
+        VStack(spacing: 12) {
+            Image("AppLogo")
+                .resizable()
+                .scaledToFit()
+                .frame(width: 82, height: 82)
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .shadow(color: accent.opacity(0.4), radius: 16)
+                .accessibilityHidden(true)
+
+            Text(stepTitle)
+                .font(.title2.weight(.bold))
+                .foregroundStyle(XenZTheme.textPrimary)
+                .multilineTextAlignment(.center)
+
+            Text(stepSubtitle)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 8)
+        }
+        .padding(.top, 4)
+    }
+
+    private var stepTitle: LocalizedStringKey {
+        switch currentStep {
+        case 0: return "Add Your First Server"
+        case 1: return "Grant VPN Permission"
+        default: return "Connect & Verify Exit IP"
+        }
+    }
+
+    private var stepSubtitle: LocalizedStringKey {
+        switch currentStep {
+        case 0:
+            return "Import a subscription link, scan a QR code, or start right away with free Cloudflare WARP."
+        case 1:
+            return "Allow iOS to install the XenZVPN encrypted tunnel profile. Your traffic stays private and encrypted end-to-end."
+        default:
+            return "Launch Xray-core and automatically verify your protected public IP address and exit region."
+        }
+    }
+
+    // MARK: - Step 1: Import Link / QR / Cloudflare WARP
+
+    private var step1ImportCard: some View {
+        VStack(spacing: 14) {
+            if hasAnyServer {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(XenZTheme.emerald)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(subscriptionService.activeNode?.name ?? String(localized: "Server Ready"))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                            .lineLimit(1)
+                        Text("\(subscriptionService.allNodes.count) server(s) imported")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(14)
+                .background(XenZTheme.emerald.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(XenZTheme.emerald.opacity(0.4), lineWidth: 1))
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Import Link / Subscription")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                TextField("https://…, vless://, happ://, warp://", text: $importLink)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .padding(12)
+                    .background(XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(XenZTheme.cardBorder, lineWidth: 1))
+
+                HStack(spacing: 10) {
+                    Button {
+                        importTypedLink()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isWorkingStep1 {
+                                ProgressView().tint(XenZTheme.onAccent)
+                            } else {
+                                Image(systemName: "link.badge.plus")
+                            }
+                            Text("Import")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundStyle(XenZTheme.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(accent, in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    .disabled(isWorkingStep1 || importLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Button {
+                        importFromClipboard()
+                    } label: {
+                        Label("Paste", systemImage: "doc.on.clipboard")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .background(XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.cardBorder, lineWidth: 1))
+                    }
+                    .disabled(isWorkingStep1)
+                }
+            }
+            .padding(16)
+            .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+
+            HStack(spacing: 12) {
+                Button {
+                    showQRScanner = true
+                } label: {
+                    VStack(spacing: 8) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.title2)
+                            .foregroundStyle(accent)
+                        Text("Scan QR Code")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+                    .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(isWorkingStep1)
+
+                Button {
+                    setupFreeCloudflareWARP()
+                } label: {
+                    VStack(spacing: 8) {
+                        if isWorkingStep1 {
+                            ProgressView().tint(XenZTheme.emerald)
+                        } else {
+                            Image(systemName: "cloud.bolt.fill")
+                                .font(.title2)
+                                .foregroundStyle(XenZTheme.emerald)
+                        }
+                        Text("One-Tap Free Cloudflare WARP")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+                    .padding(.horizontal, 6)
+                    .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.emerald.opacity(0.4), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(isWorkingStep1)
+            }
+
+            if let step1Error {
+                Text(step1Error)
+                    .font(.caption)
+                    .foregroundStyle(XenZTheme.rose)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(XenZTheme.rose.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+    }
+
+    // MARK: - Step 2: Grant iOS VPN Permission
+
+    private var step2PermissionCard: some View {
+        VStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                permissionPoint(
+                    icon: "lock.shield.fill",
+                    color: accent,
+                    title: "Local On-Device Tunnel",
+                    detail: "XenZVPN runs Xray-core directly on your iPhone. No third-party account or tracking is required."
+                )
+                Divider().overlay(XenZTheme.cardBorder)
+                permissionPoint(
+                    icon: "bell.badge.fill",
+                    color: XenZTheme.emerald,
+                    title: "Instant Push Notifications",
+                    detail: "Apple Push (APNs) stays on a dedicated direct fast-lane so messages arrive without delay."
+                )
+                Divider().overlay(XenZTheme.cardBorder)
+                permissionPoint(
+                    icon: "hand.raised.fill",
+                    color: XenZTheme.amber,
+                    title: "Tap \"Allow\" on iOS Prompt",
+                    detail: "iOS will ask for Face ID or your passcode once to register the XenZVPN Network Extension."
+                )
+            }
+            .padding(16)
+            .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+
+            if vpnManager.hasInstalledProfile {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.title3)
+                        .foregroundStyle(XenZTheme.emerald)
+                    Text(profileStatusMessage ?? String(localized: "VPN Profile Installed"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Spacer()
+                }
+                .padding(14)
+                .background(XenZTheme.emerald.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(XenZTheme.emerald.opacity(0.4), lineWidth: 1))
+            }
+
+            Button {
+                installVPNProfile()
+            } label: {
+                HStack(spacing: 8) {
+                    if isInstallingProfile {
+                        ProgressView().tint(XenZTheme.onAccent)
+                    } else {
+                        Image(systemName: vpnManager.hasInstalledProfile ? "checkmark.shield.fill" : "plus.app.fill")
+                    }
+                    Text(vpnManager.hasInstalledProfile ? "VPN Profile Installed" : "Install VPN Profile")
+                        .font(.headline)
+                }
+                .foregroundStyle(XenZTheme.onAccent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .background(vpnManager.hasInstalledProfile ? XenZTheme.emerald : accent, in: RoundedRectangle(cornerRadius: 14))
+            }
+            .disabled(isInstallingProfile)
+
+            if let profileError {
+                Text(profileError)
+                    .font(.caption)
+                    .foregroundStyle(XenZTheme.rose)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(XenZTheme.rose.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+    }
+
+    private func permissionPoint(icon: String, color: Color, title: LocalizedStringKey, detail: LocalizedStringKey) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.title3)
+                .foregroundStyle(color)
+                .frame(width: 28)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(XenZTheme.textPrimary)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: - Step 3: Connect & Verify Exit IP
+
+    private var step3ConnectVerifyCard: some View {
+        VStack(spacing: 16) {
+            if let activeNode = subscriptionService.activeNode {
+                HStack(spacing: 12) {
+                    Image(systemName: "server.rack")
+                        .font(.title3)
+                        .foregroundStyle(accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(activeNode.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                            .lineLimit(1)
+                        Text("\(activeNode.protocol.displayName) • \(activeNode.endpointDescription)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+                .padding(14)
+                .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(XenZTheme.cardBorder, lineWidth: 1))
+            }
+
+            Button {
+                connectOrDisconnect()
+            } label: {
+                HStack(spacing: 10) {
+                    if vpnManager.isBusy || vpnManager.isTransitioning {
+                        ProgressView().tint(XenZTheme.onAccent)
+                    } else {
+                        Image(systemName: vpnManager.isConnected ? "checkmark.shield.fill" : "power")
+                            .font(.title3.weight(.semibold))
+                    }
+                    Text(vpnManager.isConnected ? "Connected" : (vpnManager.isTransitioning ? "Connecting…" : "Connect Now"))
+                        .font(.headline)
+                }
+                .foregroundStyle(XenZTheme.onAccent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 15)
+                .background(
+                    vpnManager.isConnected
+                        ? XenZTheme.emerald
+                        : (vpnManager.isTransitioning ? XenZTheme.amber : accent),
+                    in: RoundedRectangle(cornerRadius: 16)
+                )
+            }
+            .disabled(vpnManager.isBusy || !hasAnyServer)
+
+            if let stage = vpnManager.stageText {
+                Text(stage)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(XenZTheme.amber)
+            }
+
+            if let err = vpnManager.lastError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(XenZTheme.rose)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(XenZTheme.rose.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+            }
+
+            if vpnManager.isConnected {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("Exit Location", systemImage: "network.badge.shield.half.filled")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                        Spacer()
+                        if vpnManager.isCheckingIP {
+                            ProgressView().tint(accent)
+                        } else {
+                            Button("Refresh") {
+                                Task { await vpnManager.checkExternalIP(force: true) }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accent)
+                        }
+                    }
+
+                    if let info = vpnManager.ipInfo, !info.isError {
+                        Text(info.country.isEmpty ? info.ip : "\(info.ip) • \(info.country)")
+                            .font(.subheadline.monospaced().weight(.semibold))
+                            .foregroundStyle(XenZTheme.emerald)
+                        if !info.isp.isEmpty {
+                            Text(info.isp)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if let info = vpnManager.ipInfo, info.isError {
+                        Text(info.isp.isEmpty ? String(localized: "Exit IP Unverified") : info.isp)
+                            .font(.caption)
+                            .foregroundStyle(XenZTheme.amber)
+                    } else {
+                        Text("Verifying Exit IP…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(14)
+                .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(XenZTheme.emerald.opacity(0.4), lineWidth: 1))
+            }
+        }
+    }
+
+    // MARK: - Footer Navigation
+
+    private var footerNavigationBar: some View {
+        HStack(spacing: 12) {
+            if currentStep > 0 {
+                Button {
+                    withAnimation { currentStep -= 1 }
+                } label: {
+                    Text("Back")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(XenZTheme.textPrimary)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 13)
+                        .background(XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 14))
+                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(XenZTheme.cardBorder, lineWidth: 1))
+                }
+            }
+
+            Button {
+                if currentStep < 2 {
+                    withAnimation { currentStep += 1 }
+                } else {
+                    completeOnboarding()
+                }
+            } label: {
+                Text(currentStep < 2 ? "Continue" : "Finish Setup")
+                    .font(.headline)
+                    .foregroundStyle(XenZTheme.onAccent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(accent, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func completeOnboarding() {
+        subscriptionService.updateSettings { $0.hasCompletedOnboarding = true }
+        dismiss()
+    }
+
+    private func importTypedLink() {
+        let trimmed = importLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isWorkingStep1 else { return }
+        isWorkingStep1 = true
+        step1Error = nil
+        Task {
+            defer { isWorkingStep1 = false }
+            do {
+                try await subscriptionService.importUniversalInput(trimmed, customName: nil, source: .manualURL)
+                importLink = ""
+                withAnimation { currentStep = 1 }
+            } catch {
+                step1Error = error.localizedDescription
+            }
+        }
+    }
+
+    private func importFromClipboard() {
+        guard let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+            step1Error = String(localized: "Clipboard is empty.")
+            return
+        }
+        isWorkingStep1 = true
+        step1Error = nil
+        Task {
+            defer { isWorkingStep1 = false }
+            do {
+                try await subscriptionService.importUniversalInput(text, customName: nil, source: .clipboard)
+                withAnimation { currentStep = 1 }
+            } catch {
+                step1Error = error.localizedDescription
+            }
+        }
+    }
+
+    private func importScannedCode(_ code: String) {
+        isWorkingStep1 = true
+        step1Error = nil
+        Task {
+            defer { isWorkingStep1 = false }
+            do {
+                try await subscriptionService.importUniversalInput(code, customName: nil, source: .qrCode)
+                withAnimation { currentStep = 1 }
+            } catch {
+                step1Error = error.localizedDescription
+            }
+        }
+    }
+
+    private func setupFreeCloudflareWARP() {
+        guard !isWorkingStep1 else { return }
+        isWorkingStep1 = true
+        step1Error = nil
+        Task {
+            defer { isWorkingStep1 = false }
+            do {
+                let creds = try await WARPRegistrationService.shared.loadOrRegisterAccount(forceNew: false)
+                let node = WARPRegistrationService.shared.makeNode(
+                    from: creds,
+                    endpoint: WARPRegistrationService.defaultEndpointHost,
+                    port: WARPRegistrationService.defaultEndpointPort,
+                    name: creds.isWarpPlus ? "Cloudflare WARP+" : "Cloudflare WARP"
+                )
+                subscriptionService.addManualNode(node)
+                withAnimation { currentStep = 1 }
+            } catch {
+                step1Error = error.localizedDescription
+            }
+        }
+    }
+
+    private func installVPNProfile() {
+        guard !isInstallingProfile else { return }
+        isInstallingProfile = true
+        profileError = nil
+        Task {
+            defer { isInstallingProfile = false }
+            let result = await vpnManager.installOrRepairProfile(settings: subscriptionService.settings)
+            switch result {
+            case .success(let message):
+                profileStatusMessage = message
+                withAnimation { currentStep = 2 }
+            case .failure(let error):
+                profileError = error.localizedDescription
+            }
+        }
+    }
+
+    private func connectOrDisconnect() {
+        if vpnManager.isConnected || vpnManager.isTransitioning {
+            vpnManager.disconnect()
+            return
+        }
+        Task {
+            await vpnManager.connect(
+                nodes: subscriptionService.activeNodesForConfig,
+                activeNodeID: subscriptionService.activeNodeID,
+                activeSubscription: subscriptionService.activeSubscription,
+                settings: subscriptionService.settings
+            )
+        }
+    }
+}

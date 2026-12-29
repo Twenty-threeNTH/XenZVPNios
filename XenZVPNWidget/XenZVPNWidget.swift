@@ -6,14 +6,84 @@ import WidgetKit
 import XenZCore
 
 private enum WidgetTheme {
-    static let background = Color(red: 0.043, green: 0.067, blue: 0.125)
-    static let card = Color(red: 0.075, green: 0.114, blue: 0.196)
-    static let cyan = Color(red: 0.145, green: 0.788, blue: 0.973)
-    static let emerald = Color(red: 0.16, green: 0.86, blue: 0.59)
-    static let amber = Color(red: 0.98, green: 0.74, blue: 0.22)
+    static let darkBackground = Color(red: 0.043, green: 0.067, blue: 0.125)
+    static let lightBackground = Color(red: 0.949, green: 0.961, blue: 0.980)
+
+    static let darkCard = Color(red: 0.075, green: 0.114, blue: 0.196)
+    static let lightCard = Color(red: 1.0, green: 1.0, blue: 1.0)
+
+    static let darkBorder = Color(red: 0.16, green: 0.27, blue: 0.42).opacity(0.6)
+    static let lightBorder = Color(red: 0.769, green: 0.827, blue: 0.898).opacity(0.85)
+
+    static func background(isDark: Bool) -> Color {
+        isDark ? darkBackground : lightBackground
+    }
+
+    static func card(isDark: Bool) -> Color {
+        isDark ? darkCard : lightCard
+    }
+
+    static func cardBorder(isDark: Bool) -> Color {
+        isDark ? darkBorder : lightBorder
+    }
+
+    static func textPrimary(isDark: Bool) -> Color {
+        isDark
+            ? Color(red: 0.973, green: 0.980, blue: 0.988)
+            : Color(red: 0.059, green: 0.090, blue: 0.165)
+    }
+
+    static func textSecondary(isDark: Bool) -> Color {
+        isDark
+            ? Color(red: 0.580, green: 0.639, blue: 0.722)
+            : Color(red: 0.310, green: 0.369, blue: 0.455)
+    }
+
+    static func onAccent(isDark: Bool) -> Color {
+        isDark
+            ? Color(red: 0.024, green: 0.063, blue: 0.106)
+            : Color.white
+    }
+
+    static func emerald(isDark: Bool) -> Color {
+        isDark
+            ? Color(red: 0.16, green: 0.86, blue: 0.59)
+            : Color(red: 0.039, green: 0.588, blue: 0.412)
+    }
+
+    static func amber(isDark: Bool) -> Color {
+        isDark
+            ? Color(red: 0.98, green: 0.74, blue: 0.22)
+            : Color(red: 0.780, green: 0.471, blue: 0.020)
+    }
+
+    static func accentColor(for theme: AppAccentTheme, isDark: Bool) -> Color {
+        switch theme {
+        case .cyan:
+            return isDark
+                ? Color(red: 0.145, green: 0.788, blue: 0.973)
+                : Color(red: 0.000, green: 0.580, blue: 0.776)
+        case .emerald:
+            return emerald(isDark: isDark)
+        case .violet:
+            return isDark
+                ? Color(red: 0.655, green: 0.545, blue: 0.980)
+                : Color(red: 0.486, green: 0.227, blue: 0.929)
+        case .amber:
+            return amber(isDark: isDark)
+        case .rose:
+            return isDark
+                ? Color(red: 0.960, green: 0.330, blue: 0.440)
+                : Color(red: 0.867, green: 0.129, blue: 0.278)
+        }
+    }
 }
 
-struct XenZVPNWidgetEntry: TimelineEntry {
+private struct SendableWidgetCompletion<Value>: @unchecked Sendable {
+    let call: (Value) -> Void
+}
+
+struct XenZVPNWidgetEntry: TimelineEntry, Sendable {
     let date: Date
     let status: WidgetVPNStatus
 }
@@ -39,6 +109,7 @@ struct XenZVPNTimelineProvider: TimelineProvider {
     }
 
     func getTimeline(in _: Context, completion: @escaping (Timeline<XenZVPNWidgetEntry>) -> Void) {
+        let sendCompletion = SendableWidgetCompletion(call: completion)
         Task {
             let liveConnected = await VPNIntentController.currentConnectedState()
             var status = SharedContainerStore.shared.loadWidgetStatus() ?? WidgetVPNStatus()
@@ -48,17 +119,30 @@ struct XenZVPNTimelineProvider: TimelineProvider {
             }
             let entry = XenZVPNWidgetEntry(date: Date(), status: status)
             let nextUpdate = Calendar.current.date(byAdding: .minute, value: 15, to: Date()) ?? Date().addingTimeInterval(900)
-            completion(Timeline(entries: [entry], policy: .after(nextUpdate)))
+            sendCompletion.call(Timeline(entries: [entry], policy: .after(nextUpdate)))
         }
     }
 }
 
 struct XenZVPNStatusWidgetEntryView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var systemColorScheme
     let entry: XenZVPNWidgetEntry
 
-    private var accentColor: Color {
-        entry.status.isConnected ? WidgetTheme.emerald : WidgetTheme.cyan
+    private var isDark: Bool {
+        switch entry.status.appearanceMode {
+        case .dark: return true
+        case .light: return false
+        case .system: return systemColorScheme == .dark
+        }
+    }
+
+    private var themeAccent: Color {
+        WidgetTheme.accentColor(for: entry.status.accentTheme, isDark: isDark)
+    }
+
+    private var statusAccent: Color {
+        entry.status.isConnected ? WidgetTheme.emerald(isDark: isDark) : themeAccent
     }
 
     var body: some View {
@@ -66,10 +150,10 @@ struct XenZVPNStatusWidgetEntryView: View {
         case .accessoryCircular:
             ZStack {
                 Circle()
-                    .stroke(accentColor.opacity(0.6), lineWidth: 2)
+                    .stroke(statusAccent.opacity(0.6), lineWidth: 2)
                 Image(systemName: entry.status.isConnected ? "bolt.shield.fill" : "shield")
                     .font(.title3)
-                    .foregroundStyle(accentColor)
+                    .foregroundStyle(statusAccent)
             }
             .xenzWidgetBackground()
 
@@ -92,35 +176,41 @@ struct XenZVPNStatusWidgetEntryView: View {
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
+                        Image("AppLogo")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 20, height: 20)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                         Circle()
-                            .fill(accentColor)
-                            .frame(width: 8, height: 8)
+                            .fill(statusAccent)
+                            .frame(width: 7, height: 7)
                         Text(entry.status.isConnected ? "CONNECTED" : "DISCONNECTED")
                             .font(.caption2.weight(.bold))
                             .tracking(0.8)
-                            .foregroundStyle(accentColor)
+                            .foregroundStyle(statusAccent)
                     }
                     Text(entry.status.activeServerName)
                         .font(.headline)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(WidgetTheme.textPrimary(isDark: isDark))
                         .lineLimit(1)
                     HStack(spacing: 6) {
                         if !entry.status.activeProtocol.isEmpty {
                             Text(entry.status.activeProtocol)
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.8))
+                                .foregroundStyle(WidgetTheme.textPrimary(isDark: isDark).opacity(0.85))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(WidgetTheme.card, in: Capsule())
+                                .background(WidgetTheme.card(isDark: isDark), in: Capsule())
+                                .overlay(Capsule().stroke(WidgetTheme.cardBorder(isDark: isDark), lineWidth: 0.75))
                         }
                         Text(entry.status.routingMode.displayName)
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(WidgetTheme.textSecondary(isDark: isDark))
                     }
                     if let quota = entry.status.quotaSummary, !quota.isEmpty {
                         Text("Quota: \(quota)")
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(WidgetTheme.textSecondary(isDark: isDark))
                             .lineLimit(1)
                     }
                 }
@@ -128,37 +218,39 @@ struct XenZVPNStatusWidgetEntryView: View {
                 toggleControl
             }
             .padding(14)
-            .xenzWidgetBackground(color: WidgetTheme.background)
+            .xenzWidgetBackground(color: WidgetTheme.background(isDark: isDark))
 
         default:
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Image(systemName: entry.status.isConnected ? "bolt.shield.fill" : "shield")
-                        .font(.title2)
-                        .foregroundStyle(accentColor)
+                    Image("AppLogo")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 26, height: 26)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     Spacer()
                     Circle()
-                        .fill(accentColor)
+                        .fill(statusAccent)
                         .frame(width: 8, height: 8)
                 }
                 Spacer(minLength: 0)
                 Text(entry.status.isConnected ? "Connected" : "Off")
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(accentColor)
+                    .foregroundStyle(statusAccent)
                 Text(entry.status.activeServerName)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(WidgetTheme.textPrimary(isDark: isDark))
                     .lineLimit(1)
                 if let quota = entry.status.quotaSummary, !quota.isEmpty {
                     Text(quota)
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(WidgetTheme.textSecondary(isDark: isDark))
                         .lineLimit(1)
                 }
                 compactToggleControl
             }
             .padding(12)
-            .xenzWidgetBackground(color: WidgetTheme.background)
+            .xenzWidgetBackground(color: WidgetTheme.background(isDark: isDark))
         }
     }
 
@@ -168,18 +260,18 @@ struct XenZVPNStatusWidgetEntryView: View {
             Button(intent: ToggleVPNIntent()) {
                 Image(systemName: "power")
                     .font(.title2.weight(.semibold))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(WidgetTheme.onAccent(isDark: isDark))
                     .frame(width: 52, height: 52)
-                    .background(accentColor, in: Circle())
+                    .background(statusAccent, in: Circle())
             }
             .buttonStyle(.plain)
         } else {
             Link(destination: URL(string: "xenzvpn://toggle")!) {
                 Image(systemName: "power")
                     .font(.title2.weight(.semibold))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(WidgetTheme.onAccent(isDark: isDark))
                     .frame(width: 52, height: 52)
-                    .background(accentColor, in: Circle())
+                    .background(statusAccent, in: Circle())
             }
         }
     }
@@ -190,20 +282,20 @@ struct XenZVPNStatusWidgetEntryView: View {
             Button(intent: ToggleVPNIntent()) {
                 Text(entry.status.isConnected ? "Disconnect" : "Connect")
                     .font(.caption2.weight(.bold))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(WidgetTheme.onAccent(isDark: isDark))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 5)
-                    .background(accentColor, in: Capsule())
+                    .background(statusAccent, in: Capsule())
             }
             .buttonStyle(.plain)
         } else {
             Link(destination: URL(string: "xenzvpn://toggle")!) {
                 Text(entry.status.isConnected ? "Disconnect" : "Connect")
                     .font(.caption2.weight(.bold))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(WidgetTheme.onAccent(isDark: isDark))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 5)
-                    .background(accentColor, in: Capsule())
+                    .background(statusAccent, in: Capsule())
             }
         }
     }
@@ -245,85 +337,154 @@ struct XenZVPNStatusWidget: Widget {
 
 @available(iOS 16.1, *)
 struct XenZVPNLiveActivityWidget: Widget {
+    private func isContextStale(_ context: ActivityViewContext<VPNLiveActivityAttributes>) -> Bool {
+        if #available(iOS 16.2, *) {
+            return context.isStale
+        }
+        return false
+    }
+
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: VPNLiveActivityAttributes.self) { context in
+            let accent = WidgetTheme.accentColor(for: context.state.accentTheme, isDark: true)
+            let emerald = WidgetTheme.emerald(isDark: true)
+            let amber = WidgetTheme.amber(isDark: true)
+            let proto = context.state.protocolTag.isEmpty ? context.attributes.protocolTag : context.state.protocolTag
+            let showSpeeds = context.state.showLiveSpeeds && !isContextStale(context)
+
             HStack(spacing: 12) {
-                Image(systemName: context.state.isConnected ? "bolt.shield.fill" : "shield.slash")
-                    .font(.title2)
-                    .foregroundStyle(context.state.isConnected ? WidgetTheme.emerald : WidgetTheme.amber)
+                ZStack(alignment: .bottomTrailing) {
+                    Image("AppLogo")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 34, height: 34)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    Circle()
+                        .fill(context.state.isConnected ? emerald : amber)
+                        .frame(width: 10, height: 10)
+                        .overlay(Circle().stroke(WidgetTheme.darkBackground, lineWidth: 1.5))
+                        .offset(x: 2, y: 2)
+                }
+
                 VStack(alignment: .leading, spacing: 2) {
                     Text(context.state.serverName)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(WidgetTheme.textPrimary(isDark: true))
                         .lineLimit(1)
-                    HStack(spacing: 6) {
-                        Text(context.attributes.protocolTag)
-                        Text("•")
+                    HStack(spacing: 5) {
+                        if !proto.isEmpty {
+                            Text(proto)
+                            Text("•")
+                        }
                         Text(context.state.routingMode)
                         Text("•")
-                        Text(context.attributes.connectedSince, style: .timer)
+                        Text(context.state.connectedSince, style: .timer)
                             .monospacedDigit()
                     }
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(WidgetTheme.textSecondary(isDark: true))
+                    .lineLimit(1)
                 }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("↓ \(context.state.downlinkText)")
-                        .foregroundStyle(WidgetTheme.cyan)
-                    Text("↑ \(context.state.uplinkText)")
-                        .foregroundStyle(WidgetTheme.emerald)
+                Spacer(minLength: 4)
+                if showSpeeds {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("↓ \(context.state.downlinkText)")
+                            .foregroundStyle(accent)
+                        Text("↑ \(context.state.uplinkText)")
+                            .foregroundStyle(emerald)
+                    }
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                } else {
+                    HStack(spacing: 4) {
+                        Image(systemName: context.state.isConnected ? "checkmark.shield.fill" : "shield.slash")
+                            .font(.caption2)
+                        Text(context.state.isConnected ? "Protected • \(context.state.routingMode)" : "Paused")
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(context.state.isConnected ? emerald : amber)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background((context.state.isConnected ? emerald : amber).opacity(0.16), in: Capsule())
                 }
-                .font(.caption2.monospacedDigit().weight(.semibold))
             }
             .padding(14)
-            .activityBackgroundTint(WidgetTheme.background)
-            .activitySystemActionForegroundColor(.white)
+            .activityBackgroundTint(WidgetTheme.darkBackground)
+            .activitySystemActionForegroundColor(WidgetTheme.textPrimary(isDark: true))
         } dynamicIsland: { context in
-            DynamicIsland {
+            let accent = WidgetTheme.accentColor(for: context.state.accentTheme, isDark: true)
+            let emerald = WidgetTheme.emerald(isDark: true)
+            let amber = WidgetTheme.amber(isDark: true)
+            let proto = context.state.protocolTag.isEmpty ? context.attributes.protocolTag : context.state.protocolTag
+            let showSpeeds = context.state.showLiveSpeeds && !isContextStale(context)
+
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 6) {
                         Image(systemName: "bolt.shield.fill")
-                            .foregroundStyle(WidgetTheme.emerald)
-                        Text(context.attributes.protocolTag)
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(context.state.isConnected ? emerald : amber)
+                        if !proto.isEmpty {
+                            Text(proto)
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(WidgetTheme.textPrimary(isDark: true))
+                        }
                     }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text(context.attributes.connectedSince, style: .timer)
+                    Text(context.state.connectedSince, style: .timer)
                         .font(.caption2.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(WidgetTheme.cyan)
+                        .foregroundStyle(accent)
+                        .multilineTextAlignment(.trailing)
                 }
                 DynamicIslandExpandedRegion(.center) {
                     Text(context.state.serverName)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(WidgetTheme.textPrimary(isDark: true))
                         .lineLimit(1)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    HStack {
-                        Label(context.state.downlinkText, systemImage: "arrow.down")
-                            .foregroundStyle(WidgetTheme.cyan)
-                        Spacer()
-                        Text(context.state.routingMode)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Label(context.state.uplinkText, systemImage: "arrow.up")
-                            .foregroundStyle(WidgetTheme.emerald)
+                    if showSpeeds {
+                        HStack {
+                            Label(context.state.downlinkText, systemImage: "arrow.down")
+                                .foregroundStyle(accent)
+                            Spacer()
+                            Text(context.state.routingMode)
+                                .foregroundStyle(WidgetTheme.textSecondary(isDark: true))
+                            Spacer()
+                            Label(context.state.uplinkText, systemImage: "arrow.up")
+                                .foregroundStyle(emerald)
+                        }
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: context.state.isConnected ? "checkmark.shield.fill" : "shield.slash")
+                                .foregroundStyle(context.state.isConnected ? emerald : amber)
+                            Text(context.state.isConnected ? "Protected • \(context.state.routingMode)" : "Disconnected")
+                                .foregroundStyle(WidgetTheme.textPrimary(isDark: true))
+                        }
+                        .font(.caption2.weight(.semibold))
                     }
-                    .font(.caption2.monospacedDigit().weight(.semibold))
                 }
             } compactLeading: {
                 Image(systemName: "bolt.shield.fill")
-                    .foregroundStyle(context.state.isConnected ? WidgetTheme.emerald : WidgetTheme.amber)
+                    .foregroundStyle(context.state.isConnected ? emerald : amber)
             } compactTrailing: {
-                Text(context.state.downlinkText)
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(WidgetTheme.cyan)
+                if showSpeeds {
+                    Text(context.state.downlinkText)
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(accent)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                } else {
+                    Text(context.state.connectedSince, style: .timer)
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(accent)
+                        .multilineTextAlignment(.trailing)
+                        .frame(maxWidth: 52)
+                }
             } minimal: {
                 Image(systemName: "bolt.shield.fill")
-                    .foregroundStyle(context.state.isConnected ? WidgetTheme.emerald : WidgetTheme.amber)
+                    .foregroundStyle(context.state.isConnected ? emerald : amber)
             }
         }
     }
@@ -333,7 +494,7 @@ struct XenZVPNLiveActivityWidget: Widget {
 
 @available(iOS 18.0, *)
 struct SetVPNStateControlIntent: SetValueIntent {
-    static var title: LocalizedStringResource = "Set XenZVPN Connection"
+    static let title: LocalizedStringResource = "Set XenZVPN Connection"
 
     @Parameter(title: "Connected")
     var value: Bool

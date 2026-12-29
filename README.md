@@ -1,45 +1,53 @@
-# XenZVPN (`XenZVPN.ipa`) — v2.0.0
+# XenZVPN (`XenZVPN.ipa`) — v2.1.0 (Build 17)
 
-Multi-protocol iOS VPN client (`iOS 16.0+`) with full subscription management, universal link & QR photo import, native Cloudflare WARP / WARP+, speed/protocol tuning, smart routing, real-time diagnostics, widgets/Live Activity, and Apple Silicon hardware optimization, powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension.
+Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict concurrency) powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension — featuring kernel-level Apple APNs push reliability, Anti-DPI `finalmask`, Live DNS Query Inspector, Share Extension import, 30-day Traffic Analytics, Khmer & Chinese localization, adaptive Light/Dark themes, and hardened zero-trust local IPC & encryption.
 
 ---
 
-## Features
+## What's New in v2.1.0 (Build 17)
 
-- **Native Xray-core v26.12.22 Protocol & Transport Engine**:
-  - **VLESS** (XTLS-Vision `xtls-rprx-vision`, **REALITY** with `spx` / `pqv` ML-DSA-65 verification, **VLESS Encryption** `mlkem768x25519plus.*`, **XHTTP / SplitHTTP**, **mKCP**, RAW/TCP, WS + Early Data `?ed=`, HTTPUpgrade with `http/1.1` ALPN normalization, gRPC, and certificate pinning `pcs` / `vcn`)
-  - **VMess** (flat v26 settings, RAW/XHTTP/WS/HTTPUpgrade/gRPC/mKCP, V2RayN Base64 JSON, URI, and Shadowrocket query links)
-  - **Trojan** (TLS, REALITY, uTLS fingerprint, RAW/XHTTP/WS/HTTPUpgrade/gRPC)
-  - **Shadowsocks** (AEAD & **Shadowsocks-2022** `2022-blake3-*`, SIP002 & legacy Base64)
-  - **Hysteria2** (native Xray `hysteria` v2 with `finalmask.udp` Salamander obfuscation & `finalmask.quicParams` Brutal bandwidth hints)
-  - **WireGuard & Native Cloudflare WARP / WARP+** (`noKernelTun: true`, 3-byte `reserved` decoding, `keepAlive: 25`, fallback MTU `1280`, on-device `CryptoKit` Curve25519 registration, WARP+ license binding, clean IP endpoint picker, and multi-hop `dialerProxy` chaining)
-  - **SOCKS5** & **HTTP / HTTPS** proxies
-  - **Chained Proxies (`dialerProxy`)**: cycle-safe multi-hop entry → exit routing across any supported nodes
-  - **Graceful Legacy Compatibility Badges**: legacy protocols/transports (`TUIC`, `AnyTLS`, `ShadowTLS`, `SSH`, removed `h2`/`http` transport, deprecated `allowInsecure` without `pcs`) decode cleanly from existing backups and display clear compatibility badges in the UI without crashing config generation.
-- **Xray Lightweight TUN Stack, Zero-Drop Reload & DNS Optimization**:
-  - Native iOS **Xray Lightweight TUN Stack (`utun` + `kqueue`)** with `F_DUPFD_CLOEXEC` file descriptor duplication — enabling **~35ms zero-teardown hot-reloads** on the same `utun` interface and **0ms DNS/NTP sniff latency** (port 53/123 sniff bypass).
-  - One-tap **Speed & Gaming Profiles**: **Low Latency / Gaming** (MTU `1360`, FakeIP, Block QUIC, `tcp://8.8.8.8`), **Balanced** (Auto MTU `4064`, Block QUIC, `https://dns.google/dns-query`), and **Compat** (MTU `1280`, `tcp://8.8.8.8`) — plus individual toggles for **Block QUIC**, **FakeIP** (auto-disabled with WireGuard), **TCP Fast Open**, and **Xray Multiplex**.
-  - Optimized defaults: **Auto TUN MTU (`4064`)** (Gaming `1360`, WireGuard fallback `1280`), `serveStale` DNS caching (`serveExpiredTTL: 86400`), automatic `tls://` / `h3://` DNS normalization to `https://` (`+local` for direct), `dns.hosts` bootstrap to eliminate DNS loops, and automatic **Apple Software Update (OTA), APNs (TCP `5223`), and NTP (`123`) bypass**.
-  - **Auto-Verify Exit IP** with multi-endpoint fallback (`api.ip.sb`, `ipwho.is`, Cloudflare trace, `api4.ipify.org`) and serialized **Apply Changes to Active Tunnel** with IPC timeout protection.
-- **Universal Links, GeoIP/GeoSite `.dat` Routing & Subscriptions**:
-  - **Universal Link & Client Import**: native unwrapping for **`xray://`**, **V2Box** (`v2box://`), **Happ** (`happ://`), **AJK** (`ajk://`), **Cloudflare WARP** (`warp://`), `xenzvpn://`, `sing-box://`, `hiddify://`, `shadowrocket://`, `sub://`, `clash://`, `clashmeta://`, `v2ray*://`, `streisand://`, `karing://`, `nekobox://`, direct protocol URIs (with **XHTTP/SplitHTTP**, **mKCP**, and **VLESS Encryption** unlocked), messy multi-line chat pastes, **Xray JSON / XTLS JSON arrays**, **Clash / Mihomo YAML (`Yams 6.4.1`)**, and **WireGuard `.conf`** — with User-Agent fallback, SSRF loopback blocking, and **QR scanning from camera and Photo Library**.
-  - **On-Device GeoIP / GeoSite (`.dat`) Routing**: 100% offline-safe private LAN CIDRs, curated regional direct domains (including Cambodia `.kh` banking/telecom/commerce), offline `AdBlockRules` fallback, and one-tap **`geoip.dat` / `geosite.dat`** downloads streamed in 64 KB chunks by Xray-core v26.
-  - **Live Node Switching & In-Tunnel URLTest**: sub-millisecond zero-drop node & mode switching (`Rule` / `Global` / `Direct`) via `Router.ReloadRules` / balancer override, bounded-concurrency in-tunnel `core.Dial` URLTest probes (zero extra RAM spike), **Auto-Failover** with notifications, and **80% quota / 3-day expiry alerts**.
-  - **Encrypted Backup & iCloud Sync** (PBKDF2-SHA256 120k rounds + CryptoKit AES-256-GCM `.xenzbackup` with key-buffer zeroing and direct open-in support).
-- **Network Quality, Security & Live Monitoring**:
-  - **Live Connections Monitor** backed by zero-fork `trackingDispatcher` over local authenticated IPC (`0600` Unix socket or loopback Bearer TCP), with per-connection host, sniffed domain/protocol, matched rule, outbound chain, speed, close connection, and one-tap Direct/Proxy/Block rule creation.
-  - **Apple-style Network Quality Test (RPM)** in pure Swift (`URLSession` against `mensura.cdn-apple.com`, zero tunnel RAM overhead), **RFC 5389 / 5780 STUN & NAT Type Test** (both in-tunnel via `core.DialUDP` and direct via `pion/stun/v3`), **DNS / IP / ASN / IPv6 Leak Test**, **Service Reachability**, and multi-mirror **Quick Throughput Test**.
-  - **Kill Switch** (`includeAllNetworks`) & **On-Demand Rules** (Always On, Untrusted Wi-Fi SSIDs, Wi-Fi Only, Cellular Only, Captive Portal Probe).
-  - **Face ID / Touch ID / Optic ID** app lock & secrets/QR protection.
-- **iOS System Integration**:
-  - Home Screen & Lock Screen **Widgets** with quota display & one-tap toggle.
-  - **Live Activity / Dynamic Island** live throughput & server ticker (`iOS 16.1+`).
-  - **Control Center Toggle** (`iOS 18.0+`) synced with `ControlCenter.shared.reloadAllControls()`.
-  - **Siri Shortcuts / App Intents** (Toggle, Connect, Disconnect, Restart, Set Routing Mode).
-- **Hardware Engine & 50 MiB Jetsam Optimization**:
-  - Apple Silicon SoC detection (`A15`–`A19 Pro`, `M1`–`M4`), `arm64e`, P/E core topology, hardware crypto ISA probes (`AES-GCM`, `PMULL`, `SHA-256`, `SHA-512`, `SHA-3`), **Go 1.27.5 iOS ARM64 hardware crypto patch**, thermal & Low Power Mode adaptive telemetry throttling, **38 MiB Go soft memory limit** (`debug.SetMemoryLimit`) inside iOS's **50 MiB Jetsam budget**, `task_vm_info` `phys_footprint` (`>= 43 MiB`) memory pressure guard, weak-pointer TCP/UDP `connTracker` for instant gateway recovery, and one-tap **Optimize for This Device** tuning.
-- **StoreKit 2 Scaffolding**:
-  - Ready-to-test **XenZVPN Pro** paywall backed by `XenZVPN/Resources/Products.storekit`.
+### 1. Core Reliability & Push Notifications
+- **Unbreakable Apple Push (APNs) & OTA Bypass**: Kernel-level `NEIPv4Settings`/`NEIPv6Settings` `excludedRoutes` (`17.0.0.0/8` + Apple APNs IPv6 CIDRs), `NEVPNProtocol.excludeAPNs`, Xray routing bypass for ports `2197,5223`, `10-minute` (`connIdle: 600`) persistent socket keepalive, and Global-mode rule preservation so push notifications arrive reliably in both Rule and Global modes.
+- **Fast Connection Path & Serialized DNS Flush**: Fingerprinted `NEVPNManager` saves (skipping redundant `nehelper` round-trips), 500ms-bounded priority DNS pre-resolution with a 60s cache, skipped redundant config checks on generated configs, and async-serialized `CLEAR_DNS_CACHE` (`performDNSCacheFlush` before socket reset).
+- **Real WARP+ / WireGuard / Hysteria2 / mKCP Probing (`LibXrayTestNode`)**: Ephemeral zero-TUN Xray-core probe supporting WireGuard/WARP+ (`cdn-cgi/trace` `warp=plus` verification), Salamander Hysteria2, mKCP, and multi-hop `dialerProxy` chains without disturbing an active tunnel or global log handler.
+- **Universal Link & Log Robustness**: Fixed `ajk://` percent-encoded Base64 and VMess JSON unwrapping (`ajk://config/`, `v2ray/`, `share/`, `install-proxy/`, `import-remote-profile/`), monotonic log ring buffer cursor reset across extension restarts, and race-free awaited `POST /v1/logs/clear`.
+
+### 2. UX, Design, Localization & System Integration
+- **Adaptive Themes & Metallic-X Branding**: System / Dark / Light appearance modes, 5 live accent palettes, refreshed `1024×1024` metallic-X `AppIcon` & `AppLogo` across App, Onboarding, Paywall, Privacy Shield, and Widgets.
+- **Multilingual Localization (`Localizable.xcstrings`)**: Native **English (`en`)**, **Khmer (`km` / ខ្មែរ)**, and **Chinese Simplified (`zh-Hans` / 中文)** across both the main app and Widget extension.
+- **iOS Share Extension (`XenZVPNShare`)**: Share subscription URLs, proxy URIs, or QR screenshots directly from Safari, Telegram, or Photos into XenZVPN (`xenzvpn://import-pending` App Group handoff).
+- **Guided 3-Step Onboarding, Dark-Mode Exit Map & Smart Controls**: First-run setup flow, iOS 16+ `MapKit` dark-mode Exit Location Map card, Captive Portal Auto-Pause banner (2-min countdown + auto-reconnect), One-Tap Live Connection Rules (swipe/context Direct, Proxy, or Block + instant ~35ms hot-reload), Node Favorites / Country Grouping / Quality Sort, Smart Subscription Refresh (deduplication + favorite/rename preservation + diff summary), Haptics & VoiceOver accessibility, and Encrypted iCloud Key-Value Sync (`NSUbiquitousKeyValueStore` on entitled App Store builds).
+
+### 3. Performance & 50 MiB Jetsam Engineering
+- **Zero-STW Go Memory & Lazy Routing Telemetry**: Replaced STW `runtime.ReadMemStats` with lock-free `runtime/metrics`; eliminated duplicate hot-path `PickRoute` calls via lazy, epoch-aware `ruleTag` memoization (`SkipDNSResolve = true`).
+- **Tuned 50 MiB Jetsam Headroom**: Lowered Go soft memory limit to **30 MiB** (`GCPercent = 30`), added a 15-second `phys_footprint` watchdog (`>= 36 MiB` proactive `LibXrayFreeMemory()`, `>= 42 MiB` critical reset), isolated `TunnelLogStore` & 1Hz `TunnelTelemetryStore` updates, and added **Zombie Tunnel Auto-Heal**, **MTU Path Probe**, **Node Quality Score** (median RTT, jitter, loss), and **Adaptive Battery & Thermal Saver**.
+
+### 4. Security, Privacy & App Store Readiness
+- **Hardened IPC (`4.12`)**: Mandatory `Authorization: Bearer <secret>` (`subtle.ConstantTimeCompare`) on **both** `0600` Unix domain socket and loopback TCP, strict `127.0.0.1:<port>` / `localhost:<port>` `Host` header check (`403 Forbidden` against DNS-rebinding), and per-client 401 rate-limiting (`429 Too Many Requests`, `Retry-After: 5` after 5 consecutive failures in 30s).
+- **Encryption & Key Management (`4.3`, `4.8`)**: Upgraded `.xenzbackup` to **`BackupCrypto v2`** (`600,000` PBKDF2-HMAC-SHA256 iterations + AES-256-GCM AAD with backward-compatible v1 decrypt); added transparent AES-256-GCM **At-Rest Encryption** for `subscriptions.json` and `active_config.json`; shared Keychain Access Group storage with automatic `0o600` file fallback on TrollStore/unsigned builds.
+- **App Security & Privacy Manifests (`4.1`–`4.13`)**: Apple **`PrivacyInfo.xcprivacy`** manifests embedded in all 4 targets (`XenZVPN`, `XenZVPNTunnel`, `XenZVPNWidget`, `XenZVPNShare`), App Store build configuration (`Config/AppStore.xcconfig`) compiling out private KVC (`#if !APP_STORE`), fail-closed Face ID / Touch ID lock + App Switcher privacy shield, local-only 60s-expiring sensitive clipboard (`ClipboardPrivacyHelper`), **IPv6 Leak Sinkhole** (`block-ipv6-leak` + kernel `NEIPv6Settings`), **TLS 1.2 minimum**, cleartext `http://` subscription confirmation alert, and SHA-256 + protobuf verification for `geoip.dat` / `geosite.dat`.
+
+### 5. Swift 6.0 & Strict CI Verification
+- **Swift 6.0 Complete Concurrency**: Upgraded `Packages/XenZCore` and all 4 Xcode targets to `SWIFT_VERSION = 6.0` and `SWIFT_STRICT_CONCURRENCY = complete`, migrating `NSLock` state guards to `OSAllocatedUnfairLock`.
+- **Strict Hardware Crypto Patch Gate**: `Scripts/build_libxray.sh` dry-runs `Scripts/go_ios_cpu_features.patch`, verifies `ARM64.HasAES = true` and `CGO_ENABLED=0 GOOS=ios GOARCH=arm64 go list -f '{{.GoFiles}}' internal/cpu` includes `cpu_arm64_ios.go` and excludes `cpu_arm64_other.go`, failing CI (`STRICT_CPU_PATCH=1`) if hardware AES is ever lost.
+
+### 6. Pro Capabilities & Apple Ecosystem Roadmap
+- **Anti-DPI `finalmask` (`6.1`)**: Zero-warning Xray-core v26.12.22 `streamSettings.finalmask.tcp` TLS ClientHello fragmentation and `streamSettings.finalmask.udp` UDP noise (`Off / Balanced / Aggressive / Custom`).
+- **Live DNS Query Inspector (`6.3`) & Curated DNS Presets**: Zero-overhead port-53 query/response ring buffer (`GET /v1/dns-queries`, `POST /v1/dns-queries/clear`) detecting `resolved`, `fakedns` (`198.18.0.0/15`, `fc00::/18`), `blocked`, `dropped`, and `error` — paired with Cloudflare, Cloudflare Malware (`1.1.1.2`), Google, Quad9, AdGuard, NextDNS, ControlD, and Custom DoH presets.
+- **One-Tap Gaming Mode (`6.2`), Visual Multi-Hop Chain Builder (`6.4`), Per-Service Routing Groups & Remote Rule-Sets (`6.5`), Media & AI Unlock Checker (`6.6`), LAN Sharing Wi-Fi Proxy Hotspot (`6.7`), 7/30-Day Traffic Analytics (`6.8`), Expanded Siri Shortcuts (`6.9`), and Redacted Diagnostic Bundle Export (`6.11`)**.
+- **Apple Ecosystem Expansion (`6.10`)**: See [`Docs/APPLE_ECOSYSTEM.md`](Docs/APPLE_ECOSYSTEM.md) for the shared `GoXrayBridge` + `XenZCore` expansion architecture for **Apple Silicon macOS** and **Apple TV (`tvOS 17+`)**.
+
+---
+
+## Supported Protocols & Transports (`XTLS/Xray-core v26.12.22`)
+
+- **VLESS** (XTLS-Vision, REALITY `spx`/`pqv` ML-DSA-65, Post-Quantum VLESS Encryption `mlkem768x25519plus.*`, XHTTP/SplitHTTP, mKCP, RAW/TCP, WS + Early Data, HTTPUpgrade, gRPC, cert pinning `pcs`/`vcn`)
+- **VMess** (v26 flat settings, RAW/XHTTP/WS/HTTPUpgrade/gRPC/mKCP)
+- **Trojan** (TLS 1.2+, REALITY, uTLS, RAW/XHTTP/WS/HTTPUpgrade/gRPC)
+- **Shadowsocks** (AEAD & Shadowsocks-2022 `2022-blake3-*`)
+- **Hysteria2** (native `hysteria` v2 with `finalmask.udp` Salamander + noise + `quicParams`)
+- **WireGuard & Cloudflare WARP / WARP+** (`noKernelTun: true`, on-device Curve25519 registration, `v0a5641` API, real `LibXrayTestNode` RTT + trace verification, multi-hop `dialerProxy`)
+- **SOCKS5** & **HTTP / HTTPS** proxies
 
 ---
 
@@ -47,13 +55,12 @@ Multi-protocol iOS VPN client (`iOS 16.0+`) with full subscription management, u
 
 Every push, pull request, and manual dispatch runs `.github/workflows/build-ipa.yml` on `macos-15`:
 
-1. Dynamically selects the newest stable Xcode installation.
+1. Selects the newest stable Xcode installation.
 2. Runs Go bridge unit & race tests (`cd GoXrayBridge && go test -v -race ./...`) on **Go 1.27.5**.
-3. Runs `swift test --package-path Packages/XenZCore` (`Yams 6.4.1`).
-4. Builds (or restores from cache) `Frameworks/LibXray.xcframework` from `GoXrayBridge/` pinning **`XTLS/Xray-core v26.12.22`** (`ios/arm64`) using **Go 1.27.5**, `sagernet/gomobile@v0.1.13`, `-trimpath`, `-s -w -buildid=`, and `Scripts/go_ios_cpu_features.patch`.
-5. Generates `XenZVPN.xcodeproj` with `xcodegen`, archives `XenZVPN.app` + `PlugIns/XenZVPNTunnel.appex` + `PlugIns/XenZVPNWidget.appex` unsigned, embeds resolved TrollStore entitlements with `ldid`, verifies all three binaries, and outputs `dist/XenZVPN.ipa` + `dist/XenZVPN.ipa.sha256`.
-6. Download **`XenZVPN-ipa`** from **GitHub → Actions → latest run → Artifacts**.
-7. Pushing a `v*` tag automatically attaches `XenZVPN.ipa` to a GitHub Release.
+3. Runs `swift test --package-path Packages/XenZCore` under Swift 6.0 (`Yams 6.4.1`).
+4. Builds (or restores from cache) `Frameworks/LibXray.xcframework` from `GoXrayBridge/` with `STRICT_CPU_PATCH=1` verifying Go's iOS ARM64 hardware crypto (`AES`, `PMULL`, `SHA1`, `SHA2`).
+5. Runs `xcodegen generate`, archives `XenZVPN.app` + `XenZVPNTunnel.appex` + `XenZVPNWidget.appex` + `XenZVPNShare.appex` unsigned, verifies all 4 `PrivacyInfo.xcprivacy` manifests, embeds resolved clean TrollStore entitlements with `ldid`, verifies all 4 binaries, and outputs `dist/XenZVPN.ipa` + `dist/XenZVPN.ipa.sha256`.
+6. Download **`XenZVPN-ipa`** from **GitHub → Actions → latest run → Artifacts** (or GitHub Releases on `v*` tags).
 
 ---
 
@@ -61,29 +68,29 @@ Every push, pull request, and manual dispatch runs `.github/workflows/build-ipa.
 
 > **Important:** iOS requires `com.apple.developer.networking.networkextension` (`packet-tunnel-provider`) and `com.apple.security.application-groups` entitlements for a working VPN tunnel.
 
-- **TrollStore** (supported iOS builds): Install `XenZVPN.ipa` directly. The CI script embeds resolved TrollStore entitlements with `ldid` across the app, tunnel, and widget extensions.
-- **Non-TrollStore Devices** (ESign / Sideloadly / Xcode): A **free Apple ID cannot sign `packet-tunnel-provider`**. Re-sign with a **paid Apple Developer Program certificate** matching `<bundle_id>`, `<bundle_id>.tunnel`, `<bundle_id>.widget`, and App Group `group.<bundle_id>`.
+- **TrollStore** (supported iOS builds): Install `XenZVPN.ipa` directly. The CI script embeds clean TrollStore entitlements via `ldid` across the app, tunnel, widget, and share extensions (zero `platform-application`, zero `TEAMID.`).
+- **Paid Apple Developer / App Store Signing**: Re-sign `<bundle_id>`, `<bundle_id>.tunnel`, `<bundle_id>.widget`, and `<bundle_id>.share` with App Group `group.<bundle_id>` and shared Keychain Access Group `$(AppIdentifierPrefix)<bundle_id>.shared`. For App Store builds, pass `-xcconfig Config/AppStore.xcconfig` to enable `APP_STORE` (compiling out non-App-Store KVC and StoreKit unlock overrides) and `XenZVPN/XenZVPN-AppStore.entitlements` (enabling iCloud Key-Value Sync).
 
 ---
 
 ## Building Locally on macOS
 
-Requirements: Xcode 16+ (or 26.x), Go 1.27.5 (Go 1.27+), `xcodegen`, `ldid`.
+Requirements: Xcode 16+ (Swift 6.0), Go 1.27.5, `xcodegen`, `ldid`.
 
 ```bash
 brew install xcodegen ldid
 chmod +x Scripts/build_libxray.sh Scripts/package_ipa.sh
 
-# Run Go bridge tests
-(cd GoXrayBridge && go test -v -race ./...)
+# Run Go bridge unit & race tests
+(cd GoXrayBridge && go test -v -race -count=1 ./...)
 
-# Build LibXray.xcframework (add --with-simulator if testing in iOS Simulator)
-./Scripts/build_libxray.sh
+# Build LibXray.xcframework with strict iOS ARM64 hardware crypto verification
+STRICT_CPU_PATCH=1 ./Scripts/build_libxray.sh
 
-# Run core parser, crypto & Xray config generator tests
+# Run XenZCore Swift 6 unit tests
 swift test --package-path Packages/XenZCore
 
-# Generate XenZVPN.xcodeproj, archive, sign entitlements with ldid, and build dist/XenZVPN.ipa
+# Generate XenZVPN.xcodeproj, archive all 4 targets, verify PrivacyInfo.xcprivacy, sign with ldid, and build dist/XenZVPN.ipa
 ./Scripts/package_ipa.sh
 ```
 
@@ -92,30 +99,16 @@ swift test --package-path Packages/XenZCore
 ## Repository Layout
 
 ```text
-Config/Base.xcconfig                     # Bundle ID, App Group, version (2.0.0 / Build 16), SWIFT_STRICT_CONCURRENCY=targeted
-project.yml                              # XcodeGen project specification (App, Tunnel, Widget)
-GoXrayBridge/                            # Lean Go Xray-core v26.12.22 iOS bridge compiled to LibXray.xcframework
-Packages/XenZCore/                       # Shared Swift package (models, universal links, parsers, crypto, ad rules, Xray v26.12.22 generator, tests)
-XenZVPN/                                 # Main SwiftUI iOS app, services, WARP registration, hardware engine, intents, views, StoreKit 2
-XenZVPNTunnel/                           # NEPacketTunnelProvider Network Extension + LibXray platform bridge
-XenZVPNWidget/                           # Home/Lock Screen Widgets, Live Activity, iOS 18 Control Center toggle
+Config/Base.xcconfig                     # Bundle ID, App Group, v2.1.0 / Build 17, Swift 6.0 complete concurrency
+Config/AppStore.xcconfig                 # App Store override (APP_STORE flag + XenZVPN-AppStore.entitlements)
+project.yml                              # XcodeGen spec (XenZVPN, XenZVPNTunnel, XenZVPNWidget, XenZVPNShare + 4 PrivacyInfo.xcprivacy)
+GoXrayBridge/                            # Zero-fork Go Xray-core v26.12.22 bridge (IPC hardening, DNS inspector, TestNode, runtime/metrics)
+Packages/XenZCore/                       # Shared Swift 6.0 package (models, universal links, BackupCrypto v2, At-Rest crypto, Xray v26 generator)
+XenZVPN/                                 # Main SwiftUI iOS app (Theme, Localizable.xcstrings, Services, Views, Intents, PrivacyInfo.xcprivacy)
+XenZVPNTunnel/                           # NEPacketTunnelProvider Network Extension (APNs bypass, IPv6 sinkhole, 30 MiB Jetsam guard)
+XenZVPNWidget/                           # Home/Lock Screen Widgets, Live Activity, Control Center toggle, Localizable.xcstrings
+XenZVPNShare/                            # iOS Share Extension for links & QR screenshot handoff (App Group only)
 Scripts/                                 # build_libxray.sh, go_ios_cpu_features.patch, package_ipa.sh, TrollStore entitlement templates
-.github/workflows/build-ipa.yml          # Automated macOS CI building XenZVPN.ipa
+Docs/APPLE_ECOSYSTEM.md                  # Architecture guide for Apple Silicon macOS & tvOS 17+ expansion
+.github/workflows/build-ipa.yml          # Automated macOS CI building and verifying XenZVPN.ipa
 ```
-
----
-
-## v2.0.0 (Build 16) — Xray-core v26.12.22 Engine Migration
-
-- **Full core migration from `sing-box` to `XTLS/Xray-core v26.12.22` (`LibXray.xcframework`)**: Built a lean, zero-fork Go bridge (`GoXrayBridge/`) compiled via `sagernet/gomobile@v0.1.13` and **Go 1.27.5** with the iOS ARM64 hardware crypto patch (`AES`, `PMULL`, `SHA1`, `SHA2`).
-- **New Xray-core protocols & transports**: Unlocked **XHTTP / SplitHTTP**, **mKCP**, **VLESS Encryption (`mlkem768x25519plus.*`)**, **REALITY `spx`/`pqv`**, **TLS cert pinning (`pcs`/`vcn`)**, **`xray://` universal links**, native **Hysteria2 (`finalmask`)**, and **WireGuard/WARP `noKernelTun`** with `dialerProxy` multi-hop chaining.
-- **Zero-teardown hot-reload & 0ms DNS sniff bypass**: Native iOS Xray `utun` (`kqueue` + `F_DUPFD_CLOEXEC`) keeps the `utun` fd alive across ~35ms hot-reloads; `trackingDispatcher` disables sniffing on ports `53` and `123` for 0ms DNS/NTP latency and provides live per-connection telemetry and cancellation without forking Xray-core.
-- **Authenticated local IPC & 50 MiB Jetsam guard**: Replaced the legacy command server with an authenticated local HTTP IPC bridge (`0600` Unix socket or `127.0.0.1:18976` Bearer token with `subtle.ConstantTimeCompare`), 38 MiB Go soft memory limit + 15s idle scavenger, `task_vm_info` 43 MiB memory pressure gate, pure Swift Apple Mensura RPM Network Quality test, in-tunnel RFC 5780 STUN/NAT test, and on-device `geoip.dat`/`geosite.dat` manager.
-
----
-
-## v1.4.5 Stability, Universal Links, WARP & Performance Release
-
-- **Tunnel resilience, memory guard & strict concurrency**: Enabled `SWIFT_STRICT_CONCURRENCY = targeted` across all targets; hardened `RunBlocking` with an `NSLock`-protected `ResultBox` and bounded timeouts; added `DispatchSourceMemoryPressure` monitoring; serialized tunnel start/reload/stop lifecycle; and upgraded CI to **Go 1.27.5** with iOS ARM64 crypto patch support.
-- **Universal Links, QR Photo Import & Cloudflare WARP / WARP+**: Added `UniversalLinkResolver` supporting V2Box, Happ, AJK, WARP, Hiddify, Shadowrocket, Clash, Photo Library QR import (`PhotosPicker` + `CIDetector`), and native Cloudflare WARP / WARP+ registration with Keychain storage.
-- **App UX & Telemetry**: Isolated 1-second telemetry updates into `TunnelTelemetryStore`, moved connection streaming on-demand, added bounded IPC auto-reconnect, Auto-Flush DNS, upgraded Auto-Verify Exit IP and multi-mirror Quick Speed Test, rolling Live Activity stale dates, and `NSFileCoordinator` multi-process container I/O.

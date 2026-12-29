@@ -3,6 +3,7 @@ import SwiftUI
 import XenZCore
 
 struct OnDemandSettingsView: View {
+    @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
 
@@ -81,6 +82,7 @@ struct OnDemandSettingsView: View {
                         Button("Add") {
                             addSSID(newSSID)
                         }
+                        .foregroundStyle(accent)
                         .disabled(newSSID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 
@@ -89,9 +91,9 @@ struct OnDemandSettingsView: View {
                     } label: {
                         HStack {
                             Label("Add Current Wi-Fi", systemImage: "wifi")
-                                .foregroundStyle(XenZTheme.cyan)
+                                .foregroundStyle(accent)
                             Spacer()
-                            if isReadingSSID { ProgressView() }
+                            if isReadingSSID { ProgressView().tint(accent) }
                         }
                     }
                     .disabled(isReadingSSID)
@@ -99,6 +101,7 @@ struct OnDemandSettingsView: View {
                     ForEach(subscriptionService.settings.trustedWiFiSSIDs, id: \.self) { ssid in
                         HStack {
                             Label(ssid, systemImage: "wifi")
+                                .foregroundStyle(XenZTheme.textPrimary)
                             Spacer()
                             Button(role: .destructive) {
                                 removeSSID(ssid)
@@ -107,6 +110,7 @@ struct OnDemandSettingsView: View {
                                     .foregroundStyle(XenZTheme.rose)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(String(localized: "Remove Wi-Fi network"))
                         }
                     }
                 } header: {
@@ -125,7 +129,7 @@ struct OnDemandSettingsView: View {
 
     private func applyOnDemand() {
         Task {
-            await vpnManager.updateOnDemand(settings: subscriptionService.settings)
+            _ = await vpnManager.updateOnDemand(settings: subscriptionService.settings)
         }
     }
 
@@ -151,9 +155,9 @@ struct OnDemandSettingsView: View {
             isReadingSSID = false
             if let ssid = current?.ssid, !ssid.isEmpty {
                 addSSID(ssid)
-                subscriptionService.showToast("Added Wi-Fi: \(ssid)")
+                subscriptionService.showToast(String(localized: "Added Wi-Fi: \(ssid)"))
             } else {
-                subscriptionService.showToast("Unable to read Wi-Fi SSID (enter manually)")
+                subscriptionService.showToast(String(localized: "Unable to read Wi-Fi SSID (enter manually)"))
             }
         }
     }

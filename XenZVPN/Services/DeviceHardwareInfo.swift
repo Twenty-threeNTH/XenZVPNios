@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import LocalAuthentication
 import Network
+import os
 import UIKit
 import XenZCore
 
@@ -16,28 +17,35 @@ struct HardwareTuningRecommendation: Sendable {
 enum DeviceHardwareInfo {
     static let networkExtensionMemoryBudgetBytes: Int64 = 50 * 1024 * 1024 // 50 MiB iOS Jetsam cap
 
-    private final class CellularProbeBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var resumed = false
-        private let monitor: NWPathMonitor
-        private var continuation: CheckedContinuation<Bool, Never>?
+    private final class CellularProbeBox: Sendable {
+        private struct State {
+            var resumed = false
+            var monitor: NWPathMonitor?
+            var continuation: CheckedContinuation<Bool, Never>?
+        }
+
+        private let state: OSAllocatedUnfairLock<State>
 
         init(monitor: NWPathMonitor, continuation: CheckedContinuation<Bool, Never>) {
-            self.monitor = monitor
-            self.continuation = continuation
+            self.state = OSAllocatedUnfairLock(uncheckedState: State(
+                resumed: false,
+                monitor: monitor,
+                continuation: continuation
+            ))
         }
 
         func finish(_ isCellular: Bool) {
-            lock.lock()
-            guard !resumed, let cont = continuation else {
-                lock.unlock()
-                return
+            let pending: (NWPathMonitor?, CheckedContinuation<Bool, Never>)? = state.withLockUnchecked { s in
+                guard !s.resumed, let cont = s.continuation else { return nil }
+                s.resumed = true
+                s.continuation = nil
+                let mon = s.monitor
+                s.monitor = nil
+                return (mon, cont)
             }
-            resumed = true
-            continuation = nil
-            lock.unlock()
-            monitor.pathUpdateHandler = nil
-            monitor.cancel()
+            guard let (monitor, cont) = pending else { return }
+            monitor?.pathUpdateHandler = nil
+            monitor?.cancel()
             cont.resume(returning: isCellular)
         }
     }

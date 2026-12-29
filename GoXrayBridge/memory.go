@@ -4,8 +4,8 @@ import (
 	"context"
 	"math"
 	"os"
-	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"sync"
 	"time"
 )
@@ -19,6 +19,57 @@ var (
 	crashFileMu sync.Mutex
 	crashFile   *os.File
 )
+
+type memoryMetricsSnapshot struct {
+	inUseBytes    uint64
+	heapFreeBytes uint64
+	physicalBytes uint64
+}
+
+func sampleUint64(s metrics.Sample) uint64 {
+	if s.Value.Kind() == metrics.KindUint64 {
+		return s.Value.Uint64()
+	}
+	return 0
+}
+
+func readMemoryMetrics() memoryMetricsSnapshot {
+	samples := [...]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/stacks:bytes"},
+		{Name: "/memory/classes/metadata/mspan/inuse:bytes"},
+		{Name: "/memory/classes/metadata/mcache/inuse:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+	}
+	metrics.Read(samples[:])
+
+	heapObjects := sampleUint64(samples[0])
+	heapUnused := sampleUint64(samples[1])
+	heapStacks := sampleUint64(samples[2])
+	mspanInuse := sampleUint64(samples[3])
+	mcacheInuse := sampleUint64(samples[4])
+	heapFree := sampleUint64(samples[5])
+	heapReleased := sampleUint64(samples[6])
+	total := sampleUint64(samples[7])
+
+	var physical uint64
+	if total > heapReleased {
+		physical = total - heapReleased
+	}
+
+	return memoryMetricsSnapshot{
+		inUseBytes:    heapObjects + heapUnused + heapStacks + mspanInuse + mcacheInuse,
+		heapFreeBytes: heapFree,
+		physicalBytes: physical,
+	}
+}
+
+func shouldScavengeMemory(heapFreeBytes, physicalBytes, limitBytes uint64) bool {
+	return heapFreeBytes > idleHeapThresholdByte || (limitBytes > 0 && physicalBytes >= limitBytes)
+}
 
 func applyMemoryPolicy(memoryLimitMB int32, gcPercent int32) {
 	if gcPercent <= 0 {
@@ -66,14 +117,25 @@ func startMemoryScavenger(parent context.Context, memoryLimitMB int32) context.C
 		ticker := time.NewTicker(idleScavengeInterval)
 		defer ticker.Stop()
 
-		var ms runtime.MemStats
+		samples := [...]metrics.Sample{
+			{Name: "/memory/classes/heap/free:bytes"},
+			{Name: "/memory/classes/heap/released:bytes"},
+			{Name: "/memory/classes/total:bytes"},
+		}
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				runtime.ReadMemStats(&ms)
-				if ms.HeapIdle > idleHeapThresholdByte || ms.HeapInuse >= limitBytes {
+				metrics.Read(samples[:])
+				heapFree := sampleUint64(samples[0])
+				heapReleased := sampleUint64(samples[1])
+				total := sampleUint64(samples[2])
+				var physical uint64
+				if total > heapReleased {
+					physical = total - heapReleased
+				}
+				if shouldScavengeMemory(heapFree, physical, limitBytes) {
 					debug.FreeOSMemory()
 				}
 			}
@@ -84,7 +146,5 @@ func startMemoryScavenger(parent context.Context, memoryLimitMB int32) context.C
 }
 
 func currentMemoryBytes() int64 {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	return int64(ms.HeapInuse + ms.StackInuse + ms.MSpanInuse + ms.MCacheInuse)
+	return int64(readMemoryMetrics().inUseBytes)
 }

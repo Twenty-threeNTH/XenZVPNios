@@ -53,7 +53,7 @@ public enum UniversalLinkResolver {
     ]
 
     private static let wrapperTargetKeys: [String] = [
-        "url", "sub", "config", "link", "uri", "data", "payload",
+        "url", "sub", "config", "link", "uri", "data", "payload", "node",
     ]
 
     private static let wrapperNameKeys: [String] = [
@@ -564,8 +564,19 @@ public enum UniversalLinkResolver {
         let afterScheme = String(raw.dropFirst("ajk://".count))
         let lowerAfter = afterScheme.lowercased()
 
-        // 1. Path-based actions: ajk://add/<target>, ajk://import/<target>, ajk://sub/<target>
-        for prefix in ["add/", "import/", "sub/", "install-sub/", "install-config/"] {
+        // 1. Path-based actions: ajk://add/<target>, ajk://import/<target>, ajk://sub/<target>, ajk://config/<target>, etc.
+        for prefix in [
+            "add/",
+            "import/",
+            "sub/",
+            "config/",
+            "v2ray/",
+            "share/",
+            "install-sub/",
+            "install-config/",
+            "install-proxy/",
+            "import-remote-profile/",
+        ] {
             if lowerAfter.hasPrefix(prefix) {
                 let targetRaw = String(afterScheme.dropFirst(prefix.count))
                 return resolveAJKTarget(
@@ -588,7 +599,7 @@ public enum UniversalLinkResolver {
             )
         }
 
-        // 3. Query-based: ajk://import?url=...&name=...#fragment (also ?sub=, ?config=)
+        // 3. Query-based: ajk://import?url=...&name=...#fragment (also ?sub=, ?config=, ?link=, ?data=, ?node=)
         if let extracted = extractWrapperQueryTarget(from: afterScheme) {
             return resolveAJKTarget(
                 extracted.target,
@@ -598,12 +609,13 @@ public enum UniversalLinkResolver {
             )
         }
 
-        // 4. Base64-wrapped payload: ajk://<base64> (standard or URL-safe unpadded)
+        // 4. Base64-wrapped payload: ajk://<base64> (standard, URL-safe, percent-encoded, or Base64 VMess JSON)
         if let resolved = resolveBase64PayloadToken(
-            afterScheme,
+            decodedInline,
             explicitName: explicitName,
             enforceSSRFGuard: enforceSSRFGuard,
-            depth: depth + 1
+            depth: depth + 1,
+            allowVMessJSON: true
         ) {
             return resolved
         }
@@ -641,7 +653,8 @@ public enum UniversalLinkResolver {
             decoded,
             explicitName: explicitName,
             enforceSSRFGuard: enforceSSRFGuard,
-            depth: depth
+            depth: depth,
+            allowVMessJSON: true
         ) {
             return resolvedB64
         }
@@ -824,7 +837,7 @@ public enum UniversalLinkResolver {
 
         // 4. v2rayn:// or v2ray:// Base64 VMess JSON or Base64 subscription/URI payload
         if let b64Resolved = resolveBase64PayloadToken(
-            afterScheme,
+            decodedInline,
             explicitName: explicitName,
             enforceSSRFGuard: enforceSSRFGuard,
             depth: depth + 1,
@@ -1160,6 +1173,9 @@ public enum UniversalLinkResolver {
                 || lower.contains("%25")
                 || lower.contains("%3f")
                 || lower.contains("%23")
+                || lower.contains("%2b")
+                || lower.contains("%2f")
+                || lower.contains("%3d")
             guard shouldDecode, let decoded = current.removingPercentEncoding, decoded != current else {
                 break
             }

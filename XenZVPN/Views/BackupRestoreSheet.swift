@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import XenZCore
 
-struct BackupFileDocument: FileDocument {
+struct BackupFileDocument: FileDocument, Sendable {
     static var readableContentTypes: [UTType] { [.data, .json] }
 
     var data: Data
@@ -27,6 +27,7 @@ struct BackupRestoreSheet: View {
     private static let maxBackupBytes = 20 * 1024 * 1024
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
 
     @State private var exportPassword = ""
@@ -49,17 +50,30 @@ struct BackupRestoreSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    SecureField("Backup Password (min 6 chars)", text: $exportPassword)
+                    SecureField(
+                        String(localized: "Backup Password (min \(BackupCrypto.minimumPasswordLength) chars)"),
+                        text: $exportPassword
+                    )
                     SecureField("Confirm Password", text: $confirmPassword)
+                    if !exportPassword.isEmpty && exportPassword.count < BackupCrypto.minimumPasswordLength {
+                        Text("Password must be at least \(BackupCrypto.minimumPasswordLength) characters.")
+                            .font(.caption)
+                            .foregroundStyle(XenZTheme.amber)
+                    } else if !confirmPassword.isEmpty && exportPassword != confirmPassword {
+                        Text("Passwords do not match.")
+                            .font(.caption)
+                            .foregroundStyle(XenZTheme.rose)
+                    }
                     Button {
                         prepareExport()
                     } label: {
                         HStack(spacing: 8) {
                             Label("Export Encrypted Backup (.xenzbackup)", systemImage: "square.and.arrow.up")
-                                .foregroundStyle(XenZTheme.cyan)
+                                .foregroundStyle(accent)
                             if isWorking {
                                 Spacer()
                                 ProgressView()
+                                    .tint(accent)
                             }
                         }
                     }
@@ -77,7 +91,7 @@ struct BackupRestoreSheet: View {
                 } header: {
                     Text("Export (AES-256-GCM)")
                 } footer: {
-                    Text("Encrypted with PBKDF2-SHA256 (120,000 rounds) + AES-256-GCM. You can save directly to iCloud Drive, Files, or AirDrop.")
+                    Text("Encrypted with 600,000 PBKDF2-HMAC-SHA256 + AES-GCM AAD (v2). Backward compatible with v1 backups. Save directly to iCloud Drive, Files, or AirDrop.")
                 }
                 .listRowBackground(XenZTheme.card)
 

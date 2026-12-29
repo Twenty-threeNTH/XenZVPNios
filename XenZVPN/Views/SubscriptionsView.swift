@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 import XenZCore
 
 struct SubscriptionsView: View {
+    @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var commandClient: TunnelCommandClient
@@ -16,6 +17,7 @@ struct SubscriptionsView: View {
     @State private var showWARPGenerator = false
     @State private var editingSubscription: SubscriptionProfile?
     @State private var alertMessage: String?
+    @State private var pendingInsecureInput: (raw: String, source: ImportSource, url: String)?
 
     var body: some View {
         NavigationStack {
@@ -50,7 +52,7 @@ struct SubscriptionsView: View {
                                 } label: {
                                     Label("Refresh", systemImage: "arrow.clockwise")
                                 }
-                                .tint(XenZTheme.cyan)
+                                .tint(accent)
                             }
                         }
                     }
@@ -142,7 +144,7 @@ struct SubscriptionsView: View {
                     } label: {
                         Image(systemName: "plus.circle.fill")
                             .font(.title3)
-                            .foregroundStyle(XenZTheme.cyan)
+                            .foregroundStyle(accent)
                     }
                 }
             }
@@ -192,6 +194,35 @@ struct SubscriptionsView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
+            .alert(
+                "Unencrypted HTTP Subscription",
+                isPresented: Binding(
+                    get: { pendingInsecureInput != nil },
+                    set: { if !$0 { pendingInsecureInput = nil } }
+                )
+            ) {
+                Button("Cancel", role: .cancel) {
+                    pendingInsecureInput = nil
+                }
+                Button("Import Over HTTP Anyway", role: .destructive) {
+                    guard let pending = pendingInsecureInput else { return }
+                    pendingInsecureInput = nil
+                    Task {
+                        do {
+                            try await subscriptionService.importUniversalInput(
+                                pending.raw,
+                                customName: nil,
+                                source: pending.source,
+                                allowInsecureHTTP: true
+                            )
+                        } catch {
+                            alertMessage = error.localizedDescription
+                        }
+                    }
+                }
+            } message: {
+                Text("This subscription uses cleartext http:// (\(pendingInsecureInput?.url ?? "http://")). Credentials and server lists could be intercepted or modified via MITM on untrusted networks. Use https:// whenever possible.")
+            }
         }
     }
 
@@ -199,14 +230,14 @@ struct SubscriptionsView: View {
         VStack(spacing: 14) {
             Image(systemName: "rectangle.stack.badge.plus")
                 .font(.system(size: 48))
-                .foregroundStyle(XenZTheme.cyan)
+                .foregroundStyle(accent)
                 .padding(.top, 40)
             Text("No Subscriptions Yet")
                 .font(.headline)
-                .foregroundStyle(.white)
+                .foregroundStyle(XenZTheme.textPrimary)
             Text("Import any subscription URL, Happ / V2Box / AJK / Shadowrocket link, scan or upload a QR code, or generate a free Cloudflare WARP profile.")
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 16)
             HStack(spacing: 12) {
@@ -215,17 +246,17 @@ struct SubscriptionsView: View {
                 } label: {
                     Label("Add Link", systemImage: "plus")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.black)
+                        .foregroundStyle(XenZTheme.onAccent)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 10)
-                        .background(XenZTheme.cyan, in: Capsule())
+                        .background(accent, in: Capsule())
                 }
                 Button {
                     showWARPGenerator = true
                 } label: {
                     Label("WARP", systemImage: "bolt.shield")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(XenZTheme.textPrimary)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 10)
                         .background(XenZTheme.card, in: Capsule())
@@ -242,19 +273,19 @@ struct SubscriptionsView: View {
             HStack {
                 Text(sub.name)
                     .font(.headline)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(XenZTheme.textPrimary)
                 if subscriptionService.activeSubscriptionID == sub.id {
                     Text("ACTIVE")
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(.black)
+                        .foregroundStyle(XenZTheme.onAccent)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(XenZTheme.cyan, in: Capsule())
+                        .background(accent, in: Capsule())
                 }
                 if sub.useRawConfig, let raw = sub.rawXrayConfig, !raw.isEmpty {
                     Text("RAW XRAY")
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(.black)
+                        .foregroundStyle(XenZTheme.onAccent)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(XenZTheme.amber, in: Capsule())
@@ -262,13 +293,13 @@ struct SubscriptionsView: View {
                 Spacer()
                 Text("\(sub.nodes.count) nodes")
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
 
             if let userInfo = sub.userInfo {
                 if let progress = userInfo.usageProgress {
                     ProgressView(value: progress)
-                        .tint(progress > 0.9 ? XenZTheme.rose : XenZTheme.cyan)
+                        .tint(progress > 0.9 ? XenZTheme.rose : accent)
                 }
                 HStack {
                     Text(SubscriptionUserInfo.formatBytes(userInfo.usedBytes))
@@ -278,11 +309,11 @@ struct SubscriptionsView: View {
                     Spacer()
                     if let days = userInfo.daysRemaining {
                         Text(userInfo.isExpired ? "Expired" : "Expires in \(days)d")
-                            .foregroundStyle(userInfo.isExpired ? XenZTheme.rose : .secondary)
+                            .foregroundStyle(userInfo.isExpired ? XenZTheme.rose : XenZTheme.textSecondary)
                     }
                 }
                 .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
             }
 
             HStack {
@@ -301,7 +332,7 @@ struct SubscriptionsView: View {
                 }
             }
             .font(.caption2)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(XenZTheme.textSecondary)
         }
         .padding(.vertical, 4)
     }
@@ -317,6 +348,11 @@ struct SubscriptionsView: View {
         Task {
             do {
                 try await subscriptionService.importUniversalInput(text, customName: nil, source: .clipboard)
+            } catch let secErr as SubscriptionSecurityError {
+                switch secErr {
+                case .insecureCleartextHTTP(let url):
+                    pendingInsecureInput = (raw: text, source: .clipboard, url: url)
+                }
             } catch {
                 alertMessage = error.localizedDescription
             }
@@ -330,6 +366,11 @@ struct SubscriptionsView: View {
         Task {
             do {
                 try await subscriptionService.importUniversalInput(trimmed, customName: nil, source: .qrCode)
+            } catch let secErr as SubscriptionSecurityError {
+                switch secErr {
+                case .insecureCleartextHTTP(let url):
+                    pendingInsecureInput = (raw: trimmed, source: .qrCode, url: url)
+                }
             } catch {
                 alertMessage = error.localizedDescription
             }
@@ -339,6 +380,7 @@ struct SubscriptionsView: View {
 
 struct WARPGeneratorSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
 
     let targetSubscriptionID: UUID?
@@ -347,11 +389,20 @@ struct WARPGeneratorSheet: View {
     @State private var nodeName = ""
     @State private var licenseKey = ""
     @State private var selectedEndpointHost = WARPRegistrationService.defaultEndpointHost
+    @State private var customEndpointText = ""
     @State private var selectedPort = WARPRegistrationService.defaultEndpointPort
     @State private var forceNewIdentity = false
     @State private var chainThroughActiveServer = false
     @State private var isGenerating = false
+    @State private var isTestingConnection = false
+    @State private var isDeregistering = false
+    @State private var warpTestResult: WARPTestResult?
     @State private var errorMessage: String?
+
+    private var effectiveEndpointInput: String {
+        let custom = customEndpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return custom.isEmpty ? selectedEndpointHost : custom
+    }
 
     private var detourCandidate: VPNNode? {
         if let targetSubscriptionID,
@@ -391,10 +442,10 @@ struct WARPGeneratorSheet: View {
                             Spacer()
                             Text(creds.isWarpPlus ? "WARP+" : "FREE")
                                 .font(.caption2.weight(.bold))
-                                .foregroundStyle(.black)
+                                .foregroundStyle(XenZTheme.onAccent)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
-                                .background(creds.isWarpPlus ? XenZTheme.amber : XenZTheme.cyan, in: Capsule())
+                                .background(creds.isWarpPlus ? XenZTheme.amber : accent, in: Capsule())
                         }
                         if let ip = creds.localAddresses.first {
                             infoRow("Local Address", ip)
@@ -405,10 +456,10 @@ struct WARPGeneratorSheet: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Label("One-Tap Free Cloudflare WARP", systemImage: "bolt.shield.fill")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(XenZTheme.cyan)
+                                .foregroundStyle(accent)
                             Text("Generates a Curve25519 keypair on-device, registers with Cloudflare, extracts the 3-byte reserved header, and stores credentials securely in Keychain.")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(XenZTheme.textSecondary)
                         }
                         .padding(.vertical, 2)
                     }
@@ -418,11 +469,16 @@ struct WARPGeneratorSheet: View {
                 .listRowBackground(XenZTheme.card)
 
                 Section {
-                    Picker("Clean Endpoint", selection: $selectedEndpointHost) {
+                    Picker("Endpoint Preset", selection: $selectedEndpointHost) {
                         ForEach(WARPRegistrationService.endpointPresets) { preset in
                             Text(preset.label).tag(preset.host)
                         }
                     }
+
+                    TextField("Custom Endpoint (optional, host or ip:port)", text: $customEndpointText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.subheadline.monospaced())
 
                     Picker("UDP Port", selection: $selectedPort) {
                         ForEach(WARPRegistrationService.supportedPorts, id: \.self) { port in
@@ -435,7 +491,7 @@ struct WARPGeneratorSheet: View {
                 } header: {
                     Text("Endpoint & Port")
                 } footer: {
-                    Text("MTU is automatically set to 1280 for WireGuard/WARP encapsulation safety. Try ports 500, 1701, or 4500 if UDP 2408 is throttled.")
+                    Text("Leave Custom Endpoint blank to use the selected preset. MTU is set to 1280 for WireGuard/WARP safety. Try ports 500, 1701, or 4500 if UDP 2408 is throttled.")
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -447,7 +503,7 @@ struct WARPGeneratorSheet: View {
                 } header: {
                     Text("WARP+ License Upgrade")
                 } footer: {
-                    Text("Leave blank for free WARP, or paste an existing Cloudflare WARP+ license key to bind it to this device.")
+                    Text("Leave blank for free WARP, or paste an existing Cloudflare WARP+ license key to bind and verify it against your account.")
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -458,22 +514,87 @@ struct WARPGeneratorSheet: View {
                         HStack {
                             Text("Entry Hop")
                                 .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(XenZTheme.textSecondary)
                             Spacer()
-                            Text("\(hop.name) (\(hop.protocol.shortTag))")
+                            Text("\(hop.displayName) (\(hop.protocol.shortTag))")
                                 .font(.caption.monospaced())
-                                .foregroundStyle(chainThroughActiveServer ? XenZTheme.cyan : .secondary)
+                                .foregroundStyle(chainThroughActiveServer ? accent : XenZTheme.textSecondary)
                                 .lineLimit(1)
                         }
                     } else {
                         Text("Import or select another server first to chain WARP over a proxy hop.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(XenZTheme.textSecondary)
                     }
                 } header: {
                     Text("Multi-Hop Proxy Chaining")
                 } footer: {
                     Text("Routes WARP through your active server so traffic exits with a clean Cloudflare IP (helpful for reducing CAPTCHAs and IP blocks).")
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section {
+                    Button {
+                        testWARPConnection()
+                    } label: {
+                        HStack {
+                            Label("Test WARP Connection", systemImage: "antenna.radiowaves.left.and.right")
+                                .foregroundStyle(XenZTheme.emerald)
+                            Spacer()
+                            if isTestingConnection {
+                                ProgressView()
+                            } else if let result = warpTestResult, result.isSuccess, let ms = result.latencyMs {
+                                Text("\(ms) ms")
+                                    .font(.caption.monospacedDigit().weight(.bold))
+                                    .foregroundStyle(ms < 150 ? XenZTheme.emerald : (ms < 350 ? XenZTheme.amber : XenZTheme.rose))
+                            }
+                        }
+                    }
+                    .disabled(isTestingConnection || isGenerating || isDeregistering)
+
+                    if let result = warpTestResult {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Image(systemName: result.isSuccess ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .foregroundStyle(result.isSuccess ? XenZTheme.emerald : XenZTheme.rose)
+                                if result.isSuccess, let ms = result.latencyMs {
+                                    Text("Handshake OK • \(ms) ms")
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(XenZTheme.emerald)
+                                } else {
+                                    Text("Connection Test Failed")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(XenZTheme.rose)
+                                }
+                                Spacer()
+                                if result.isWarpPlus {
+                                    Text("WARP+ Active")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(XenZTheme.onAccent)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 2)
+                                        .background(XenZTheme.amber, in: Capsule())
+                                } else if result.isWarpActive {
+                                    Text("WARP Active")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(XenZTheme.onAccent)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 2)
+                                        .background(XenZTheme.emerald, in: Capsule())
+                                }
+                            }
+                            if let err = result.error, !err.isEmpty {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundStyle(XenZTheme.rose)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    Text("Live Endpoint Verification")
+                } footer: {
+                    Text("Runs an ephemeral Xray WireGuard handshake and Cloudflare trace check against the chosen endpoint before saving.")
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -485,33 +606,44 @@ struct WARPGeneratorSheet: View {
                             Spacer()
                             if isGenerating {
                                 ProgressView()
-                                    .tint(.black)
+                                    .tint(XenZTheme.onAccent)
                                 Text("Registering WARP…")
                                     .font(.headline)
-                                    .foregroundStyle(.black)
+                                    .foregroundStyle(XenZTheme.onAccent)
                             } else {
                                 let isPlus = !licenseKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (savedCredentials?.isWarpPlus == true && !forceNewIdentity)
                                 Label(isPlus ? "Generate & Add WARP+ Server" : "Generate & Add WARP Server", systemImage: "bolt.shield.fill")
                                     .font(.headline)
-                                    .foregroundStyle(.black)
+                                    .foregroundStyle(XenZTheme.onAccent)
                             }
                             Spacer()
                         }
                         .padding(.vertical, 6)
                     }
-                    .listRowBackground(XenZTheme.cyan)
-                    .disabled(isGenerating)
+                    .listRowBackground(accent)
+                    .disabled(isGenerating || isTestingConnection || isDeregistering)
 
                     if savedCredentials != nil {
                         Button(role: .destructive) {
-                            WARPRegistrationService.shared.clearCredentials()
-                            savedCredentials = nil
-                            licenseKey = ""
-                            forceNewIdentity = false
+                            clearAndDeregisterWARP()
                         } label: {
-                            Label("Clear Saved WARP Credentials", systemImage: "trash")
+                            HStack {
+                                Label(
+                                    isDeregistering ? "Deregistering Device…" : "Clear & Deregister WARP Credentials",
+                                    systemImage: "trash"
+                                )
+                                Spacer()
+                                if isDeregistering {
+                                    ProgressView()
+                                }
+                            }
                         }
+                        .disabled(isGenerating || isTestingConnection || isDeregistering)
                         .listRowBackground(XenZTheme.card)
+                    }
+                } footer: {
+                    if savedCredentials != nil {
+                        Text("Clearing saved credentials also deregisters this device slot from Cloudflare's remote WARP API so it does not consume your 5-device WARP+ license limit.")
                     }
                 }
 
@@ -537,7 +669,7 @@ struct WARPGeneratorSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
-                        .disabled(isGenerating)
+                        .disabled(isGenerating || isDeregistering)
                 }
             }
         }
@@ -547,12 +679,78 @@ struct WARPGeneratorSheet: View {
         HStack {
             Text(title)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
             Spacer()
             Text(value)
                 .font(.caption.monospaced())
-                .foregroundStyle(.white)
+                .foregroundStyle(XenZTheme.textPrimary)
                 .lineLimit(1)
+        }
+    }
+
+    @MainActor
+    private func testWARPConnection() {
+        guard !isTestingConnection else { return }
+        isTestingConnection = true
+        errorMessage = nil
+        warpTestResult = nil
+        let cleanLicense = licenseKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint = effectiveEndpointInput
+        let port = selectedPort
+        let selectedHop = chainThroughActiveServer ? detourCandidate : nil
+        let allNodesSnapshot = subscriptionService.allNodes
+        let settingsSnapshot = subscriptionService.settings
+
+        Task {
+            do {
+                var creds = try await WARPRegistrationService.shared.loadOrRegisterAccount(forceNew: forceNewIdentity)
+                if !cleanLicense.isEmpty && cleanLicense != creds.licenseKey {
+                    creds = try await WARPRegistrationService.shared.bindLicenseKey(cleanLicense, to: creds)
+                }
+                savedCredentials = creds
+                forceNewIdentity = false
+
+                let probeNode = WARPRegistrationService.shared.makeNode(
+                    from: creds,
+                    endpoint: endpoint,
+                    port: port,
+                    name: "WARP Probe",
+                    detourNodeID: selectedHop?.id
+                )
+
+                let result = await WARPRegistrationService.shared.testWARPNode(
+                    probeNode,
+                    allNodes: allNodesSnapshot,
+                    settings: settingsSnapshot
+                )
+                warpTestResult = result
+                if result.isSuccess {
+                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                } else {
+                    HapticsManager.error(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+                HapticsManager.error(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+            }
+            isTestingConnection = false
+        }
+    }
+
+    @MainActor
+    private func clearAndDeregisterWARP() {
+        guard !isDeregistering else { return }
+        isDeregistering = true
+        errorMessage = nil
+        Task {
+            await WARPRegistrationService.shared.clearCredentialsAndDeregister()
+            savedCredentials = nil
+            licenseKey = ""
+            forceNewIdentity = false
+            warpTestResult = nil
+            isDeregistering = false
+            HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+            subscriptionService.showToast("WARP credentials cleared & device deregistered")
         }
     }
 
@@ -563,6 +761,7 @@ struct WARPGeneratorSheet: View {
         errorMessage = nil
         let cleanLicense = licenseKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanName = nodeName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint = effectiveEndpointInput
         let selectedHop = chainThroughActiveServer ? detourCandidate : nil
         let destinationSubID = chainThroughActiveServer ? (detourOwnerSubscriptionID ?? targetSubscriptionID) : targetSubscriptionID
 
@@ -578,14 +777,14 @@ struct WARPGeneratorSheet: View {
                     if !cleanName.isEmpty { return cleanName }
                     let base = creds.isWarpPlus ? "Cloudflare WARP+" : "Cloudflare WARP"
                     if let hop = selectedHop {
-                        return "\(base) via \(hop.name)"
+                        return "\(base) via \(hop.displayName)"
                     }
                     return base
                 }()
 
                 var node = WARPRegistrationService.shared.makeNode(
                     from: creds,
-                    endpoint: selectedEndpointHost,
+                    endpoint: endpoint,
                     port: selectedPort,
                     name: defaultName,
                     detourNodeID: selectedHop?.id
@@ -598,13 +797,15 @@ struct WARPGeneratorSheet: View {
                     subscriptionService.subscriptions[idx].nodes.insert(node, at: 0)
                     subscriptionService.subscriptions[idx].lastUpdated = Date()
                     subscriptionService.selectNode(node)
-                    subscriptionService.showToast("Added \"\(node.name)\"")
+                    subscriptionService.showToast("Added \"\(node.displayName)\"")
                 } else {
                     subscriptionService.addManualNode(node)
                 }
+                HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
                 dismiss()
             } catch {
                 errorMessage = error.localizedDescription
+                HapticsManager.error(enabled: subscriptionService.settings.hapticFeedbackEnabled)
                 isGenerating = false
             }
         }
@@ -619,6 +820,8 @@ private struct AddSubscriptionSheet: View {
     @State private var url = ""
     @State private var isSubmitting = false
     @State private var errorMessage: String?
+    @State private var showInsecureHTTPConfirm = false
+    @State private var pendingInsecureURL = ""
 
     var body: some View {
         NavigationStack {
@@ -632,10 +835,22 @@ private struct AddSubscriptionSheet: View {
                 }
                 .listRowBackground(XenZTheme.card)
 
+                if SubscriptionService.isCleartextHTTP(url) {
+                    Section {
+                        Label(
+                            "Cleartext http:// link detected — credentials and server lists may be exposed to MITM interception. Use https:// if your provider supports it.",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(XenZTheme.amber)
+                    }
+                    .listRowBackground(XenZTheme.amber.opacity(0.14))
+                }
+
                 Section {
                     Text("Supports remote subscriptions, Xray JSON, Happ, V2Box, AJK, Shadowrocket, Hiddify, Clash YAML, WARP, and direct protocol URIs (VLESS + XHTTP/REALITY/Encryption, VMess, Trojan, Shadowsocks, Hysteria2, WireGuard, SOCKS, HTTP).")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -661,17 +876,31 @@ private struct AddSubscriptionSheet: View {
                         ProgressView()
                     } else {
                         Button("Add") {
-                            submit()
+                            let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if SubscriptionService.isCleartextHTTP(trimmed) {
+                                pendingInsecureURL = trimmed
+                                showInsecureHTTPConfirm = true
+                            } else {
+                                submit(allowInsecureHTTP: false)
+                            }
                         }
                         .disabled(url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
             }
+            .alert("Unencrypted HTTP Subscription", isPresented: $showInsecureHTTPConfirm) {
+                Button("Cancel", role: .cancel) {}
+                Button("Proceed Over HTTP", role: .destructive) {
+                    submit(allowInsecureHTTP: true)
+                }
+            } message: {
+                Text("Fetching \"\(pendingInsecureURL)\" over cleartext http:// exposes your subscription URL, server list, and credentials to MITM interception or tampering. Switch to https:// if possible, or tap Proceed Over HTTP to continue anyway.")
+            }
         }
     }
 
     @MainActor
-    private func submit() {
+    private func submit(allowInsecureHTTP: Bool) {
         isSubmitting = true
         errorMessage = nil
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -680,9 +909,17 @@ private struct AddSubscriptionSheet: View {
                 try await subscriptionService.importUniversalInput(
                     url,
                     customName: cleanName.isEmpty ? nil : cleanName,
-                    source: .manualURL
+                    source: .manualURL,
+                    allowInsecureHTTP: allowInsecureHTTP
                 )
                 dismiss()
+            } catch let secErr as SubscriptionSecurityError {
+                switch secErr {
+                case .insecureCleartextHTTP(let detectedURL):
+                    pendingInsecureURL = detectedURL
+                    showInsecureHTTPConfirm = true
+                }
+                isSubmitting = false
             } catch {
                 errorMessage = error.localizedDescription
                 isSubmitting = false
@@ -699,6 +936,8 @@ private struct ManualImportSheet: View {
     @State private var text = ""
     @State private var isSubmitting = false
     @State private var errorMessage: String?
+    @State private var showInsecureHTTPConfirm = false
+    @State private var pendingInsecureURL = ""
 
     var body: some View {
         NavigationStack {
@@ -738,17 +977,25 @@ private struct ManualImportSheet: View {
                         ProgressView()
                     } else {
                         Button("Import") {
-                            submit()
+                            submit(allowInsecureHTTP: false)
                         }
                         .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
             }
+            .alert("Unencrypted HTTP Subscription", isPresented: $showInsecureHTTPConfirm) {
+                Button("Cancel", role: .cancel) {}
+                Button("Proceed Over HTTP", role: .destructive) {
+                    submit(allowInsecureHTTP: true)
+                }
+            } message: {
+                Text("This input points to a cleartext http:// URL (\(pendingInsecureURL)), which is vulnerable to MITM interception. Proceed anyway?")
+            }
         }
     }
 
     @MainActor
-    private func submit() {
+    private func submit(allowInsecureHTTP: Bool) {
         isSubmitting = true
         errorMessage = nil
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -757,9 +1004,17 @@ private struct ManualImportSheet: View {
                 try await subscriptionService.importUniversalInput(
                     text,
                     customName: cleanName.isEmpty ? "Manual Profile" : cleanName,
-                    source: .manualText
+                    source: .manualText,
+                    allowInsecureHTTP: allowInsecureHTTP
                 )
                 dismiss()
+            } catch let secErr as SubscriptionSecurityError {
+                switch secErr {
+                case .insecureCleartextHTTP(let detectedURL):
+                    pendingInsecureURL = detectedURL
+                    showInsecureHTTPConfirm = true
+                }
+                isSubmitting = false
             } catch {
                 errorMessage = error.localizedDescription
                 isSubmitting = false
@@ -807,6 +1062,11 @@ private struct EditSubscriptionSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
+                        if SubscriptionService.isCleartextHTTP(url) {
+                            Label("Cleartext http:// URL is vulnerable to MITM interception.", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(XenZTheme.amber)
+                        }
                         Stepper("Auto-Update: Every \(intervalHours)h", value: $intervalHours, in: 1...168)
                     }
                     if hasRawXrayConfig {
@@ -872,4 +1132,3 @@ private struct EditSubscriptionSheet: View {
         }
     }
 }
-

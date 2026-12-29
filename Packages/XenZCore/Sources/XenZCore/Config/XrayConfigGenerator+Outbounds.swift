@@ -65,7 +65,7 @@ extension XrayConfigGenerator {
             } else {
                 flowActive = false
             }
-            if settings.enableMultiplex, !flowActive, node.transport?.type != .xhttp {
+            if settings.enableMultiplex, !settings.gamingModeEnabled, !flowActive, node.transport?.type != .xhttp {
                 protoSettings["multiplex"] = [
                     "maxInnerConns": 8,
                     "xudpMaxInnerConns": 8,
@@ -94,7 +94,7 @@ extension XrayConfigGenerator {
                 "id": node.uuid ?? "",
                 "security": nonEmpty(node.security) ?? "auto",
             ]
-            if settings.enableMultiplex, node.transport?.type != .xhttp {
+            if settings.enableMultiplex, !settings.gamingModeEnabled, node.transport?.type != .xhttp {
                 protoSettings["multiplex"] = [
                     "maxInnerConns": 8,
                     "xudpMaxInnerConns": 8,
@@ -148,8 +148,15 @@ extension XrayConfigGenerator {
                 "protocol": "shadowsocks",
                 "settings": protoSettings,
             ]
+            var stream: [String: Any] = [:]
+            if let fragMask = buildTCPFragmentMask(from: settings.antiDPI) {
+                stream["finalmask"] = ["tcp": [fragMask]]
+            }
             if let sockopt = buildSockopt(detour: detour, settings: settings, supportsTCPKeepAlive: true) {
-                outbound["streamSettings"] = ["sockopt": sockopt]
+                stream["sockopt"] = sockopt
+            }
+            if !stream.isEmpty {
+                outbound["streamSettings"] = stream
             }
             return outbound
 
@@ -168,7 +175,12 @@ extension XrayConfigGenerator {
             var stream: [String: Any] = [
                 "network": "hysteria",
                 "security": "tls",
-                "tlsSettings": buildTLSSettings(tlsConfig, defaultServerName: cleanHost(node.server), transportType: nil),
+                "tlsSettings": buildTLSSettings(
+                    tlsConfig,
+                    defaultServerName: cleanHost(node.server),
+                    transportType: nil,
+                    enforceTLS12Minimum: settings.enforceTLS12Minimum
+                ),
                 "hysteriaSettings": [
                     "version": 2,
                     "auth": node.password ?? "",
@@ -177,18 +189,23 @@ extension XrayConfigGenerator {
             ]
 
             var finalmask: [String: Any] = [:]
+            var udpMasks: [[String: Any]] = []
             if let obfsType = nonEmpty(node.obfsType)?.lowercased(),
                obfsType == "salamander",
                let obfsPassword = nonEmpty(node.obfsPassword)
             {
-                finalmask["udp"] = [
-                    [
-                        "type": "salamander",
-                        "settings": [
-                            "password": obfsPassword,
-                        ],
-                    ] as [String: Any],
-                ]
+                udpMasks.append([
+                    "type": "salamander",
+                    "settings": [
+                        "password": obfsPassword,
+                    ],
+                ])
+            }
+            if let noiseMask = buildUDPNoiseMask(from: settings.antiDPI) {
+                udpMasks.append(noiseMask)
+            }
+            if !udpMasks.isEmpty {
+                finalmask["udp"] = udpMasks
             }
             let upMbps = node.upMbps ?? 0
             let downMbps = node.downMbps ?? 0
@@ -247,19 +264,24 @@ extension XrayConfigGenerator {
                 wgSettings["reserved"] = reserved
             }
 
-            var outbound: [String: Any] = [
+            var wgSockopt: [String: Any] = [
+                "domainStrategy": settings.enableIPv6 ? "UseIP" : "UseIPv4",
+            ]
+            if let detour = nonEmpty(detour) {
+                wgSockopt["dialerProxy"] = detour
+            }
+            var wgStream: [String: Any] = [
+                "sockopt": wgSockopt,
+            ]
+            if let noiseMask = buildUDPNoiseMask(from: settings.antiDPI) {
+                wgStream["finalmask"] = ["udp": [noiseMask]]
+            }
+            return [
                 "tag": tag,
                 "protocol": "wireguard",
                 "settings": wgSettings,
+                "streamSettings": wgStream,
             ]
-            if let detour = nonEmpty(detour) {
-                outbound["streamSettings"] = [
-                    "sockopt": [
-                        "dialerProxy": detour,
-                    ],
-                ]
-            }
-            return outbound
 
         case .socks:
             var protoSettings: [String: Any] = [
@@ -277,8 +299,15 @@ extension XrayConfigGenerator {
                 "protocol": "socks",
                 "settings": protoSettings,
             ]
+            var stream: [String: Any] = [:]
+            if let fragMask = buildTCPFragmentMask(from: settings.antiDPI) {
+                stream["finalmask"] = ["tcp": [fragMask]]
+            }
             if let sockopt = buildSockopt(detour: detour, settings: settings, supportsTCPKeepAlive: true) {
-                outbound["streamSettings"] = ["sockopt": sockopt]
+                stream["sockopt"] = sockopt
+            }
+            if !stream.isEmpty {
+                outbound["streamSettings"] = stream
             }
             return outbound
 
@@ -302,7 +331,15 @@ extension XrayConfigGenerator {
             if let tls = node.tls, tls.enabled {
                 stream["network"] = "raw"
                 stream["security"] = "tls"
-                stream["tlsSettings"] = buildTLSSettings(tls, defaultServerName: cleanHost(node.server), transportType: .tcp)
+                stream["tlsSettings"] = buildTLSSettings(
+                    tls,
+                    defaultServerName: cleanHost(node.server),
+                    transportType: .tcp,
+                    enforceTLS12Minimum: settings.enforceTLS12Minimum
+                )
+            }
+            if let fragMask = buildTCPFragmentMask(from: settings.antiDPI) {
+                stream["finalmask"] = ["tcp": [fragMask]]
             }
             if let sockopt = buildSockopt(detour: detour, settings: settings, supportsTCPKeepAlive: true) {
                 stream["sockopt"] = sockopt
@@ -458,9 +495,17 @@ extension XrayConfigGenerator {
                     "settings": ["header": normalizedHeader],
                 ])
             }
+            if let noiseMask = buildUDPNoiseMask(from: settings.antiDPI) {
+                udpMasks.append(noiseMask)
+            }
             if !udpMasks.isEmpty {
                 stream["finalmask"] = ["udp": udpMasks]
             }
+        }
+
+        // Anti-DPI TCP fragment finalmask (TCP-based transports only; never on UDP mKCP)
+        if transportType != .kcp, let fragMask = buildTCPFragmentMask(from: settings.antiDPI) {
+            stream["finalmask"] = ["tcp": [fragMask]]
         }
 
         // Security: REALITY / TLS / none
@@ -485,7 +530,8 @@ extension XrayConfigGenerator {
                 stream["tlsSettings"] = buildTLSSettings(
                     tls,
                     defaultServerName: cleanHost(node.server),
-                    transportType: transportType
+                    transportType: transportType,
+                    enforceTLS12Minimum: settings.enforceTLS12Minimum
                 )
             }
         } else {
@@ -504,16 +550,22 @@ extension XrayConfigGenerator {
     }
 
     /// Builds Xray v26.12.22 `tlsSettings`. NEVER emits removed `allowInsecure: true`.
+    /// Emits `minVersion: "1.2"` when `enforceTLS12Minimum` is enabled (NEVER on `realitySettings`).
     internal static func buildTLSSettings(
         _ config: VPNTLSConfig,
         defaultServerName: String,
-        transportType: VPNTransportType?
+        transportType: VPNTransportType?,
+        enforceTLS12Minimum: Bool = true
     ) -> [String: Any] {
         var tls: [String: Any] = [:]
         if let sni = nonEmpty(config.serverName) {
             tls["serverName"] = sni
         } else if !defaultServerName.isEmpty, !isIPAddress(defaultServerName) {
             tls["serverName"] = defaultServerName
+        }
+
+        if enforceTLS12Minimum {
+            tls["minVersion"] = "1.2"
         }
 
         if let fp = nonEmpty(config.fingerprint) {
@@ -544,6 +596,40 @@ extension XrayConfigGenerator {
         }
 
         return tls
+    }
+
+    /// Builds Xray v26.12.22 0-warning `finalmask.tcp` TLS ClientHello / TCP packet fragment entry.
+    internal static func buildTCPFragmentMask(from antiDPI: AntiDPIConfig) -> [String: Any]? {
+        guard antiDPI.fragmentEnabled else { return nil }
+        let packets = nonEmpty(antiDPI.fragmentPackets) ?? "tlshello"
+        let length = nonEmpty(antiDPI.fragmentLength) ?? "50-100"
+        let delay = nonEmpty(antiDPI.fragmentDelay) ?? "10-20"
+        return [
+            "type": "fragment",
+            "settings": [
+                "packets": packets,
+                "length": length,
+                "delay": delay,
+            ] as [String: Any],
+        ]
+    }
+
+    /// Builds Xray v26.12.22 0-warning `finalmask.udp` noise entry for WireGuard, Hysteria2, and mKCP.
+    internal static func buildUDPNoiseMask(from antiDPI: AntiDPIConfig) -> [String: Any]? {
+        guard antiDPI.udpNoiseEnabled else { return nil }
+        let rand = nonEmpty(antiDPI.udpNoiseRand) ?? "10-20"
+        let delay = nonEmpty(antiDPI.udpNoiseDelay) ?? "10-16"
+        return [
+            "type": "noise",
+            "settings": [
+                "noise": [
+                    [
+                        "rand": rand,
+                        "delay": delay,
+                    ] as [String: Any],
+                ],
+            ] as [String: Any],
+        ]
     }
 
     internal static func buildSockopt(

@@ -1,8 +1,8 @@
 import SwiftUI
-import UIKit
 import XenZCore
 
 struct LogsView: View {
+    @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var commandClient: TunnelCommandClient
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
@@ -12,13 +12,6 @@ struct LogsView: View {
     @State private var minLevelFilter: Int32 = 6
     @State private var showConfigPreview = false
     @State private var autoScroll = true
-
-    private var filteredLogs: [TunnelLogItem] {
-        commandClient.logs.filter { entry in
-            entry.level <= minLevelFilter &&
-                (searchText.isEmpty || entry.message.localizedCaseInsensitiveContains(searchText))
-        }
-    }
 
     var body: some View {
         NavigationStack {
@@ -32,7 +25,13 @@ struct LogsView: View {
                 if selectedSection == 1 {
                     ConnectionsContentView(searchText: $searchText)
                 } else {
-                    logsContent
+                    LogsStreamContentView(
+                        logStore: commandClient.logStore,
+                        commandClient: commandClient,
+                        searchText: searchText,
+                        minLevelFilter: $minLevelFilter,
+                        autoScroll: autoScroll
+                    )
                 }
             }
             .background(XenZTheme.background)
@@ -55,30 +54,15 @@ struct LogsView: View {
                         }
                         .disabled(commandClient.displayedConnectionCount == 0)
                     } else {
-                        HStack(spacing: 14) {
-                            Button {
-                                autoScroll.toggle()
-                            } label: {
-                                Image(systemName: autoScroll ? "arrow.down.to.line" : "pause.circle")
-                                    .foregroundStyle(autoScroll ? XenZTheme.cyan : .secondary)
-                            }
-                            .accessibilityLabel(autoScroll ? "Pause Auto-Scroll" : "Resume Auto-Scroll")
-
-                            Button {
-                                let dump = filteredLogs.map { "[\($0.levelLabel)] \(XrayConfigGenerator.stripANSICodes($0.message))" }.joined(separator: "\n")
-                                UIPasteboard.general.string = dump
-                                subscriptionService.showToast("Logs copied to clipboard")
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                            }
-                            .disabled(filteredLogs.isEmpty)
-
-                            Button(role: .destructive) {
-                                commandClient.clearLogs()
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                        }
+                        LogsToolbarActions(
+                            logStore: commandClient.logStore,
+                            commandClient: commandClient,
+                            subscriptionService: subscriptionService,
+                            searchText: searchText,
+                            minLevelFilter: minLevelFilter,
+                            autoScroll: $autoScroll,
+                            accent: accent
+                        )
                     }
                 }
             }
@@ -87,61 +71,122 @@ struct LogsView: View {
             }
         }
     }
+}
 
-    @ViewBuilder
-    private var logsContent: some View {
-        Picker("Log Level", selection: $minLevelFilter) {
-            Text("All").tag(Int32(6))
-            Text("Debug").tag(Int32(5))
-            Text("Info").tag(Int32(4))
-            Text("Warn").tag(Int32(3))
-            Text("Error").tag(Int32(2))
+private struct LogsToolbarActions: View {
+    @ObservedObject var logStore: TunnelLogStore
+    let commandClient: TunnelCommandClient
+    let subscriptionService: SubscriptionService
+    let searchText: String
+    let minLevelFilter: Int32
+    @Binding var autoScroll: Bool
+    let accent: Color
+
+    var body: some View {
+        let items = logStore.logs.filter { entry in
+            entry.level <= minLevelFilter &&
+                (searchText.isEmpty || entry.message.localizedCaseInsensitiveContains(searchText))
         }
-        .pickerStyle(.segmented)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-
-        if filteredLogs.isEmpty {
-            Spacer()
-            VStack(spacing: 8) {
-                Image(systemName: "terminal")
-                    .font(.system(size: 36))
-                    .foregroundStyle(.secondary)
-                Text(commandClient.isConnected ? "No matching log entries" : "Connect VPN to stream live Xray-core logs")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+        HStack(spacing: 14) {
+            Button {
+                autoScroll.toggle()
+            } label: {
+                Image(systemName: autoScroll ? "arrow.down.to.line" : "pause.circle")
+                    .foregroundStyle(autoScroll ? accent : .secondary)
             }
-            Spacer()
-        } else {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(filteredLogs) { item in
-                            HStack(alignment: .top, spacing: 8) {
-                                Text(item.levelLabel)
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(levelColor(item.level))
-                                    .frame(width: 34, alignment: .leading)
-                                Text(XrayConfigGenerator.stripANSICodes(item.message))
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.white.opacity(0.9))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .textSelection(.enabled)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 4)
-                            .id(item.id)
-                        }
-                    }
-                    .padding(.vertical, 8)
+            .accessibilityLabel(autoScroll ? "Pause Auto-Scroll" : "Resume Auto-Scroll")
+
+            Button {
+                let dump = items.map { "[\($0.levelLabel)] \($0.message)" }.joined(separator: "\n")
+                ClipboardPrivacyHelper.copyPlain(dump)
+                subscriptionService.showToast("Logs copied to clipboard")
+            } label: {
+                Image(systemName: "doc.on.doc")
+            }
+            .disabled(items.isEmpty)
+
+            Button(role: .destructive) {
+                commandClient.clearLogs()
+            } label: {
+                Image(systemName: "trash")
+            }
+        }
+    }
+}
+
+private struct LogsStreamContentView: View {
+    @Environment(\.xenZAccent) private var accent
+    @ObservedObject var logStore: TunnelLogStore
+    @ObservedObject var commandClient: TunnelCommandClient
+
+    let searchText: String
+    @Binding var minLevelFilter: Int32
+    let autoScroll: Bool
+
+    var body: some View {
+        let items = logStore.logs.filter { entry in
+            entry.level <= minLevelFilter &&
+                (searchText.isEmpty || entry.message.localizedCaseInsensitiveContains(searchText))
+        }
+
+        VStack(spacing: 0) {
+            Picker("Log Level", selection: $minLevelFilter) {
+                Text("All").tag(Int32(6))
+                Text("Debug").tag(Int32(5))
+                Text("Info").tag(Int32(4))
+                Text("Warn").tag(Int32(3))
+                Text("Error").tag(Int32(2))
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+
+            if items.isEmpty {
+                Spacer()
+                VStack(spacing: 8) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 36))
+                        .foregroundStyle(.secondary)
+                    Text(commandClient.isConnected ? "No matching log entries" : "Connect VPN to stream live Xray-core logs")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
-                .onChange(of: filteredLogs.last?.id) { lastID in
-                    guard autoScroll, let lastID else { return }
-                    withAnimation {
+                Spacer()
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(items) { item in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text(item.levelLabel)
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(levelColor(item.level))
+                                        .frame(width: 34, alignment: .leading)
+                                    Text(item.message)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(XenZTheme.textPrimary.opacity(0.92))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 4)
+                                .id(item.id)
+                            }
+                        }
+                        .padding(.vertical, 8)
+                    }
+                    .onChange(of: items.last?.id) { lastID in
+                        guard autoScroll, let lastID else { return }
                         proxy.scrollTo(lastID, anchor: .bottom)
                     }
                 }
             }
+        }
+        .onAppear {
+            commandClient.beginObservingLogs()
+        }
+        .onDisappear {
+            commandClient.endObservingLogs()
         }
     }
 
@@ -149,7 +194,7 @@ struct LogsView: View {
         switch level {
         case 0, 1, 2: return XenZTheme.rose
         case 3: return XenZTheme.amber
-        case 4: return XenZTheme.cyan
+        case 4: return accent
         default: return .secondary
         }
     }
@@ -174,6 +219,7 @@ private struct LogsSectionPicker: View {
 
 private struct ConfigPreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var authManager: BiometricAuthManager
@@ -191,7 +237,7 @@ private struct ConfigPreviewSheet: View {
             ScrollView {
                 Text(displayedConfigText)
                     .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(XenZTheme.cyan.opacity(0.95))
+                    .foregroundStyle(accent)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding()
                     .textSelection(.enabled)
@@ -233,8 +279,13 @@ private struct ConfigPreviewSheet: View {
                         .accessibilityLabel(showSecrets ? "Hide Secrets" : "Reveal Secrets")
 
                         Button {
-                            UIPasteboard.general.string = displayedConfigText
-                            subscriptionService.showToast(showSecrets ? "Config JSON copied" : "Redacted config JSON copied")
+                            if showSecrets {
+                                ClipboardPrivacyHelper.copySensitive(displayedConfigText)
+                                subscriptionService.showToast("Config JSON copied (local-only, expires in 60s)")
+                            } else {
+                                ClipboardPrivacyHelper.copyPlain(displayedConfigText)
+                                subscriptionService.showToast("Redacted config JSON copied")
+                            }
                         } label: {
                             Image(systemName: "doc.on.doc")
                         }

@@ -1,5 +1,6 @@
 import AppIntents
-import LibXray
+import Darwin
+@preconcurrency import LibXray
 import SwiftUI
 import UIKit
 import UserNotifications
@@ -11,24 +12,60 @@ private enum SpeedPreset: String {
     case compat = "Compat"
 }
 
+private enum MTUPreset: String, CaseIterable, Identifiable {
+    case mobileSafe
+    case standard
+    case highThroughput
+    case custom
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .mobileSafe: return String(localized: "Mobile Safe (1280)")
+        case .standard: return String(localized: "Standard (1420)")
+        case .highThroughput: return String(localized: "High-Throughput (4064)")
+        case .custom: return String(localized: "Custom")
+        }
+    }
+
+    static func from(mtu: Int) -> MTUPreset {
+        switch mtu {
+        case 1280: return .mobileSafe
+        case 1420: return .standard
+        case 0, 4064: return .highThroughput
+        default: return .custom
+        }
+    }
+}
+
 struct SettingsView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var storeKitManager: StoreKitManager
     @EnvironmentObject private var authManager: BiometricAuthManager
+    @EnvironmentObject private var iCloudSyncService: ICloudSyncService
 
     @State private var showPaywall = false
     @State private var showDiagnostics = false
     @State private var showBackupSheet = false
+    @State private var showOnboarding = false
     @State private var showResetDefaultsConfirm = false
     @State private var isApplyingChanges = false
     @State private var isOptimizingHardware = false
     @State private var lastCustomMTU: Int = 1360
+    @State private var useCustomMTU = false
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
     @State private var lastAppliedRemoteDNS = ""
     @State private var lastAppliedDirectDNS = ""
     @State private var lastAppliedFakeIP = false
+    @State private var wifiIPv4Address: String?
+    @State private var iCloudSyncPassword = ""
+    @State private var iCloudStatusMessage: String?
+    @State private var iCloudStatusIsError = false
+    @State private var showClearICloudConfirm = false
 
     private var activeSpeedPreset: SpeedPreset? {
         let s = subscriptionService.settings
@@ -65,446 +102,58 @@ struct SettingsView: View {
         return nil
     }
 
+    private var selectedMTUPreset: MTUPreset {
+        if useCustomMTU { return .custom }
+        return MTUPreset.from(mtu: subscriptionService.settings.tunMTU)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    Button {
-                        showPaywall = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: storeKitManager.isPro ? "crown.fill" : "sparkles")
-                                .font(.title2)
-                                .foregroundStyle(storeKitManager.isPro ? XenZTheme.amber : XenZTheme.cyan)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(storeKitManager.isPro ? "XenZVPN Pro Unlocked" : "XenZVPN Pro")
-                                    .font(.headline)
-                                    .foregroundStyle(.white)
-                                Text(storeKitManager.isPro ? "All Pro features enabled • Lifetime" : "StoreKit 2 subscription scaffolding & plans")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if storeKitManager.isPro {
-                                Text("PRO")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(.black)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(XenZTheme.emerald, in: Capsule())
-                            }
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 4)
-                    }
-                }
-                .listRowBackground(XenZTheme.card)
+                proSection
 
                 if vpnManager.isConnected {
-                    Section {
-                        Button {
-                            applyChangesToActiveTunnel()
-                        } label: {
-                            HStack {
-                                if isApplyingChanges {
-                                    ProgressView()
-                                        .tint(XenZTheme.cyan)
-                                    Text("Applying Changes…")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(XenZTheme.cyan)
-                                } else {
-                                    Label("Apply Changes to Active Tunnel", systemImage: "arrow.triangle.2.circlepath")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(XenZTheme.cyan)
-                                }
-                                Spacer()
-                                if !isApplyingChanges {
-                                    Image(systemName: "bolt.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(XenZTheme.cyan)
-                                }
-                            }
-                        }
-                        .disabled(isApplyingChanges)
-                    }
-                    .listRowBackground(XenZTheme.card)
+                    applyChangesSection
                 }
 
-                Section {
-                    NavigationLink {
-                        RoutingRulesView()
-                    } label: {
-                        HStack {
-                            Label("Smart Routing & Rules", systemImage: "line.3.horizontal.decrease.circle")
-                                .foregroundStyle(.white)
-                            Spacer()
-                            Text(routingBadgeText)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    NavigationLink {
-                        OnDemandSettingsView()
-                    } label: {
-                        HStack {
-                            Label("Kill Switch & On-Demand", systemImage: "shield.lefthalf.filled")
-                                .foregroundStyle(.white)
-                            Spacer()
-                            Text(onDemandBadgeText)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    infoRow("TUN Stack", "Xray Lightweight (kqueue)")
-
-                    Toggle("Auto TUN MTU (4064)", isOn: Binding(
-                        get: { subscriptionService.settings.tunMTU == 0 },
-                        set: { useAuto in
-                            if useAuto {
-                                if subscriptionService.settings.tunMTU >= 1280 {
-                                    lastCustomMTU = subscriptionService.settings.tunMTU
-                                }
-                                subscriptionService.updateSettings { $0.tunMTU = 0 }
-                            } else {
-                                let restored = max(1280, min(9000, lastCustomMTU))
-                                subscriptionService.updateSettings { $0.tunMTU = restored }
-                            }
-                        }
-                    ))
-
-                    if subscriptionService.settings.tunMTU == 0 {
-                        infoRow("Effective TUN MTU", "Auto (4064)")
-                    } else {
-                        Stepper(
-                            "TUN MTU: \(subscriptionService.settings.tunMTU)",
-                            value: Binding(
-                                get: { max(1280, min(9000, subscriptionService.settings.tunMTU)) },
-                                set: { newVal in
-                                    lastCustomMTU = newVal
-                                    subscriptionService.updateSettings { $0.tunMTU = newVal }
-                                }
-                            ),
-                            in: 1280...9000,
-                            step: 10
-                        )
-                    }
-
-                    Toggle("Bypass LAN & Private IPs", isOn: binding(\.bypassLAN))
-                    Toggle("Bypass Apple Push & System Services", isOn: binding(\.bypassAPNs))
-                    Toggle("Auto-Verify Exit IP", isOn: binding(\.autoVerifyIP))
-                    Toggle("Enable IPv6 Tunnel", isOn: binding(\.enableIPv6))
-                    Toggle("Auto-Select Fastest (urltest)", isOn: binding(\.autoSelectFastest))
-
-                    Button {
-                        optimizeForDevice()
-                    } label: {
-                        HStack {
-                            Label("Optimize for This Device", systemImage: "cpu.fill")
-                                .foregroundStyle(XenZTheme.emerald)
-                            Spacer()
-                            if isOptimizingHardware {
-                                ProgressView()
-                                    .tint(XenZTheme.emerald)
-                            }
-                        }
-                    }
-                    .disabled(isOptimizingHardware)
-                } header: {
-                    Text("Routing & Tunnel")
-                } footer: {
-                    Text("Auto MTU uses 4064 bytes for optimal iOS utun throughput on Xray-core's native lightweight kqueue TUN stack. Bypass Apple Push & System Services keeps APNs, iCloud/push, and iOS Software Updates direct.")
-                }
-                .listRowBackground(XenZTheme.card)
-
-                Section {
-                    HStack(spacing: 8) {
-                        speedProfileButton("Low Latency", preset: .lowLatency) { s in
-                            s.tunMTU = 1360
-                            s.blockQUIC = true
-                            s.enableFakeIP = true
-                            s.enableTCPFastOpen = false
-                            s.enableMultiplex = false
-                            s.remoteDNS = "tcp://8.8.8.8"
-                            s.urlTestURL = "https://www.gstatic.com/generate_204"
-                        }
-                        speedProfileButton("Balanced", preset: .balanced) { s in
-                            s.tunMTU = 0
-                            s.blockQUIC = true
-                            s.enableFakeIP = false
-                            s.enableTCPFastOpen = false
-                            s.enableMultiplex = false
-                            s.remoteDNS = "https://dns.google/dns-query"
-                            s.urlTestURL = "https://www.gstatic.com/generate_204"
-                        }
-                        speedProfileButton("Compat", preset: .compat) { s in
-                            s.tunMTU = 1280
-                            s.blockQUIC = false
-                            s.enableFakeIP = false
-                            s.enableTCPFastOpen = false
-                            s.enableMultiplex = false
-                            s.remoteDNS = "tcp://8.8.8.8"
-                            s.urlTestURL = "https://www.gstatic.com/generate_204"
-                        }
-                    }
-                    .padding(.vertical, 2)
-
-                    Toggle("Block QUIC (Force Fast TCP)", isOn: binding(\.blockQUIC))
-                    Toggle("FakeIP Instant DNS", isOn: dnsSettingBinding(\.enableFakeIP))
-                    Toggle("TCP Fast Open", isOn: binding(\.enableTCPFastOpen))
-                    Toggle("Multiplex (Xray Mux)", isOn: binding(\.enableMultiplex))
-                } header: {
-                    Text("Speed & Protocol Tuning")
-                } footer: {
-                    Text("Low Latency / Gaming uses FakeIP (0ms DNS), MTU 1360, Block QUIC, and TCP 8.8.8.8 without TFO/Mux. Balanced uses Auto MTU (4064), Block QUIC, and Google DoH. Compat uses MTU 1280 and allows QUIC for restrictive networks.")
-                }
-                .listRowBackground(XenZTheme.card)
-
-                Section("Auto-Failover & URL Test") {
-                    Toggle("Auto-Failover on Failures", isOn: binding(\.autoFailoverEnabled))
-                    Stepper("Failure Threshold: \(subscriptionService.settings.failoverThreshold)", value: binding(\.failoverThreshold), in: 1...10)
-                    Stepper("URLTest Tolerance: \(subscriptionService.settings.urlTestToleranceMs) ms", value: binding(\.urlTestToleranceMs), in: 10...500, step: 10)
-                    Picker("Test Interval", selection: binding(\.urlTestIntervalSeconds)) {
-                        Text("1 min").tag(60)
-                        Text("3 min").tag(180)
-                        Text("5 min").tag(300)
-                        Text("10 min").tag(600)
-                        Text("30 min").tag(1800)
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("URLTest Probe URL")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextField("https://www.gstatic.com/generate_204", text: debouncedBinding(\.urlTestURL))
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .font(.caption.monospaced())
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                urlTestPresetButton("Google HTTPS", value: "https://www.gstatic.com/generate_204")
-                                urlTestPresetButton("Google HTTP", value: "http://www.gstatic.com/generate_204")
-                                urlTestPresetButton("Cloudflare HTTP", value: "http://cp.cloudflare.com/generate_204")
-                            }
-                        }
-                    }
-                }
-                .listRowBackground(XenZTheme.card)
-
-                Section {
-                    HStack {
-                        Text("Remote DNS")
-                        Spacer()
-                        TextField("https://dns.google/dns-query", text: dnsDebouncedBinding(\.remoteDNS))
-                            .multilineTextAlignment(.trailing)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(.subheadline.monospaced())
-                    }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            Text("Remote")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            remoteDNSPresetButton("Google DoH", value: "https://dns.google/dns-query")
-                            remoteDNSPresetButton("8.8.8.8 TCP", value: "tcp://8.8.8.8")
-                            remoteDNSPresetButton("1.1.1.1 TCP", value: "tcp://1.1.1.1")
-                            remoteDNSPresetButton("1.1.1.1 DoH", value: "https://1.1.1.1/dns-query")
-                            remoteDNSPresetButton("8.8.8.8 DoH", value: "https://8.8.8.8/dns-query")
-                            remoteDNSPresetButton("Quad9 DoH", value: "https://9.9.9.9/dns-query")
-                            remoteDNSPresetButton("1.1.1.1 UDP", value: "udp://1.1.1.1")
-                        }
-                    }
-                    HStack {
-                        Text("Direct DNS")
-                        Spacer()
-                        TextField("local", text: dnsDebouncedBinding(\.directDNS))
-                            .multilineTextAlignment(.trailing)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(.subheadline.monospaced())
-                    }
-                    HStack(spacing: 8) {
-                        Text("Direct")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        dnsPresetButton("System", value: "local")
-                        dnsPresetButton("1.1.1.1", value: "1.1.1.1")
-                        dnsPresetButton("8.8.8.8", value: "8.8.8.8")
-                    }
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "sparkles")
-                            .font(.subheadline)
-                            .foregroundStyle(XenZTheme.emerald)
-                            .padding(.top, 2)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Auto-Flush DNS Cache")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.white)
-                            Text("Stale DNS cache is cleared automatically on connect, node switch, DNS changes, and Wi-Fi/Cellular transitions.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                } header: {
-                    Text("DNS")
-                } footer: {
-                    Text("Google DoH (https://dns.google/dns-query) works reliably across Cloudflare Workers and standard nodes. Use tcp://8.8.8.8 for Low Latency / Gaming. Note: tls:// (DoT) and h3:// (DoH3) addresses are automatically normalized to HTTPS DoH on Xray-core.")
-                }
-                .listRowBackground(XenZTheme.card)
-
-                Section {
-                    Toggle("Auto-Update on Launch", isOn: binding(\.autoUpdateOnLaunch))
-                    Toggle("Usage (80%) & Expiry (3d) Alerts", isOn: Binding(
-                        get: { subscriptionService.settings.usageAlertsEnabled },
-                        set: { enabled in
-                            subscriptionService.updateSettings { $0.usageAlertsEnabled = enabled }
-                            if enabled {
-                                Task {
-                                    _ = await SubscriptionAlertService.shared.requestPermissionIfNeeded()
-                                    notificationStatus = await SubscriptionAlertService.shared.authorizationStatus()
-                                }
-                            }
-                        }
-                    ))
-
-                    if subscriptionService.settings.usageAlertsEnabled {
-                        HStack {
-                            Text("Notification Permission")
-                                .font(.subheadline)
-                            Spacer()
-                            Text(notificationStatusLabel)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(notificationStatusColor)
-                        }
-
-                        if notificationStatus == .denied {
-                            Button {
-                                if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
-                                    UIApplication.shared.open(settingsURL)
-                                }
-                            } label: {
-                                Label("Open iOS Settings", systemImage: "gear")
-                                    .foregroundStyle(XenZTheme.amber)
-                            }
-                        } else {
-                            Button {
-                                Task {
-                                    let sent = await SubscriptionAlertService.shared.sendTestNotification()
-                                    notificationStatus = await SubscriptionAlertService.shared.authorizationStatus()
-                                    subscriptionService.showToast(
-                                        sent ? "Test notification sent" : "Enable notifications in iOS Settings"
-                                    )
-                                }
-                            } label: {
-                                Label("Send Test Notification", systemImage: "bell.badge")
-                                    .foregroundStyle(XenZTheme.cyan)
-                            }
-                        }
-                    }
-
-                    Toggle("Live Activity / Dynamic Island", isOn: binding(\.liveActivityEnabled))
-                    Picker("Log Level", selection: binding(\.logLevel)) {
-                        Text("Trace").tag("trace")
-                        Text("Debug").tag("debug")
-                        Text("Info").tag("info")
-                        Text("Warn").tag("warn")
-                        Text("Error").tag("error")
-                    }
-                } header: {
-                    Text("Subscriptions, Alerts & Live Activity")
-                }
-                .listRowBackground(XenZTheme.card)
-
-                Section {
-                    Toggle("App Lock (\(authManager.biometryDisplayName))", isOn: protectedToggleBinding(
-                        \.appLockEnabled,
-                        reason: "Authenticate to change App Lock."
-                    ))
-                    Toggle("Protect Secrets & QR Codes", isOn: protectedToggleBinding(
-                        \.lockSecretsOnly,
-                        reason: "Authenticate to change secret protection."
-                    ))
-                    Toggle("Send Device HWID to Subscription Panels", isOn: binding(\.sendDeviceHWID))
-                    Button {
-                        showBackupSheet = true
-                    } label: {
-                        HStack {
-                            Label("Encrypted Backup & iCloud Sync", systemImage: "externaldrive.badge.icloud")
-                                .foregroundStyle(XenZTheme.cyan)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    infoRow("At-Rest Encryption", "iOS Data Protection + No iCloud Backup")
-                    infoRow("Subscription Fetch", "TLS 1.2+ Ephemeral (No Downgrades)")
-                    infoRow("IPC Authentication", "Per-Session 256-bit Random Secret")
-                } header: {
-                    Text("Security, Privacy & Backup")
-                } footer: {
-                    Text("Device HWID headers (x-hwid, x-device-os, x-ver-os, x-device-model) are off by default. Enable only if your provider enforces device limits.")
-                }
-                .listRowBackground(XenZTheme.card)
-
-                Section("Shortcuts & Widgets") {
-                    ShortcutsLink()
-                    Text("Add XenZVPN widgets to your Home Screen, Lock Screen, or iOS 18 Control Center for one-tap VPN control.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .listRowBackground(XenZTheme.card)
-
-                Section("Diagnostics & Reset") {
-                    Button {
-                        showDiagnostics = true
-                    } label: {
-                        HStack {
-                            Label("Connection Diagnostics & Health", systemImage: "stethoscope")
-                                .foregroundStyle(XenZTheme.cyan)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Button(role: .destructive) {
-                        showResetDefaultsConfirm = true
-                    } label: {
-                        Label("Reset Network Settings to Defaults", systemImage: "arrow.counterclockwise")
-                    }
-                    infoRow("Core Engine", "Xray-core \(LibXrayVersion())")
-                    infoRow("Go Runtime", LibXrayGoVersion())
-                    infoRow("Bundle ID", SharedContainerStore.shared.baseBundleIdentifier)
-                    infoRow("Tunnel ID", SharedContainerStore.shared.tunnelBundleIdentifier)
-                    infoRow("App Group", SharedContainerStore.shared.appGroupIdentifier)
-                    infoRow("Container", SharedContainerStore.shared.isUsingAppGroup ? "Shared App Group" : "Temp Fallback")
-                    infoRow("IPC Mode", SharedContainerStore.shared.ipcTransportDescription)
-                }
-                .listRowBackground(XenZTheme.card)
+                appearanceAndThemeSection
+                networkAndGamingSection
+                speedAndProtocolSection
+                dnsSection
+                antiDPISection
+                lanSharingSection
+                autoFailoverSection
+                iCloudSyncSection
+                subscriptionsAndLiveActivitySection
+                securityAndPrivacySection
+                shortcutsSection
+                diagnosticsAndResetSection
             }
             .scrollContentBackground(.hidden)
             .background(XenZTheme.background)
             .navigationTitle("Settings")
             .onAppear {
-                if subscriptionService.settings.tunMTU >= 1280 {
-                    lastCustomMTU = subscriptionService.settings.tunMTU
+                let currentMTU = subscriptionService.settings.tunMTU
+                if currentMTU >= 1280 && currentMTU != 1280 && currentMTU != 1420 && currentMTU != 4064 {
+                    lastCustomMTU = currentMTU
+                    useCustomMTU = true
+                } else if currentMTU >= 1280 {
+                    lastCustomMTU = currentMTU
+                    useCustomMTU = false
                 }
                 if lastAppliedRemoteDNS.isEmpty {
                     snapshotAppliedDNSSettings()
                 }
+                wifiIPv4Address = Self.currentWiFiIPv4Address()
+                iCloudSyncService.refreshMetadata()
                 Task {
                     notificationStatus = await SubscriptionAlertService.shared.authorizationStatus()
                 }
             }
             .onChange(of: scenePhase) { newPhase in
                 if newPhase == .active {
+                    wifiIPv4Address = Self.currentWiFiIPv4Address()
+                    iCloudSyncService.refreshMetadata()
                     Task {
                         notificationStatus = await SubscriptionAlertService.shared.authorizationStatus()
                     }
@@ -522,6 +171,9 @@ struct SettingsView: View {
             .sheet(isPresented: $showBackupSheet) {
                 BackupRestoreSheet()
             }
+            .fullScreenCover(isPresented: $showOnboarding) {
+                OnboardingView()
+            }
             .confirmationDialog(
                 "Reset Network Settings?",
                 isPresented: $showResetDefaultsConfirm,
@@ -529,14 +181,961 @@ struct SettingsView: View {
             ) {
                 Button("Reset to Defaults", role: .destructive) {
                     subscriptionService.updateSettings { $0.resetNetworkDefaults() }
+                    useCustomMTU = false
                     if !vpnManager.isConnected {
                         _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
                     }
-                    subscriptionService.showToast("Network settings reset to defaults")
+                    HapticsManager.selection()
+                    subscriptionService.showToast(String(localized: "Network settings reset to defaults"))
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Resets Auto MTU (4064), DNS, Speed Tuning, and URLTest defaults. Keeps subscriptions, Kill Switch, On-Demand, custom rules, App Lock, and HWID preference intact.")
+                Text("Resets Auto MTU (4064), DNS, Anti-DPI, Speed Tuning, and URLTest defaults. Keeps subscriptions, Kill Switch, On-Demand, custom rules, App Lock, and HWID preference intact.")
+            }
+            .confirmationDialog(
+                "Clear iCloud Snapshot?",
+                isPresented: $showClearICloudConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Clear iCloud Snapshot", role: .destructive) {
+                    iCloudSyncService.clearRemoteSnapshot()
+                    iCloudStatusIsError = false
+                    iCloudStatusMessage = String(localized: "Encrypted iCloud snapshot removed.")
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Removes the encrypted snapshot stored in iCloud Key-Value Store. Local profiles on this device are not affected.")
+            }
+        }
+    }
+
+    // MARK: - Sections
+
+    private var proSection: some View {
+        Section {
+            Button {
+                showPaywall = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: storeKitManager.isPro ? "crown.fill" : "sparkles")
+                        .font(.title2)
+                        .foregroundStyle(storeKitManager.isPro ? XenZTheme.amber : accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(storeKitManager.isPro ? "XenZVPN Pro Unlocked" : "XenZVPN Pro")
+                            .font(.headline)
+                            .foregroundStyle(XenZTheme.textPrimary)
+                        Text(storeKitManager.isPro ? "All Pro features enabled • \(storeKitManager.planDescription)" : "Unlock Pro features & encrypted sync")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if storeKitManager.isPro {
+                        Text("PRO")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(XenZTheme.onAccent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(XenZTheme.emerald, in: Capsule())
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var applyChangesSection: some View {
+        Section {
+            Button {
+                applyChangesToActiveTunnel()
+            } label: {
+                HStack {
+                    if isApplyingChanges {
+                        ProgressView()
+                            .tint(accent)
+                        Text("Applying Changes…")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(accent)
+                    } else {
+                        Label("Apply Changes to Active Tunnel", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(accent)
+                    }
+                    Spacer()
+                    if !isApplyingChanges {
+                        Image(systemName: "bolt.fill")
+                            .font(.caption)
+                            .foregroundStyle(accent)
+                    }
+                }
+            }
+            .disabled(isApplyingChanges)
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var appearanceAndThemeSection: some View {
+        Section {
+            Picker("Appearance", selection: binding(\.appearanceMode)) {
+                ForEach(AppAppearanceMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Accent Color")
+                        .font(.subheadline)
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Spacer()
+                    Text(subscriptionService.settings.accentTheme.displayName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accent)
+                }
+                HStack(spacing: 16) {
+                    ForEach(AppAccentTheme.allCases) { theme in
+                        let swatch = XenZTheme.accentColor(for: theme)
+                        let selected = subscriptionService.settings.accentTheme == theme
+                        Button {
+                            HapticsManager.selection()
+                            subscriptionService.updateSettings { $0.accentTheme = theme }
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(swatch)
+                                    .frame(width: 32, height: 32)
+                                if selected {
+                                    Circle()
+                                        .stroke(XenZTheme.textPrimary, lineWidth: 2.5)
+                                        .frame(width: 40, height: 40)
+                                    Image(systemName: "checkmark")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(XenZTheme.onAccent)
+                                }
+                            }
+                            .frame(width: 42, height: 42)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(theme.displayName)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                    Spacer()
+                }
+            }
+            .padding(.vertical, 2)
+
+            Picker("Language", selection: binding(\.appLanguage)) {
+                ForEach(AppLanguageOption.allCases) { lang in
+                    Text(lang.displayName).tag(lang)
+                }
+            }
+
+            Button {
+                showOnboarding = true
+            } label: {
+                Label("Replay Guided Setup", systemImage: "sparkles.rectangle.stack")
+                    .foregroundStyle(accent)
+            }
+        } header: {
+            Text("Appearance & Theme")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var networkAndGamingSection: some View {
+        Section {
+            NavigationLink {
+                RoutingRulesView()
+            } label: {
+                HStack {
+                    Label("Smart Routing & Rules", systemImage: "line.3.horizontal.decrease.circle")
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Spacer()
+                    Text(routingBadgeText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            NavigationLink {
+                OnDemandSettingsView()
+            } label: {
+                HStack {
+                    Label("Kill Switch & On-Demand", systemImage: "shield.lefthalf.filled")
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Spacer()
+                    Text(onDemandBadgeText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            NavigationLink {
+                TrafficAnalyticsView()
+            } label: {
+                Label("Traffic Analytics", systemImage: "chart.bar.fill")
+                    .foregroundStyle(XenZTheme.textPrimary)
+            }
+
+            Toggle(isOn: Binding(
+                get: { subscriptionService.settings.gamingModeEnabled },
+                set: { enabled in
+                    HapticsManager.selection()
+                    subscriptionService.updateSettings { s in
+                        s.gamingModeEnabled = enabled
+                        if enabled {
+                            s.enableMultiplex = false
+                        }
+                    }
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("One-Tap Gaming Mode", systemImage: "gamecontroller.fill")
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Text("Disables Xray Multiplex for lower UDP jitter")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            infoRow("TUN Stack", "Xray Lightweight (kqueue)")
+
+            Picker("MTU Preset", selection: Binding(
+                get: { selectedMTUPreset },
+                set: { preset in
+                    HapticsManager.selection()
+                    switch preset {
+                    case .mobileSafe:
+                        useCustomMTU = false
+                        subscriptionService.updateSettings { $0.tunMTU = 1280 }
+                    case .standard:
+                        useCustomMTU = false
+                        subscriptionService.updateSettings { $0.tunMTU = 1420 }
+                    case .highThroughput:
+                        useCustomMTU = false
+                        subscriptionService.updateSettings { $0.tunMTU = 0 }
+                    case .custom:
+                        useCustomMTU = true
+                        let restored = max(1280, min(9000, lastCustomMTU))
+                        subscriptionService.updateSettings { $0.tunMTU = restored }
+                    }
+                }
+            )) {
+                ForEach(MTUPreset.allCases) { preset in
+                    Text(preset.label).tag(preset)
+                }
+            }
+
+            if selectedMTUPreset == .custom {
+                Stepper(
+                    "TUN MTU: \(max(1280, min(9000, subscriptionService.settings.tunMTU)))",
+                    value: Binding(
+                        get: { max(1280, min(9000, subscriptionService.settings.tunMTU)) },
+                        set: { newVal in
+                            lastCustomMTU = newVal
+                            subscriptionService.updateSettings { $0.tunMTU = newVal }
+                        }
+                    ),
+                    in: 1280...9000,
+                    step: 10
+                )
+            } else {
+                infoRow(
+                    "Effective TUN MTU",
+                    subscriptionService.settings.tunMTU == 0 ? "Auto (4064)" : "\(subscriptionService.settings.tunMTU)"
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Enforce Routes", isOn: binding(\.enforceRoutes))
+                    .disabled(subscriptionService.settings.killSwitchEnabled)
+                if subscriptionService.settings.killSwitchEnabled {
+                    Text("Disabled while Kill Switch (includeAllNetworks) is enabled.")
+                        .font(.caption2)
+                        .foregroundStyle(XenZTheme.amber)
+                }
+            }
+
+            Toggle("Bypass LAN & Private IPs", isOn: binding(\.bypassLAN))
+            Toggle("Bypass Apple Push & System Services", isOn: binding(\.bypassAPNs))
+            infoRow("APNs Push Fast-Lane", "17.0.0.0/8 • 2197,5223 • 10m")
+
+            Toggle("Enable IPv6 Tunnel", isOn: binding(\.enableIPv6))
+            if !subscriptionService.settings.enableIPv6 {
+                Toggle("Block IPv6 Leaks", isOn: binding(\.blockIPv6Leaks))
+            }
+
+            Toggle("Enforce TLS 1.2+", isOn: binding(\.enforceTLS12Minimum))
+            Toggle("Haptic Feedback", isOn: Binding(
+                get: { subscriptionService.settings.hapticFeedbackEnabled },
+                set: { enabled in
+                    HapticsManager.isEnabled = enabled
+                    subscriptionService.updateSettings { $0.hapticFeedbackEnabled = enabled }
+                    if enabled { HapticsManager.selection() }
+                }
+            ))
+            Toggle("Auto-Select Fastest (urltest)", isOn: binding(\.autoSelectFastest))
+
+            Button {
+                optimizeForDevice()
+            } label: {
+                HStack {
+                    Label("Optimize for This Device", systemImage: "cpu.fill")
+                        .foregroundStyle(XenZTheme.emerald)
+                    Spacer()
+                    if isOptimizingHardware {
+                        ProgressView()
+                            .tint(XenZTheme.emerald)
+                    }
+                }
+            }
+            .disabled(isOptimizingHardware)
+        } header: {
+            Text("Network & Gaming")
+        } footer: {
+            Text("APNs Push Fast-Lane keeps Apple Push (17.0.0.0/8, TCP 2197/5223) direct with a 10-minute idle keepalive so notifications stay instant. Block IPv6 Leaks sinkholes ::/0 inside utun when IPv6 is disabled.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var speedAndProtocolSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                speedProfileButton("Low Latency", preset: .lowLatency) { s in
+                    s.tunMTU = 1360
+                    s.blockQUIC = true
+                    s.enableFakeIP = true
+                    s.enableTCPFastOpen = false
+                    s.enableMultiplex = false
+                    s.dnsPreset = .custom
+                    s.remoteDNS = "tcp://8.8.8.8"
+                    s.urlTestURL = "https://www.gstatic.com/generate_204"
+                }
+                speedProfileButton("Balanced", preset: .balanced) { s in
+                    s.tunMTU = 0
+                    s.blockQUIC = true
+                    s.enableFakeIP = false
+                    s.enableTCPFastOpen = false
+                    s.enableMultiplex = false
+                    s.applyDNSPreset(.google)
+                    s.urlTestURL = "https://www.gstatic.com/generate_204"
+                }
+                speedProfileButton("Compat", preset: .compat) { s in
+                    s.tunMTU = 1280
+                    s.blockQUIC = false
+                    s.enableFakeIP = false
+                    s.enableTCPFastOpen = false
+                    s.enableMultiplex = false
+                    s.dnsPreset = .custom
+                    s.remoteDNS = "tcp://8.8.8.8"
+                    s.urlTestURL = "https://www.gstatic.com/generate_204"
+                }
+            }
+            .padding(.vertical, 2)
+
+            Toggle("Block QUIC (Force Fast TCP)", isOn: binding(\.blockQUIC))
+            Toggle("FakeIP Instant DNS", isOn: dnsSettingBinding(\.enableFakeIP))
+            Toggle("TCP Fast Open", isOn: binding(\.enableTCPFastOpen))
+            Toggle("Multiplex (Xray Mux)", isOn: binding(\.enableMultiplex))
+                .disabled(subscriptionService.settings.gamingModeEnabled)
+        } header: {
+            Text("Speed & Protocol Tuning")
+        } footer: {
+            Text("Low Latency uses FakeIP (0ms DNS), MTU 1360, Block QUIC, and TCP 8.8.8.8 without TFO/Mux. Balanced uses Auto MTU (4064), Block QUIC, and Google DoH. Compat uses MTU 1280 and allows QUIC for restrictive networks.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var dnsSection: some View {
+        Section {
+            Picker("DNS Preset", selection: Binding(
+                get: { subscriptionService.settings.dnsPreset },
+                set: { preset in
+                    HapticsManager.selection()
+                    subscriptionService.updateSettings { $0.applyDNSPreset(preset) }
+                    if !vpnManager.isConnected {
+                        _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+                    }
+                }
+            )) {
+                ForEach(DNSPreset.allCases) { preset in
+                    Text(preset.displayName).tag(preset)
+                }
+            }
+
+            Text(subscriptionService.settings.dnsPreset.summary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if subscriptionService.settings.dnsPreset == .nextdns {
+                HStack {
+                    Text("NextDNS Profile ID")
+                    Spacer()
+                    TextField("abc123", text: Binding(
+                        get: { subscriptionService.settings.nextDNSProfileID },
+                        set: { value in
+                            subscriptionService.updateSettingsDebounced { s in
+                                s.nextDNSProfileID = value
+                                s.applyDNSPreset(.nextdns)
+                            }
+                        }
+                    ))
+                    .multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.subheadline.monospaced())
+                }
+            }
+
+            HStack {
+                Text("Remote DNS")
+                Spacer()
+                TextField("https://dns.google/dns-query", text: Binding(
+                    get: { subscriptionService.settings.remoteDNS },
+                    set: { newValue in
+                        if newValue != subscriptionService.settings.remoteDNS {
+                            subscriptionService.updateSettingsDebounced { s in
+                                s.remoteDNS = newValue
+                                s.dnsPreset = .custom
+                            }
+                            if !vpnManager.isConnected {
+                                _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+                            }
+                        }
+                    }
+                ))
+                .multilineTextAlignment(.trailing)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.subheadline.monospaced())
+            }
+
+            HStack {
+                Text("Direct DNS")
+                Spacer()
+                TextField("local", text: dnsDebouncedBinding(\.directDNS))
+                    .multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.subheadline.monospaced())
+            }
+
+            HStack(spacing: 8) {
+                Text("Direct")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                dnsPresetButton("System", value: "local")
+                dnsPresetButton("1.1.1.1", value: "1.1.1.1")
+                dnsPresetButton("8.8.8.8", value: "8.8.8.8")
+            }
+
+            NavigationLink {
+                DNSInspectorView()
+            } label: {
+                Label("DNS Query Inspector", systemImage: "magnifyingglass.circle.fill")
+                    .foregroundStyle(accent)
+            }
+
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "sparkles")
+                    .font(.subheadline)
+                    .foregroundStyle(XenZTheme.emerald)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Auto-Flush DNS Cache")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Text("Stale DNS cache is cleared automatically on connect, node switch, DNS changes, and Wi-Fi/Cellular transitions.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text("DNS")
+        } footer: {
+            Text("Curated DoH presets include bootstrap IP pinning for reliable resolution across Cloudflare Workers and standard nodes.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var antiDPISection: some View {
+        let antiDPI = subscriptionService.settings.antiDPI
+        return Section {
+            Picker("Preset", selection: Binding(
+                get: { antiDPI.preset },
+                set: { preset in
+                    HapticsManager.selection()
+                    subscriptionService.updateSettings { s in
+                        if preset == .custom {
+                            var copy = s.antiDPI
+                            copy.preset = .custom
+                            if !copy.fragmentEnabled && !copy.udpNoiseEnabled {
+                                copy.fragmentEnabled = true
+                            }
+                            s.antiDPI = copy
+                        } else {
+                            s.antiDPI = AntiDPIConfig.preset(preset)
+                        }
+                    }
+                }
+            )) {
+                ForEach(AntiDPIPreset.allCases) { preset in
+                    Text(preset.displayName).tag(preset)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text(antiDPI.preset.summary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if antiDPI.preset != .off {
+                Toggle("TLS ClientHello Fragment", isOn: Binding(
+                    get: { antiDPI.fragmentEnabled },
+                    set: { enabled in
+                        subscriptionService.updateSettings { s in
+                            s.antiDPI.fragmentEnabled = enabled
+                            s.antiDPI.preset = .custom
+                        }
+                    }
+                ))
+
+                if antiDPI.preset == .custom && antiDPI.fragmentEnabled {
+                    antiDPITextRow("Fragment Packets", placeholder: "tlshello", keyPath: \.fragmentPackets)
+                    antiDPITextRow("Fragment Length", placeholder: "50-100", keyPath: \.fragmentLength)
+                    antiDPITextRow("Fragment Delay (ms)", placeholder: "10-20", keyPath: \.fragmentDelay)
+                }
+
+                Toggle("UDP Noise", isOn: Binding(
+                    get: { antiDPI.udpNoiseEnabled },
+                    set: { enabled in
+                        subscriptionService.updateSettings { s in
+                            s.antiDPI.udpNoiseEnabled = enabled
+                            s.antiDPI.preset = .custom
+                        }
+                    }
+                ))
+
+                if antiDPI.preset == .custom && antiDPI.udpNoiseEnabled {
+                    antiDPITextRow("UDP Noise Size", placeholder: "10-20", keyPath: \.udpNoiseRand)
+                    antiDPITextRow("UDP Noise Delay (ms)", placeholder: "10-16", keyPath: \.udpNoiseDelay)
+                }
+            }
+        } header: {
+            Text("Anti-DPI Protection")
+        } footer: {
+            Text("Uses Xray-core v26 native streamSettings.finalmask for zero-warning TLS ClientHello fragmentation and WireGuard/Hysteria2/mKCP UDP noise.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private func antiDPITextRow(
+        _ title: LocalizedStringKey,
+        placeholder: String,
+        keyPath: WritableKeyPath<AntiDPIConfig, String>
+    ) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            TextField(placeholder, text: Binding(
+                get: { subscriptionService.settings.antiDPI[keyPath: keyPath] },
+                set: { newValue in
+                    subscriptionService.updateSettingsDebounced { s in
+                        s.antiDPI[keyPath: keyPath] = newValue
+                        s.antiDPI.preset = .custom
+                    }
+                }
+            ))
+            .multilineTextAlignment(.trailing)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .font(.subheadline.monospaced())
+        }
+    }
+
+    private var lanSharingSection: some View {
+        let port = max(1024, min(65535, subscriptionService.settings.lanSharingPort))
+        return Section {
+            Toggle("Share VPN on Wi-Fi", isOn: binding(\.lanSharingEnabled))
+
+            if subscriptionService.settings.lanSharingEnabled {
+                HStack {
+                    Text("Device Wi-Fi IP")
+                    Spacer()
+                    if let ip = wifiIPv4Address {
+                        Button {
+                            ClipboardPrivacyHelper.copyPlain("\(ip):\(port)")
+                            HapticsManager.selection()
+                            subscriptionService.showToast("Copied \(ip):\(port)")
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("\(ip):\(port)")
+                                    .font(.caption.monospaced().weight(.semibold))
+                                Image(systemName: "doc.on.doc")
+                                    .font(.caption2)
+                            }
+                            .foregroundStyle(accent)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Text("Not connected to Wi-Fi")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Stepper(
+                    "Proxy Port: \(port)",
+                    value: Binding(
+                        get: { port },
+                        set: { newPort in
+                            subscriptionService.updateSettings { $0.lanSharingPort = newPort }
+                        }
+                    ),
+                    in: 1024...65535,
+                    step: 1
+                )
+
+                HStack {
+                    Text("Username (optional)")
+                    Spacer()
+                    TextField("noauth", text: debouncedBinding(\.lanSharingUsername))
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.subheadline.monospaced())
+                }
+
+                HStack {
+                    Text("Password (optional)")
+                    Spacer()
+                    SecureField("optional", text: debouncedBinding(\.lanSharingPassword))
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.subheadline.monospaced())
+                }
+            }
+        } header: {
+            Text("LAN Sharing (Wi-Fi Proxy Hotspot)")
+        } footer: {
+            Text("Exposes a mixed SOCKS5 & HTTP proxy on 0.0.0.0:\(port). Configure other devices on the same Wi-Fi network with the IP and port above, then tap Apply Changes or reconnect.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var autoFailoverSection: some View {
+        Section("Auto-Failover & URL Test") {
+            Toggle("Auto-Failover on Failures", isOn: binding(\.autoFailoverEnabled))
+            Stepper("Failure Threshold: \(subscriptionService.settings.failoverThreshold)", value: binding(\.failoverThreshold), in: 1...10)
+            Stepper("URLTest Tolerance: \(subscriptionService.settings.urlTestToleranceMs) ms", value: binding(\.urlTestToleranceMs), in: 10...500, step: 10)
+            Picker("Test Interval", selection: binding(\.urlTestIntervalSeconds)) {
+                Text("1 min").tag(60)
+                Text("3 min").tag(180)
+                Text("5 min").tag(300)
+                Text("10 min").tag(600)
+                Text("30 min").tag(1800)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("URLTest Probe URL")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("https://www.gstatic.com/generate_204", text: debouncedBinding(\.urlTestURL))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .font(.caption.monospaced())
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        urlTestPresetButton("Google HTTPS", value: "https://www.gstatic.com/generate_204")
+                        urlTestPresetButton("Google HTTP", value: "http://www.gstatic.com/generate_204")
+                        urlTestPresetButton("Cloudflare HTTP", value: "http://cp.cloudflare.com/generate_204")
+                    }
+                }
+            }
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var iCloudSyncSection: some View {
+        Section {
+            if iCloudSyncService.isAvailable {
+                SecureField(
+                    String(localized: "Sync Password (min \(BackupCrypto.minimumPasswordLength) chars)"),
+                    text: $iCloudSyncPassword
+                )
+
+                Button {
+                    pushICloudSnapshot()
+                } label: {
+                    HStack {
+                        Label("Push Encrypted Snapshot", systemImage: "icloud.and.arrow.up")
+                            .foregroundStyle(accent)
+                        Spacer()
+                        if iCloudSyncService.isSyncing {
+                            ProgressView().tint(accent)
+                        }
+                    }
+                }
+                .disabled(iCloudSyncService.isSyncing || iCloudSyncPassword.count < BackupCrypto.minimumPasswordLength)
+
+                if iCloudSyncService.hasRemoteSnapshot {
+                    Button {
+                        pullICloudSnapshot()
+                    } label: {
+                        Label("Pull & Restore Snapshot", systemImage: "icloud.and.arrow.down")
+                            .foregroundStyle(XenZTheme.emerald)
+                    }
+                    .disabled(iCloudSyncService.isSyncing || iCloudSyncPassword.isEmpty)
+
+                    if let syncedAt = iCloudSyncService.remoteSnapshotDate {
+                        HStack {
+                            Text("Last Synced")
+                            Spacer()
+                            Text(syncedAt, style: .relative)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if iCloudSyncService.remoteSnapshotByteCount > 0 {
+                        infoRow(
+                            "Snapshot Size",
+                            SubscriptionUserInfo.formatBytes(Int64(iCloudSyncService.remoteSnapshotByteCount))
+                        )
+                    }
+
+                    Button(role: .destructive) {
+                        showClearICloudConfirm = true
+                    } label: {
+                        Label("Clear iCloud Snapshot", systemImage: "trash")
+                    }
+                    .disabled(iCloudSyncService.isSyncing)
+                }
+
+                if let message = iCloudStatusMessage ?? iCloudSyncService.lastError {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(iCloudStatusIsError || iCloudSyncService.lastError != nil ? XenZTheme.rose : XenZTheme.emerald)
+                }
+            } else {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "icloud.slash")
+                        .font(.title3)
+                        .foregroundStyle(XenZTheme.amber)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Unavailable on Unsigned / TrollStore Builds")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                        Text("iCloud Key-Value Sync requires an iCloud-entitled App Store or Developer-signed build. Use Encrypted Backup (.xenzbackup) below to transfer profiles securely via Files or AirDrop.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 2)
+
+                Button {
+                    showBackupSheet = true
+                } label: {
+                    Label("Open Encrypted Backup (.xenzbackup)", systemImage: "externaldrive.badge.icloud")
+                        .foregroundStyle(accent)
+                }
+            }
+        } header: {
+            Text("Encrypted iCloud Sync")
+        } footer: {
+            if iCloudSyncService.isAvailable {
+                Text("Profiles are LZFSE-compressed and encrypted with 600,000 PBKDF2-HMAC-SHA256 + AES-256-GCM AAD before upload. Your password is never stored in iCloud.")
+            }
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var subscriptionsAndLiveActivitySection: some View {
+        Section {
+            Toggle("Auto-Update on Launch", isOn: binding(\.autoUpdateOnLaunch))
+            Toggle("Usage (80%) & Expiry (3d) Alerts", isOn: Binding(
+                get: { subscriptionService.settings.usageAlertsEnabled },
+                set: { enabled in
+                    subscriptionService.updateSettings { $0.usageAlertsEnabled = enabled }
+                    if enabled {
+                        Task {
+                            _ = await SubscriptionAlertService.shared.requestPermissionIfNeeded()
+                            notificationStatus = await SubscriptionAlertService.shared.authorizationStatus()
+                        }
+                    }
+                }
+            ))
+
+            if subscriptionService.settings.usageAlertsEnabled {
+                HStack {
+                    Text("Notification Permission")
+                        .font(.subheadline)
+                    Spacer()
+                    Text(notificationStatusLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(notificationStatusColor)
+                }
+
+                if notificationStatus == .denied {
+                    Button {
+                        if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(settingsURL)
+                        }
+                    } label: {
+                        Label("Open iOS Settings", systemImage: "gear")
+                            .foregroundStyle(XenZTheme.amber)
+                    }
+                } else {
+                    Button {
+                        Task {
+                            let sent = await SubscriptionAlertService.shared.sendTestNotification()
+                            notificationStatus = await SubscriptionAlertService.shared.authorizationStatus()
+                            subscriptionService.showToast(
+                                sent ? String(localized: "Test notification sent") : String(localized: "Enable notifications in iOS Settings")
+                            )
+                        }
+                    } label: {
+                        Label("Send Test Notification", systemImage: "bell.badge")
+                            .foregroundStyle(accent)
+                    }
+                }
+            }
+
+            Toggle("Live Activity / Dynamic Island", isOn: binding(\.liveActivityEnabled))
+            Picker("Log Level", selection: binding(\.logLevel)) {
+                Text("Trace").tag("trace")
+                Text("Debug").tag("debug")
+                Text("Info").tag("info")
+                Text("Warn").tag("warn")
+                Text("Error").tag("error")
+            }
+        } header: {
+            Text("Subscriptions, Alerts & Live Activity")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var securityAndPrivacySection: some View {
+        Section {
+            Toggle("App Lock (\(authManager.biometryDisplayName))", isOn: protectedToggleBinding(
+                \.appLockEnabled,
+                reason: "Authenticate to change App Lock."
+            ))
+            Toggle("Protect Secrets & QR Codes", isOn: protectedToggleBinding(
+                \.lockSecretsOnly,
+                reason: "Authenticate to change secret protection."
+            ))
+            Toggle("Send Device HWID to Subscription Panels", isOn: binding(\.sendDeviceHWID))
+            Button {
+                showBackupSheet = true
+            } label: {
+                HStack {
+                    Label("Encrypted Backup & iCloud Sync", systemImage: "externaldrive.badge.icloud")
+                        .foregroundStyle(accent)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            infoRow("At-Rest Encryption", "AES-256-GCM + Data Protection")
+            infoRow("Subscription Fetch", "TLS 1.2+ Ephemeral (HTTP Guard)")
+            infoRow("IPC Authentication", "Mandatory Bearer + Host Guard")
+        } header: {
+            Text("Security, Privacy & Backup")
+        } footer: {
+            Text("Device HWID headers (x-hwid, x-device-os, x-ver-os, x-device-model) are off by default. Enable only if your provider enforces device limits.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var shortcutsSection: some View {
+        Section("Shortcuts & Widgets") {
+            ShortcutsLink()
+            Text("Add XenZVPN widgets to your Home Screen, Lock Screen, or iOS 18 Control Center for one-tap VPN control.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var diagnosticsAndResetSection: some View {
+        Section("Diagnostics & Reset") {
+            Button {
+                showDiagnostics = true
+            } label: {
+                HStack {
+                    Label("Connection Diagnostics & Health", systemImage: "stethoscope")
+                        .foregroundStyle(accent)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Button(role: .destructive) {
+                showResetDefaultsConfirm = true
+            } label: {
+                Label("Reset Network Settings to Defaults", systemImage: "arrow.counterclockwise")
+            }
+            infoRow("Core Engine", "Xray-core \(LibXrayVersion())")
+            infoRow("Go Runtime", LibXrayGoVersion())
+            infoRow("Bundle ID", SharedContainerStore.shared.baseBundleIdentifier)
+            infoRow("Tunnel ID", SharedContainerStore.shared.tunnelBundleIdentifier)
+            infoRow("App Group", SharedContainerStore.shared.appGroupIdentifier)
+            infoRow("Container", SharedContainerStore.shared.isUsingAppGroup ? "Shared App Group" : "Temp Fallback")
+            infoRow("IPC Mode", SharedContainerStore.shared.ipcTransportDescription)
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    // MARK: - Helpers
+
+    private func pushICloudSnapshot() {
+        let password = iCloudSyncPassword
+        let snapshot = subscriptionService.currentAppStateSnapshot()
+        iCloudStatusMessage = nil
+        iCloudStatusIsError = false
+        Task {
+            do {
+                try await iCloudSyncService.pushSnapshot(state: snapshot, password: password)
+                iCloudStatusIsError = false
+                iCloudStatusMessage = String(localized: "Encrypted snapshot synced to iCloud.")
+                HapticsManager.connectSuccess()
+            } catch {
+                iCloudStatusIsError = true
+                iCloudStatusMessage = error.localizedDescription
+                HapticsManager.error()
+            }
+        }
+    }
+
+    private func pullICloudSnapshot() {
+        let password = iCloudSyncPassword
+        iCloudStatusMessage = nil
+        iCloudStatusIsError = false
+        Task {
+            do {
+                if let restored = try await iCloudSyncService.pullSnapshot(password: password) {
+                    subscriptionService.applyRestoredState(restored)
+                    iCloudStatusIsError = false
+                    iCloudStatusMessage = String(localized: "Profiles and settings restored from iCloud.")
+                    HapticsManager.connectSuccess()
+                } else {
+                    iCloudStatusIsError = true
+                    iCloudStatusMessage = String(localized: "No encrypted snapshot found in iCloud.")
+                }
+            } catch {
+                iCloudStatusIsError = true
+                iCloudStatusMessage = error.localizedDescription
+                HapticsManager.error()
             }
         }
     }
@@ -551,6 +1150,7 @@ struct SettingsView: View {
     private func applyChangesToActiveTunnel() {
         guard !isApplyingChanges else { return }
         isApplyingChanges = true
+        HapticsManager.selection()
         let settings = subscriptionService.settings
         let dnsChanged = settings.remoteDNS != lastAppliedRemoteDNS ||
             settings.directDNS != lastAppliedDirectDNS ||
@@ -571,10 +1171,15 @@ struct SettingsView: View {
             } else if ok {
                 snapshotAppliedDNSSettings()
             }
+            if ok {
+                HapticsManager.connectSuccess()
+            } else {
+                HapticsManager.error()
+            }
             subscriptionService.showToast(
                 ok
-                    ? (dnsChanged ? "Settings applied & DNS cache flushed" : "Settings applied to active tunnel")
-                    : (vpnManager.lastError ?? "Reload failed")
+                    ? (dnsChanged ? String(localized: "Settings applied & DNS cache flushed") : String(localized: "Settings applied to active tunnel"))
+                    : (vpnManager.lastError ?? String(localized: "Reload failed"))
             )
         }
     }
@@ -596,18 +1201,20 @@ struct SettingsView: View {
             if rec.tunMTU >= 1280 {
                 lastCustomMTU = rec.tunMTU
             }
+            useCustomMTU = (MTUPreset.from(mtu: rec.tunMTU) == .custom)
+            HapticsManager.connectSuccess()
             subscriptionService.showToast(rec.summary)
         }
     }
 
     private var notificationStatusLabel: String {
         switch notificationStatus {
-        case .authorized: return "Enabled"
-        case .provisional: return "Provisional"
-        case .ephemeral: return "Ephemeral"
-        case .denied: return "Denied"
-        case .notDetermined: return "Not Requested"
-        @unknown default: return "Unknown"
+        case .authorized: return String(localized: "Enabled")
+        case .provisional: return String(localized: "Provisional")
+        case .ephemeral: return String(localized: "Ephemeral")
+        case .denied: return String(localized: "Denied")
+        case .notDetermined: return String(localized: "Not Requested")
+        @unknown default: return String(localized: "Unknown")
         }
     }
 
@@ -623,15 +1230,17 @@ struct SettingsView: View {
         var tags: [String] = []
         if subscriptionService.settings.adBlockEnabled { tags.append("AdBlock") }
         if subscriptionService.settings.regionalBypass != .none { tags.append(subscriptionService.settings.regionalBypass.rawValue.uppercased()) }
+        let overrideCount = subscriptionService.settings.serviceRoutingOverrides.values.filter { $0 != .default }.count
+        if overrideCount > 0 { tags.append("\(overrideCount) svc") }
         if !subscriptionService.settings.customRules.isEmpty { tags.append("\(subscriptionService.settings.customRules.count) rules") }
-        return tags.isEmpty ? "Default" : tags.joined(separator: " • ")
+        return tags.isEmpty ? String(localized: "Default") : tags.joined(separator: " • ")
     }
 
     private var onDemandBadgeText: String {
         if subscriptionService.settings.onDemandEnabled {
             return subscriptionService.settings.onDemandPolicy.displayName
         }
-        return subscriptionService.settings.killSwitchEnabled ? "Kill Switch" : "Off"
+        return subscriptionService.settings.killSwitchEnabled ? String(localized: "Kill Switch") : String(localized: "Off")
     }
 
     private func binding<Value>(_ keyPath: WritableKeyPath<VPNSettings, Value>) -> Binding<Value> {
@@ -689,25 +1298,35 @@ struct SettingsView: View {
         Binding(
             get: { subscriptionService.settings[keyPath: keyPath] },
             set: { newValue in
-                if newValue && !authManager.canAuthenticateDevice {
-                    subscriptionService.showToast("Set up Face ID, Touch ID, or a device passcode first.")
-                    return
+                if newValue {
+                    let check = authManager.validateSetupAvailability()
+                    if !check.allowed {
+                        HapticsManager.warning()
+                        subscriptionService.showToast(
+                            check.message ?? String(localized: "Set up Face ID, Touch ID, or a device passcode first.")
+                        )
+                        return
+                    }
                 }
                 Task {
                     let ok = await authManager.authenticate(reason: reason)
                     if ok {
                         subscriptionService.updateSettings { $0[keyPath: keyPath] = newValue }
                     } else {
-                        subscriptionService.showToast("Authentication required to change this setting.")
+                        HapticsManager.error()
+                        subscriptionService.showToast(
+                            authManager.authError ?? String(localized: "Authentication required to change this setting.")
+                        )
                     }
                 }
             }
         )
     }
 
-    private func infoRow(_ title: String, _ value: String) -> some View {
+    private func infoRow(_ title: LocalizedStringKey, _ value: String) -> some View {
         HStack {
             Text(title)
+                .foregroundStyle(XenZTheme.textPrimary)
             Spacer()
             Text(value)
                 .font(.caption.monospaced())
@@ -719,10 +1338,13 @@ struct SettingsView: View {
     private func speedProfileButton(_ title: String, preset: SpeedPreset, apply: @escaping (inout VPNSettings) -> Void) -> some View {
         let isActive = activeSpeedPreset == preset
         return Button {
+            HapticsManager.selection()
             subscriptionService.updateSettings(apply)
-            if subscriptionService.settings.tunMTU >= 1280 {
-                lastCustomMTU = subscriptionService.settings.tunMTU
+            let updatedMTU = subscriptionService.settings.tunMTU
+            if updatedMTU >= 1280 {
+                lastCustomMTU = updatedMTU
             }
+            useCustomMTU = (MTUPreset.from(mtu: updatedMTU) == .custom)
             if !vpnManager.isConnected {
                 _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
             }
@@ -730,11 +1352,11 @@ struct SettingsView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(isActive ? .black : .white)
+                .foregroundStyle(isActive ? XenZTheme.onAccent : XenZTheme.textPrimary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
-                .background(isActive ? XenZTheme.cyan : XenZTheme.background, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(isActive ? XenZTheme.cyan : XenZTheme.cardBorder, lineWidth: 1))
+                .background(isActive ? accent : XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(isActive ? accent : XenZTheme.cardBorder, lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
@@ -742,30 +1364,14 @@ struct SettingsView: View {
     private func urlTestPresetButton(_ label: String, value: String) -> some View {
         let isSelected = subscriptionService.settings.urlTestURL == value
         return Button(label) {
+            HapticsManager.selection()
             subscriptionService.updateSettings { $0.urlTestURL = value }
         }
         .font(.caption2.weight(.semibold))
-        .foregroundStyle(isSelected ? .black : .white)
+        .foregroundStyle(isSelected ? XenZTheme.onAccent : XenZTheme.textPrimary)
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
-        .background(isSelected ? XenZTheme.cyan : XenZTheme.background, in: Capsule())
-        .overlay(Capsule().stroke(XenZTheme.cardBorder, lineWidth: isSelected ? 0 : 1))
-        .buttonStyle(.plain)
-    }
-
-    private func remoteDNSPresetButton(_ label: String, value: String) -> some View {
-        let isSelected = subscriptionService.settings.remoteDNS == value
-        return Button(label) {
-            subscriptionService.updateSettings { $0.remoteDNS = value }
-            if !vpnManager.isConnected {
-                _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
-            }
-        }
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(isSelected ? .black : .white)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(isSelected ? XenZTheme.cyan : XenZTheme.background, in: Capsule())
+        .background(isSelected ? accent : XenZTheme.surfaceInset, in: Capsule())
         .overlay(Capsule().stroke(XenZTheme.cardBorder, lineWidth: isSelected ? 0 : 1))
         .buttonStyle(.plain)
     }
@@ -773,17 +1379,57 @@ struct SettingsView: View {
     private func dnsPresetButton(_ label: String, value: String) -> some View {
         let isSelected = subscriptionService.settings.directDNS == value
         return Button(label) {
+            HapticsManager.selection()
             subscriptionService.updateSettings { $0.directDNS = value }
             if !vpnManager.isConnected {
                 _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
             }
         }
         .font(.caption2.weight(.semibold))
-        .foregroundStyle(isSelected ? .black : .white)
+        .foregroundStyle(isSelected ? XenZTheme.onAccent : XenZTheme.textPrimary)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .background(isSelected ? XenZTheme.cyan : XenZTheme.background, in: Capsule())
+        .background(isSelected ? accent : XenZTheme.surfaceInset, in: Capsule())
         .overlay(Capsule().stroke(XenZTheme.cardBorder, lineWidth: isSelected ? 0 : 1))
         .buttonStyle(.plain)
+    }
+
+    private static func currentWiFiIPv4Address() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            defer { ptr = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING),
+                  (flags & IFF_LOOPBACK) == 0,
+                  let addr = current.pointee.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET)
+            else {
+                continue
+            }
+            let name = String(cString: current.pointee.ifa_name)
+            guard name == "en0" else { continue }
+
+            var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let result = getnameinfo(
+                addr,
+                socklen_t(addr.pointee.sa_len),
+                &hostBuffer,
+                socklen_t(hostBuffer.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            if result == 0 {
+                let ip = String(cString: hostBuffer)
+                if !ip.isEmpty {
+                    return ip
+                }
+            }
+        }
+        return nil
     }
 }

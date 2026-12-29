@@ -3,6 +3,7 @@ import XenZCore
 
 struct NetworkToolsView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var subscriptionService: SubscriptionService
 
@@ -12,6 +13,8 @@ struct NetworkToolsView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    unlockCheckerCard
+                    mtuProbeCard
                     networkQualityCard
                     stunTestCard
                     leakTestCard
@@ -21,7 +24,7 @@ struct NetworkToolsView: View {
                 .padding(16)
             }
             .background(XenZTheme.background)
-            .navigationTitle("Network Quality & Leaks")
+            .navigationTitle("Network Quality & Tools")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -41,24 +44,196 @@ struct NetworkToolsView: View {
         }
     }
 
+    private var unlockCheckerCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Media & AI Unlock Checker", systemImage: "sparkles.tv")
+                    .font(.headline)
+                    .foregroundStyle(XenZTheme.textPrimary)
+                Spacer()
+                Text("6 Services")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(accent)
+            }
+
+            if diagnostics.unlockResults.isEmpty {
+                Text("Verifies whether your active route unlocks ChatGPT, Gemini, Netflix, YouTube, TikTok, and Disney+.")
+                    .font(.caption)
+                    .foregroundStyle(XenZTheme.textSecondary)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(diagnostics.unlockResults) { item in
+                        let statusTint = unlockStatusColor(item.status)
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(item.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(XenZTheme.textPrimary)
+                                    Text(item.category.uppercased())
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(XenZTheme.textSecondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(XenZTheme.surfaceInset, in: Capsule())
+                                }
+                                Text(item.detail)
+                                    .font(.caption2)
+                                    .foregroundStyle(XenZTheme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 6)
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(item.region.map { "\(item.status.rawValue) (\($0))" } ?? item.status.rawValue)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(statusTint)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(statusTint.opacity(0.15), in: Capsule())
+                                if let ms = item.latencyMs {
+                                    Text("\(ms) ms")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(XenZTheme.textSecondary)
+                                }
+                            }
+                        }
+                        if item.id != diagnostics.unlockResults.last?.id {
+                            Divider().overlay(XenZTheme.cardBorder.opacity(0.6))
+                        }
+                    }
+                }
+            }
+
+            Button {
+                Task {
+                    await diagnostics.runUnlockChecks()
+                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                }
+            } label: {
+                HStack {
+                    if diagnostics.isCheckingUnlocks {
+                        ProgressView().tint(XenZTheme.onAccent)
+                        Text("Checking Streaming & AI Unlock…")
+                    } else {
+                        Image(systemName: "play.rectangle.on.rectangle")
+                        Text("Check Streaming & AI Unlock")
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(XenZTheme.onAccent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(accent, in: RoundedRectangle(cornerRadius: 12))
+            }
+            .disabled(diagnostics.isCheckingUnlocks)
+        }
+        .padding(14)
+        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+    }
+
+    private var mtuProbeCard: some View {
+        let currentMTU = subscriptionService.settings.tunMTU == 0 ? 4064 : subscriptionService.settings.tunMTU
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Quick MTU Path Probe", systemImage: "ruler")
+                    .font(.headline)
+                    .foregroundStyle(XenZTheme.textPrimary)
+                Spacer()
+                Text("Current: \(currentMTU)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(XenZTheme.textSecondary)
+            }
+
+            if let recommended = diagnostics.lastRecommendedMTU, let summary = diagnostics.lastMTUProbeSummary {
+                HStack(spacing: 12) {
+                    metricBox(
+                        "Recommended MTU",
+                        "\(recommended)",
+                        sub: mtuTierLabel(recommended),
+                        color: XenZTheme.emerald
+                    )
+                    metricBox(
+                        "Active TUN MTU",
+                        "\(currentMTU)",
+                        sub: currentMTU == recommended ? "Matched" : "Can optimize",
+                        color: currentMTU == recommended ? XenZTheme.emerald : XenZTheme.amber
+                    )
+                }
+
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(XenZTheme.textSecondary)
+            } else {
+                Text("Tests payload sizing across your current cellular or Wi-Fi link to recommend Mobile Safe (1280), Standard (1420), or High-Throughput (4064) MTU.")
+                    .font(.caption)
+                    .foregroundStyle(XenZTheme.textSecondary)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    Task {
+                        _ = await diagnostics.runMTUProbe()
+                        HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                    }
+                } label: {
+                    HStack {
+                        if diagnostics.isProbingMTU {
+                            ProgressView().tint(XenZTheme.onAccent)
+                            Text("Probing…")
+                        } else {
+                            Image(systemName: "waveform.path")
+                            Text("Probe Optimal MTU")
+                        }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(XenZTheme.onAccent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(XenZTheme.emerald, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .disabled(diagnostics.isProbingMTU)
+
+                if let recommended = diagnostics.lastRecommendedMTU {
+                    Button {
+                        applyRecommendedMTU(recommended)
+                    } label: {
+                        Text("Apply \(recommended)")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(accent.opacity(0.6), lineWidth: 1))
+                    }
+                    .disabled(diagnostics.isProbingMTU || currentMTU == recommended)
+                }
+            }
+        }
+        .padding(14)
+        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+    }
+
     private var networkQualityCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Responsiveness Test (RPM)", systemImage: "gauge.with.dots.needle.67percent")
                     .font(.headline)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(XenZTheme.textPrimary)
                 Spacer()
                 Text("Apple RPM")
                     .font(.caption2.monospaced())
-                    .foregroundStyle(XenZTheme.cyan)
+                    .foregroundStyle(accent)
             }
 
             Text(diagnostics.nqPhaseLabel)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
 
             HStack(spacing: 12) {
-                metricBox("Download", String(format: "%.1f Mbps", diagnostics.nqDownloadMbps), sub: "\(diagnostics.nqDownloadRPM) RPM", color: XenZTheme.cyan)
+                metricBox("Download", String(format: "%.1f Mbps", diagnostics.nqDownloadMbps), sub: "\(diagnostics.nqDownloadRPM) RPM", color: accent)
                 metricBox("Upload", String(format: "%.1f Mbps", diagnostics.nqUploadMbps), sub: "\(diagnostics.nqUploadRPM) RPM", color: XenZTheme.emerald)
             }
 
@@ -68,7 +243,7 @@ struct NetworkToolsView: View {
                     "Accuracy",
                     diagnostics.nqPhase >= 1 ? NetworkDiagnosticsService.accuracyLabel(diagnostics.nqDownloadAccuracy) : "-",
                     sub: "Up: \(NetworkDiagnosticsService.accuracyLabel(diagnostics.nqUploadAccuracy))",
-                    color: .white
+                    color: XenZTheme.textPrimary
                 )
             }
 
@@ -100,7 +275,7 @@ struct NetworkToolsView: View {
             } label: {
                 HStack {
                     if diagnostics.isRunningNQ {
-                        ProgressView().tint(.black)
+                        ProgressView().tint(XenZTheme.onAccent)
                         Text("Stop Test")
                     } else {
                         Image(systemName: "play.fill")
@@ -108,10 +283,10 @@ struct NetworkToolsView: View {
                     }
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.black)
+                .foregroundStyle(XenZTheme.onAccent)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
-                .background(diagnostics.isRunningNQ ? XenZTheme.amber : XenZTheme.cyan, in: RoundedRectangle(cornerRadius: 12))
+                .background(diagnostics.isRunningNQ ? XenZTheme.amber : accent, in: RoundedRectangle(cornerRadius: 12))
             }
         }
         .padding(14)
@@ -124,7 +299,7 @@ struct NetworkToolsView: View {
             HStack {
                 Label("STUN & NAT Type", systemImage: "network.badge.shield.half.filled")
                     .font(.headline)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(XenZTheme.textPrimary)
                 Spacer()
                 Text("Xray-core")
                     .font(.caption2.monospaced())
@@ -133,7 +308,7 @@ struct NetworkToolsView: View {
 
             Text(diagnostics.stunPhaseLabel)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
 
             if diagnostics.stunExternalAddr != nil || diagnostics.stunNATMapping != nil || diagnostics.stunNATFiltering != nil {
                 VStack(spacing: 6) {
@@ -145,7 +320,7 @@ struct NetworkToolsView: View {
             } else {
                 Text("Checks your external UDP address, STUN RTT, and RFC 5780 NAT mapping & filtering behavior (great for gaming, VoIP, and WireGuard/QUIC diagnostics).")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
 
             if let err = diagnostics.stunError {
@@ -163,7 +338,7 @@ struct NetworkToolsView: View {
             } label: {
                 HStack {
                     if diagnostics.isRunningSTUN {
-                        ProgressView().tint(.black)
+                        ProgressView().tint(XenZTheme.onAccent)
                         Text("Stop STUN Test")
                     } else {
                         Image(systemName: "waveform.path.ecg")
@@ -171,7 +346,7 @@ struct NetworkToolsView: View {
                     }
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.black)
+                .foregroundStyle(XenZTheme.onAccent)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
                 .background(diagnostics.isRunningSTUN ? XenZTheme.rose : XenZTheme.amber, in: RoundedRectangle(cornerRadius: 12))
@@ -187,12 +362,12 @@ struct NetworkToolsView: View {
             HStack {
                 Label("DNS, IP & ASN Leak Test", systemImage: "shield.lefthalf.filled.badge.checkmark")
                     .font(.headline)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(XenZTheme.textPrimary)
                 Spacer()
                 if let result = diagnostics.leakResult {
                     Text(result.verdict.title)
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(.black)
+                        .foregroundStyle(XenZTheme.onAccent)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(verdictColor(result.verdict), in: Capsule())
@@ -217,21 +392,21 @@ struct NetworkToolsView: View {
             } else {
                 Text("Verifies public IPv4/IPv6 exit, ASN, ISP, and encrypted DNS resolver egress (DoH/DoT/DoQ).")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
 
             Button {
                 Task {
                     await diagnostics.runLeakTest(
                         vpnConnected: vpnManager.isConnected,
-                        remoteDNS: subscriptionService.settings.remoteDNS,
+                        remoteDNS: subscriptionService.settings.effectiveRemoteDNS,
                         ipv6Enabled: subscriptionService.settings.enableIPv6
                     )
                 }
             } label: {
                 HStack {
                     if diagnostics.isRunningLeakTest {
-                        ProgressView().tint(.black)
+                        ProgressView().tint(XenZTheme.onAccent)
                         Text("Running Leak Check…")
                     } else {
                         Image(systemName: "magnifyingglass")
@@ -239,7 +414,7 @@ struct NetworkToolsView: View {
                     }
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.black)
+                .foregroundStyle(XenZTheme.onAccent)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
                 .background(XenZTheme.emerald, in: RoundedRectangle(cornerRadius: 12))
@@ -259,7 +434,7 @@ struct NetworkToolsView: View {
             HStack {
                 Label("Service Reachability", systemImage: "globe")
                     .font(.headline)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(XenZTheme.textPrimary)
                 Spacer()
                 Button {
                     Task { await diagnostics.runReachabilityChecks() }
@@ -269,7 +444,7 @@ struct NetworkToolsView: View {
                     } else {
                         Text("Check")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(XenZTheme.cyan)
+                            .foregroundStyle(accent)
                     }
                 }
             }
@@ -277,7 +452,7 @@ struct NetworkToolsView: View {
             if diagnostics.reachabilityResults.isEmpty {
                 Text("Probe Cloudflare, Google, GitHub, YouTube, OpenAI, Ookla Speedtest, and Apple Mensura through the current route.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             } else {
                 ForEach(diagnostics.reachabilityResults) { item in
                     HStack {
@@ -285,17 +460,17 @@ struct NetworkToolsView: View {
                             .foregroundStyle(item.isReachable ? XenZTheme.emerald : XenZTheme.rose)
                         Text(item.name)
                             .font(.subheadline)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(XenZTheme.textPrimary)
                         Spacer()
                         if let ms = item.latencyMs {
                             Text("\(ms) ms")
                                 .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(XenZTheme.textSecondary)
                         }
                         if let code = item.statusCode {
                             Text("HTTP \(code)")
                                 .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(XenZTheme.textSecondary)
                         }
                     }
                 }
@@ -308,7 +483,7 @@ struct NetworkToolsView: View {
                             .padding(.top, 1)
                         Text("Active VPN node cannot reach Cloudflare-hosted Speedtest APIs (www.speedtest.net). This commonly happens on Cloudflare Worker/Pages nodes without a working ProxyIP. Use the built-in Quick Throughput or RPM tests (Apple/CacheFly mirrors), chain with WARP, or switch to a VPS node.")
                             .font(.caption)
-                            .foregroundStyle(.white.opacity(0.92))
+                            .foregroundStyle(XenZTheme.textPrimary.opacity(0.92))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(10)
@@ -331,24 +506,24 @@ struct NetworkToolsView: View {
             HStack {
                 Label("Quick Throughput Test", systemImage: "speedometer")
                     .font(.headline)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(XenZTheme.textPrimary)
                 Spacer()
                 Text(diagnostics.quickMirrorHost ?? "Multi-Mirror")
                     .font(.caption2.monospaced())
-                    .foregroundStyle(XenZTheme.cyan)
+                    .foregroundStyle(accent)
                     .lineLimit(1)
             }
 
             Text("Adaptive 5–10 MB download with automatic mirror fallback (Apple CDN → CacheFly → OVH → Cloudflare) plus upload throughput check.")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
 
             HStack(spacing: 12) {
                 metricBox(
                     "Download",
                     String(format: "%.1f Mbps", diagnostics.quickDownloadMbps),
                     sub: String(format: "Peak %.1f Mbps", diagnostics.quickPeakMbps),
-                    color: XenZTheme.cyan
+                    color: accent
                 )
                 metricBox(
                     "Upload",
@@ -360,7 +535,7 @@ struct NetworkToolsView: View {
 
             if diagnostics.isRunningQuickSpeed {
                 ProgressView(value: diagnostics.quickProgress)
-                    .tint(XenZTheme.cyan)
+                    .tint(accent)
             }
 
             if let err = diagnostics.quickError {
@@ -372,7 +547,7 @@ struct NetworkToolsView: View {
                         .padding(.top, 1)
                     Text(err)
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(XenZTheme.textPrimary.opacity(0.92))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(10)
@@ -390,11 +565,11 @@ struct NetworkToolsView: View {
             } label: {
                 Text(diagnostics.isRunningQuickSpeed ? "Cancel" : "Run Quick Speed Test")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(XenZTheme.textPrimary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 9)
-                    .background(XenZTheme.background, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.cyan.opacity(0.6), lineWidth: 1))
+                    .background(XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(accent.opacity(0.6), lineWidth: 1))
             }
         }
         .padding(14)
@@ -406,28 +581,28 @@ struct NetworkToolsView: View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title)
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
             Text(value)
                 .font(.system(.subheadline, design: .monospaced).weight(.bold))
                 .foregroundStyle(color)
             Text(sub)
                 .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
-        .background(XenZTheme.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
+        .background(XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func infoRow(_ label: String, _ value: String) -> some View {
         HStack {
             Text(label)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
             Spacer()
             Text(value)
                 .font(.caption.monospaced())
-                .foregroundStyle(.white)
+                .foregroundStyle(XenZTheme.textPrimary)
                 .multilineTextAlignment(.trailing)
         }
     }
@@ -437,6 +612,41 @@ struct NetworkToolsView: View {
         case .safe: return XenZTheme.emerald
         case .warning: return XenZTheme.amber
         case .leak: return XenZTheme.rose
+        }
+    }
+
+    private func unlockStatusColor(_ status: UnlockStatus) -> Color {
+        switch status {
+        case .unlocked: return XenZTheme.emerald
+        case .regionLocked: return XenZTheme.amber
+        case .blocked: return XenZTheme.rose
+        case .unknown: return XenZTheme.textSecondary
+        }
+    }
+
+    private func mtuTierLabel(_ mtu: Int) -> String {
+        switch mtu {
+        case ...1300: return "Mobile Safe"
+        case 1301...1500: return "Standard"
+        default: return "High-Throughput"
+        }
+    }
+
+    private func applyRecommendedMTU(_ mtu: Int) {
+        subscriptionService.updateSettings { s in
+            s.tunMTU = mtu
+        }
+        HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+        subscriptionService.showToast("TUN MTU set to \(mtu)")
+        if vpnManager.isConnected {
+            Task {
+                await vpnManager.hotReload(
+                    nodes: subscriptionService.activeNodesForConfig,
+                    activeNodeID: subscriptionService.activeNodeID,
+                    activeSubscription: subscriptionService.activeSubscription,
+                    settings: subscriptionService.settings
+                )
+            }
         }
     }
 }

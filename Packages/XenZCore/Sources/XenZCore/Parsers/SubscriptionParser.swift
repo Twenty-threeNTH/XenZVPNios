@@ -1,7 +1,7 @@
 import Foundation
 
 public enum SubscriptionParser {
-    public enum ParserError: LocalizedError {
+    public enum ParserError: LocalizedError, Equatable, Sendable {
         case emptyPayload
         case noValidNodes
 

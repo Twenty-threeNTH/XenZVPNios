@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -13,9 +14,13 @@ import (
 	"sync"
 	"time"
 
+	applog "github.com/xtls/xray-core/app/log"
 	xnet "github.com/xtls/xray-core/common/net"
+	xserial "github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	confserial "github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 const (
@@ -23,32 +28,23 @@ const (
 	urlTestMaxConcurrent = 4
 )
 
+var ephemeralTestMu sync.Mutex
+
+type nodeTestResult struct {
+	LatencyMs  int    `json:"latencyMs"`
+	StatusCode int    `json:"statusCode"`
+	WarpStatus string `json:"warpStatus"`
+	Error      string `json:"error"`
+}
+
 func runInTunnelURLTest(parentCtx context.Context, rawURL string, timeoutMs int, requestedTags []string) (map[string]int, error) {
 	inst, defaultTags := globalEngine.getInstanceAndProxyTags()
 	if inst == nil || !inst.IsRunning() {
 		return nil, fmt.Errorf("xray instance is not running")
 	}
 
-	targetURL := strings.TrimSpace(rawURL)
-	if targetURL == "" {
-		targetURL = defaultURLTestTarget
-	}
-	parsed, err := url.Parse(targetURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
-		targetURL = defaultURLTestTarget
-		parsed, _ = url.Parse(targetURL)
-	}
-
-	if timeoutMs <= 0 {
-		timeoutMs = 5000
-	}
-	if timeoutMs < 500 {
-		timeoutMs = 500
-	}
-	if timeoutMs > 15000 {
-		timeoutMs = 15000
-	}
-	timeout := time.Duration(timeoutMs) * time.Millisecond
+	parsed := parseProbeTargetURL(rawURL)
+	timeout := clampProbeTimeout(timeoutMs, 5000)
 
 	tags := requestedTags
 	if len(tags) == 0 {
@@ -105,7 +101,160 @@ func runInTunnelURLTest(parentCtx context.Context, rawURL string, timeoutMs int,
 	return results, nil
 }
 
+func runEphemeralNodeTestJSON(configJSON, testURL string, timeoutMs int32) ([]byte, error) {
+	res := runEphemeralNodeTest(configJSON, testURL, timeoutMs)
+	return json.Marshal(res)
+}
+
+func runEphemeralNodeTest(configJSON, testURL string, timeoutMs int32) nodeTestResult {
+	trimmed := strings.TrimSpace(configJSON)
+	if trimmed == "" {
+		return nodeTestResult{LatencyMs: -1, Error: "config JSON is empty"}
+	}
+
+	pbConfig, err := confserial.LoadJSONConfig(strings.NewReader(trimmed))
+	if err != nil {
+		return nodeTestResult{LatencyMs: -1, Error: fmt.Sprintf("load config: %v", err)}
+	}
+	if pbConfig == nil {
+		return nodeTestResult{LatencyMs: -1, Error: "config built nil protobuf"}
+	}
+
+	// Neutralize global side-effects: never replace global commonlog handler and never bind TUN/inbounds.
+	pbConfig.App = stripLogApps(pbConfig.App)
+	pbConfig.Inbound = nil
+
+	outboundTag := selectTestOutboundTag(trimmed, pbConfig)
+	if outboundTag == "" {
+		return nodeTestResult{LatencyMs: -1, Error: "config has no testable outbound"}
+	}
+
+	parsed := parseProbeTargetURL(testURL)
+	timeout := clampProbeTimeout(int(timeoutMs), 5500)
+	parseTrace := strings.Contains(strings.ToLower(parsed.String()), "cdn-cgi/trace")
+
+	// Serialize ephemeral core.New + internet.InitSystemDialer mutations and restore
+	// any running tunnel instance's system dialer upon exit.
+	ephemeralTestMu.Lock()
+	defer ephemeralTestMu.Unlock()
+	defer func() {
+		if active := globalEngine.getActiveInstance(); active != nil {
+			internet.InitSystemDialer(active.DNS, active.Outbound)
+		} else {
+			internet.InitSystemDialer(nil, nil)
+		}
+	}()
+
+	inst, err := core.New(pbConfig)
+	if err != nil {
+		return nodeTestResult{LatencyMs: -1, Error: fmt.Sprintf("init xray instance: %v", err)}
+	}
+	defer func() {
+		_ = inst.Close()
+	}()
+
+	if err := inst.Start(); err != nil {
+		return nodeTestResult{LatencyMs: -1, Error: fmt.Sprintf("start xray instance: %v", err)}
+	}
+
+	if inst.Outbound == nil || inst.Outbound.GetHandler(outboundTag) == nil {
+		return nodeTestResult{LatencyMs: -1, Error: fmt.Sprintf("outbound tag %q not found", outboundTag)}
+	}
+
+	return probeOutboundHTTPDetailed(context.Background(), inst, outboundTag, parsed, timeout, parseTrace)
+}
+
+func stripLogApps(apps []*xserial.TypedMessage) []*xserial.TypedMessage {
+	if len(apps) == 0 {
+		return nil
+	}
+	filtered := make([]*xserial.TypedMessage, 0, len(apps))
+	for _, msg := range apps {
+		if msg == nil {
+			continue
+		}
+		if inst, err := msg.GetInstance(); err == nil {
+			if _, isLog := inst.(*applog.Config); isLog {
+				continue
+			}
+		}
+		filtered = append(filtered, msg)
+	}
+	return filtered
+}
+
+func selectTestOutboundTag(configJSON string, pbConfig *core.Config) string {
+	meta, err := parseConfigMetadata(configJSON)
+	if err == nil && len(meta.proxyTags) > 0 {
+		for _, tag := range meta.proxyTags {
+			if tag == "test-proxy" || tag == "proxy" {
+				return tag
+			}
+		}
+		referencedAsDetour := make(map[string]bool, len(meta.outboundMeta))
+		for _, om := range meta.outboundMeta {
+			if om.dialerProxy != "" {
+				referencedAsDetour[om.dialerProxy] = true
+			}
+		}
+		for _, tag := range meta.proxyTags {
+			if !referencedAsDetour[tag] {
+				return tag
+			}
+		}
+		return meta.proxyTags[0]
+	}
+
+	if pbConfig != nil {
+		for _, ob := range pbConfig.Outbound {
+			if ob != nil && strings.TrimSpace(ob.Tag) != "" {
+				return ob.Tag
+			}
+		}
+	}
+	return ""
+}
+
+func parseProbeTargetURL(rawURL string) *url.URL {
+	targetURL := strings.TrimSpace(rawURL)
+	if targetURL == "" {
+		targetURL = defaultURLTestTarget
+	}
+	parsed, err := url.Parse(targetURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
+		parsed, _ = url.Parse(defaultURLTestTarget)
+	}
+	return parsed
+}
+
+func clampProbeTimeout(timeoutMs, defaultMs int) time.Duration {
+	if timeoutMs <= 0 {
+		timeoutMs = defaultMs
+	}
+	if timeoutMs < 500 {
+		timeoutMs = 500
+	}
+	if timeoutMs > 15000 {
+		timeoutMs = 15000
+	}
+	return time.Duration(timeoutMs) * time.Millisecond
+}
+
+func parseWarpTraceStatus(body string) string {
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "warp=") {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, "warp="))
+		}
+	}
+	return ""
+}
+
 func probeOutboundHTTP(parentCtx context.Context, inst *core.Instance, outboundTag string, target *url.URL, timeout time.Duration) int {
+	return probeOutboundHTTPDetailed(parentCtx, inst, outboundTag, target, timeout, false).LatencyMs
+}
+
+func probeOutboundHTTPDetailed(parentCtx context.Context, inst *core.Instance, outboundTag string, target *url.URL, timeout time.Duration, parseTrace bool) nodeTestResult {
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
@@ -132,9 +281,9 @@ func probeOutboundHTTP(parentCtx context.Context, inst *core.Instance, outboundT
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
-		return -1
+		return nodeTestResult{LatencyMs: -1, Error: fmt.Sprintf("build request: %v", err)}
 	}
-	req.Header.Set("User-Agent", "XenZVPN/2.0.0")
+	req.Header.Set("User-Agent", "XenZVPN/2.1.0")
 	req.Header.Set("Connection", "close")
 
 	client := &http.Client{
@@ -148,17 +297,37 @@ func probeOutboundHTTP(parentCtx context.Context, inst *core.Instance, outboundT
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
-		return -1
+		return nodeTestResult{LatencyMs: -1, Error: err.Error()}
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	var bodyBytes []byte
+	if parseTrace {
+		bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
+	} else {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	}
 	_ = resp.Body.Close()
 
 	if resp.StatusCode < 100 || resp.StatusCode >= 600 {
-		return -1
+		return nodeTestResult{
+			LatencyMs:  -1,
+			StatusCode: resp.StatusCode,
+			Error:      fmt.Sprintf("unexpected HTTP status %d", resp.StatusCode),
+		}
 	}
+
 	elapsed := int(time.Since(start).Milliseconds())
 	if elapsed < 1 {
 		elapsed = 1
 	}
-	return elapsed
+
+	warpStatus := ""
+	if parseTrace {
+		warpStatus = parseWarpTraceStatus(string(bodyBytes))
+	}
+
+	return nodeTestResult{
+		LatencyMs:  elapsed,
+		StatusCode: resp.StatusCode,
+		WarpStatus: warpStatus,
+	}
 }

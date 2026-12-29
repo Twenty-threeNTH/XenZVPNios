@@ -1,7 +1,10 @@
 import Combine
+import Darwin
 import Foundation
-import LibXray
-import NetworkExtension
+@preconcurrency import LibXray
+@preconcurrency import NetworkExtension
+import os
+import UIKit
 import WidgetKit
 import XenZCore
 
@@ -11,19 +14,98 @@ struct ExternalIPInfo: Equatable, Sendable {
     let isp: String
     let isError: Bool
     let checkedAt: Date
+    let city: String?
+    let countryCode: String?
+    let latitude: Double?
+    let longitude: Double?
 
     init(
         ip: String,
         country: String,
         isp: String,
         isError: Bool = false,
-        checkedAt: Date = Date()
+        checkedAt: Date = Date(),
+        city: String? = nil,
+        countryCode: String? = nil,
+        latitude: Double? = nil,
+        longitude: Double? = nil
     ) {
         self.ip = ip
         self.country = country
         self.isp = isp
         self.isError = isError
         self.checkedAt = checkedAt
+        self.city = city
+        self.countryCode = countryCode
+        self.latitude = latitude
+        self.longitude = longitude
+    }
+}
+
+/// Centralized tactile feedback helper respecting `VPNSettings.hapticFeedbackEnabled` (Section 2.11).
+@MainActor
+enum HapticsManager {
+    static var isEnabled: Bool = true
+
+    static func connectSuccess(enabled: Bool? = nil) {
+        guard enabled ?? isEnabled else { return }
+        let generator = UINotificationFeedbackGenerator()
+        generator.prepare()
+        generator.notificationOccurred(.success)
+    }
+
+    static func disconnect(enabled: Bool? = nil) {
+        guard enabled ?? isEnabled else { return }
+        let generator = UIImpactFeedbackGenerator(style: .medium)
+        generator.prepare()
+        generator.impactOccurred()
+    }
+
+    static func nodeSwitched(enabled: Bool? = nil) {
+        guard enabled ?? isEnabled else { return }
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.prepare()
+        generator.impactOccurred()
+    }
+
+    static func error(enabled: Bool? = nil) {
+        guard enabled ?? isEnabled else { return }
+        let generator = UINotificationFeedbackGenerator()
+        generator.prepare()
+        generator.notificationOccurred(.error)
+    }
+
+    static func warning(enabled: Bool? = nil) {
+        guard enabled ?? isEnabled else { return }
+        let generator = UINotificationFeedbackGenerator()
+        generator.prepare()
+        generator.notificationOccurred(.warning)
+    }
+
+    static func selection(enabled: Bool? = nil) {
+        guard enabled ?? isEnabled else { return }
+        let generator = UISelectionFeedbackGenerator()
+        generator.prepare()
+        generator.selectionChanged()
+    }
+}
+
+private final class CaptivePortalRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    private let redirected = OSAllocatedUnfairLock(initialState: false)
+
+    var didObserveRedirect: Bool {
+        redirected.withLock { $0 }
+    }
+
+    func urlSession(
+        _: URLSession,
+        task _: URLSessionTask,
+        willPerformHTTPRedirection _: HTTPURLResponse,
+        newRequest _: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        redirected.withLock { $0 = true }
+        completionHandler(nil)
     }
 }
 
@@ -40,6 +122,9 @@ final class VPNConnectionManager: ObservableObject {
     @Published private(set) var hasInstalledProfile = false
     @Published private(set) var ipInfo: ExternalIPInfo?
     @Published private(set) var isCheckingIP = false
+    @Published private(set) var isPowerSavingActive = false
+    @Published var captivePortalDetected = false
+    @Published var captivePauseRemainingSeconds = 0
 
     private enum PendingTunnelUpdate {
         case reload(
@@ -59,24 +144,84 @@ final class VPNConnectionManager: ObservableObject {
         )
     }
 
+    private struct CaptiveReconnectContext {
+        let nodes: [VPNNode]
+        let activeNodeID: UUID?
+        let activeSubscription: SubscriptionProfile?
+        let settings: VPNSettings
+    }
+
+    private struct NEProfileFingerprint: Equatable {
+        let providerBundleIdentifier: String
+        let includeAllNetworks: Bool
+        let excludeLocalNetworks: Bool
+        let excludeAPNs: Bool
+        let excludeCellularServices: Bool
+        let excludeDeviceCommunication: Bool
+        let enforceRoutes: Bool
+        let isOnDemandEnabled: Bool
+        let onDemandRulesSignature: String
+        let useLoopbackIPC: Bool
+        let ipcSecret: String
+    }
+
+    private final class DNSCacheBox: Sendable {
+        private struct Entry: Sendable {
+            let addresses: [String]
+            let cachedAt: CFAbsoluteTime
+        }
+
+        private let cache = OSAllocatedUnfairLock(initialState: [String: Entry]())
+        private let ttlSeconds: CFAbsoluteTime = 60.0
+
+        func get(_ host: String) -> [String]? {
+            let now = CFAbsoluteTimeGetCurrent()
+            return cache.withLock { store in
+                guard let entry = store[host] else { return nil }
+                if now - entry.cachedAt > ttlSeconds {
+                    store.removeValue(forKey: host)
+                    return nil
+                }
+                return entry.addresses
+            }
+        }
+
+        func set(_ host: String, addresses: [String]) {
+            guard !addresses.isEmpty else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            cache.withLock { store in
+                if store.count > 64 {
+                    store = store.filter { now - $0.value.cachedAt <= ttlSeconds }
+                }
+                store[host] = Entry(addresses: addresses, cachedAt: now)
+            }
+        }
+    }
+
     private static let clearDNSCacheMessage = Data("CLEAR_DNS_CACHE".utf8)
+    private static let resetNetworkMessage = Data("RESET_NETWORK".utf8)
     private static let lastDNSFingerprintKey = "xenzvpn.lastDNSFingerprint"
 
     private let store = SharedContainerStore.shared
+    private let dnsCache = DNSCacheBox()
     private var manager: NETunnelProviderManager?
-    private var statusObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var powerObservers: [NSObjectProtocol] = []
     private var previousStatus: NEVPNStatus = .disconnected
     private var userInitiatedStop = false
-    private var connectTask: Task<Void, Never>?
+    nonisolated(unsafe) private var connectTask: Task<Void, Never>?
     private var connectGeneration: UInt64 = 0
-    private var watchdogTask: Task<Void, Never>?
-    private var failoverTask: Task<Void, Never>?
-    private var ipCheckTask: Task<Void, Never>?
+    nonisolated(unsafe) private var watchdogTask: Task<Void, Never>?
+    nonisolated(unsafe) private var failoverTask: Task<Void, Never>?
+    nonisolated(unsafe) private var ipCheckTask: Task<Void, Never>?
+    nonisolated(unsafe) private var captivePauseTask: Task<Void, Never>?
+    private var captiveReconnectContext: CaptiveReconnectContext?
     private var ipCheckToken: UInt64 = 0
     private var consecutiveFailures = 0
     private var loadedSubscriptionID: UUID?
     private var loadedNodeTagMap: [UUID: String] = [:]
     private var loadedAutoSelectFastest: Bool?
+    private var lastAppliedIPCSecret: String = ""
 
     private var isApplyingTunnelUpdate = false
     private var pendingTunnelUpdate: PendingTunnelUpdate?
@@ -84,6 +229,20 @@ final class VPNConnectionManager: ObservableObject {
     private var tunnelUpdateGeneration: UInt64 = 0
 
     init() {
+        refreshPowerSavingState(triggerTrimIfElevated: false)
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            ProcessInfo.thermalStateDidChangeNotification,
+            Notification.Name.NSProcessInfoPowerStateDidChange,
+        ]
+        for name in names {
+            let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshPowerSavingState(triggerTrimIfElevated: true)
+                }
+            }
+            powerObservers.append(observer)
+        }
         Task {
             await loadManager()
         }
@@ -94,8 +253,12 @@ final class VPNConnectionManager: ObservableObject {
         watchdogTask?.cancel()
         failoverTask?.cancel()
         ipCheckTask?.cancel()
+        captivePauseTask?.cancel()
         if let statusObserver {
             NotificationCenter.default.removeObserver(statusObserver)
+        }
+        for observer in powerObservers {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 
@@ -122,6 +285,79 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
+    private func refreshPowerSavingState(triggerTrimIfElevated: Bool) {
+        let thermal = ProcessInfo.processInfo.thermalState
+        let active = ProcessInfo.processInfo.isLowPowerModeEnabled
+            || thermal == .serious
+            || thermal == .critical
+        let becameActive = active && !isPowerSavingActive
+        isPowerSavingActive = active
+        if triggerTrimIfElevated && becameActive {
+            Task.detached(priority: .utility) {
+                LibXrayFreeMemory()
+            }
+        }
+    }
+
+    // MARK: - IPC Secret Synchronization (Section 1.2 & 4.12)
+
+    /// Applies `LibXraySetup` off `@MainActor` with a guaranteed non-empty `ipcSecret`
+    /// for BOTH Unix domain socket and loopback TCP modes.
+    private func applyAppBridgeSetupOffMain(secret: String) async {
+        let cleanSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSecret.isEmpty else { return }
+        if lastAppliedIPCSecret == cleanSecret { return }
+        lastAppliedIPCSecret = cleanSecret
+
+        let basePath = store.baseDirectory.path
+        let workingPath = store.workingDirectory.path
+        let tempPath = store.tempDirectory.path
+        let useLoopback = store.usesLoopbackIPC
+        let socketPath = useLoopback ? "" : store.commandSocketURL.path
+        let listenPort: Int32 = useLoopback ? SharedContainerStore.loopbackCommandPort : 0
+
+        await Task.detached(priority: .userInitiated) {
+            let setupOptions = LibXraySetupOptions()
+            setupOptions.basePath = basePath
+            setupOptions.workingPath = workingPath
+            setupOptions.tempPath = tempPath
+            setupOptions.assetPath = workingPath
+            setupOptions.logMaxLines = 350
+            setupOptions.memoryLimitMB = 0
+            setupOptions.gcPercent = 50
+            setupOptions.crashReportSource = "app"
+            setupOptions.ipcSocketPath = socketPath
+            setupOptions.ipcListenPort = listenPort
+            setupOptions.ipcSecret = cleanSecret
+            var setupErr: NSError?
+            _ = LibXraySetup(setupOptions, &setupErr)
+        }.value
+    }
+
+    /// Reads the active `ipcSecret` from `NETunnelProviderProtocol.providerConfiguration`
+    /// (falling back to Keychain/App Group `loadOrCreateIPCSecret`) and re-syncs the Go IPC client.
+    @discardableResult
+    func resyncIPCSecretFromProfile() async -> Bool {
+        if let mgr = manager {
+            try? await mgr.loadFromPreferences()
+        }
+        let proto = manager?.protocolConfiguration as? NETunnelProviderProtocol
+        let profileSecret = (proto?.providerConfiguration?["ipcSecret"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let resolvedSecret: String
+        if let profileSecret, !profileSecret.isEmpty {
+            resolvedSecret = profileSecret
+            store.saveIPCSecret(profileSecret)
+        } else {
+            resolvedSecret = store.loadOrCreateIPCSecret()
+        }
+        guard !resolvedSecret.isEmpty else { return false }
+        lastAppliedIPCSecret = ""
+        await applyAppBridgeSetupOffMain(secret: resolvedSecret)
+        return true
+    }
+
     func loadManager() async {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
@@ -134,6 +370,7 @@ final class VPNConnectionManager: ObservableObject {
                 connectedDate = existing.connection.connectedDate
                 if status == .connected {
                     syncLoadedStateFromStore()
+                    _ = await resyncIPCSecretFromProfile()
                 }
             } else {
                 hasInstalledProfile = false
@@ -181,9 +418,9 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     private func dnsSettingsFingerprint(for settings: VPNSettings) -> String {
-        let remote = settings.remoteDNS.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let remote = settings.effectiveRemoteDNS.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let direct = settings.directDNS.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return "\(remote)|\(direct)|fakeip=\(settings.enableFakeIP)|ipv6=\(settings.enableIPv6)"
+        return "\(remote)|\(direct)|fakeip=\(settings.enableFakeIP)|ipv6=\(settings.enableIPv6)|blockv6=\(settings.blockIPv6Leaks)"
     }
 
     func connect(
@@ -201,6 +438,8 @@ final class VPNConnectionManager: ObservableObject {
             return
         }
         guard !isBusy else { return }
+
+        cancelCaptivePauseTimer(clearBanner: false)
 
         connectGeneration &+= 1
         let gen = connectGeneration
@@ -248,9 +487,13 @@ final class VPNConnectionManager: ObservableObject {
                     preResolvedHosts: preResolvedHosts
                 )
 
-                self.stageText = "Validating config…"
-                try await self.validateConfigAsync(configJSON)
-                guard !Task.isCancelled, self.connectGeneration == gen else { return }
+                // Only run pre-flight LibXrayCheckConfig for raw user-supplied Xray JSON;
+                // deterministic XrayConfigGenerator output is validated atomically inside PacketTunnelProvider.
+                if activeSubscription?.useRawConfig == true {
+                    self.stageText = "Validating config…"
+                    try await self.validateConfigAsync(configJSON)
+                    guard !Task.isCancelled, self.connectGeneration == gen else { return }
+                }
 
                 try? self.store.saveActiveConfig(configJSON)
                 self.activeConfigJSON = configJSON
@@ -267,45 +510,30 @@ final class VPNConnectionManager: ObservableObject {
                 UserDefaults.standard.set(fingerprint, forKey: Self.lastDNSFingerprintKey)
 
                 self.stageText = "Configuring iOS VPN profile…"
-                let sessionSecret: String?
-                if self.store.usesLoopbackIPC {
-                    let freshSecret = SharedContainerStore.generateRandomSecret()
-                    self.store.saveIPCSecret(freshSecret)
-                    let setupOptions = LibXraySetupOptions()
-                    setupOptions.basePath = self.store.baseDirectory.path
-                    setupOptions.workingPath = self.store.workingDirectory.path
-                    setupOptions.tempPath = self.store.tempDirectory.path
-                    setupOptions.assetPath = self.store.workingDirectory.path
-                    setupOptions.logMaxLines = 350
-                    setupOptions.memoryLimitMB = 0
-                    setupOptions.gcPercent = 50
-                    setupOptions.crashReportSource = "app"
-                    setupOptions.ipcSocketPath = ""
-                    setupOptions.ipcListenPort = SharedContainerStore.loopbackCommandPort
-                    setupOptions.ipcSecret = freshSecret
-                    var setupErr: NSError?
-                    _ = LibXraySetup(setupOptions, &setupErr)
-                    sessionSecret = freshSecret
-                } else {
-                    sessionSecret = nil
-                }
+                // Always share a stable, non-empty IPC secret across app & extension for BOTH Unix socket & loopback TCP.
+                let sharedSecret = self.store.loadOrCreateIPCSecret()
+                await self.applyAppBridgeSetupOffMain(secret: sharedSecret)
+                guard !Task.isCancelled, self.connectGeneration == gen else { return }
 
-                let tunnelManager = try await self.ensureManagerWithRetry(configJSON: configJSON, ipcSecret: sessionSecret, settings: settings)
+                let tunnelManager = try await self.ensureManagerWithRetry(
+                    configJSON: configJSON,
+                    ipcSecret: sharedSecret,
+                    settings: settings
+                )
                 guard !Task.isCancelled, self.connectGeneration == gen else { return }
 
                 self.stageText = "Starting tunnel…"
-                var options: [String: NSObject] = [
+                let options: [String: NSObject] = [
                     "configContent": configJSON as NSString,
+                    "ipcSecret": sharedSecret as NSString,
                 ]
-                if let sessionSecret {
-                    options["ipcSecret"] = sessionSecret as NSString
-                }
                 try tunnelManager.connection.startVPNTunnel(options: options)
                 self.startWatchdog()
             } catch {
                 if !Task.isCancelled && self.connectGeneration == gen {
                     self.lastError = self.describeError(error, context: "Could not start VPN")
                     self.lastDisconnectDetail = self.lastError
+                    HapticsManager.error()
                 }
             }
         }
@@ -349,6 +577,47 @@ final class VPNConnectionManager: ObservableObject {
                 settings: settings
             )
         )
+    }
+
+    /// Switches routing mode via fast zero-teardown `hotReload` (~35ms via `F_DUPFD_CLOEXEC`)
+    /// so DNS, FakeIP, APNs, split-tunnel rules, `active_config.json`, Widget status, and Exit IP stay 100% consistent.
+    @discardableResult
+    func switchRoutingMode(
+        _ mode: RoutingMode,
+        nodes: [VPNNode],
+        activeNodeID: UUID?,
+        activeSubscription: SubscriptionProfile?,
+        settings: VPNSettings,
+        quotaSummary: String? = nil
+    ) async -> Bool {
+        var effectiveSettings = settings
+        effectiveSettings.routingMode = mode
+
+        let activeNode = activeNodeID.flatMap { id in nodes.first(where: { $0.id == id }) } ?? nodes.first
+        let serverName = effectiveSettings.autoSelectFastest ? "Auto (Fastest)" : (activeNode?.name ?? "XenZVPN")
+        let protocolTag = effectiveSettings.autoSelectFastest ? "AUTO" : (activeNode?.protocol.shortTag ?? "")
+
+        syncWidgetStatus(
+            activeServerName: serverName,
+            activeProtocol: protocolTag,
+            routingMode: mode,
+            quotaSummary: quotaSummary,
+            appearanceMode: effectiveSettings.appearanceMode,
+            accentTheme: effectiveSettings.accentTheme
+        )
+
+        guard status == .connected else { return true }
+        ipInfo = nil
+        let reloaded = await hotReload(
+            nodes: nodes,
+            activeNodeID: activeNodeID,
+            activeSubscription: activeSubscription,
+            settings: effectiveSettings
+        )
+        if reloaded {
+            HapticsManager.selection(enabled: effectiveSettings.hapticFeedbackEnabled)
+        }
+        return reloaded
     }
 
     /// Switches outbound in-place via Xray-core without dropping active connections when possible;
@@ -464,15 +733,18 @@ final class VPNConnectionManager: ObservableObject {
                     if switched {
                         consecutiveFailures = 0
                         ipInfo = nil
+                        HapticsManager.nodeSwitched(enabled: settings.hapticFeedbackEnabled)
                         let name = settings.autoSelectFastest ? "Auto (Fastest)" : (targetNode?.name ?? "XenZVPN")
                         let proto = settings.autoSelectFastest ? "AUTO" : (targetNode?.protocol.shortTag ?? "")
                         syncWidgetStatus(
                             activeServerName: name,
                             activeProtocol: proto,
                             routingMode: settings.routingMode,
-                            quotaSummary: quotaSummary
+                            quotaSummary: quotaSummary,
+                            appearanceMode: settings.appearanceMode,
+                            accentTheme: settings.accentTheme
                         )
-                        scheduleAutoVerifyIP(enabled: settings.autoVerifyIP, delayMs: 800, force: true)
+                        scheduleAutoVerifyIP(delayMs: 400, force: true)
                         return true
                     }
                 }
@@ -484,8 +756,11 @@ final class VPNConnectionManager: ObservableObject {
                 settings: settings,
                 generation: generation
             )
-            if reloaded && !commandClient.isConnected {
-                commandClient.reconnect()
+            if reloaded {
+                HapticsManager.nodeSwitched(enabled: settings.hapticFeedbackEnabled)
+                if !commandClient.isConnected {
+                    commandClient.reconnect()
+                }
             }
             return reloaded
         }
@@ -515,8 +790,10 @@ final class VPNConnectionManager: ObservableObject {
                 settings: settings,
                 preResolvedHosts: preResolvedHosts
             )
-            try await validateConfigAsync(configJSON)
-            guard tunnelUpdateGeneration == generation, status == .connected else { return false }
+            if activeSubscription?.useRawConfig == true {
+                try await validateConfigAsync(configJSON)
+                guard tunnelUpdateGeneration == generation, status == .connected else { return false }
+            }
 
             guard let data = configJSON.data(using: .utf8) else { return false }
             try await Self.sendProviderMessageWithTimeout(session: session, data: data, timeoutSeconds: 12)
@@ -528,7 +805,7 @@ final class VPNConnectionManager: ObservableObject {
             loadedNodeTagMap = XrayConfigGenerator.outboundTagMap(for: nodes)
             loadedAutoSelectFastest = settings.autoSelectFastest
             ipInfo = nil
-            scheduleAutoVerifyIP(enabled: settings.autoVerifyIP, delayMs: 800, force: true)
+            scheduleAutoVerifyIP(delayMs: 400, force: true)
             return true
         } catch {
             if tunnelUpdateGeneration == generation {
@@ -538,27 +815,30 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
-    private final class OneShotContinuationGuard: @unchecked Sendable {
-        private let lock = NSLock()
-        private var resumed = false
-        private let continuation: CheckedContinuation<Void, Error>
+    private final class OneShotContinuationGuard: Sendable {
+        private struct State: Sendable {
+            var resumed = false
+            var continuation: CheckedContinuation<Void, Error>?
+        }
+
+        private let state: OSAllocatedUnfairLock<State>
 
         init(_ continuation: CheckedContinuation<Void, Error>) {
-            self.continuation = continuation
+            self.state = OSAllocatedUnfairLock(initialState: State(resumed: false, continuation: continuation))
         }
 
         func resume(throwing error: Error? = nil) {
-            lock.lock()
-            guard !resumed else {
-                lock.unlock()
-                return
+            let cont: CheckedContinuation<Void, Error>? = state.withLock { s in
+                guard !s.resumed, let existing = s.continuation else { return nil }
+                s.resumed = true
+                s.continuation = nil
+                return existing
             }
-            resumed = true
-            lock.unlock()
+            guard let cont else { return }
             if let error {
-                continuation.resume(throwing: error)
+                cont.resume(throwing: error)
             } else {
-                continuation.resume()
+                cont.resume()
             }
         }
     }
@@ -594,7 +874,7 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
-    // MARK: - Safe Auto-Flush DNS Cache
+    // MARK: - Safe Auto-Flush DNS Cache & Socket Reset
 
     /// Safely unlinks legacy SQLite cache files ONLY while the tunnel is stopped/pre-start.
     @discardableResult
@@ -636,6 +916,26 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
+    /// Flushes stale outbound TCP/UDP sockets inside the tunnel without tearing down `utun0`.
+    @discardableResult
+    func resetTunnelNetworkSockets() async -> Bool {
+        guard status == .connected,
+              let session = manager?.connection as? NETunnelProviderSession
+        else {
+            return false
+        }
+        do {
+            try await Self.sendProviderMessageWithTimeout(
+                session: session,
+                data: Self.resetNetworkMessage,
+                timeoutSeconds: 5
+            )
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func restartTunnel(
         nodes: [VPNNode],
         activeNodeID: UUID?,
@@ -666,6 +966,120 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
+    // MARK: - Captive Portal Auto-Pause (Section 2.8)
+
+    /// Probes Apple's captive portal canary (`http://captive.apple.com/hotspot-detect.html`).
+    /// Sets `captivePortalDetected = true` only when an active HTTP redirect or non-Success portal page is returned.
+    func checkCaptivePortal() async {
+        let detected = await Task.detached(priority: .utility) {
+            await Self.probeCaptivePortalNow()
+        }.value
+        captivePortalDetected = detected
+    }
+
+    func dismissCaptivePortalBanner() {
+        captivePortalDetected = false
+    }
+
+    /// Temporarily disconnects the VPN for `seconds` (default 120s) so the user can complete
+    /// hotel/airport/cafe Wi-Fi login, counting down and automatically reconnecting when complete.
+    func pauseForCaptivePortal(
+        seconds: Int = 120,
+        nodes: [VPNNode],
+        activeNodeID: UUID?,
+        activeSubscription: SubscriptionProfile?,
+        settings: VPNSettings
+    ) {
+        let clamped = max(15, min(600, seconds))
+        captiveReconnectContext = CaptiveReconnectContext(
+            nodes: nodes,
+            activeNodeID: activeNodeID,
+            activeSubscription: activeSubscription,
+            settings: settings
+        )
+        captivePortalDetected = true
+        captivePauseRemainingSeconds = clamped
+        if isConnected || isTransitioning {
+            disconnect()
+        }
+        HapticsManager.selection(enabled: settings.hapticFeedbackEnabled)
+
+        captivePauseTask?.cancel()
+        captivePauseTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled && self.captivePauseRemainingSeconds > 0 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { return }
+                self.captivePauseRemainingSeconds = max(0, self.captivePauseRemainingSeconds - 1)
+            }
+            guard !Task.isCancelled else { return }
+            await self.resumeFromCaptivePause()
+        }
+    }
+
+    /// Immediately ends the captive portal pause countdown and reconnects the VPN.
+    func resumeFromCaptivePause() async {
+        let context = captiveReconnectContext
+        cancelCaptivePauseTimer(clearBanner: true)
+        guard let context else { return }
+        await connect(
+            nodes: context.nodes,
+            activeNodeID: context.activeNodeID,
+            activeSubscription: context.activeSubscription,
+            settings: context.settings
+        )
+    }
+
+    private func cancelCaptivePauseTimer(clearBanner: Bool) {
+        captivePauseTask?.cancel()
+        captivePauseTask = nil
+        captivePauseRemainingSeconds = 0
+        captiveReconnectContext = nil
+        if clearBanner {
+            captivePortalDetected = false
+        }
+    }
+
+    nonisolated private static func probeCaptivePortalNow() async -> Bool {
+        guard let url = URL(string: "http://captive.apple.com/hotspot-detect.html") else { return false }
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 5
+        let delegate = CaptivePortalRedirectDelegate()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: url, timeoutInterval: 4)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue("CaptiveNetworkSupport-450 wispr", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            if delegate.didObserveRedirect {
+                return true
+            }
+            guard let http = response as? HTTPURLResponse else { return false }
+            if (300...399).contains(http.statusCode) {
+                return true
+            }
+            if http.statusCode == 200 {
+                let body = String(data: data.prefix(2048), encoding: .utf8) ?? ""
+                return !body.localizedCaseInsensitiveContains("success")
+            }
+            return false
+        } catch {
+            // When delegate rejects a redirect, URLSession may either return the 3xx or throw cancelled.
+            return delegate.didObserveRedirect
+        }
+    }
+
+    // MARK: - Idle-Aware Failover & Zombie Tunnel Auto-Healing (Section 3.5 & 3.8)
+
     func startFailoverMonitor(
         commandClient: TunnelCommandClient,
         nodesProvider: @MainActor @escaping () -> [VPNNode],
@@ -675,18 +1089,35 @@ final class VPNConnectionManager: ObservableObject {
     ) {
         stopFailoverMonitor()
         consecutiveFailures = 0
+
+        // Wire automatic 401 IPC secret resync whenever the tunnel command client hits auth drift.
+        commandClient.onAuthFailure = { [weak self] in
+            guard let self else { return false }
+            return await self.resyncIPCSecretFromProfile()
+        }
+
         failoverTask = Task { @MainActor [weak self] in
             var lastDownlinkTotal: Int64 = commandClient.downlinkTotal
+            var didAttemptSocketHealForCurrentStall = false
+
             while let self, !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 60 * NSEC_PER_SEC)
+                // Adaptive battery & thermal saver: slow monitor cadence under Low Power or elevated thermals.
+                let intervalSeconds: UInt64 = self.isPowerSavingActive ? 120 : 45
+                try? await Task.sleep(nanoseconds: intervalSeconds * NSEC_PER_SEC)
                 guard !Task.isCancelled, self.status == .connected else { break }
 
-                guard commandClient.isConnected else { continue }
+                // Zero idle drain when app is backgrounded or IPC paused.
+                guard commandClient.isConnected,
+                      UIApplication.shared.applicationState == .active
+                else {
+                    continue
+                }
 
                 let currentDownlink = commandClient.downlinkTotal
                 if currentDownlink > lastDownlinkTotal {
                     lastDownlinkTotal = currentDownlink
                     self.consecutiveFailures = 0
+                    didAttemptSocketHealForCurrentStall = false
                     continue
                 }
 
@@ -695,16 +1126,18 @@ final class VPNConnectionManager: ObservableObject {
                 guard settings.autoFailoverEnabled,
                       settings.routingMode != .direct,
                       !settings.autoSelectFastest,
-                      nodes.count >= 2,
                       let activeID = activeNodeIDProvider(),
                       let activeNode = nodes.first(where: { $0.id == activeID })
                 else {
                     self.consecutiveFailures = 0
+                    didAttemptSocketHealForCurrentStall = false
                     continue
                 }
 
-                let tagMap = self.loadedNodeTagMap.isEmpty ? XrayConfigGenerator.outboundTagMap(for: nodes) : self.loadedNodeTagMap
-                guard let activeTag = tagMap[activeID] else { continue }
+                // Pause background health probes while thermal saver is critical.
+                if self.isPowerSavingActive && ProcessInfo.processInfo.thermalState == .critical {
+                    continue
+                }
 
                 let probeURL = XrayConfigGenerator.validatedHTTPURL(settings.urlTestURL)
                 let isHealthy = await Self.probeActiveTunnel(urlString: probeURL)
@@ -713,11 +1146,34 @@ final class VPNConnectionManager: ObservableObject {
                 if isHealthy {
                     lastDownlinkTotal = commandClient.downlinkTotal
                     self.consecutiveFailures = 0
+                    didAttemptSocketHealForCurrentStall = false
                     continue
                 }
 
                 self.consecutiveFailures += 1
-                guard self.consecutiveFailures >= max(1, settings.failoverThreshold) else { continue }
+
+                // Stage 1 Zombie Tunnel Auto-Heal: flush stale outbound sockets (e.g. 4G/5G handoff) before switching nodes.
+                if !didAttemptSocketHealForCurrentStall {
+                    didAttemptSocketHealForCurrentStall = true
+                    _ = await self.resetTunnelNetworkSockets()
+                    try? await Task.sleep(nanoseconds: 1_500 * NSEC_PER_MSEC)
+                    guard !Task.isCancelled, self.status == .connected else { break }
+                    if await Self.probeActiveTunnel(urlString: probeURL) {
+                        lastDownlinkTotal = commandClient.downlinkTotal
+                        self.consecutiveFailures = 0
+                        didAttemptSocketHealForCurrentStall = false
+                        continue
+                    }
+                }
+
+                let threshold = max(2, settings.failoverThreshold)
+                guard self.consecutiveFailures >= threshold, nodes.count >= 2 else { continue }
+
+                // Skip heavy multi-node URLTest under thermal/battery saver; resume once nominal.
+                if self.isPowerSavingActive { continue }
+
+                let tagMap = self.loadedNodeTagMap.isEmpty ? XrayConfigGenerator.outboundTagMap(for: nodes) : self.loadedNodeTagMap
+                guard let activeTag = tagMap[activeID] else { continue }
 
                 let delays = await commandClient.runURLTest(groupTag: "auto", url: probeURL)
                 guard !Task.isCancelled, self.status == .connected else { break }
@@ -728,10 +1184,12 @@ final class VPNConnectionManager: ObservableObject {
                 {
                     lastDownlinkTotal = commandClient.downlinkTotal
                     self.consecutiveFailures = 0
+                    didAttemptSocketHealForCurrentStall = false
                     continue
                 }
 
-                let best = nodes.compactMap { candidate -> (VPNNode, String, Int)? in
+                // Prefer highest-quality healthy node (qualityScore when available, breaking ties by lowest RTT).
+                let best = nodes.compactMap { candidate -> (VPNNode, String, Int, Double)? in
                     guard candidate.id != activeID,
                           let tag = tagMap[candidate.id],
                           let ms = delays[tag],
@@ -740,17 +1198,25 @@ final class VPNConnectionManager: ObservableObject {
                     else {
                         return nil
                     }
-                    return (candidate, tag, ms)
-                }.min(by: { $0.2 < $1.2 })
+                    let composite = candidate.quality?.qualityScore ?? max(0.0, 100.0 - Double(ms) / 10.0)
+                    return (candidate, tag, ms, composite)
+                }.max { lhs, rhs in
+                    if abs(lhs.3 - rhs.3) >= 4.0 {
+                        return lhs.3 < rhs.3
+                    }
+                    return lhs.2 > rhs.2
+                }
 
-                guard let (replacement, replacementTag, _) = best else { continue }
+                guard let (replacement, replacementTag, _, _) = best else { continue }
                 let switched = await commandClient.selectOutbound(groupTag: "proxy", outboundTag: replacementTag)
                 if switched {
                     lastDownlinkTotal = commandClient.downlinkTotal
                     self.consecutiveFailures = 0
+                    didAttemptSocketHealForCurrentStall = false
                     self.ipInfo = nil
+                    HapticsManager.nodeSwitched(enabled: settings.hapticFeedbackEnabled)
                     onFailover(replacement.id, activeNode.name, replacement.name)
-                    self.scheduleAutoVerifyIP(enabled: settings.autoVerifyIP, delayMs: 800, force: true)
+                    self.scheduleAutoVerifyIP(delayMs: 400, force: true)
                     await SubscriptionAlertService.shared.notifyFailover(from: activeNode.name, to: replacement.name)
                 }
             }
@@ -772,6 +1238,7 @@ final class VPNConnectionManager: ObservableObject {
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.tlsMinimumSupportedProtocolVersion = .TLSv12
         config.timeoutIntervalForRequest = 4
         config.timeoutIntervalForResource = 5
@@ -856,6 +1323,7 @@ final class VPNConnectionManager: ObservableObject {
             if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
                 proto.includeAllNetworks = settings.killSwitchEnabled
                 proto.excludeLocalNetworks = settings.bypassLAN
+                proto.enforceRoutes = settings.enforceRoutes && !settings.killSwitchEnabled
                 if #available(iOS 16.4, *) {
                     proto.excludeAPNs = settings.bypassAPNs
                     proto.excludeCellularServices = true
@@ -890,6 +1358,7 @@ final class VPNConnectionManager: ObservableObject {
             if !wasConnected || loadedSubscriptionID == nil || loadedNodeTagMap.isEmpty {
                 syncLoadedStateFromStore()
             }
+            _ = await resyncIPCSecretFromProfile()
         } else if liveStatus == .disconnected || liveStatus == .invalid {
             loadedSubscriptionID = nil
             loadedNodeTagMap.removeAll()
@@ -901,19 +1370,25 @@ final class VPNConnectionManager: ObservableObject {
         activeServerName: String,
         activeProtocol: String,
         routingMode: RoutingMode,
-        quotaSummary: String? = nil
+        quotaSummary: String? = nil,
+        appearanceMode: AppAppearanceMode? = nil,
+        accentTheme: AppAccentTheme? = nil
     ) {
         let existing = store.loadWidgetStatus()
         let newIsConnected = (status == .connected)
         let newStatusText = statusText
         let resolvedQuota = quotaSummary ?? existing?.quotaSummary
+        let resolvedAppearance = appearanceMode ?? existing?.appearanceMode ?? .system
+        let resolvedAccent = accentTheme ?? existing?.accentTheme ?? .cyan
         if let existing,
            existing.isConnected == newIsConnected,
            existing.statusText == newStatusText,
            existing.activeServerName == activeServerName,
            existing.activeProtocol == activeProtocol,
            existing.routingMode == routingMode,
-           existing.quotaSummary == resolvedQuota
+           existing.quotaSummary == resolvedQuota,
+           existing.appearanceMode == resolvedAppearance,
+           existing.accentTheme == resolvedAccent
         {
             return
         }
@@ -924,7 +1399,9 @@ final class VPNConnectionManager: ObservableObject {
             activeProtocol: activeProtocol,
             routingMode: routingMode,
             quotaSummary: resolvedQuota,
-            updatedAt: Date()
+            updatedAt: Date(),
+            appearanceMode: resolvedAppearance,
+            accentTheme: resolvedAccent
         ))
         WidgetCenter.shared.reloadAllTimelines()
         if #available(iOS 18.0, *) {
@@ -932,11 +1409,17 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
-    func installOrRepairProfile(settings: VPNSettings) async -> Result<String, Error> {
+    func installOrRepairProfile(settings: VPNSettings = VPNSettings()) async -> Result<String, Error> {
         do {
             let savedConfig = activeConfigJSON.isEmpty ? (store.loadActiveConfig() ?? "") : activeConfigJSON
-            let ipcSecret: String? = store.usesLoopbackIPC ? store.loadOrCreateIPCSecret() : nil
-            _ = try await ensureManagerWithRetry(configJSON: savedConfig, ipcSecret: ipcSecret, settings: settings)
+            let ipcSecret = store.loadOrCreateIPCSecret()
+            await applyAppBridgeSetupOffMain(secret: ipcSecret)
+            _ = try await ensureManagerWithRetry(
+                configJSON: savedConfig,
+                ipcSecret: ipcSecret,
+                settings: settings,
+                forceSave: true
+            )
             return .success("VPN profile installed for \(store.tunnelBundleIdentifier).")
         } catch {
             let message = describeError(error, context: "Profile install failed")
@@ -955,6 +1438,7 @@ final class VPNConnectionManager: ObservableObject {
         do {
             cancelPendingTunnelUpdates()
             cancelIPCheck()
+            cancelCaptivePauseTimer(clearBanner: true)
             existing.connection.stopVPNTunnel()
             try await existing.removeFromPreferences()
             manager = nil
@@ -971,10 +1455,11 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
-    // MARK: - Auto Verify Exit IP
+    // MARK: - Always-Automatic Exit IP Verification (Section 2.2)
 
-    func scheduleAutoVerifyIP(enabled: Bool, delayMs: UInt64 = 800, force: Bool = true) {
-        guard enabled, status == .connected else { return }
+    /// Unconditionally schedules an Exit IP verification whenever the VPN is connected.
+    func scheduleAutoVerifyIP(enabled _: Bool = true, delayMs: UInt64 = 400, force: Bool = false) {
+        guard status == .connected else { return }
         if !force && isCheckingIP { return }
         ipCheckTask?.cancel()
         ipCheckToken &+= 1
@@ -988,6 +1473,22 @@ final class VPNConnectionManager: ObservableObject {
             }
             await self.performExternalIPCheck(token: token)
         }
+    }
+
+    /// Re-verifies Exit IP on foreground return whenever `ipInfo` is missing, errored, or >= 30s stale.
+    func reverifyIPOnForegroundIfNeeded(delayMs: UInt64 = 400) {
+        guard status == .connected else { return }
+        if let info = ipInfo,
+           !info.isError,
+           Date().timeIntervalSince(info.checkedAt) < 30.0
+        {
+            return
+        }
+        scheduleAutoVerifyIP(delayMs: delayMs, force: true)
+    }
+
+    func clearIPInfo() {
+        ipInfo = nil
     }
 
     func checkExternalIP(force: Bool = true) async {
@@ -1070,6 +1571,8 @@ final class VPNConnectionManager: ObservableObject {
         loadedAutoSelectFastest = appState.settings.autoSelectFastest
     }
 
+    /// Resolves ONLY priority hosts (active node + detour chain in manual mode; top 4-5 in Auto mode)
+    /// under a hard 500ms wall-clock budget backed by a 60s lock-protected in-memory DNS cache.
     private func preResolveNodes(
         nodes: [VPNNode],
         activeNodeID: UUID?,
@@ -1099,20 +1602,20 @@ final class VPNConnectionManager: ObservableObject {
         for root in priorityRoots {
             appendWithDetours(root)
         }
-        for node in nodes {
-            appendWithDetours(node)
-        }
 
-        let maxHosts = 12
-        var uniqueHosts: [String] = []
+        let maxHosts = settings.autoSelectFastest ? 5 : 4
+        var result: [String: [String]] = [:]
+        var uncachedHosts: [String] = []
+
         for node in orderedTargets {
-            if uniqueHosts.count >= maxHosts { break }
+            if uncachedHosts.count + result.count >= maxHosts { break }
             guard node.isXraySupported else { continue }
             let trimmed = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = trimmed.lowercased()
             guard !key.isEmpty,
                   XrayConfigGenerator.extractEmbeddedIP(from: key) == nil,
-                  !uniqueHosts.contains(key)
+                  result[key] == nil,
+                  !uncachedHosts.contains(key)
             else {
                 continue
             }
@@ -1121,40 +1624,57 @@ final class VPNConnectionManager: ObservableObject {
             if inet_pton(AF_INET, trimmed, &ipv4) == 1 || inet_pton(AF_INET6, trimmed, &ipv6) == 1 {
                 continue
             }
-            uniqueHosts.append(key)
+            if let cached = dnsCache.get(key), !cached.isEmpty {
+                result[key] = cached
+            } else {
+                uncachedHosts.append(key)
+            }
         }
-        guard !uniqueHosts.isEmpty else { return [:] }
+
+        guard !uncachedHosts.isEmpty else { return result }
 
         let ipv4Only = !settings.enableIPv6
-        let maxConcurrency = 8
-        var iterator = uniqueHosts.makeIterator()
-        return await withTaskGroup(of: (String, [String]).self) { group in
-            for _ in 0..<min(maxConcurrency, uniqueHosts.count) {
-                if let host = iterator.next() {
-                    group.addTask {
-                        let addrs = await LatencyTester.resolveHost(host, ipv4Only: ipv4Only, timeout: 0.9)
-                        return (host, addrs)
+        let cacheBox = dnsCache
+        let resolvedFresh: [String: [String]] = await withTaskGroup(of: (String, [String])?.self) { group in
+            for host in uncachedHosts {
+                group.addTask {
+                    let addrs = await LatencyTester.resolveHost(host, ipv4Only: ipv4Only, timeout: 0.45)
+                    if !addrs.isEmpty {
+                        cacheBox.set(host, addresses: addrs)
                     }
+                    return (host, addrs)
                 }
             }
+            // Hard 500ms wall-clock deadline so slow DNS never stalls connect/hotReload.
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 500 * NSEC_PER_MSEC)
+                return nil
+            }
+
             var map: [String: [String]] = [:]
-            while let (host, addrs) = await group.next() {
-                if !addrs.isEmpty {
-                    map[host] = addrs
-                }
-                if Task.isCancelled {
+            var completedHosts = 0
+            while let outcome = await group.next() {
+                guard let (host, addrs) = outcome else {
+                    // Wall-clock deadline elapsed; cancel remaining lookups and proceed with what we have.
                     group.cancelAll()
                     break
                 }
-                if let nextHost = iterator.next() {
-                    group.addTask {
-                        let addrs = await LatencyTester.resolveHost(nextHost, ipv4Only: ipv4Only, timeout: 0.9)
-                        return (nextHost, addrs)
-                    }
+                if !addrs.isEmpty {
+                    map[host] = addrs
+                }
+                completedHosts += 1
+                if completedHosts >= uncachedHosts.count || Task.isCancelled {
+                    group.cancelAll()
+                    break
                 }
             }
             return map
         }
+
+        for (host, addrs) in resolvedFresh {
+            result[host] = addrs
+        }
+        return result
     }
 
     private func findMatchingManager(in managers: [NETunnelProviderManager]) -> NETunnelProviderManager? {
@@ -1168,32 +1688,160 @@ final class VPNConnectionManager: ObservableObject {
         })
     }
 
+    private func onDemandSignature(for rules: [NEOnDemandRule]?, enabled: Bool) -> String {
+        guard enabled else { return "off" }
+        guard let rules, !rules.isEmpty else { return "on|empty" }
+        return rules.map { rule in
+            let kind: String
+            switch rule.action {
+            case .connect: kind = "connect"
+            case .disconnect: kind = "disconnect"
+            case .evaluateConnection: kind = "eval"
+            case .ignore: kind = "ignore"
+            @unknown default: kind = "other"
+            }
+            let iface = rule.interfaceTypeMatch.rawValue
+            let ssids = (rule.ssidMatch ?? []).joined(separator: ",")
+            let probe = rule.probeURL?.absoluteString ?? ""
+            return "\(kind):\(iface):\(ssids):\(probe)"
+        }.joined(separator: ";")
+    }
+
+    private func desiredFingerprint(ipcSecret: String, settings: VPNSettings, desiredRules: [NEOnDemandRule]?) -> NEProfileFingerprint {
+        let excludeAPNs: Bool
+        let excludeCellular: Bool
+        if #available(iOS 16.4, *) {
+            excludeAPNs = settings.bypassAPNs
+            excludeCellular = true
+        } else {
+            excludeAPNs = false
+            excludeCellular = false
+        }
+        let excludeDeviceComm: Bool
+        if #available(iOS 17.4, *) {
+            excludeDeviceComm = true
+        } else {
+            excludeDeviceComm = false
+        }
+
+        return NEProfileFingerprint(
+            providerBundleIdentifier: store.tunnelBundleIdentifier,
+            includeAllNetworks: settings.killSwitchEnabled,
+            excludeLocalNetworks: settings.bypassLAN,
+            excludeAPNs: excludeAPNs,
+            excludeCellularServices: excludeCellular,
+            excludeDeviceCommunication: excludeDeviceComm,
+            enforceRoutes: settings.enforceRoutes && !settings.killSwitchEnabled,
+            isOnDemandEnabled: settings.onDemandEnabled,
+            onDemandRulesSignature: onDemandSignature(for: desiredRules, enabled: settings.onDemandEnabled),
+            useLoopbackIPC: store.usesLoopbackIPC,
+            ipcSecret: ipcSecret
+        )
+    }
+
+    private func currentFingerprint(of target: NETunnelProviderManager) -> NEProfileFingerprint? {
+        guard let proto = target.protocolConfiguration as? NETunnelProviderProtocol,
+              let bundleID = proto.providerBundleIdentifier
+        else {
+            return nil
+        }
+        let excludeAPNs: Bool
+        let excludeCellular: Bool
+        if #available(iOS 16.4, *) {
+            excludeAPNs = proto.excludeAPNs
+            excludeCellular = proto.excludeCellularServices
+        } else {
+            excludeAPNs = false
+            excludeCellular = false
+        }
+        let excludeDeviceComm: Bool
+        if #available(iOS 17.4, *) {
+            excludeDeviceComm = proto.excludeDeviceCommunication
+        } else {
+            excludeDeviceComm = false
+        }
+        let cfg = proto.providerConfiguration ?? [:]
+        let useLoopback = (cfg["useLoopbackIPC"] as? Bool) ?? false
+        let secret = (cfg["ipcSecret"] as? String) ?? ""
+
+        return NEProfileFingerprint(
+            providerBundleIdentifier: bundleID,
+            includeAllNetworks: proto.includeAllNetworks,
+            excludeLocalNetworks: proto.excludeLocalNetworks,
+            excludeAPNs: excludeAPNs,
+            excludeCellularServices: excludeCellular,
+            excludeDeviceCommunication: excludeDeviceComm,
+            enforceRoutes: proto.enforceRoutes,
+            isOnDemandEnabled: target.isOnDemandEnabled,
+            onDemandRulesSignature: onDemandSignature(for: target.onDemandRules, enabled: target.isOnDemandEnabled),
+            useLoopbackIPC: useLoopback,
+            ipcSecret: secret
+        )
+    }
+
     private func ensureManagerWithRetry(
         configJSON: String,
-        ipcSecret: String?,
-        settings: VPNSettings
+        ipcSecret: String,
+        settings: VPNSettings,
+        forceSave: Bool = false
     ) async throws -> NETunnelProviderManager {
         do {
-            return try await ensureManager(configJSON: configJSON, ipcSecret: ipcSecret, settings: settings)
+            return try await ensureManager(
+                configJSON: configJSON,
+                ipcSecret: ipcSecret,
+                settings: settings,
+                forceSave: forceSave
+            )
         } catch let err as NEVPNError where err.code == .configurationStale {
             manager = nil
-            return try await ensureManager(configJSON: configJSON, ipcSecret: ipcSecret, settings: settings)
+            return try await ensureManager(
+                configJSON: configJSON,
+                ipcSecret: ipcSecret,
+                settings: settings,
+                forceSave: true
+            )
         }
     }
 
     private func ensureManager(
         configJSON: String,
-        ipcSecret: String?,
-        settings: VPNSettings
+        ipcSecret: String,
+        settings: VPNSettings,
+        forceSave: Bool = false
     ) async throws -> NETunnelProviderManager {
         let isFreshInstall = (manager == nil)
         let target: NETunnelProviderManager
         if let existing = manager {
             target = existing
-            try? await target.loadFromPreferences()
         } else {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             target = findMatchingManager(in: managers) ?? NETunnelProviderManager()
+        }
+
+        let desiredRules = buildOnDemandRules(settings: settings)
+        let desiredFP = desiredFingerprint(ipcSecret: ipcSecret, settings: settings, desiredRules: desiredRules)
+
+        // Fast path: skip redundant nehelper load/save/load XPC round-trips when the saved NE profile already matches.
+        if !forceSave,
+           !isFreshInstall,
+           target.isEnabled,
+           let loadedFP = currentFingerprint(of: target),
+           loadedFP == desiredFP
+        {
+            let persistedConfigMatches: Bool = {
+                guard settings.onDemandEnabled, !configJSON.isEmpty else { return true }
+                let existingCfg = (target.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerConfiguration?["configContent"] as? String
+                return existingCfg == configJSON
+            }()
+            if persistedConfigMatches {
+                hasInstalledProfile = true
+                return target
+            }
+        }
+
+        if !isFreshInstall {
+            try? await target.loadFromPreferences()
         }
 
         let proto = (target.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
@@ -1202,6 +1850,7 @@ final class VPNConnectionManager: ObservableObject {
         proto.disconnectOnSleep = false
         proto.excludeLocalNetworks = settings.bypassLAN
         proto.includeAllNetworks = settings.killSwitchEnabled
+        proto.enforceRoutes = settings.enforceRoutes && !settings.killSwitchEnabled
         if #available(iOS 16.4, *) {
             proto.excludeAPNs = settings.bypassAPNs
             proto.excludeCellularServices = true
@@ -1215,18 +1864,14 @@ final class VPNConnectionManager: ObservableObject {
             providerConfig["configContent"] = configJSON
         }
         providerConfig["useLoopbackIPC"] = store.usesLoopbackIPC
-        if let ipcSecret {
-            providerConfig["ipcSecret"] = ipcSecret
-        } else {
-            providerConfig.removeValue(forKey: "ipcSecret")
-        }
+        providerConfig["ipcSecret"] = ipcSecret
         proto.providerConfiguration = providerConfig
 
         target.protocolConfiguration = proto
         target.localizedDescription = "XenZVPN"
         target.isEnabled = true
         target.isOnDemandEnabled = settings.onDemandEnabled
-        target.onDemandRules = buildOnDemandRules(settings: settings)
+        target.onDemandRules = desiredRules
 
         try await target.saveToPreferences()
         if isFreshInstall {
@@ -1269,6 +1914,9 @@ final class VPNConnectionManager: ObservableObject {
                     self.watchdogTask = nil
                     self.lastError = nil
                     self.stageText = nil
+                    if oldStatus != .connected {
+                        HapticsManager.connectSuccess()
+                    }
                     if self.loadedSubscriptionID == nil || self.loadedNodeTagMap.isEmpty {
                         self.syncLoadedStateFromStore()
                     }
@@ -1309,6 +1957,7 @@ final class VPNConnectionManager: ObservableObject {
         let combined = details.joined(separator: "\n")
         lastDisconnectDetail = combined
         lastError = combined
+        HapticsManager.error()
     }
 
     private func startWatchdog() {
@@ -1377,7 +2026,7 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     nonisolated private static func resolveExternalIPWithFallback() async -> ExternalIPInfo? {
-        // Tier 1: Race rich GeoIP endpoints first for Country + ISP metadata.
+        // Tier 1: Race rich GeoIP endpoints first for Country + ISP + City + Coordinates metadata.
         let tier1 = await raceIPProbes([
             { await fetchIPSB() },
             { await fetchIPWhois() },
@@ -1409,6 +2058,13 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
+    nonisolated private static func numericDouble(_ value: Any?) -> Double? {
+        if let d = value as? Double { return d }
+        if let n = value as? NSNumber { return n.doubleValue }
+        if let s = value as? String { return Double(s) }
+        return nil
+    }
+
     nonisolated private static func fetchIPSB() async -> ExternalIPInfo? {
         guard let url = URL(string: "https://api.ip.sb/geoip") else { return nil }
         let session = makeIPCheckSession()
@@ -1433,7 +2089,21 @@ final class VPNConnectionManager: ObservableObject {
             ?? (json["organization"] as? String)
             ?? (json["asn_organization"] as? String)
             ?? "-"
-        return ExternalIPInfo(ip: ip, country: country, isp: isp, isError: false, checkedAt: Date())
+        let city = (json["city"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let countryCode = (json["country_code"] as? String).flatMap { $0.isEmpty ? nil : $0.uppercased() }
+        let lat = numericDouble(json["latitude"])
+        let lon = numericDouble(json["longitude"])
+        return ExternalIPInfo(
+            ip: ip,
+            country: country,
+            isp: isp,
+            isError: false,
+            checkedAt: Date(),
+            city: city,
+            countryCode: countryCode,
+            latitude: lat,
+            longitude: lon
+        )
     }
 
     nonisolated private static func fetchIPWhois() async -> ExternalIPInfo? {
@@ -1462,7 +2132,21 @@ final class VPNConnectionManager: ObservableObject {
             ?? (conn?["org"] as? String)
             ?? (json["isp"] as? String)
             ?? "-"
-        return ExternalIPInfo(ip: ip, country: country, isp: isp, isError: false, checkedAt: Date())
+        let city = (json["city"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let countryCode = (json["country_code"] as? String).flatMap { $0.isEmpty ? nil : $0.uppercased() }
+        let lat = numericDouble(json["latitude"])
+        let lon = numericDouble(json["longitude"])
+        return ExternalIPInfo(
+            ip: ip,
+            country: country,
+            isp: isp,
+            isError: false,
+            checkedAt: Date(),
+            city: city,
+            countryCode: countryCode,
+            latitude: lat,
+            longitude: lon
+        )
     }
 
     nonisolated private static func fetchCloudflareTrace() async -> ExternalIPInfo? {
@@ -1492,10 +2176,20 @@ final class VPNConnectionManager: ObservableObject {
         guard let ip = fields["ip"], isValidIPAddress(ip) else {
             return nil
         }
-        let loc = fields["loc"].flatMap { $0.isEmpty ? nil : $0 } ?? "Verified"
+        let loc = fields["loc"].flatMap { $0.isEmpty ? nil : $0.uppercased() }
         let colo = fields["colo"].flatMap { $0.isEmpty ? nil : $0 }
         let isp = colo.map { "Cloudflare Edge (\($0))" } ?? "Cloudflare Edge"
-        return ExternalIPInfo(ip: ip, country: loc, isp: isp, isError: false, checkedAt: Date())
+        return ExternalIPInfo(
+            ip: ip,
+            country: loc ?? "Verified",
+            isp: isp,
+            isError: false,
+            checkedAt: Date(),
+            city: nil,
+            countryCode: loc,
+            latitude: nil,
+            longitude: nil
+        )
     }
 
     nonisolated private static func fetchIpify() async -> ExternalIPInfo? {

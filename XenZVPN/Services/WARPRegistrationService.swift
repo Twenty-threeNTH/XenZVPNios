@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import Security
 import XenZCore
 
@@ -27,7 +28,26 @@ struct WARPEndpointPreset: Identifiable, Hashable, Sendable {
     let defaultPort: Int
 }
 
-final class WARPRegistrationService: @unchecked Sendable {
+struct WARPTestResult: Sendable, Equatable {
+    let latencyMs: Int?
+    let warpStatus: String?
+    let error: String?
+
+    var isSuccess: Bool {
+        (latencyMs ?? -1) > 0
+    }
+
+    var isWarpPlus: Bool {
+        warpStatus?.lowercased() == "plus"
+    }
+
+    var isWarpActive: Bool {
+        let lower = warpStatus?.lowercased() ?? ""
+        return lower == "plus" || lower == "on"
+    }
+}
+
+final class WARPRegistrationService: Sendable {
     static let shared = WARPRegistrationService()
 
     static let defaultPeerPublicKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
@@ -35,6 +55,7 @@ final class WARPRegistrationService: @unchecked Sendable {
     static let defaultEndpointPort = 2408
     static let supportedPorts: [Int] = [2408, 500, 1701, 4500]
     static let defaultMTU = 1280
+    static let warpTraceURL = "https://1.1.1.1/cdn-cgi/trace"
 
     static let endpointPresets: [WARPEndpointPreset] = [
         WARPEndpointPreset(
@@ -63,76 +84,133 @@ final class WARPRegistrationService: @unchecked Sendable {
         ),
     ]
 
-    private static let regEndpoint = "https://api.cloudflareclient.com/v0a2158/reg"
+    private struct APIEndpointProfile: Sendable {
+        let regBaseURL: String
+        let userAgent: String
+        let cfClientVersion: String
+        let includeExtendedRegistrationFields: Bool
+    }
+
+    private static let apiProfiles: [APIEndpointProfile] = [
+        APIEndpointProfile(
+            regBaseURL: "https://api.cloudflareclient.com/v0a5641/reg",
+            userAgent: "1.1.1.1/6.38.9-5641 (Android 16.0.0)",
+            cfClientVersion: "a-6.38.9-5641",
+            includeExtendedRegistrationFields: true
+        ),
+        APIEndpointProfile(
+            regBaseURL: "https://api.cloudflareclient.com/v0a2158/reg",
+            userAgent: "okhttp/3.12.1",
+            cfClientVersion: "a-6.11-2223",
+            includeExtendedRegistrationFields: false
+        ),
+    ]
+
     private static let keychainService = "com.xenzvpn.ios.warp"
     private static let keychainAccount = "cloudflare_warp_credentials_v1"
 
-    private let keychainLock = NSLock()
-    private let encoder: JSONEncoder
-    private let decoder: JSONDecoder
+    private let keychainLock = OSAllocatedUnfairLock<Void>(initialState: ())
 
-    private init() {
-        let enc = JSONEncoder()
-        enc.dateEncodingStrategy = .iso8601
-        self.encoder = enc
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        self.decoder = dec
-    }
+    private init() {}
 
     // MARK: - Keychain Persistence
 
     func loadSavedCredentials() -> WARPCredentials? {
-        keychainLock.lock()
-        defer { keychainLock.unlock() }
-
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.keychainService,
-            kSecAttrAccount as String: Self.keychainAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else {
-            return nil
+        let data: Data? = keychainLock.withLock { _ in
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.keychainService,
+                kSecAttrAccount as String: Self.keychainAccount,
+                kSecReturnData as String: true,
+                kSecMatchLimit as String: kSecMatchLimitOne,
+            ]
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &item)
+            guard status == errSecSuccess else { return nil }
+            return item as? Data
         }
+        guard let data else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
         return try? decoder.decode(WARPCredentials.self, from: data)
     }
 
     func saveCredentials(_ credentials: WARPCredentials) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(credentials)
-        keychainLock.lock()
-        defer { keychainLock.unlock() }
 
-        let baseQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.keychainService,
-            kSecAttrAccount as String: Self.keychainAccount,
-        ]
-        SecItemDelete(baseQuery as CFDictionary)
+        let status: OSStatus = keychainLock.withLock { _ in
+            let baseQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.keychainService,
+                kSecAttrAccount as String: Self.keychainAccount,
+            ]
+            SecItemDelete(baseQuery as CFDictionary)
 
-        var addQuery = baseQuery
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(addQuery as CFDictionary, nil)
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil)
+        }
         guard status == errSecSuccess else {
             throw makeError("Failed to save WARP credentials to Keychain (OSStatus \(status)).")
         }
     }
 
-    func clearCredentials() {
-        keychainLock.lock()
-        defer { keychainLock.unlock() }
+    private func deleteLocalKeychainCredentials() -> WARPCredentials? {
+        let existing = loadSavedCredentials()
+        keychainLock.withLock { _ in
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.keychainService,
+                kSecAttrAccount as String: Self.keychainAccount,
+            ]
+            SecItemDelete(query as CFDictionary)
+        }
+        return existing
+    }
 
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.keychainService,
-            kSecAttrAccount as String: Self.keychainAccount,
-        ]
-        SecItemDelete(query as CFDictionary)
+    /// Clears saved credentials locally and fires a best-effort remote `DELETE /reg/{id}`
+    /// so Cloudflare's 5-device WARP+ license limit does not leak slots.
+    func clearCredentials() {
+        let existing = deleteLocalKeychainCredentials()
+        if let existing {
+            Task.detached(priority: .utility) {
+                _ = await self.deleteRemoteAccount(existing)
+            }
+        }
+    }
+
+    /// Clears saved credentials locally and awaits remote `DELETE /reg/{id}` deregistration.
+    func clearCredentialsAndDeregister() async {
+        let existing = deleteLocalKeychainCredentials()
+        if let existing {
+            _ = await deleteRemoteAccount(existing)
+        }
+    }
+
+    /// Deregisters an existing WARP device slot via `DELETE /v0a5641/reg/{id}` (fallback `v0a2158`).
+    @discardableResult
+    func deleteRemoteAccount(_ credentials: WARPCredentials) async -> Bool {
+        let encodedID = credentials.accountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+            ?? credentials.accountID
+        let session = makeEphemeralSession()
+        defer { session.finishTasksAndInvalidate() }
+
+        for profile in Self.apiProfiles {
+            guard let url = URL(string: "\(profile.regBaseURL)/\(encodedID)") else { continue }
+            var request = makeAPIRequest(url: url, method: "DELETE", profile: profile, bearerToken: credentials.token)
+            request.timeoutInterval = 12
+            if let (_, response) = try? await session.data(for: request),
+               let http = response as? HTTPURLResponse
+            {
+                if (200...299).contains(http.statusCode) || http.statusCode == 404 {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     // MARK: - Cloudflare WARP API
@@ -142,90 +220,71 @@ final class WARPRegistrationService: @unchecked Sendable {
         let privateKeyBase64 = privateKey.rawRepresentation.base64EncodedString()
         let publicKeyBase64 = privateKey.publicKey.rawRepresentation.base64EncodedString()
 
-        guard let url = URL(string: Self.regEndpoint) else {
-            throw makeError("Invalid Cloudflare WARP registration URL.")
-        }
-
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let tosTimestamp = formatter.string(from: Date())
 
-        let body: [String: Any] = [
-            "key": publicKeyBase64,
-            "install_id": "",
-            "fcm_token": "",
-            "tos": tosTimestamp,
-            "model": "PC",
-            "serial_number": "",
-            "locale": "en_US",
-        ]
-        let bodyData = try JSONSerialization.data(withJSONObject: body)
-
-        var request = URLRequest(url: url, timeoutInterval: 15)
-        request.httpMethod = "POST"
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        request.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
-        request.setValue("okhttp/3.12.1", forHTTPHeaderField: "User-Agent")
-        request.setValue("a-6.11-2223", forHTTPHeaderField: "CF-Client-Version")
-        request.httpBody = bodyData
-
         let session = makeEphemeralSession()
         defer { session.finishTasksAndInvalidate() }
 
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw makeError("Invalid response from Cloudflare WARP API.")
-        }
-        guard (200...299).contains(http.statusCode) else {
-            let serverMsg = extractAPIError(from: data) ?? "HTTP \(http.statusCode)"
-            throw makeError("Cloudflare WARP registration failed: \(serverMsg)")
+        var lastError: Error = makeError("Cloudflare WARP registration failed.")
+
+        for (index, profile) in Self.apiProfiles.enumerated() {
+            guard let url = URL(string: profile.regBaseURL) else { continue }
+
+            var body: [String: Any] = [
+                "key": publicKeyBase64,
+                "install_id": "",
+                "fcm_token": "",
+                "tos": tosTimestamp,
+                "model": "PC",
+                "serial_number": "",
+                "locale": "en_US",
+            ]
+            if profile.includeExtendedRegistrationFields {
+                body["os_version"] = "16.0.0"
+                body["key_type"] = "curve25519"
+                body["tunnel_type"] = "wireguard"
+            }
+
+            let bodyData = try JSONSerialization.data(withJSONObject: body)
+            var request = makeAPIRequest(url: url, method: "POST", profile: profile)
+            request.httpBody = bodyData
+
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    lastError = makeError("Invalid response from Cloudflare WARP API.")
+                    continue
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    let serverMsg = extractAPIError(from: data) ?? "HTTP \(http.statusCode)"
+                    lastError = makeError("Cloudflare WARP registration failed: \(serverMsg)")
+                    if index + 1 < Self.apiProfiles.count,
+                       http.statusCode == 404 || http.statusCode == 410 || http.statusCode == 429 || http.statusCode >= 500
+                    {
+                        continue
+                    }
+                    throw lastError
+                }
+
+                let credentials = try parseRegistrationPayload(
+                    data,
+                    privateKeyBase64: privateKeyBase64,
+                    fallbackCreatedAt: Date()
+                )
+                try? saveCredentials(credentials)
+                return credentials
+            } catch {
+                lastError = error
+                if index + 1 < Self.apiProfiles.count {
+                    continue
+                }
+                throw error
+            }
         }
 
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let accountID = json["id"] as? String, !accountID.isEmpty,
-              let token = json["token"] as? String, !token.isEmpty
-        else {
-            throw makeError("Cloudflare WARP returned an unexpected registration payload.")
-        }
-
-        let accountDict = json["account"] as? [String: Any]
-        let accountType = (accountDict?["account_type"] as? String) ?? "free"
-        let licenseKey = (accountDict?["license"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-
-        let configDict = json["config"] as? [String: Any]
-        let clientID = (configDict?["client_id"] as? String) ?? ""
-        let reserved = UniversalLinkResolver.decodeWARPReserved(fromClientID: clientID) ?? []
-
-        let peers = configDict?["peers"] as? [[String: Any]]
-        let peerPublicKey = (peers?.first?["public_key"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            ?? Self.defaultPeerPublicKey
-
-        let interfaceDict = configDict?["interface"] as? [String: Any]
-        let addressesDict = interfaceDict?["addresses"] as? [String: Any]
-        var localAddresses: [String] = []
-        if let v4 = (addressesDict?["v4"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !v4.isEmpty {
-            localAddresses.append(v4.contains("/") ? v4 : "\(v4)/32")
-        }
-        if let v6 = (addressesDict?["v6"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !v6.isEmpty {
-            localAddresses.append(v6.contains("/") ? v6 : "\(v6)/128")
-        }
-        if localAddresses.isEmpty {
-            localAddresses = ["172.16.0.2/32"]
-        }
-
-        let credentials = WARPCredentials(
-            accountID: accountID,
-            token: token,
-            privateKey: privateKeyBase64,
-            publicKey: peerPublicKey,
-            localAddresses: localAddresses,
-            reserved: reserved,
-            licenseKey: licenseKey,
-            accountType: accountType,
-            createdAt: Date()
-        )
-        try? saveCredentials(credentials)
-        return credentials
+        throw lastError
     }
 
     func loadOrRegisterAccount(forceNew: Bool = false) async throws -> WARPCredentials {
@@ -249,43 +308,60 @@ final class WARPRegistrationService: @unchecked Sendable {
         }
 
         let encodedID = base.accountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? base.accountID
-        guard let url = URL(string: "\(Self.regEndpoint)/\(encodedID)/account") else {
-            throw makeError("Invalid Cloudflare WARP account URL.")
-        }
-
         let bodyData = try JSONSerialization.data(withJSONObject: ["license": trimmedLicense])
-        var request = URLRequest(url: url, timeoutInterval: 15)
-        request.httpMethod = "PUT"
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        request.setValue("Bearer \(base.token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
-        request.setValue("okhttp/3.12.1", forHTTPHeaderField: "User-Agent")
-        request.setValue("a-6.11-2223", forHTTPHeaderField: "CF-Client-Version")
-        request.httpBody = bodyData
 
         let session = makeEphemeralSession()
         defer { session.finishTasksAndInvalidate() }
 
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw makeError("Invalid response while binding WARP+ license.")
-        }
-        guard (200...299).contains(http.statusCode) else {
-            let serverMsg = extractAPIError(from: data) ?? "HTTP \(http.statusCode)"
-            throw makeError("WARP+ license binding failed: \(serverMsg)")
+        var lastError: Error = makeError("WARP+ license binding failed.")
+        var putResponseJSON: [String: Any]?
+        var succeeded = false
+
+        for (index, profile) in Self.apiProfiles.enumerated() {
+            guard let url = URL(string: "\(profile.regBaseURL)/\(encodedID)/account") else { continue }
+            var request = makeAPIRequest(url: url, method: "PUT", profile: profile, bearerToken: base.token)
+            request.httpBody = bodyData
+
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    lastError = makeError("Invalid response while binding WARP+ license.")
+                    continue
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    let serverMsg = extractAPIError(from: data) ?? "HTTP \(http.statusCode)"
+                    lastError = makeError("WARP+ license binding failed: \(serverMsg)")
+                    if index + 1 < Self.apiProfiles.count,
+                       http.statusCode == 404 || http.statusCode == 410 || http.statusCode == 429 || http.statusCode >= 500
+                    {
+                        continue
+                    }
+                    throw lastError
+                }
+                putResponseJSON = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                succeeded = true
+                break
+            } catch {
+                lastError = error
+                if index + 1 < Self.apiProfiles.count {
+                    continue
+                }
+                throw error
+            }
         }
 
-        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        let accountDict = (json?["account"] as? [String: Any]) ?? json
-        let resolvedType: String = {
-            if let explicit = accountDict?["account_type"] as? String, !explicit.isEmpty {
-                return explicit
-            }
-            if (accountDict?["warp_plus"] as? Bool) == true {
-                return "unlimited"
-            }
-            return "unlimited"
-        }()
+        guard succeeded else {
+            throw lastError
+        }
+
+        // Verify actual account status, addresses, and client_id via GET /reg/{id} (never fabricate "unlimited").
+        if let verified = await fetchVerifiedRegistration(base: base, fallbackLicense: trimmedLicense, session: session) {
+            try? saveCredentials(verified)
+            return verified
+        }
+
+        let accountDict = (putResponseJSON?["account"] as? [String: Any]) ?? putResponseJSON
+        let resolvedType = extractAccountType(from: accountDict, fallback: base.accountType)
         let resolvedLicense = (accountDict?["license"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? trimmedLicense
 
         let updated = WARPCredentials(
@@ -301,6 +377,81 @@ final class WARPRegistrationService: @unchecked Sendable {
         )
         try? saveCredentials(updated)
         return updated
+    }
+
+    private func fetchVerifiedRegistration(
+        base: WARPCredentials,
+        fallbackLicense: String?,
+        session: URLSession
+    ) async -> WARPCredentials? {
+        let encodedID = base.accountID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? base.accountID
+        for profile in Self.apiProfiles {
+            guard let url = URL(string: "\(profile.regBaseURL)/\(encodedID)") else { continue }
+            let request = makeAPIRequest(url: url, method: "GET", profile: profile, bearerToken: base.token)
+            guard let (data, response) = try? await session.data(for: request),
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            else {
+                continue
+            }
+
+            let accountDict = json["account"] as? [String: Any]
+            let resolvedType = extractAccountType(from: accountDict, fallback: base.accountType)
+            let resolvedLicense = (accountDict?["license"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? fallbackLicense
+                ?? base.licenseKey
+
+            let configDict = json["config"] as? [String: Any]
+            let clientID = (configDict?["client_id"] as? String) ?? ""
+            let parsedReserved = UniversalLinkResolver.decodeWARPReserved(fromClientID: clientID)
+            let reserved = (parsedReserved?.isEmpty == false) ? parsedReserved! : base.reserved
+
+            let peers = configDict?["peers"] as? [[String: Any]]
+            let peerPublicKey = (peers?.first?["public_key"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? base.publicKey
+
+            let parsedAddresses = extractLocalAddresses(from: configDict)
+            let localAddresses = parsedAddresses.isEmpty ? base.localAddresses : parsedAddresses
+
+            return WARPCredentials(
+                accountID: base.accountID,
+                token: base.token,
+                privateKey: base.privateKey,
+                publicKey: peerPublicKey,
+                localAddresses: localAddresses,
+                reserved: reserved,
+                licenseKey: resolvedLicense,
+                accountType: resolvedType,
+                createdAt: base.createdAt
+            )
+        }
+        return nil
+    }
+
+    // MARK: - Ephemeral WARP / WARP+ Connectivity Test (LibXrayTestNode)
+
+    /// Tests a WARP/WARP+ WireGuard node (direct or chained via `detourNodeID`) end-to-end
+    /// using an ephemeral zero-TUN Xray-core instance against `https://1.1.1.1/cdn-cgi/trace`,
+    /// returning real RTT ms and Cloudflare `warp=plus`/`warp=on` status.
+    func testWARPNode(
+        _ node: VPNNode,
+        allNodes: [VPNNode] = [],
+        settings: VPNSettings = VPNSettings(),
+        timeoutMs: Int = 6000
+    ) async -> WARPTestResult {
+        let probe = await LatencyTester.measureSilentUDP(
+            node: node,
+            allNodes: allNodes,
+            settings: settings,
+            testURL: Self.warpTraceURL,
+            timeoutMs: timeoutMs
+        )
+        return WARPTestResult(
+            latencyMs: probe.latencyMs,
+            warpStatus: probe.warpStatus,
+            error: probe.error
+        )
     }
 
     // MARK: - Node Construction
@@ -384,6 +535,89 @@ final class WARPRegistrationService: @unchecked Sendable {
     }
 
     // MARK: - Helpers
+
+    private func makeAPIRequest(
+        url: URL,
+        method: String,
+        profile: APIEndpointProfile,
+        bearerToken: String? = nil
+    ) -> URLRequest {
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.httpMethod = method
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        request.setValue(profile.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(profile.cfClientVersion, forHTTPHeaderField: "CF-Client-Version")
+        if let bearerToken, !bearerToken.isEmpty {
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    private func parseRegistrationPayload(
+        _ data: Data,
+        privateKeyBase64: String,
+        fallbackCreatedAt: Date
+    ) throws -> WARPCredentials {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let accountID = json["id"] as? String, !accountID.isEmpty,
+              let token = json["token"] as? String, !token.isEmpty
+        else {
+            throw makeError("Cloudflare WARP returned an unexpected registration payload.")
+        }
+
+        let accountDict = json["account"] as? [String: Any]
+        let accountType = extractAccountType(from: accountDict, fallback: "free")
+        let licenseKey = (accountDict?["license"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+
+        let configDict = json["config"] as? [String: Any]
+        let clientID = (configDict?["client_id"] as? String) ?? ""
+        let reserved = UniversalLinkResolver.decodeWARPReserved(fromClientID: clientID) ?? []
+
+        let peers = configDict?["peers"] as? [[String: Any]]
+        let peerPublicKey = (peers?.first?["public_key"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? Self.defaultPeerPublicKey
+
+        var localAddresses = extractLocalAddresses(from: configDict)
+        if localAddresses.isEmpty {
+            localAddresses = ["172.16.0.2/32"]
+        }
+
+        return WARPCredentials(
+            accountID: accountID,
+            token: token,
+            privateKey: privateKeyBase64,
+            publicKey: peerPublicKey,
+            localAddresses: localAddresses,
+            reserved: reserved,
+            licenseKey: licenseKey,
+            accountType: accountType,
+            createdAt: fallbackCreatedAt
+        )
+    }
+
+    private func extractLocalAddresses(from configDict: [String: Any]?) -> [String] {
+        let interfaceDict = configDict?["interface"] as? [String: Any]
+        let addressesDict = interfaceDict?["addresses"] as? [String: Any]
+        var localAddresses: [String] = []
+        if let v4 = (addressesDict?["v4"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !v4.isEmpty {
+            localAddresses.append(v4.contains("/") ? v4 : "\(v4)/32")
+        }
+        if let v6 = (addressesDict?["v6"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !v6.isEmpty {
+            localAddresses.append(v6.contains("/") ? v6 : "\(v6)/128")
+        }
+        return localAddresses
+    }
+
+    private func extractAccountType(from accountDict: [String: Any]?, fallback: String) -> String {
+        if let explicit = accountDict?["account_type"] as? String, !explicit.isEmpty {
+            return explicit
+        }
+        if let warpPlus = accountDict?["warp_plus"] as? Bool {
+            return warpPlus ? "unlimited" : "free"
+        }
+        return fallback
+    }
 
     private func makeEphemeralSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral

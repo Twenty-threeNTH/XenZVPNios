@@ -327,6 +327,15 @@ func (e *xrayEngine) getInstanceAndProxyTags() (*core.Instance, []string) {
 	return e.instance, tags
 }
 
+func (e *xrayEngine) getActiveInstance() *core.Instance {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.instance != nil && e.instance.IsRunning() {
+		return e.instance
+	}
+	return nil
+}
+
 func (e *xrayEngine) recordDelays(delays map[string]int) {
 	if len(delays) == 0 {
 		return
@@ -627,7 +636,7 @@ func (e *xrayEngine) applyRoutingLocked(mode, selectedTag string) error {
 			}
 			rt, _ := ruleMap["ruleTag"].(string)
 			ot, _ := ruleMap["outboundTag"].(string)
-			if rt == "dns-hijack" || rt == "ntp-direct" || rt == "block-quic" || ot == "dns-out" {
+			if shouldPreserveRuleInGlobalMode(rt, ot) {
 				cloned.RuleList = append(cloned.RuleList, rawRule)
 			} else if rt == "dns-remote-proxy" {
 				if !useBalancer && targetTag != "" {
@@ -684,5 +693,28 @@ func (e *xrayEngine) applyRoutingLocked(mode, selectedTag string) error {
 	if e.meta.balancerTag != "" && !useBalancer && targetTag != "" {
 		_ = e.instance.Router.SetOverrideTarget(e.meta.balancerTag, targetTag)
 	}
+	if e.connTable != nil {
+		e.connTable.bumpRouterEpoch()
+	}
 	return nil
+}
+
+func shouldPreserveRuleInGlobalMode(ruleTag, outboundTag string) bool {
+	switch ruleTag {
+	case "dns-hijack", "ntp-direct", "block-quic", "block-ipv6-leak",
+		"apple-ota-apns", "apns-5223", "apns-ports", "apns-ip",
+		"adblock", "speedtest-allow":
+		return true
+	}
+	if outboundTag == "dns-out" || outboundTag == "block" {
+		return true
+	}
+	if strings.HasPrefix(ruleTag, "apns-") ||
+		strings.HasPrefix(ruleTag, "apple-ota") ||
+		strings.HasPrefix(ruleTag, "custom-block-") ||
+		(strings.HasPrefix(ruleTag, "service-") && strings.HasSuffix(ruleTag, "-block")) ||
+		(strings.HasPrefix(ruleTag, "ruleset-") && strings.HasSuffix(ruleTag, "-block")) {
+		return true
+	}
+	return false
 }

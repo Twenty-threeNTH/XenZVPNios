@@ -212,6 +212,82 @@ public struct VPNTLSConfig: Codable, Hashable, Sendable {
     }
 }
 
+public struct NodeQualityMetrics: Codable, Hashable, Sendable {
+    public var medianLatencyMs: Int?
+    public var jitterMs: Int?
+    public var lossPercent: Double
+    public var qualityScore: Double
+
+    public init(
+        medianLatencyMs: Int? = nil,
+        jitterMs: Int? = nil,
+        lossPercent: Double = 0,
+        qualityScore: Double = 0
+    ) {
+        self.medianLatencyMs = medianLatencyMs
+        self.jitterMs = jitterMs
+        self.lossPercent = min(100, max(0, lossPercent))
+        self.qualityScore = min(100, max(0, qualityScore))
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        medianLatencyMs = try c.decodeIfPresent(Int.self, forKey: .medianLatencyMs)
+        jitterMs = try c.decodeIfPresent(Int.self, forKey: .jitterMs)
+        lossPercent = min(100, max(0, try c.decodeIfPresent(Double.self, forKey: .lossPercent) ?? 0))
+        qualityScore = min(100, max(0, try c.decodeIfPresent(Double.self, forKey: .qualityScore) ?? 0))
+    }
+
+    /// Computes median latency, jitter (MAD / mean absolute deviation), packet loss percentage, and a 0...100 quality score.
+    public static func compute(samplesMs: [Int], totalProbes: Int) -> NodeQualityMetrics {
+        let validSamples = samplesMs.filter { $0 > 0 }.sorted()
+        let probes = max(totalProbes, validSamples.count, 1)
+        let lost = max(0, probes - validSamples.count)
+        let lossPercent = (Double(lost) / Double(probes)) * 100.0
+
+        guard !validSamples.isEmpty else {
+            return NodeQualityMetrics(
+                medianLatencyMs: nil,
+                jitterMs: nil,
+                lossPercent: lossPercent,
+                qualityScore: 0
+            )
+        }
+
+        let mid = validSamples.count / 2
+        let median: Int
+        if validSamples.count % 2 == 1 {
+            median = validSamples[mid]
+        } else {
+            median = (validSamples[mid - 1] + validSamples[mid]) / 2
+        }
+
+        let jitter: Int
+        if validSamples.count >= 2 {
+            var diffSum = 0
+            for idx in 1..<validSamples.count {
+                diffSum += abs(validSamples[idx] - validSamples[idx - 1])
+            }
+            jitter = diffSum / (validSamples.count - 1)
+        } else {
+            jitter = 0
+        }
+
+        // 0...100 higher-is-better score penalizing high latency, jitter, and probe loss
+        let latencyPenalty = min(65.0, Double(max(0, median - 20)) * 0.14)
+        let jitterPenalty = min(20.0, Double(jitter) * 0.25)
+        let lossPenalty = min(100.0, lossPercent * 1.2)
+        let score = max(0.0, min(100.0, 100.0 - latencyPenalty - jitterPenalty - lossPenalty))
+
+        return NodeQualityMetrics(
+            medianLatencyMs: median,
+            jitterMs: jitter,
+            lossPercent: lossPercent,
+            qualityScore: (score * 10.0).rounded() / 10.0
+        )
+    }
+}
+
 public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
     public var id: UUID
     public var name: String
@@ -266,6 +342,9 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
     public var subscriptionID: UUID?
     public var latencyMs: Int?
     public var originalURI: String?
+    public var isFavorite: Bool
+    public var quality: NodeQualityMetrics?
+    public var customDisplayName: String?
 
     public init(
         id: UUID = UUID(),
@@ -306,7 +385,10 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         tls: VPNTLSConfig? = nil,
         subscriptionID: UUID? = nil,
         latencyMs: Int? = nil,
-        originalURI: String? = nil
+        originalURI: String? = nil,
+        isFavorite: Bool = false,
+        quality: NodeQualityMetrics? = nil,
+        customDisplayName: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -347,6 +429,62 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         self.subscriptionID = subscriptionID
         self.latencyMs = latencyMs
         self.originalURI = originalURI
+        self.isFavorite = isFavorite
+        self.quality = quality
+        self.customDisplayName = customDisplayName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        `protocol` = try c.decode(VPNProtocol.self, forKey: .protocol)
+        server = try c.decode(String.self, forKey: .server)
+        port = try c.decode(Int.self, forKey: .port)
+        uuid = try c.decodeIfPresent(String.self, forKey: .uuid)
+        flow = try c.decodeIfPresent(String.self, forKey: .flow)
+        vlessEncryption = try c.decodeIfPresent(String.self, forKey: .vlessEncryption)
+        security = try c.decodeIfPresent(String.self, forKey: .security)
+        alterId = try c.decodeIfPresent(Int.self, forKey: .alterId)
+        packetEncoding = try c.decodeIfPresent(String.self, forKey: .packetEncoding)
+        password = try c.decodeIfPresent(String.self, forKey: .password)
+        method = try c.decodeIfPresent(String.self, forKey: .method)
+        obfsType = try c.decodeIfPresent(String.self, forKey: .obfsType)
+        obfsPassword = try c.decodeIfPresent(String.self, forKey: .obfsPassword)
+        upMbps = try c.decodeIfPresent(Int.self, forKey: .upMbps)
+        downMbps = try c.decodeIfPresent(Int.self, forKey: .downMbps)
+        privateKey = try c.decodeIfPresent(String.self, forKey: .privateKey)
+        publicKey = try c.decodeIfPresent(String.self, forKey: .publicKey)
+        preSharedKey = try c.decodeIfPresent(String.self, forKey: .preSharedKey)
+        localAddresses = try c.decodeIfPresent([String].self, forKey: .localAddresses)
+        mtu = try c.decodeIfPresent(Int.self, forKey: .mtu)
+        reserved = try c.decodeIfPresent([Int].self, forKey: .reserved)
+        allowedIPs = try c.decodeIfPresent([String].self, forKey: .allowedIPs)
+        username = try c.decodeIfPresent(String.self, forKey: .username)
+        congestionControl = try c.decodeIfPresent(String.self, forKey: .congestionControl)
+        udpRelayMode = try c.decodeIfPresent(String.self, forKey: .udpRelayMode)
+        zeroRTTHandshake = try c.decodeIfPresent(Bool.self, forKey: .zeroRTTHandshake)
+        heartbeat = try c.decodeIfPresent(String.self, forKey: .heartbeat)
+        idleSessionCheckInterval = try c.decodeIfPresent(String.self, forKey: .idleSessionCheckInterval)
+        idleSessionTimeout = try c.decodeIfPresent(String.self, forKey: .idleSessionTimeout)
+        minIdleSession = try c.decodeIfPresent(Int.self, forKey: .minIdleSession)
+        shadowTLSVersion = try c.decodeIfPresent(Int.self, forKey: .shadowTLSVersion)
+        detourNodeID = try c.decodeIfPresent(UUID.self, forKey: .detourNodeID)
+        transport = try c.decodeIfPresent(VPNTransportConfig.self, forKey: .transport)
+        tls = try c.decodeIfPresent(VPNTLSConfig.self, forKey: .tls)
+        subscriptionID = try c.decodeIfPresent(UUID.self, forKey: .subscriptionID)
+        latencyMs = try c.decodeIfPresent(Int.self, forKey: .latencyMs)
+        originalURI = try c.decodeIfPresent(String.self, forKey: .originalURI)
+        isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+        quality = try c.decodeIfPresent(NodeQualityMetrics.self, forKey: .quality)
+        customDisplayName = try c.decodeIfPresent(String.self, forKey: .customDisplayName)
+    }
+
+    public var displayName: String {
+        if let custom = customDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        return name
     }
 
     public var endpointDescription: String {
@@ -354,6 +492,84 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
             return "[\(server)]:\(port)"
         }
         return "\(server):\(port)"
+    }
+
+    public var isWeakOrCleartext: Bool {
+        securityWarningBadge != nil
+    }
+
+    public var securityWarningBadge: String? {
+        let hasTLS = tls?.enabled == true
+        let hasReality = hasTLS && !(tls?.realityPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasCertPin = hasTLS && !(tls?.pinnedPeerCertSha256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+
+        switch `protocol` {
+        case .http:
+            if !hasTLS {
+                return "Cleartext HTTP"
+            }
+        case .socks:
+            return "Unencrypted SOCKS"
+        case .vless:
+            let enc = vlessEncryption?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let hasVLESSEnc = !enc.isEmpty && enc != "none"
+            if !hasTLS && !hasVLESSEnc {
+                return "Cleartext VLESS"
+            }
+        case .trojan:
+            if !hasTLS {
+                return "Cleartext Trojan"
+            }
+        case .vmess:
+            let scy = (security ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !hasTLS && (scy == "none" || scy == "zero") {
+                return "Cleartext VMess"
+            }
+        case .shadowsocks:
+            let cipher = (method ?? "aes-256-gcm").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if cipher == "none" || cipher == "plain" {
+                return "Unencrypted SS"
+            }
+            if !cipher.isEmpty && !Self.supportedXrayShadowsocksCiphers.contains(cipher) {
+                return "Weak Cipher"
+            }
+        case .hysteria2, .wireguard, .tuic, .anytls, .shadowtls, .ssh:
+            break
+        }
+
+        if hasTLS && tls?.insecure == true && !hasReality && !hasCertPin {
+            return "Unverified TLS"
+        }
+
+        return nil
+    }
+
+    public var isPostQuantum: Bool {
+        let enc = vlessEncryption?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if enc.contains("mlkem768") || enc.contains("ml-kem-768") {
+            return true
+        }
+        if let pqv = tls?.realityMldsa65Verify?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !pqv.isEmpty
+        {
+            return true
+        }
+        return false
+    }
+
+    public var isAntiDPI: Bool {
+        let hasReality = tls?.enabled == true
+            && !(tls?.realityPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if `protocol` == .vless && transport?.type == .xhttp && hasReality {
+            return true
+        }
+        if `protocol` == .hysteria2,
+           obfsType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "salamander",
+           !(obfsPassword?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        {
+            return true
+        }
+        return false
     }
 
     private static let supportedXrayShadowsocksCiphers: Set<String> = [
@@ -976,6 +1192,560 @@ public enum OnDemandPolicy: String, Codable, CaseIterable, Identifiable, Sendabl
     }
 }
 
+public enum AppAppearanceMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case system
+    case dark
+    case light
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .system: return "System"
+        case .dark: return "Dark"
+        case .light: return "Light"
+        }
+    }
+}
+
+public enum AppAccentTheme: String, Codable, CaseIterable, Identifiable, Sendable {
+    case cyan
+    case emerald
+    case violet
+    case amber
+    case rose
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .cyan: return "Cyan"
+        case .emerald: return "Emerald"
+        case .violet: return "Violet"
+        case .amber: return "Amber"
+        case .rose: return "Rose"
+        }
+    }
+}
+
+public enum AppLanguageOption: String, Codable, CaseIterable, Identifiable, Sendable {
+    case system
+    case en
+    case km
+    case zhHans
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .system: return "System"
+        case .en: return "English"
+        case .km: return "ខ្មែរ"
+        case .zhHans: return "简体中文"
+        }
+    }
+
+    public var localeIdentifier: String? {
+        switch self {
+        case .system: return nil
+        case .en: return "en"
+        case .km: return "km"
+        case .zhHans: return "zh-Hans"
+        }
+    }
+}
+
+public enum NodeSortOrder: String, Codable, CaseIterable, Identifiable, Sendable {
+    case `default`
+    case latency
+    case name
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .default: return "Default"
+        case .latency: return "Latency"
+        case .name: return "Name"
+        }
+    }
+}
+
+public enum AntiDPIPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case off
+    case balanced
+    case aggressive
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "Off"
+        case .balanced: return "Balanced"
+        case .aggressive: return "Aggressive"
+        case .custom: return "Custom"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .off: return "Standard transport without packet fragmentation or UDP noise"
+        case .balanced: return "Split TLS ClientHello (50-100 B) and add light UDP noise"
+        case .aggressive: return "Split initial TCP packets (10-30 B) and add heavier UDP noise"
+        case .custom: return "Custom TCP fragment and UDP noise parameters"
+        }
+    }
+}
+
+public struct AntiDPIConfig: Codable, Hashable, Sendable {
+    public var preset: AntiDPIPreset
+    public var fragmentEnabled: Bool
+    public var fragmentPackets: String
+    public var fragmentLength: String
+    public var fragmentDelay: String
+    public var udpNoiseEnabled: Bool
+    public var udpNoiseRand: String
+    public var udpNoiseDelay: String
+
+    public init(
+        preset: AntiDPIPreset = .off,
+        fragmentEnabled: Bool = false,
+        fragmentPackets: String = "tlshello",
+        fragmentLength: String = "50-100",
+        fragmentDelay: String = "10-20",
+        udpNoiseEnabled: Bool = false,
+        udpNoiseRand: String = "10-20",
+        udpNoiseDelay: String = "10-16"
+    ) {
+        self.preset = preset
+        self.fragmentEnabled = fragmentEnabled
+        self.fragmentPackets = fragmentPackets
+        self.fragmentLength = fragmentLength
+        self.fragmentDelay = fragmentDelay
+        self.udpNoiseEnabled = udpNoiseEnabled
+        self.udpNoiseRand = udpNoiseRand
+        self.udpNoiseDelay = udpNoiseDelay
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        preset = try c.decodeIfPresent(AntiDPIPreset.self, forKey: .preset) ?? .off
+        fragmentEnabled = try c.decodeIfPresent(Bool.self, forKey: .fragmentEnabled) ?? false
+        fragmentPackets = try c.decodeIfPresent(String.self, forKey: .fragmentPackets) ?? "tlshello"
+        fragmentLength = try c.decodeIfPresent(String.self, forKey: .fragmentLength) ?? "50-100"
+        fragmentDelay = try c.decodeIfPresent(String.self, forKey: .fragmentDelay) ?? "10-20"
+        udpNoiseEnabled = try c.decodeIfPresent(Bool.self, forKey: .udpNoiseEnabled) ?? false
+        udpNoiseRand = try c.decodeIfPresent(String.self, forKey: .udpNoiseRand) ?? "10-20"
+        udpNoiseDelay = try c.decodeIfPresent(String.self, forKey: .udpNoiseDelay) ?? "10-16"
+    }
+
+    public var isActive: Bool {
+        fragmentEnabled || udpNoiseEnabled
+    }
+
+    public static func preset(_ preset: AntiDPIPreset) -> AntiDPIConfig {
+        switch preset {
+        case .off:
+            return AntiDPIConfig(
+                preset: .off,
+                fragmentEnabled: false,
+                fragmentPackets: "tlshello",
+                fragmentLength: "50-100",
+                fragmentDelay: "10-20",
+                udpNoiseEnabled: false,
+                udpNoiseRand: "10-20",
+                udpNoiseDelay: "10-16"
+            )
+        case .balanced:
+            return AntiDPIConfig(
+                preset: .balanced,
+                fragmentEnabled: true,
+                fragmentPackets: "tlshello",
+                fragmentLength: "50-100",
+                fragmentDelay: "10-20",
+                udpNoiseEnabled: true,
+                udpNoiseRand: "10-20",
+                udpNoiseDelay: "10-16"
+            )
+        case .aggressive:
+            return AntiDPIConfig(
+                preset: .aggressive,
+                fragmentEnabled: true,
+                fragmentPackets: "1-3",
+                fragmentLength: "10-30",
+                fragmentDelay: "10-20",
+                udpNoiseEnabled: true,
+                udpNoiseRand: "20-40",
+                udpNoiseDelay: "10-20"
+            )
+        case .custom:
+            return AntiDPIConfig(
+                preset: .custom,
+                fragmentEnabled: true,
+                fragmentPackets: "tlshello",
+                fragmentLength: "50-100",
+                fragmentDelay: "10-20",
+                udpNoiseEnabled: false,
+                udpNoiseRand: "10-20",
+                udpNoiseDelay: "10-16"
+            )
+        }
+    }
+}
+
+public enum DNSPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case cloudflare
+    case cloudflareMalware
+    case google
+    case quad9
+    case adguard
+    case nextdns
+    case controld
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .cloudflare: return "Cloudflare (1.1.1.1)"
+        case .cloudflareMalware: return "Cloudflare Malware Block (1.1.1.2)"
+        case .google: return "Google DNS"
+        case .quad9: return "Quad9 Security"
+        case .adguard: return "AdGuard DNS"
+        case .nextdns: return "NextDNS"
+        case .controld: return "ControlD Malware & Ads"
+        case .custom: return "Custom"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .cloudflare: return "Fast privacy-first DoH resolver by Cloudflare"
+        case .cloudflareMalware: return "Cloudflare DoH with malware blocking (1.1.1.2)"
+        case .google: return "Global high-availability DoH resolver by Google"
+        case .quad9: return "Threat-blocking privacy DoH resolver by Quad9"
+        case .adguard: return "DNS-level ad and tracker blocking by AdGuard"
+        case .nextdns: return "Personal NextDNS profile over DoH"
+        case .controld: return "ControlD free malware & ad blocking DoH (p2)"
+        case .custom: return "Use custom remote and direct DNS addresses"
+        }
+    }
+
+    public func remoteURL(nextDNSProfileID: String = "") -> String? {
+        switch self {
+        case .cloudflare:
+            return "https://cloudflare-dns.com/dns-query"
+        case .cloudflareMalware:
+            return "https://1.1.1.2/dns-query"
+        case .google:
+            return "https://dns.google/dns-query"
+        case .quad9:
+            return "https://dns.quad9.net/dns-query"
+        case .adguard:
+            return "https://dns.adguard-dns.com/dns-query"
+        case .nextdns:
+            let cleaned = nextDNSProfileID
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+            return cleaned.isEmpty ? "https://dns.nextdns.io/dns-query" : "https://dns.nextdns.io/\(cleaned)"
+        case .controld:
+            return "https://freedns.controld.com/p2"
+        case .custom:
+            return nil
+        }
+    }
+
+    public var directAddress: String {
+        switch self {
+        case .cloudflare, .cloudflareMalware, .google, .quad9, .adguard, .nextdns, .controld, .custom:
+            return "local"
+        }
+    }
+}
+
+public enum ServiceRoutingAction: String, Codable, CaseIterable, Identifiable, Sendable {
+    case `default`
+    case proxy
+    case direct
+    case block
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .default: return "Default"
+        case .proxy: return "Proxy"
+        case .direct: return "Direct"
+        case .block: return "Block"
+        }
+    }
+}
+
+public enum ServiceRoutingGroup: String, Codable, CaseIterable, Identifiable, Sendable {
+    case ai
+    case streaming
+    case gaming
+    case banking
+    case social
+    case messaging
+    case apple
+    case google
+    case crypto
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .ai: return "AI Services"
+        case .streaming: return "Streaming & Media"
+        case .gaming: return "Gaming"
+        case .banking: return "Banking & Finance"
+        case .social: return "Social Media"
+        case .messaging: return "Messaging"
+        case .apple: return "Apple Services"
+        case .google: return "Google Services"
+        case .crypto: return "Crypto & Web3"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .ai: return "sparkles"
+        case .streaming: return "play.tv.fill"
+        case .gaming: return "gamecontroller.fill"
+        case .banking: return "building.columns.fill"
+        case .social: return "person.2.fill"
+        case .messaging: return "bubble.left.and.bubble.right.fill"
+        case .apple: return "apple.logo"
+        case .google: return "globe"
+        case .crypto: return "bitcoinsign.circle.fill"
+        }
+    }
+
+    public var domains: [String] {
+        switch self {
+        case .ai:
+            return [
+                "openai.com",
+                "chatgpt.com",
+                "oaistatic.com",
+                "oaiusercontent.com",
+                "anthropic.com",
+                "claude.ai",
+                "gemini.google.com",
+                "generativelanguage.googleapis.com",
+                "perplexity.ai",
+                "copilot.microsoft.com",
+                "grok.com",
+                "x.ai",
+                "deepseek.com",
+            ]
+        case .streaming:
+            return [
+                "netflix.com",
+                "nflxvideo.net",
+                "nflximg.net",
+                "disneyplus.com",
+                "bamgrid.com",
+                "hulu.com",
+                "primevideo.com",
+                "youtube.com",
+                "googlevideo.com",
+                "ytimg.com",
+                "twitch.tv",
+                "spotify.com",
+                "scdn.co",
+                "hbomax.com",
+                "max.com",
+            ]
+        case .gaming:
+            return [
+                "steampowered.com",
+                "steamcommunity.com",
+                "steamstatic.com",
+                "epicgames.com",
+                "riotgames.com",
+                "leagueoflegends.com",
+                "playvalorant.com",
+                "playstation.com",
+                "playstation.net",
+                "xboxlive.com",
+                "nintendo.net",
+                "blizzard.com",
+                "battle.net",
+                "roblox.com",
+                "supercell.com",
+            ]
+        case .banking:
+            return [
+                "ababank.com",
+                "acledabank.com.kh",
+                "wingbank.com.kh",
+                "canadiabank.com.kh",
+                "paypal.com",
+                "stripe.com",
+                "wise.com",
+                "revolut.com",
+                "chase.com",
+                "bankofamerica.com",
+                "hsbc.com",
+                "dbs.com.sg",
+                "ocbc.com",
+            ]
+        case .social:
+            return [
+                "facebook.com",
+                "fbcdn.net",
+                "instagram.com",
+                "cdninstagram.com",
+                "threads.net",
+                "tiktok.com",
+                "tiktokcdn.com",
+                "twitter.com",
+                "x.com",
+                "twimg.com",
+                "reddit.com",
+                "redd.it",
+                "linkedin.com",
+                "snapchat.com",
+                "pinterest.com",
+            ]
+        case .messaging:
+            return [
+                "telegram.org",
+                "t.me",
+                "tdesktop.com",
+                "whatsapp.com",
+                "whatsapp.net",
+                "signal.org",
+                "discord.com",
+                "discordapp.com",
+                "discord.gg",
+                "line.me",
+                "viber.com",
+                "messenger.com",
+            ]
+        case .apple:
+            return [
+                "apple.com",
+                "icloud.com",
+                "icloud-content.com",
+                "mzstatic.com",
+                "cdn-apple.com",
+                "me.com",
+                "aaplimg.com",
+                "apple-cloudkit.com",
+            ]
+        case .google:
+            return [
+                "google.com",
+                "googleapis.com",
+                "gstatic.com",
+                "googleusercontent.com",
+                "gmail.com",
+                "ggpht.com",
+                "gvt1.com",
+                "gvt2.com",
+                "android.com",
+            ]
+        case .crypto:
+            return [
+                "binance.com",
+                "coinbase.com",
+                "kraken.com",
+                "okx.com",
+                "bybit.com",
+                "kucoin.com",
+                "coingecko.com",
+                "coinmarketcap.com",
+                "etherscan.io",
+                "metamask.io",
+            ]
+        }
+    }
+}
+
+public struct RemoteRuleSet: Codable, Identifiable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var url: String
+    public var action: CustomRuleAction
+    public var enabled: Bool
+    public var lastUpdated: Date?
+    public var ruleCount: Int
+    public var cachedDomains: [String]
+    public var cachedCIDRs: [String]
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        url: String,
+        action: CustomRuleAction = .block,
+        enabled: Bool = true,
+        lastUpdated: Date? = nil,
+        ruleCount: Int = 0,
+        cachedDomains: [String] = [],
+        cachedCIDRs: [String] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.action = action
+        self.enabled = enabled
+        self.lastUpdated = lastUpdated
+        self.ruleCount = ruleCount
+        self.cachedDomains = cachedDomains
+        self.cachedCIDRs = cachedCIDRs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Rule Set"
+        url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        action = try c.decodeIfPresent(CustomRuleAction.self, forKey: .action) ?? .block
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        lastUpdated = try c.decodeIfPresent(Date.self, forKey: .lastUpdated)
+        cachedDomains = try c.decodeIfPresent([String].self, forKey: .cachedDomains) ?? []
+        cachedCIDRs = try c.decodeIfPresent([String].self, forKey: .cachedCIDRs) ?? []
+        ruleCount = try c.decodeIfPresent(Int.self, forKey: .ruleCount) ?? (cachedDomains.count + cachedCIDRs.count)
+    }
+}
+
+public struct DailyTrafficRecord: Codable, Identifiable, Hashable, Sendable {
+    public var dateKey: String
+    public var uplinkBytes: Int64
+    public var downlinkBytes: Int64
+    public var sessionSeconds: Int
+
+    public var id: String { dateKey }
+
+    public var totalBytes: Int64 {
+        max(0, uplinkBytes) + max(0, downlinkBytes)
+    }
+
+    public init(
+        dateKey: String,
+        uplinkBytes: Int64 = 0,
+        downlinkBytes: Int64 = 0,
+        sessionSeconds: Int = 0
+    ) {
+        self.dateKey = dateKey
+        self.uplinkBytes = max(0, uplinkBytes)
+        self.downlinkBytes = max(0, downlinkBytes)
+        self.sessionSeconds = max(0, sessionSeconds)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        dateKey = try c.decode(String.self, forKey: .dateKey)
+        uplinkBytes = max(0, try c.decodeIfPresent(Int64.self, forKey: .uplinkBytes) ?? 0)
+        downlinkBytes = max(0, try c.decodeIfPresent(Int64.self, forKey: .downlinkBytes) ?? 0)
+        sessionSeconds = max(0, try c.decodeIfPresent(Int.self, forKey: .sessionSeconds) ?? 0)
+    }
+}
+
 public struct WidgetVPNStatus: Codable, Equatable, Sendable {
     public var isConnected: Bool
     public var statusText: String
@@ -984,6 +1754,8 @@ public struct WidgetVPNStatus: Codable, Equatable, Sendable {
     public var routingMode: RoutingMode
     public var quotaSummary: String?
     public var updatedAt: Date
+    public var appearanceMode: AppAppearanceMode
+    public var accentTheme: AppAccentTheme
 
     public init(
         isConnected: Bool = false,
@@ -992,7 +1764,9 @@ public struct WidgetVPNStatus: Codable, Equatable, Sendable {
         activeProtocol: String = "",
         routingMode: RoutingMode = .rule,
         quotaSummary: String? = nil,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        appearanceMode: AppAppearanceMode = .system,
+        accentTheme: AppAccentTheme = .cyan
     ) {
         self.isConnected = isConnected
         self.statusText = statusText
@@ -1001,11 +1775,27 @@ public struct WidgetVPNStatus: Codable, Equatable, Sendable {
         self.routingMode = routingMode
         self.quotaSummary = quotaSummary
         self.updatedAt = updatedAt
+        self.appearanceMode = appearanceMode
+        self.accentTheme = accentTheme
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isConnected = try c.decodeIfPresent(Bool.self, forKey: .isConnected) ?? false
+        statusText = try c.decodeIfPresent(String.self, forKey: .statusText) ?? "Disconnected"
+        activeServerName = try c.decodeIfPresent(String.self, forKey: .activeServerName) ?? "Not Selected"
+        activeProtocol = try c.decodeIfPresent(String.self, forKey: .activeProtocol) ?? ""
+        routingMode = try c.decodeIfPresent(RoutingMode.self, forKey: .routingMode) ?? .rule
+        quotaSummary = try c.decodeIfPresent(String.self, forKey: .quotaSummary)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        appearanceMode = try c.decodeIfPresent(AppAppearanceMode.self, forKey: .appearanceMode) ?? .system
+        accentTheme = try c.decodeIfPresent(AppAccentTheme.self, forKey: .accentTheme) ?? .cyan
     }
 }
 
 public struct VPNSettings: Codable, Hashable, Sendable {
     public static let currentSchemaVersion = 2
+    public static let defaultRemoteDNS = "https://dns.google/dns-query"
 
     public var routingMode: RoutingMode
     public var autoSelectFastest: Bool
@@ -1014,6 +1804,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     public var autoVerifyIP: Bool
     public var enableIPv6: Bool
     public var killSwitchEnabled: Bool
+    public var enforceRoutes: Bool
     public var tunMTU: Int
     public var tunStack: TUNStack
     public var remoteDNS: String
@@ -1042,6 +1833,26 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     public var appLockEnabled: Bool
     public var lockSecretsOnly: Bool
     public var sendDeviceHWID: Bool
+    public var appearanceMode: AppAppearanceMode
+    public var accentTheme: AppAccentTheme
+    public var appLanguage: AppLanguageOption
+    public var nodeSortOrder: NodeSortOrder
+    public var groupNodesByCountry: Bool
+    public var iCloudSyncEnabled: Bool
+    public var antiDPI: AntiDPIConfig
+    public var dnsPreset: DNSPreset
+    public var nextDNSProfileID: String
+    public var serviceRoutingOverrides: [String: ServiceRoutingAction]
+    public var remoteRuleSets: [RemoteRuleSet]
+    public var lanSharingEnabled: Bool
+    public var lanSharingPort: Int
+    public var lanSharingUsername: String
+    public var lanSharingPassword: String
+    public var blockIPv6Leaks: Bool
+    public var enforceTLS12Minimum: Bool
+    public var hapticFeedbackEnabled: Bool
+    public var gamingModeEnabled: Bool
+    public var hasCompletedOnboarding: Bool
     public var settingsSchemaVersion: Int
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -1057,9 +1868,10 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         autoVerifyIP: Bool = true,
         enableIPv6: Bool = false,
         killSwitchEnabled: Bool = false,
+        enforceRoutes: Bool = false,
         tunMTU: Int = 0,
         tunStack: TUNStack = .system,
-        remoteDNS: String = "https://dns.google/dns-query",
+        remoteDNS: String = VPNSettings.defaultRemoteDNS,
         directDNS: String = "local",
         autoUpdateOnLaunch: Bool = true,
         onDemandEnabled: Bool = false,
@@ -1085,6 +1897,26 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         appLockEnabled: Bool = false,
         lockSecretsOnly: Bool = false,
         sendDeviceHWID: Bool = false,
+        appearanceMode: AppAppearanceMode = .system,
+        accentTheme: AppAccentTheme = .cyan,
+        appLanguage: AppLanguageOption = .system,
+        nodeSortOrder: NodeSortOrder = .default,
+        groupNodesByCountry: Bool = false,
+        iCloudSyncEnabled: Bool = false,
+        antiDPI: AntiDPIConfig = AntiDPIConfig(),
+        dnsPreset: DNSPreset = .cloudflare,
+        nextDNSProfileID: String = "",
+        serviceRoutingOverrides: [String: ServiceRoutingAction] = [:],
+        remoteRuleSets: [RemoteRuleSet] = [],
+        lanSharingEnabled: Bool = false,
+        lanSharingPort: Int = 10808,
+        lanSharingUsername: String = "",
+        lanSharingPassword: String = "",
+        blockIPv6Leaks: Bool = true,
+        enforceTLS12Minimum: Bool = true,
+        hapticFeedbackEnabled: Bool = true,
+        gamingModeEnabled: Bool = false,
+        hasCompletedOnboarding: Bool = false,
         settingsSchemaVersion: Int = VPNSettings.currentSchemaVersion
     ) {
         self.routingMode = routingMode
@@ -1094,6 +1926,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         self.autoVerifyIP = autoVerifyIP
         self.enableIPv6 = enableIPv6
         self.killSwitchEnabled = killSwitchEnabled
+        self.enforceRoutes = enforceRoutes
         self.tunMTU = tunMTU
         self.tunStack = tunStack
         self.remoteDNS = remoteDNS
@@ -1122,6 +1955,26 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         self.appLockEnabled = appLockEnabled
         self.lockSecretsOnly = lockSecretsOnly
         self.sendDeviceHWID = sendDeviceHWID
+        self.appearanceMode = appearanceMode
+        self.accentTheme = accentTheme
+        self.appLanguage = appLanguage
+        self.nodeSortOrder = nodeSortOrder
+        self.groupNodesByCountry = groupNodesByCountry
+        self.iCloudSyncEnabled = iCloudSyncEnabled
+        self.antiDPI = antiDPI
+        self.dnsPreset = dnsPreset
+        self.nextDNSProfileID = nextDNSProfileID
+        self.serviceRoutingOverrides = serviceRoutingOverrides
+        self.remoteRuleSets = remoteRuleSets
+        self.lanSharingEnabled = lanSharingEnabled
+        self.lanSharingPort = lanSharingPort
+        self.lanSharingUsername = lanSharingUsername
+        self.lanSharingPassword = lanSharingPassword
+        self.blockIPv6Leaks = blockIPv6Leaks
+        self.enforceTLS12Minimum = enforceTLS12Minimum
+        self.hapticFeedbackEnabled = hapticFeedbackEnabled
+        self.gamingModeEnabled = gamingModeEnabled
+        self.hasCompletedOnboarding = hasCompletedOnboarding
         self.settingsSchemaVersion = settingsSchemaVersion
     }
 
@@ -1137,9 +1990,10 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         autoVerifyIP = try c.decodeIfPresent(Bool.self, forKey: .autoVerifyIP) ?? true
         enableIPv6 = try c.decodeIfPresent(Bool.self, forKey: .enableIPv6) ?? false
         killSwitchEnabled = try c.decodeIfPresent(Bool.self, forKey: .killSwitchEnabled) ?? false
+        enforceRoutes = try c.decodeIfPresent(Bool.self, forKey: .enforceRoutes) ?? false
         tunMTU = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 0
         tunStack = try c.decodeIfPresent(TUNStack.self, forKey: .tunStack) ?? .system
-        var decodedRemoteDNS = try c.decodeIfPresent(String.self, forKey: .remoteDNS) ?? "https://dns.google/dns-query"
+        var decodedRemoteDNS = try c.decodeIfPresent(String.self, forKey: .remoteDNS) ?? Self.defaultRemoteDNS
         directDNS = try c.decodeIfPresent(String.self, forKey: .directDNS) ?? "local"
         autoUpdateOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateOnLaunch) ?? true
         onDemandEnabled = try c.decodeIfPresent(Bool.self, forKey: .onDemandEnabled) ?? false
@@ -1169,11 +2023,31 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         appLockEnabled = try c.decodeIfPresent(Bool.self, forKey: .appLockEnabled) ?? false
         lockSecretsOnly = try c.decodeIfPresent(Bool.self, forKey: .lockSecretsOnly) ?? false
         sendDeviceHWID = try c.decodeIfPresent(Bool.self, forKey: .sendDeviceHWID) ?? false
+        appearanceMode = try c.decodeIfPresent(AppAppearanceMode.self, forKey: .appearanceMode) ?? .system
+        accentTheme = try c.decodeIfPresent(AppAccentTheme.self, forKey: .accentTheme) ?? .cyan
+        appLanguage = try c.decodeIfPresent(AppLanguageOption.self, forKey: .appLanguage) ?? .system
+        nodeSortOrder = try c.decodeIfPresent(NodeSortOrder.self, forKey: .nodeSortOrder) ?? .default
+        groupNodesByCountry = try c.decodeIfPresent(Bool.self, forKey: .groupNodesByCountry) ?? false
+        iCloudSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .iCloudSyncEnabled) ?? false
+        antiDPI = try c.decodeIfPresent(AntiDPIConfig.self, forKey: .antiDPI) ?? AntiDPIConfig()
+        dnsPreset = try c.decodeIfPresent(DNSPreset.self, forKey: .dnsPreset) ?? .cloudflare
+        nextDNSProfileID = try c.decodeIfPresent(String.self, forKey: .nextDNSProfileID) ?? ""
+        serviceRoutingOverrides = try c.decodeIfPresent([String: ServiceRoutingAction].self, forKey: .serviceRoutingOverrides) ?? [:]
+        remoteRuleSets = try c.decodeIfPresent([RemoteRuleSet].self, forKey: .remoteRuleSets) ?? []
+        lanSharingEnabled = try c.decodeIfPresent(Bool.self, forKey: .lanSharingEnabled) ?? false
+        lanSharingPort = try c.decodeIfPresent(Int.self, forKey: .lanSharingPort) ?? 10808
+        lanSharingUsername = try c.decodeIfPresent(String.self, forKey: .lanSharingUsername) ?? ""
+        lanSharingPassword = try c.decodeIfPresent(String.self, forKey: .lanSharingPassword) ?? ""
+        blockIPv6Leaks = try c.decodeIfPresent(Bool.self, forKey: .blockIPv6Leaks) ?? true
+        enforceTLS12Minimum = try c.decodeIfPresent(Bool.self, forKey: .enforceTLS12Minimum) ?? true
+        hapticFeedbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticFeedbackEnabled) ?? true
+        gamingModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .gamingModeEnabled) ?? false
+        hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
 
         // One-time migration from legacy slow v1 defaults without overriding future intentional v2 choices.
         if schemaVersion < 2 {
             if decodedRemoteDNS.trimmingCharacters(in: .whitespacesAndNewlines) == "1.1.1.1" {
-                decodedRemoteDNS = "https://dns.google/dns-query"
+                decodedRemoteDNS = Self.defaultRemoteDNS
             }
             if decodedURLTestURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "http://cp.cloudflare.com/generate_204" {
                 decodedURLTestURL = "https://www.gstatic.com/generate_204"
@@ -1184,6 +2058,36 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         settingsSchemaVersion = Self.currentSchemaVersion
     }
 
+    /// Resolves the effective remote DNS URL while preserving explicit custom `remoteDNS` overrides.
+    public var effectiveRemoteDNS: String {
+        let trimmedRemote = remoteDNS.trimmingCharacters(in: .whitespacesAndNewlines)
+        if dnsPreset == .nextdns {
+            let trimmedProfile = nextDNSProfileID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedRemote.isEmpty
+                || trimmedRemote == Self.defaultRemoteDNS
+                || trimmedRemote.lowercased().hasPrefix("https://dns.nextdns.io")
+            {
+                if let url = DNSPreset.nextdns.remoteURL(nextDNSProfileID: trimmedProfile) {
+                    return url
+                }
+            }
+        } else if dnsPreset != .custom && dnsPreset != .cloudflare {
+            if trimmedRemote.isEmpty || trimmedRemote == Self.defaultRemoteDNS,
+               let url = dnsPreset.remoteURL(nextDNSProfileID: nextDNSProfileID)
+            {
+                return url
+            }
+        }
+        return trimmedRemote.isEmpty ? Self.defaultRemoteDNS : trimmedRemote
+    }
+
+    public mutating func applyDNSPreset(_ preset: DNSPreset) {
+        dnsPreset = preset
+        if let url = preset.remoteURL(nextDNSProfileID: nextDNSProfileID) {
+            remoteDNS = url
+        }
+    }
+
     public mutating func resetNetworkDefaults() {
         let fresh = VPNSettings()
         routingMode = fresh.routingMode
@@ -1192,6 +2096,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         bypassAPNs = fresh.bypassAPNs
         autoVerifyIP = fresh.autoVerifyIP
         enableIPv6 = fresh.enableIPv6
+        enforceRoutes = fresh.enforceRoutes
         tunMTU = fresh.tunMTU
         tunStack = fresh.tunStack
         remoteDNS = fresh.remoteDNS
@@ -1206,6 +2111,14 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         enableFakeIP = fresh.enableFakeIP
         enableTCPFastOpen = fresh.enableTCPFastOpen
         enableMultiplex = fresh.enableMultiplex
+        antiDPI = fresh.antiDPI
+        dnsPreset = fresh.dnsPreset
+        nextDNSProfileID = fresh.nextDNSProfileID
+        lanSharingEnabled = fresh.lanSharingEnabled
+        lanSharingPort = fresh.lanSharingPort
+        blockIPv6Leaks = fresh.blockIPv6Leaks
+        enforceTLS12Minimum = fresh.enforceTLS12Minimum
+        gamingModeEnabled = fresh.gamingModeEnabled
         settingsSchemaVersion = Self.currentSchemaVersion
     }
 }

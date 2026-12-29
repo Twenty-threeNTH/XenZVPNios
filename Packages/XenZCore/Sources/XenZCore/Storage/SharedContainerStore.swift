@@ -1,5 +1,9 @@
+import CryptoKit
 import Foundation
+import os
+#if canImport(Security)
 import Security
+#endif
 
 public struct ProvisioningProfileInfo: Sendable {
     public let isPresent: Bool
@@ -8,9 +12,18 @@ public struct ProvisioningProfileInfo: Sendable {
     public let expirationDate: Date?
     public let applicationGroups: [String]
     public let networkExtensionCapabilities: [String]
+    public let keychainAccessGroups: [String]
+    public let iCloudKVStoreIdentifier: String?
 
     public var hasPacketTunnelEntitlement: Bool {
         networkExtensionCapabilities.contains("packet-tunnel-provider")
+    }
+
+    public var hasICloudKVSEntitlement: Bool {
+        guard let id = iCloudKVStoreIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+        return !id.isEmpty && !id.contains("$(")
     }
 
     public init(
@@ -19,7 +32,9 @@ public struct ProvisioningProfileInfo: Sendable {
         teamName: String? = nil,
         expirationDate: Date? = nil,
         applicationGroups: [String] = [],
-        networkExtensionCapabilities: [String] = []
+        networkExtensionCapabilities: [String] = [],
+        keychainAccessGroups: [String] = [],
+        iCloudKVStoreIdentifier: String? = nil
     ) {
         self.isPresent = isPresent
         self.name = name
@@ -27,10 +42,26 @@ public struct ProvisioningProfileInfo: Sendable {
         self.expirationDate = expirationDate
         self.applicationGroups = applicationGroups
         self.networkExtensionCapabilities = networkExtensionCapabilities
+        self.keychainAccessGroups = keychainAccessGroups
+        self.iCloudKVStoreIdentifier = iCloudKVStoreIdentifier
     }
 }
 
-public final class SharedContainerStore: @unchecked Sendable {
+public struct PendingShareImport: Codable, Equatable, Sendable {
+    public var text: String
+    public var createdAt: Date
+
+    public init(text: String, createdAt: Date = Date()) {
+        self.text = text
+        self.createdAt = createdAt
+    }
+}
+
+private struct AtRestEncryptedEnvelope: Codable, Sendable {
+    let xenz_enc_v1: String
+}
+
+public final class SharedContainerStore: Sendable {
     public static let defaultBaseBundleIdentifier = "com.xenzvpn.ios"
     public static let defaultAppGroupIdentifier = "group.com.xenzvpn.ios"
     public static let loopbackCommandPort: Int32 = 18976
@@ -45,10 +76,8 @@ public final class SharedContainerStore: @unchecked Sendable {
     public let isUsingAppGroup: Bool
     public let provisioningProfile: ProvisioningProfileInfo
 
-    private let fileManager = FileManager.default
-    private let lock = NSLock()
-    private let encoder: JSONEncoder
-    private let decoder: JSONDecoder
+    private let usesOverrideDirectory: Bool
+    private let lock = OSAllocatedUnfairLock()
 
     public init(
         baseBundleIdentifier: String? = nil,
@@ -59,6 +88,7 @@ public final class SharedContainerStore: @unchecked Sendable {
         let isExtension = Bundle.main.bundlePath.hasSuffix(".appex")
         let profile = Self.inspectProvisioningProfile()
         self.provisioningProfile = profile
+        self.usesOverrideDirectory = overrideBaseDirectory != nil
 
         let rawBundleID = Bundle.main.bundleIdentifier
         let derivedMainFromBundle: String? = {
@@ -127,17 +157,10 @@ public final class SharedContainerStore: @unchecked Sendable {
             }
         }
 
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        enc.dateEncodingStrategy = .iso8601
-        self.encoder = enc
-
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        self.decoder = dec
-
         ensureDirectories()
     }
+
+    // MARK: - Container Paths
 
     public var workingDirectory: URL {
         baseDirectory.appendingPathComponent("working", isDirectory: true)
@@ -164,16 +187,17 @@ public final class SharedContainerStore: @unchecked Sendable {
     }
 
     public var geoAssetAvailability: XrayConfigGenerator.GeoAssetAvailability {
-        lock.lock()
-        defer { lock.unlock() }
-        let hasGeoIP = Self.nonEmptyFileExists(at: geoIPURL, fileManager: fileManager)
-        let hasGeoSite = Self.nonEmptyFileExists(at: geoSiteURL, fileManager: fileManager)
-        let codes = hasGeoIP ? Self.scanGeoIPCountryCodes(at: geoIPURL) : nil
-        return XrayConfigGenerator.GeoAssetAvailability(
-            hasGeoIP: hasGeoIP,
-            hasGeoSite: hasGeoSite,
-            geoIPCountryCodes: codes
-        )
+        lock.withLock {
+            let fileManager = FileManager.default
+            let hasGeoIP = Self.nonEmptyFileExists(at: geoIPURL, fileManager: fileManager)
+            let hasGeoSite = Self.nonEmptyFileExists(at: geoSiteURL, fileManager: fileManager)
+            let codes = hasGeoIP ? Self.scanGeoIPCountryCodes(at: geoIPURL) : nil
+            return XrayConfigGenerator.GeoAssetAvailability(
+                hasGeoIP: hasGeoIP,
+                hasGeoSite: hasGeoSite,
+                geoIPCountryCodes: codes
+            )
+        }
     }
 
     /// Uses loopback TCP when App Group container is unavailable or Unix socket path approaches the 104-byte limit.
@@ -217,77 +241,159 @@ public final class SharedContainerStore: @unchecked Sendable {
         baseDirectory.appendingPathComponent("widget_status.json")
     }
 
-    public static func generateRandomSecret(byteCount: Int = 32) -> String {
-        var bytes = [UInt8](repeating: 0, count: byteCount)
-        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        if status == errSecSuccess {
-            return bytes.map { String(format: "%02x", $0) }.joined()
-        }
-        return (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+    public var pendingShareImportURL: URL {
+        baseDirectory.appendingPathComponent("pending_share_import.json")
     }
+
+    public var trafficHistoryURL: URL {
+        baseDirectory.appendingPathComponent("traffic_history.json")
+    }
+
+    private var atRestKeyURL: URL {
+        baseDirectory.appendingPathComponent(".at_rest.key")
+    }
+
+    private var ipcKeychainService: String {
+        "\(baseBundleIdentifier).ipc"
+    }
+
+    private var atRestKeychainService: String {
+        "\(baseBundleIdentifier).at_rest_key"
+    }
+
+    // MARK: - Random & Coding Helpers
+
+    public static func generateRandomSecret(byteCount: Int = 32) -> String {
+        let bytes = randomBytes(count: max(1, byteCount))
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func randomBytes(count: Int) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: count)
+        #if canImport(Security)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess {
+            return bytes
+        }
+        #endif
+        var generator = SystemRandomNumberGenerator()
+        for idx in bytes.indices {
+            bytes[idx] = UInt8.random(in: 0...255, using: &generator)
+        }
+        return bytes
+    }
+
+    private static func makeEncoder(pretty: Bool = true) -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    private static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+
+    // MARK: - Directory Management
 
     public func ensureDirectories() {
-        lock.lock()
-        defer { lock.unlock() }
-        for dir in [baseDirectory, workingDirectory, tempDirectory] {
-            try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        lock.withLock {
+            let fileManager = FileManager.default
+            for dir in [baseDirectory, workingDirectory, tempDirectory] {
+                try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            excludeFromBackup(baseDirectory)
         }
-        excludeFromBackup(baseDirectory)
     }
 
+    // MARK: - IPC Secret (Shared Keychain Access Group + 0o600 File Fallback)
+
     public func loadOrCreateIPCSecret() -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        if let data = coordinatedRead(from: ipcSecretURL),
-           let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           text.count >= 32
-        {
-            return text
+        lock.withLock {
+            // 1. Prefer shared Keychain Access Group on entitled iOS builds
+            if let keychainData = readSharedKeychainItemLocked(service: ipcKeychainService, account: "ipc_secret_v1"),
+               let text = String(data: keychainData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               text.count >= 32
+            {
+                return text
+            }
+
+            // 2. Check legacy/fallback file and perform one-time migration into Keychain when available
+            if let data = coordinatedRead(from: ipcSecretURL),
+               let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               text.count >= 32
+            {
+                if let utf8 = text.data(using: .utf8),
+                   writeSharedKeychainItemLocked(utf8, service: ipcKeychainService, account: "ipc_secret_v1")
+                {
+                    coordinatedRemove(at: ipcSecretURL)
+                }
+                return text
+            }
+
+            // 3. Generate new random secret
+            let generated = Self.generateRandomSecret()
+            if let data = generated.data(using: .utf8) {
+                if writeSharedKeychainItemLocked(data, service: ipcKeychainService, account: "ipc_secret_v1") {
+                    coordinatedRemove(at: ipcSecretURL)
+                } else {
+                    try? ensureDirectoryLocked(baseDirectory)
+                    try? coordinatedWrite(data, to: ipcSecretURL)
+                }
+            }
+            return generated
         }
-        let generated = Self.generateRandomSecret()
-        if let data = generated.data(using: .utf8) {
-            try? ensureDirectoryLocked(baseDirectory)
-            try? coordinatedWrite(data, to: ipcSecretURL)
-        }
-        return generated
     }
 
     public func saveIPCSecret(_ secret: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let data = secret.data(using: .utf8) else { return }
-        try? ensureDirectoryLocked(baseDirectory)
-        try? coordinatedWrite(data, to: ipcSecretURL)
+        lock.withLock {
+            let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
+            if writeSharedKeychainItemLocked(data, service: ipcKeychainService, account: "ipc_secret_v1") {
+                coordinatedRemove(at: ipcSecretURL)
+            } else {
+                try? ensureDirectoryLocked(baseDirectory)
+                try? coordinatedWrite(data, to: ipcSecretURL)
+            }
+        }
     }
 
+    // MARK: - App State & Settings (At-Rest AES-256-GCM Encryption for subscriptions.json)
+
     public func loadAppState() -> PersistedAppState {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let data = coordinatedRead(from: subscriptionsURL),
-              let state = try? decoder.decode(PersistedAppState.self, from: data)
-        else {
-            return PersistedAppState(settings: loadSettingsUnlocked())
+        lock.withLock {
+            let decoder = Self.makeDecoder()
+            guard let rawData = coordinatedRead(from: subscriptionsURL),
+                  let plaintext = decryptAtRestLocked(rawData),
+                  let state = try? decoder.decode(PersistedAppState.self, from: plaintext)
+            else {
+                return PersistedAppState(settings: loadSettingsLocked())
+            }
+            return state
         }
-        return state
     }
 
     public func saveAppState(_ state: PersistedAppState) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        try ensureDirectoryLocked(baseDirectory)
-        let data = try encoder.encode(state)
-        try coordinatedWrite(data, to: subscriptionsURL)
-        let settingsData = try encoder.encode(state.settings)
-        try coordinatedWrite(settingsData, to: settingsURL)
+        try lock.withLock {
+            try ensureDirectoryLocked(baseDirectory)
+            let encoder = Self.makeEncoder()
+            let plaintext = try encoder.encode(state)
+            let encrypted = try encryptAtRestLocked(plaintext)
+            try coordinatedWrite(encrypted, to: subscriptionsURL)
+            let settingsData = try encoder.encode(state.settings)
+            try coordinatedWrite(settingsData, to: settingsURL)
+        }
     }
 
     public func loadSettings() -> VPNSettings {
-        lock.lock()
-        defer { lock.unlock() }
-        return loadSettingsUnlocked()
+        lock.withLock {
+            loadSettingsLocked()
+        }
     }
 
-    private func loadSettingsUnlocked() -> VPNSettings {
+    private func loadSettingsLocked() -> VPNSettings {
+        let decoder = Self.makeDecoder()
         guard let data = coordinatedRead(from: settingsURL),
               let settings = try? decoder.decode(VPNSettings.self, from: data)
         else {
@@ -297,97 +403,419 @@ public final class SharedContainerStore: @unchecked Sendable {
     }
 
     public func saveSettings(_ settings: VPNSettings) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        try ensureDirectoryLocked(baseDirectory)
-        let data = try encoder.encode(settings)
-        try coordinatedWrite(data, to: settingsURL)
+        try lock.withLock {
+            try ensureDirectoryLocked(baseDirectory)
+            let data = try Self.makeEncoder().encode(settings)
+            try coordinatedWrite(data, to: settingsURL)
+        }
     }
 
+    // MARK: - Active Xray Config (At-Rest AES-256-GCM Encryption for active_config.json)
+
     public func saveActiveConfig(_ jsonContent: String) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        try ensureDirectoryLocked(baseDirectory)
-        guard let data = jsonContent.data(using: .utf8) else {
-            throw NSError(domain: "SharedContainerStore", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Failed to encode active config as UTF-8.",
-            ])
+        try lock.withLock {
+            try ensureDirectoryLocked(baseDirectory)
+            guard let plaintext = jsonContent.data(using: .utf8) else {
+                throw NSError(domain: "SharedContainerStore", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to encode active config as UTF-8.",
+                ])
+            }
+            let encrypted = try encryptAtRestLocked(plaintext)
+            try coordinatedWrite(encrypted, to: activeConfigURL)
         }
-        try coordinatedWrite(data, to: activeConfigURL)
     }
 
     public func loadActiveConfig() -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let data = coordinatedRead(from: activeConfigURL) else {
-            return nil
+        lock.withLock {
+            guard let rawData = coordinatedRead(from: activeConfigURL),
+                  let plaintext = decryptAtRestLocked(rawData)
+            else {
+                return nil
+            }
+            return String(data: plaintext, encoding: .utf8)
         }
-        return String(data: data, encoding: .utf8)
     }
 
     public func clearActiveConfig() {
-        lock.lock()
-        defer { lock.unlock() }
-        coordinatedRemove(at: activeConfigURL)
+        lock.withLock {
+            coordinatedRemove(at: activeConfigURL)
+        }
     }
 
+    // MARK: - Tunnel Errors & Crash Logs
+
     public func saveLastTunnelError(_ message: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        try? ensureDirectoryLocked(baseDirectory)
-        let stamped = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)"
-        if let data = stamped.data(using: .utf8) {
-            try? coordinatedWrite(data, to: lastTunnelErrorURL)
+        lock.withLock {
+            try? ensureDirectoryLocked(baseDirectory)
+            let stamped = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)"
+            if let data = stamped.data(using: .utf8) {
+                try? coordinatedWrite(data, to: lastTunnelErrorURL)
+            }
         }
     }
 
     public func loadLastTunnelError() -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let data = coordinatedRead(from: lastTunnelErrorURL),
-              let text = String(data: data, encoding: .utf8)
-        else {
-            return nil
+        lock.withLock {
+            guard let data = coordinatedRead(from: lastTunnelErrorURL),
+                  let text = String(data: data, encoding: .utf8)
+            else {
+                return nil
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
     }
 
     public func clearLastTunnelError() {
-        lock.lock()
-        defer { lock.unlock() }
-        coordinatedRemove(at: lastTunnelErrorURL)
+        lock.withLock {
+            coordinatedRemove(at: lastTunnelErrorURL)
+        }
     }
 
     public func loadCrashReportTail(maxBytes: Int = 8192) -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let data = coordinatedRead(from: tunnelCrashLogURL), !data.isEmpty else {
-            return nil
+        lock.withLock {
+            guard let data = coordinatedRead(from: tunnelCrashLogURL), !data.isEmpty else {
+                return nil
+            }
+            let slice = data.count > maxBytes ? data.suffix(maxBytes) : data[...]
+            let text = String(decoding: slice, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text
         }
-        let slice = data.count > maxBytes ? data.suffix(maxBytes) : data[...]
-        let text = String(decoding: slice, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
     }
 
+    // MARK: - Widget Status
+
     public func saveWidgetStatus(_ status: WidgetVPNStatus) {
-        lock.lock()
-        defer { lock.unlock() }
-        try? ensureDirectoryLocked(baseDirectory)
-        guard let data = try? encoder.encode(status) else { return }
-        try? coordinatedWrite(data, to: widgetStatusURL)
+        lock.withLock {
+            try? ensureDirectoryLocked(baseDirectory)
+            guard let data = try? Self.makeEncoder().encode(status) else { return }
+            try? coordinatedWrite(data, to: widgetStatusURL)
+        }
     }
 
     public func loadWidgetStatus() -> WidgetVPNStatus? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let data = coordinatedRead(from: widgetStatusURL),
-              let status = try? decoder.decode(WidgetVPNStatus.self, from: data)
+        lock.withLock {
+            guard let data = coordinatedRead(from: widgetStatusURL),
+                  let status = try? Self.makeDecoder().decode(WidgetVPNStatus.self, from: data)
+            else {
+                return nil
+            }
+            return status
+        }
+    }
+
+    // MARK: - Share Extension Handoff
+
+    public func savePendingShareImport(_ text: String) throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NSError(domain: "SharedContainerStore", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Share import payload is empty.",
+            ])
+        }
+        try lock.withLock {
+            try ensureDirectoryLocked(baseDirectory)
+            let payload = PendingShareImport(text: trimmed, createdAt: Date())
+            let data = try Self.makeEncoder().encode(payload)
+            try coordinatedWrite(data, to: pendingShareImportURL)
+        }
+    }
+
+    public func consumePendingShareImport() -> PendingShareImport? {
+        lock.withLock {
+            var coordinatorError: NSError?
+            var readData: Data?
+            var didRunAccessor = false
+            let fileManager = FileManager.default
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(writingItemAt: pendingShareImportURL, options: [.forDeleting], error: &coordinatorError) { coordinatedURL in
+                didRunAccessor = true
+                readData = try? Data(contentsOf: coordinatedURL)
+                try? fileManager.removeItem(at: coordinatedURL)
+            }
+            if !didRunAccessor {
+                readData = try? Data(contentsOf: pendingShareImportURL)
+                try? fileManager.removeItem(at: pendingShareImportURL)
+            }
+            guard let data = readData,
+                  let pending = try? Self.makeDecoder().decode(PendingShareImport.self, from: data)
+            else {
+                return nil
+            }
+            return pending
+        }
+    }
+
+    // MARK: - Daily Traffic Analytics History (30-Day Rolling Window)
+
+    public func loadTrafficHistory() -> [DailyTrafficRecord] {
+        lock.withLock {
+            loadTrafficHistoryLocked()
+        }
+    }
+
+    public func recordTrafficDelta(
+        uplinkDelta: Int64,
+        downlinkDelta: Int64,
+        sessionSecondsDelta: Int = 0,
+        date: Date = Date()
+    ) {
+        let up = max(0, uplinkDelta)
+        let down = max(0, downlinkDelta)
+        let secs = max(0, sessionSecondsDelta)
+        guard up > 0 || down > 0 || secs > 0 else { return }
+
+        lock.withLock {
+            var records = loadTrafficHistoryLocked()
+            let key = Self.formatDateKey(for: date)
+            if let idx = records.firstIndex(where: { $0.dateKey == key }) {
+                records[idx].uplinkBytes = records[idx].uplinkBytes &+ up
+                records[idx].downlinkBytes = records[idx].downlinkBytes &+ down
+                records[idx].sessionSeconds = records[idx].sessionSeconds &+ secs
+            } else {
+                records.append(DailyTrafficRecord(
+                    dateKey: key,
+                    uplinkBytes: up,
+                    downlinkBytes: down,
+                    sessionSeconds: secs
+                ))
+            }
+
+            records.sort { $0.dateKey < $1.dateKey }
+
+            let latestKey = records.last?.dateKey ?? key
+            let referenceDate = Self.parseDateKey(latestKey) ?? date
+            if let cutoffDate = Calendar.current.date(byAdding: .day, value: -29, to: referenceDate) {
+                let cutoffKey = Self.formatDateKey(for: cutoffDate)
+                records = records.filter { $0.dateKey >= cutoffKey }
+            }
+            if records.count > 30 {
+                records = Array(records.suffix(30))
+            }
+
+            try? ensureDirectoryLocked(baseDirectory)
+            if let data = try? Self.makeEncoder().encode(records) {
+                try? coordinatedWrite(data, to: trafficHistoryURL)
+            }
+        }
+    }
+
+    public func clearTrafficHistory() {
+        lock.withLock {
+            coordinatedRemove(at: trafficHistoryURL)
+        }
+    }
+
+    private func loadTrafficHistoryLocked() -> [DailyTrafficRecord] {
+        guard let data = coordinatedRead(from: trafficHistoryURL),
+              let records = try? Self.makeDecoder().decode([DailyTrafficRecord].self, from: data)
+        else {
+            return []
+        }
+        return records.sorted { $0.dateKey < $1.dateKey }
+    }
+
+    private static func formatDateKey(for date: Date) -> String {
+        let comps = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        let year = comps.year ?? 1970
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        return String(format: "%04d-%02d-%02d", year, month, day)
+    }
+
+    private static func parseDateKey(_ key: String) -> Date? {
+        let parts = key.split(separator: "-")
+        guard parts.count == 3,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              let day = Int(parts[2])
         else {
             return nil
         }
-        return status
+        var comps = DateComponents()
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = 12
+        return Calendar.current.date(from: comps)
     }
+
+    // MARK: - At-Rest AES-256-GCM Key & Envelope Helpers
+
+    private func encryptAtRestLocked(_ plaintext: Data) throws -> Data {
+        let key = loadOrCreateAtRestKeyLocked()
+        let sealedBox = try AES.GCM.seal(plaintext, using: key)
+        guard let combined = sealedBox.combined else {
+            throw NSError(domain: "SharedContainerStore", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to seal at-rest encrypted payload.",
+            ])
+        }
+        let envelope = AtRestEncryptedEnvelope(xenz_enc_v1: combined.base64EncodedString())
+        return try Self.makeEncoder(pretty: false).encode(envelope)
+    }
+
+    private func decryptAtRestLocked(_ rawData: Data) -> Data? {
+        guard let envelope = try? JSONDecoder().decode(AtRestEncryptedEnvelope.self, from: rawData),
+              !envelope.xenz_enc_v1.isEmpty
+        else {
+            // Transparent legacy plaintext backward compatibility
+            return rawData
+        }
+        guard let key = loadExistingAtRestKeyLocked(),
+              let combined = Data(base64Encoded: envelope.xenz_enc_v1),
+              let sealedBox = try? AES.GCM.SealedBox(combined: combined),
+              let plaintext = try? AES.GCM.open(sealedBox, using: key)
+        else {
+            return nil
+        }
+        return plaintext
+    }
+
+    private func loadExistingAtRestKeyLocked() -> SymmetricKey? {
+        if let keychainData = readSharedKeychainItemLocked(service: atRestKeychainService, account: "v1"),
+           keychainData.count == 32
+        {
+            return SymmetricKey(data: keychainData)
+        }
+        if let fileData = coordinatedRead(from: atRestKeyURL),
+           let keyData = Self.extract32ByteKey(from: fileData)
+        {
+            if writeSharedKeychainItemLocked(keyData, service: atRestKeychainService, account: "v1") {
+                coordinatedRemove(at: atRestKeyURL)
+            }
+            return SymmetricKey(data: keyData)
+        }
+        return nil
+    }
+
+    private func loadOrCreateAtRestKeyLocked() -> SymmetricKey {
+        if let existing = loadExistingAtRestKeyLocked() {
+            return existing
+        }
+        let keyData = Data(Self.randomBytes(count: 32))
+        if writeSharedKeychainItemLocked(keyData, service: atRestKeychainService, account: "v1") {
+            coordinatedRemove(at: atRestKeyURL)
+        } else {
+            try? ensureDirectoryLocked(baseDirectory)
+            try? coordinatedWrite(keyData, to: atRestKeyURL)
+        }
+        return SymmetricKey(data: keyData)
+    }
+
+    private static func extract32ByteKey(from data: Data) -> Data? {
+        if data.count == 32 {
+            return data
+        }
+        if let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let decoded = Data(base64Encoded: text),
+           decoded.count == 32
+        {
+            return decoded
+        }
+        return nil
+    }
+
+    // MARK: - Shared Keychain Access Group Helpers (App Store + TrollStore Safe)
+
+    private var explicitSharedKeychainAccessGroup: String? {
+        provisioningProfile.keychainAccessGroups.first { group in
+            let trimmed = group.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && !trimmed.contains("$(")
+        }
+    }
+
+    private func isExpectedSharedKeychainGroup(_ rawGroup: String?) -> Bool {
+        guard let group = rawGroup?.trimmingCharacters(in: .whitespacesAndNewlines), !group.isEmpty else {
+            return false
+        }
+        if let explicit = explicitSharedKeychainAccessGroup {
+            return group == explicit
+        }
+        return group.hasSuffix(".\(baseBundleIdentifier).shared") || group.hasSuffix(".shared")
+    }
+
+    private func readSharedKeychainItemLocked(service: String, account: String) -> Data? {
+        #if os(iOS) && canImport(Security)
+        guard !usesOverrideDirectory else { return nil }
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        if let accessGroup = explicitSharedKeychainAccessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let dict = result as? [String: Any],
+              let data = dict[kSecValueData as String] as? Data
+        else {
+            return nil
+        }
+        if explicitSharedKeychainAccessGroup == nil {
+            let resolvedGroup = dict[kSecAttrAccessGroup as String] as? String
+            guard isExpectedSharedKeychainGroup(resolvedGroup) else {
+                return nil
+            }
+        }
+        return data
+        #else
+        return nil
+        #endif
+    }
+
+    private func writeSharedKeychainItemLocked(_ data: Data, service: String, account: String) -> Bool {
+        #if os(iOS) && canImport(Security)
+        guard !usesOverrideDirectory else { return false }
+
+        var deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        if let accessGroup = explicitSharedKeychainAccessGroup {
+            deleteQuery[kSecAttrAccessGroup as String] = accessGroup
+        }
+        _ = SecItemDelete(deleteQuery as CFDictionary)
+
+        var addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecReturnAttributes as String: true,
+        ]
+        if let accessGroup = explicitSharedKeychainAccessGroup {
+            addQuery[kSecAttrAccessGroup as String] = accessGroup
+        }
+
+        var result: CFTypeRef?
+        let status = SecItemAdd(addQuery as CFDictionary, &result)
+        guard status == errSecSuccess else {
+            return false
+        }
+
+        // On unsigned / TrollStore builds without keychain-access-groups, iOS assigns the app's private bundle-ID group,
+        // which cannot be shared with the PacketTunnel extension. Detect and roll back so all targets use the shared App Group file.
+        if explicitSharedKeychainAccessGroup == nil {
+            let assignedGroup = (result as? [String: Any])?[kSecAttrAccessGroup as String] as? String
+            if !isExpectedSharedKeychainGroup(assignedGroup) {
+                _ = SecItemDelete(deleteQuery as CFDictionary)
+                return false
+            }
+        }
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    // MARK: - Coordinated File I/O
 
     private func coordinatedRead(from url: URL) -> Data? {
         var coordinatorError: NSError?
@@ -432,6 +860,7 @@ public final class SharedContainerStore: @unchecked Sendable {
     private func coordinatedRemove(at url: URL) {
         var coordinatorError: NSError?
         var didRunAccessor = false
+        let fileManager = FileManager.default
         let coordinator = NSFileCoordinator(filePresenter: nil)
         coordinator.coordinate(writingItemAt: url, options: [.forDeleting], error: &coordinatorError) { coordinatedURL in
             didRunAccessor = true
@@ -448,7 +877,7 @@ public final class SharedContainerStore: @unchecked Sendable {
         #else
         try data.write(to: url, options: [.atomic])
         #endif
-        try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     private func excludeFromBackup(_ url: URL) {
@@ -459,6 +888,7 @@ public final class SharedContainerStore: @unchecked Sendable {
     }
 
     private func ensureDirectoryLocked(_ dir: URL) throws {
+        let fileManager = FileManager.default
         if !fileManager.fileExists(atPath: dir.path) {
             try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
             excludeFromBackup(dir)
@@ -484,6 +914,8 @@ public final class SharedContainerStore: @unchecked Sendable {
         let entitlements = dict["Entitlements"] as? [String: Any]
         let groups = (entitlements?["com.apple.security.application-groups"] as? [String]) ?? []
         let neCaps = (entitlements?["com.apple.developer.networking.networkextension"] as? [String]) ?? []
+        let keychainGroups = (entitlements?["keychain-access-groups"] as? [String]) ?? []
+        let kvsID = entitlements?["com.apple.developer.ubiquity-kvstore-identifier"] as? String
 
         return ProvisioningProfileInfo(
             isPresent: true,
@@ -491,7 +923,9 @@ public final class SharedContainerStore: @unchecked Sendable {
             teamName: dict["TeamName"] as? String,
             expirationDate: dict["ExpirationDate"] as? Date,
             applicationGroups: groups,
-            networkExtensionCapabilities: neCaps
+            networkExtensionCapabilities: neCaps,
+            keychainAccessGroups: keychainGroups,
+            iCloudKVStoreIdentifier: kvsID
         )
     }
 
@@ -540,7 +974,7 @@ public final class SharedContainerStore: @unchecked Sendable {
         return ("\(fallbackMainID).tunnel", false)
     }
 
-    // MARK: - Geo Asset Inspection
+    // MARK: - Geo Asset Inspection & Protobuf Validation
 
     private static func nonEmptyFileExists(at url: URL, fileManager: FileManager) -> Bool {
         guard fileManager.fileExists(atPath: url.path),
@@ -552,13 +986,42 @@ public final class SharedContainerStore: @unchecked Sendable {
         return size.int64Value > 0
     }
 
+    /// Bounds-checked protobuf structural validator for Xray `geoip.dat` (`GeoIPList`) and `geosite.dat` (`GeoSiteList`).
+    /// Rejects truncated, corrupted, or non-protobuf files (such as HTML error pages or empty downloads).
+    public static func validateGeoDataFile(
+        at url: URL,
+        minEntries: Int = 5,
+        requiredAnyOf: Set<String> = []
+    ) -> Bool {
+        guard let scan = scanGeoProtobuf(at: url, strict: true) else {
+            return false
+        }
+        guard scan.entryCount >= max(1, minEntries) else {
+            return false
+        }
+        if !requiredAnyOf.isEmpty {
+            let normalizedRequired = Set(requiredAnyOf.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            if scan.codes.isDisjoint(with: normalizedRequired) {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Scans Xray `geoip.dat` (`GeoIPList`) protobuf entries for available country/category codes.
     /// Returns `nil` when the file is not a valid `GeoIPList` protobuf (e.g. unit test fixtures).
     private static func scanGeoIPCountryCodes(at url: URL) -> Set<String>? {
+        guard let scan = scanGeoProtobuf(at: url, strict: false), !scan.codes.isEmpty else {
+            return nil
+        }
+        return scan.codes
+    }
+
+    private static func scanGeoProtobuf(at url: URL, strict: Bool) -> (codes: Set<String>, entryCount: Int)? {
         guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]), !data.isEmpty else {
             return nil
         }
-        return data.withUnsafeBytes { rawBuffer -> Set<String>? in
+        return data.withUnsafeBytes { rawBuffer -> (Set<String>, Int)? in
             guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return nil }
             let count = rawBuffer.count
 
@@ -605,49 +1068,82 @@ public final class SharedContainerStore: @unchecked Sendable {
                 }
             }
 
+            func isValidCodeByte(_ b: UInt8) -> Bool {
+                (b >= 0x30 && b <= 0x39) // 0-9
+                    || (b >= 0x41 && b <= 0x5A) // A-Z
+                    || (b >= 0x61 && b <= 0x7A) // a-z
+                    || b == 0x2D // -
+                    || b == 0x5F // _
+                    || b == 0x40 // @
+                    || b == 0x21 // ! (e.g. geolocation-!cn)
+                    || b == 0x2E // .
+            }
+
             var codes: Set<String> = []
+            var entryCount = 0
             var offset = 0
             while offset < count {
-                guard let tag = readVarint(&offset, limit: count) else { return nil }
+                guard let tag = readVarint(&offset, limit: count), tag > 0 else { return nil }
                 let fieldNumber = tag >> 3
                 let wireType = tag & 0x07
+                guard fieldNumber > 0 else { return nil }
+
                 if fieldNumber == 1 && wireType == 2 {
                     guard let entryLen = readVarint(&offset, limit: count),
+                          entryLen > 0,
                           entryLen <= UInt64(count - offset)
                     else {
                         return nil
                     }
                     let entryEnd = offset + Int(entryLen)
                     var sub = offset
+                    var foundCode = false
                     while sub < entryEnd {
-                        guard let subTag = readVarint(&sub, limit: entryEnd) else { break }
+                        guard let subTag = readVarint(&sub, limit: entryEnd), subTag > 0 else {
+                            return nil
+                        }
                         let subField = subTag >> 3
                         let subWire = subTag & 0x07
+                        guard subField > 0 else { return nil }
+
                         if subField == 1 && subWire == 2 {
                             guard let strLen = readVarint(&sub, limit: entryEnd),
                                   strLen <= UInt64(entryEnd - sub)
                             else {
-                                break
+                                return nil
                             }
                             let len = Int(strLen)
-                            if (1...32).contains(len) {
+                            if (1...128).contains(len) {
                                 let slice = UnsafeBufferPointer(start: base.advanced(by: sub), count: len)
-                                if slice.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A) || $0 == 0x2D || $0 == 0x5F || $0 == 0x40 }) {
+                                if slice.allSatisfy(isValidCodeByte) {
                                     let code = String(decoding: slice, as: UTF8.self).lowercased()
                                     codes.insert(code)
+                                    foundCode = true
+                                } else if strict {
+                                    return nil
                                 }
+                            } else if strict {
+                                return nil
                             }
-                            break
+                            sub += len
+                            if !strict {
+                                break
+                            }
                         } else if !skipField(wireType: subWire, idx: &sub, limit: entryEnd) {
-                            break
+                            return nil
                         }
+                    }
+                    if foundCode {
+                        entryCount += 1
+                    } else if strict {
+                        return nil
                     }
                     offset = entryEnd
                 } else if !skipField(wireType: wireType, idx: &offset, limit: count) {
                     return nil
                 }
             }
-            return codes.isEmpty ? nil : codes
+            return entryCount > 0 ? (codes, entryCount) : nil
         }
     }
 }

@@ -1,11 +1,12 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import CoreImage
-import PhotosUI
+@preconcurrency import PhotosUI
 import SwiftUI
 import UIKit
 
 struct QRScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.xenZAccent) private var accent
     let onScan: (String) -> Void
 
     @State private var torchEnabled = false
@@ -22,9 +23,9 @@ struct QRScannerSheet: View {
                 VStack(spacing: 12) {
                     Image(systemName: "qrcode.viewfinder")
                         .font(.system(size: 56))
-                        .foregroundStyle(XenZTheme.cyan)
+                        .foregroundStyle(accent)
                     Text("Camera QR scanning requires a physical iOS device.\nTap the photo icon above to import a QR code from your library.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.white.opacity(0.78))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
                 }
@@ -41,14 +42,14 @@ struct QRScannerSheet: View {
                 .ignoresSafeArea()
 
                 RoundedRectangle(cornerRadius: 20)
-                    .stroke(XenZTheme.cyan, lineWidth: 3)
+                    .stroke(accent, lineWidth: 3)
                     .frame(width: 240, height: 240)
                 #endif
 
                 if isDecodingPhoto {
                     VStack(spacing: 10) {
                         ProgressView()
-                            .tint(XenZTheme.cyan)
+                            .tint(accent)
                             .scaleEffect(1.2)
                         Text("Scanning photo…")
                             .font(.footnote.weight(.medium))
@@ -84,6 +85,7 @@ struct QRScannerSheet: View {
             }
             .navigationTitle("Scan QR Code")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -163,6 +165,7 @@ struct QRScannerSheet: View {
     }
 }
 
+/// Manages `AVCaptureSession` lifecycle and mutable state exclusively on the serial `sessionQueue`.
 private final class QRCaptureSessionController: @unchecked Sendable {
     let session = AVCaptureSession()
     let sessionQueue = DispatchQueue(label: "com.xenzvpn.ios.qr.session", qos: .userInitiated)

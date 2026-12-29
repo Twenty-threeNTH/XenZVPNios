@@ -27,7 +27,13 @@ targets:
       - path: XenZVPN
         excludes:
           - "Resources/Products.storekit"
+          - "XenZVPN-AppStore.entitlements"
+          - "PrivacyInfo.xcprivacy"
+      - path: XenZVPN/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: XenZVPN/Resources/Products.storekit
+        buildPhase: none
+      - path: XenZVPN/XenZVPN-AppStore.entitlements
         buildPhase: none
     settings:
       base:
@@ -55,6 +61,9 @@ targets:
       - target: XenZVPNWidget
         embed: true
         codeSign: false
+      - target: XenZVPNShare
+        embed: true
+        codeSign: false
       - sdk: NetworkExtension.framework
       - sdk: StoreKit.framework
       - sdk: AVFoundation.framework
@@ -65,6 +74,9 @@ targets:
       - sdk: ActivityKit.framework
       - sdk: AppIntents.framework
       - sdk: UserNotifications.framework
+      - sdk: BackgroundTasks.framework
+      - sdk: MapKit.framework
+      - sdk: Charts.framework
       - sdk: libresolv.tbd
 
   XenZVPNTunnel:
@@ -72,6 +84,10 @@ targets:
     platform: iOS
     sources:
       - path: XenZVPNTunnel
+        excludes:
+          - "PrivacyInfo.xcprivacy"
+      - path: XenZVPNTunnel/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         PRODUCT_NAME: XenZVPNTunnel
@@ -102,6 +118,10 @@ targets:
     platform: iOS
     sources:
       - path: XenZVPNWidget
+        excludes:
+          - "PrivacyInfo.xcprivacy"
+      - path: XenZVPNWidget/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: XenZVPN/Intents/SharedVPNIntents.swift
       - path: XenZVPN/Intents/VPNLiveActivityAttributes.swift
     settings:
@@ -126,6 +146,35 @@ targets:
       - sdk: AppIntents.framework
       - sdk: NetworkExtension.framework
 
+  XenZVPNShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: XenZVPNShare
+        excludes:
+          - "PrivacyInfo.xcprivacy"
+      - path: XenZVPNShare/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: XenZVPNShare
+        PRODUCT_BUNDLE_IDENTIFIER: $(BASE_BUNDLE_IDENTIFIER).share
+        INFOPLIST_FILE: XenZVPNShare/Info.plist
+        CODE_SIGN_ENTITLEMENTS: XenZVPNShare/XenZVPNShare.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        SUPPORTS_MACCATALYST: NO
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+    dependencies:
+      - package: XenZCore
+      - sdk: UIKit.framework
+      - sdk: CoreImage.framework
+      - sdk: UniformTypeIdentifiers.framework
+
 schemes:
   XenZVPN:
     build:
@@ -133,6 +182,7 @@ schemes:
         XenZVPN: all
         XenZVPNTunnel: all
         XenZVPNWidget: all
+        XenZVPNShare: all
     run:
       config: Debug
       storeKitConfiguration: XenZVPN/Resources/Products.storekit

@@ -48,6 +48,15 @@ type connectionDTO struct {
 	DownlinkTotal int64    `json:"downlinkTotal"`
 }
 
+type routingSnapshot struct {
+	inboundTag  string
+	source      xnet.Destination
+	local       xnet.Destination
+	target      xnet.Destination
+	routeTarget xnet.Destination
+	protocol    string
+}
+
 type trackedConnection struct {
 	id          string
 	inbound     string
@@ -60,6 +69,10 @@ type trackedConnection struct {
 	domain        string
 	protocolName  string
 	rule          string
+	ruleResolved  bool
+	routerEpoch   uint64
+	routeSnapGen  uint64
+	routeSnap     routingSnapshot
 	outbound      string
 	outboundType  string
 	chain         []string
@@ -110,7 +123,69 @@ func (c *trackedConnection) forceClose() bool {
 	return wasActive
 }
 
-func (c *trackedConnection) snapshot(now time.Time) connectionDTO {
+func (c *trackedConnection) resolveRuleLazily(xrayRouter *router.Router, currentEpoch uint64) {
+	if xrayRouter == nil {
+		return
+	}
+
+	c.mu.Lock()
+	if c.ruleResolved {
+		c.mu.Unlock()
+		return
+	}
+	if c.routerEpoch != currentEpoch {
+		c.ruleResolved = true
+		c.mu.Unlock()
+		return
+	}
+	snap := c.routeSnap
+	snapGen := c.routeSnapGen
+	c.mu.Unlock()
+
+	if !snap.target.IsValid() && !snap.routeTarget.IsValid() {
+		c.mu.Lock()
+		if c.routeSnapGen == snapGen {
+			c.ruleResolved = true
+		}
+		c.mu.Unlock()
+		return
+	}
+
+	rc := &routing_session.Context{
+		Ctx: context.Background(),
+		Inbound: &session.Inbound{
+			Tag:    snap.inboundTag,
+			Source: snap.source,
+			Local:  snap.local,
+		},
+		Outbound: &session.Outbound{
+			Target:      snap.target,
+			RouteTarget: snap.routeTarget,
+		},
+		Content: &session.Content{
+			Protocol:       snap.protocol,
+			SkipDNSResolve: true,
+		},
+	}
+
+	var ruleTag string
+	if r, err := xrayRouter.PickRoute(rc); err == nil && r != nil {
+		ruleTag = r.GetRuleTag()
+	}
+
+	c.mu.Lock()
+	if c.routerEpoch == currentEpoch && c.routeSnapGen == snapGen {
+		if ruleTag != "" {
+			c.rule = ruleTag
+		}
+		c.ruleResolved = true
+	}
+	c.mu.Unlock()
+}
+
+func (c *trackedConnection) snapshot(now time.Time, xrayRouter *router.Router, currentEpoch uint64) connectionDTO {
+	c.resolveRuleLazily(xrayRouter, currentEpoch)
+
 	upTotal := c.uplinkBytes.Load()
 	downTotal := c.downlinkBytes.Load()
 
@@ -175,12 +250,28 @@ type connectionTable struct {
 	nextID        atomic.Uint64
 	totalUplink   atomic.Int64
 	totalDownlink atomic.Int64
+	xrayRouter    atomic.Pointer[router.Router]
+	routerEpoch   atomic.Uint64
 }
 
 func newConnectionTable() *connectionTable {
-	return &connectionTable{
+	t := &connectionTable{
 		entries: make(map[string]*trackedConnection),
 	}
+	t.routerEpoch.Store(1)
+	return t
+}
+
+func (t *connectionTable) setRouter(r *router.Router) {
+	t.xrayRouter.Store(r)
+}
+
+func (t *connectionTable) bumpRouterEpoch() uint64 {
+	return t.routerEpoch.Add(1)
+}
+
+func (t *connectionTable) currentRouterEpoch() uint64 {
+	return t.routerEpoch.Load()
 }
 
 func (t *connectionTable) add(entry *trackedConnection) {
@@ -227,6 +318,8 @@ func (t *connectionTable) pruneLocked(nowMs int64) {
 func (t *connectionTable) snapshot() ([]connectionDTO, int) {
 	now := time.Now()
 	nowMs := now.UnixMilli()
+	xrayRouter := t.xrayRouter.Load()
+	currentEpoch := t.routerEpoch.Load()
 
 	t.mu.Lock()
 	t.pruneLocked(nowMs)
@@ -239,7 +332,7 @@ func (t *connectionTable) snapshot() ([]connectionDTO, int) {
 	out := make([]connectionDTO, 0, len(list))
 	activeCount := 0
 	for _, entry := range list {
-		dto := entry.snapshot(now)
+		dto := entry.snapshot(now, xrayRouter, currentEpoch)
 		if dto.ClosedAtMs == 0 {
 			activeCount++
 		}
@@ -303,11 +396,12 @@ func (t *connectionTable) totals() (uplink int64, downlink int64) {
 // trackingDispatcher wraps Xray's DefaultDispatcher to:
 //  1. Disable content sniffing on UDP/TCP port 53 (DNS) and 123 (NTP) for 0ms DNS latency.
 //  2. Track active/closed tunnel connections with atomic byte counters and per-flow cancel().
+//  3. Observe port-53 DNS queries/responses into dnsQueryBuffer with zero non-DNS overhead.
 type trackingDispatcher struct {
 	inner        routing.Dispatcher
 	table        *connectionTable
-	xrayRouter   *router.Router
 	outboundMeta map[string]outboundMeta
+	dnsBuf       *dnsQueryBuffer
 }
 
 func newTrackingDispatcher(
@@ -316,6 +410,9 @@ func newTrackingDispatcher(
 	xrayRouter *router.Router,
 	meta map[string]outboundMeta,
 ) *trackingDispatcher {
+	if table != nil && xrayRouter != nil {
+		table.setRouter(xrayRouter)
+	}
 	metaCopy := make(map[string]outboundMeta, len(meta))
 	for k, v := range meta {
 		metaCopy[k] = v
@@ -323,8 +420,8 @@ func newTrackingDispatcher(
 	return &trackingDispatcher{
 		inner:        inner,
 		table:        table,
-		xrayRouter:   xrayRouter,
 		outboundMeta: metaCopy,
+		dnsBuf:       globalDNSQueryBuffer,
 	}
 }
 
@@ -353,8 +450,11 @@ func (d *trackingDispatcher) newEntry(ctx context.Context, dest xnet.Destination
 	inb := session.InboundFromContext(ctx)
 	inboundTag := ""
 	source := ""
+	var srcDest, localDest xnet.Destination
 	if inb != nil {
 		inboundTag = inb.Tag
+		srcDest = inb.Source
+		localDest = inb.Local
 		if inb.Source.IsValid() {
 			source = inb.Source.NetAddr()
 		}
@@ -377,7 +477,14 @@ func (d *trackingDispatcher) newEntry(ctx context.Context, dest xnet.Destination
 		destination: dest.NetAddr(),
 		domain:      domain,
 		createdAtMs: time.Now().UnixMilli(),
-		cancel:      cancel,
+		routerEpoch: d.table.currentRouterEpoch(),
+		routeSnap: routingSnapshot{
+			inboundTag: inboundTag,
+			source:     srcDest,
+			local:      localDest,
+			target:     dest,
+		},
+		cancel: cancel,
 	}
 }
 
@@ -400,15 +507,18 @@ func (d *trackingDispatcher) buildChain(tag string) []string {
 	return chain
 }
 
-func (d *trackingDispatcher) syncEntryMetadata(entry *trackedConnection, flowCtx context.Context, ob *session.Outbound, content *session.Content) {
+func (d *trackingDispatcher) syncEntryMetadata(entry *trackedConnection, ob *session.Outbound, content *session.Content) {
 	if entry == nil {
 		return
 	}
-	var domain, protoName, outTag, outType, ruleTag string
+	var domain, protoName, outTag, outType string
 	var chain []string
+	var targetDest, routeTargetDest xnet.Destination
 
 	if ob != nil {
 		outTag = ob.Tag
+		targetDest = ob.Target
+		routeTargetDest = ob.RouteTarget
 		if ob.RouteTarget.IsValid() && ob.RouteTarget.Address.Family().IsDomain() {
 			domain = ob.RouteTarget.Address.Domain()
 		} else if ob.Target.IsValid() && ob.Target.Address.Family().IsDomain() {
@@ -424,33 +534,35 @@ func (d *trackingDispatcher) syncEntryMetadata(entry *trackedConnection, flowCtx
 		}
 		chain = d.buildChain(outTag)
 	}
-	if d.xrayRouter != nil {
-		if r, err := d.xrayRouter.PickRoute(routing_session.AsRoutingContext(flowCtx)); err == nil && r != nil {
-			ruleTag = r.GetRuleTag()
-			if outTag == "" {
-				outTag = r.GetOutboundTag()
-				if meta, ok := d.outboundMeta[outTag]; ok {
-					outType = meta.protocol
-				}
-				chain = d.buildChain(outTag)
-			}
-		}
-	}
 
 	entry.mu.Lock()
+	snapChanged := false
+	if targetDest.IsValid() {
+		entry.routeSnap.target = targetDest
+		snapChanged = true
+	}
+	if routeTargetDest.IsValid() {
+		entry.routeSnap.routeTarget = routeTargetDest
+		snapChanged = true
+	}
 	if domain != "" {
 		entry.domain = domain
 	}
 	if protoName != "" {
 		entry.protocolName = protoName
+		if entry.routeSnap.protocol != protoName {
+			entry.routeSnap.protocol = protoName
+			snapChanged = true
+		}
+	}
+	if snapChanged {
+		entry.routeSnapGen++
+		entry.ruleResolved = false
 	}
 	if outTag != "" {
 		entry.outbound = outTag
 		entry.outboundType = outType
 		entry.chain = chain
-	}
-	if ruleTag != "" {
-		entry.rule = ruleTag
 	}
 	entry.mu.Unlock()
 }
@@ -488,21 +600,36 @@ func (d *trackingDispatcher) Dispatch(ctx context.Context, dest xnet.Destination
 		return nil, err
 	}
 
+	var dnsInsp *dnsFlowInspector
+	var onUpPayload, onDownPayload func(buf.MultiBuffer)
+	if dest.Port == 53 {
+		dnsInsp = newDNSFlowInspector(d.dnsBuf, dest, entry)
+		onUpPayload = dnsInsp.observeQuery
+		onDownPayload = dnsInsp.observeResponse
+	}
+
 	var syncOnce sync.Once
 	onDownlinkActivity := func() {
 		syncOnce.Do(func() {
-			d.syncEntryMetadata(entry, flowCtx, ob, content)
+			d.syncEntryMetadata(entry, ob, content)
 		})
+	}
+	onCloseFlow := func() {
+		if dnsInsp != nil {
+			dnsInsp.finish(nil)
+		}
+		entry.markClosed()
 	}
 
 	// For Dispatch(), returned inboundLink.Writer is uplink (client->outbound)
 	// and inboundLink.Reader is downlink (outbound->client).
 	upWriter := &countingWriter{
-		inner:   link.Writer,
-		entry:   entry,
-		table:   d.table,
-		isUp:    true,
-		onClose: entry.markClosed,
+		inner:     link.Writer,
+		entry:     entry,
+		table:     d.table,
+		isUp:      true,
+		onPayload: onUpPayload,
+		onClose:   onCloseFlow,
 	}
 	downReader := &countingReader{
 		inner:      link.Reader,
@@ -510,7 +637,8 @@ func (d *trackingDispatcher) Dispatch(ctx context.Context, dest xnet.Destination
 		table:      d.table,
 		isUp:       false,
 		onActivity: onDownlinkActivity,
-		onEOF:      entry.markClosed,
+		onPayload:  onDownPayload,
+		onEOF:      onCloseFlow,
 	}
 
 	entry.mu.Lock()
@@ -521,9 +649,7 @@ func (d *trackingDispatcher) Dispatch(ctx context.Context, dest xnet.Destination
 	entry.mu.Unlock()
 
 	d.table.add(entry)
-	context.AfterFunc(flowCtx, func() {
-		entry.markClosed()
-	})
+	context.AfterFunc(flowCtx, onCloseFlow)
 
 	return &buf.Link{
 		Reader: downReader,
@@ -544,20 +670,29 @@ func (d *trackingDispatcher) DispatchLink(ctx context.Context, dest xnet.Destina
 
 	entry := d.newEntry(flowCtx, dest, cancel)
 
+	var dnsInsp *dnsFlowInspector
+	var onUpPayload, onDownPayload func(buf.MultiBuffer)
+	if dest.Port == 53 {
+		dnsInsp = newDNSFlowInspector(d.dnsBuf, dest, entry)
+		onUpPayload = dnsInsp.observeQuery
+		onDownPayload = dnsInsp.observeResponse
+	}
+
 	var syncOnce sync.Once
 	onDownlinkActivity := func() {
 		syncOnce.Do(func() {
-			d.syncEntryMetadata(entry, flowCtx, ob, content)
+			d.syncEntryMetadata(entry, ob, content)
 		})
 	}
 
 	// For DispatchLink(), link.Reader is uplink (TUN->outbound) and
 	// link.Writer is downlink (outbound->TUN).
 	upReader := &countingReader{
-		inner: link.Reader,
-		entry: entry,
-		table: d.table,
-		isUp:  true,
+		inner:     link.Reader,
+		entry:     entry,
+		table:     d.table,
+		isUp:      true,
+		onPayload: onUpPayload,
 	}
 	downWriter := &countingWriter{
 		inner:      link.Writer,
@@ -565,6 +700,7 @@ func (d *trackingDispatcher) DispatchLink(ctx context.Context, dest xnet.Destina
 		table:      d.table,
 		isUp:       false,
 		onActivity: onDownlinkActivity,
+		onPayload:  onDownPayload,
 	}
 
 	entry.mu.Lock()
@@ -582,7 +718,14 @@ func (d *trackingDispatcher) DispatchLink(ctx context.Context, dest xnet.Destina
 
 	err := d.inner.DispatchLink(flowCtx, dest, wrappedLink)
 	// DispatchLink has completed, so DefaultDispatcher will no longer mutate ob/content.
-	d.syncEntryMetadata(entry, flowCtx, ob, content)
+	// Guard with syncOnce so flows that already synced on first downlink avoid duplicate work,
+	// while zero-downlink / blocked flows still capture outbound metadata once.
+	syncOnce.Do(func() {
+		d.syncEntryMetadata(entry, ob, content)
+	})
+	if dnsInsp != nil {
+		dnsInsp.finish(err)
+	}
 	entry.markClosed()
 	return err
 }
@@ -593,6 +736,7 @@ type countingReader struct {
 	table      *connectionTable
 	isUp       bool
 	onActivity func()
+	onPayload  func(buf.MultiBuffer)
 	onEOF      func()
 
 	fallbackMu sync.Mutex
@@ -602,6 +746,9 @@ type countingReader struct {
 func (r *countingReader) record(mb buf.MultiBuffer) {
 	if r.onActivity != nil {
 		r.onActivity()
+	}
+	if r.onPayload != nil {
+		r.onPayload(mb)
 	}
 	n := int64(mb.Len())
 	if n <= 0 {
@@ -662,12 +809,16 @@ type countingWriter struct {
 	table      *connectionTable
 	isUp       bool
 	onActivity func()
+	onPayload  func(buf.MultiBuffer)
 	onClose    func()
 }
 
 func (w *countingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	if w.onActivity != nil {
 		w.onActivity()
+	}
+	if w.onPayload != nil && !mb.IsEmpty() {
+		w.onPayload(mb)
 	}
 	n := int64(mb.Len())
 	err := w.inner.WriteMultiBuffer(mb)

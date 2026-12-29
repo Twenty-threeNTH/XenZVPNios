@@ -8,7 +8,13 @@ final class StoreKitManager: ObservableObject {
         "com.xenzvpn.ios.pro.yearly",
     ]
 
+#if APP_STORE
+    static let proUnlockedByDefault = false
+#elseif PRO_UNLOCKED_BY_DEFAULT || DEBUG
     static let proUnlockedByDefault = true
+#else
+    static let proUnlockedByDefault = false
+#endif
 
     @Published private(set) var products: [Product] = []
     @Published private(set) var isPro = StoreKitManager.proUnlockedByDefault
@@ -22,7 +28,7 @@ final class StoreKitManager: ObservableObject {
         return isPro ? "Active Subscription" : "Free"
     }
 
-    private var updatesTask: Task<Void, Never>?
+    nonisolated(unsafe) private var updatesTask: Task<Void, Never>?
 
     init() {
         guard !Self.proUnlockedByDefault else { return }

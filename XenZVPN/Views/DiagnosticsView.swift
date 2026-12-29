@@ -1,14 +1,18 @@
-import LibXray
-import Network
+@preconcurrency import LibXray
+@preconcurrency import Network
+import os
 import SwiftUI
 import UIKit
 import XenZCore
 
 struct DiagnosticsView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var commandClient: TunnelCommandClient
+
+    @StateObject private var diagnosticsService = NetworkDiagnosticsService()
 
     @State private var actionFeedback: String?
     @State private var crashLogTail: String?
@@ -20,6 +24,7 @@ struct DiagnosticsView: View {
     @State private var hardware = DeviceHardwareInfo.current()
     @State private var networkHardwareText = "Checking…"
     @State private var networkIsCellular = false
+    @State private var diagnosticBundleURL: URL?
 
     private let store = SharedContainerStore.shared
     private var profile: ProvisioningProfileInfo { store.provisioningProfile }
@@ -28,6 +33,7 @@ struct DiagnosticsView: View {
         NavigationStack {
             List {
                 activeServerSection
+                diagnosticBundleSection
                 appAndExtensionSection
                 signingSection
                 storageAndIPCSection
@@ -46,17 +52,20 @@ struct DiagnosticsView: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
-                        UIPasteboard.general.string = buildDiagnosticReport()
-                        subscriptionService.showToast("Diagnostic report copied")
+                        ClipboardPrivacyHelper.copySensitive(buildDiagnosticReport())
+                        HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                        subscriptionService.showToast("Diagnostic report copied (local-only, 60s)")
                     } label: {
                         Image(systemName: "doc.on.doc")
                     }
+                    .accessibilityLabel("Copy Redacted Diagnostic Report")
                 }
             }
             .onAppear {
                 crashLogTail = store.loadCrashReportTail()
                 hardware = DeviceHardwareInfo.current()
                 refreshNetworkHardware()
+                refreshDiagnosticBundle()
             }
             .sheet(isPresented: $showNetworkTools) {
                 NetworkToolsView()
@@ -76,7 +85,7 @@ struct DiagnosticsView: View {
     private var activeServerSection: some View {
         Section("Active Server & Connectivity") {
             if let node = subscriptionService.activeNode {
-                diagRow("Node", node.name)
+                diagRow("Node", node.displayName)
                 diagRow("Endpoint", "\(node.protocol.shortTag) • \(node.endpointDescription)")
                 if let embeddedIP = XrayConfigGenerator.extractEmbeddedIP(from: node.server) {
                     diagRow("Embedded IP", embeddedIP)
@@ -88,6 +97,11 @@ struct DiagnosticsView: View {
                 if let sni = node.tls?.serverName, !sni.isEmpty {
                     diagRow("SNI", sni)
                 }
+                if let badge = node.securityWarningBadge {
+                    Label("Security Notice: \(badge)", systemImage: "exclamationmark.shield.fill")
+                        .font(.caption)
+                        .foregroundStyle(XenZTheme.amber)
+                }
                 if let compatWarning = node.xrayCompatibilityWarning {
                     Label(compatWarning, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
@@ -98,8 +112,8 @@ struct DiagnosticsView: View {
                     testActiveServer(node)
                 } label: {
                     HStack {
-                        Label("Test Active Server (DNS + RTT)", systemImage: "antenna.radiowaves.left.and.right")
-                            .foregroundStyle(XenZTheme.cyan)
+                        Label("Test Active Server (Fresh Probe)", systemImage: "antenna.radiowaves.left.and.right")
+                            .foregroundStyle(accent)
                         Spacer()
                         if isTestingServer {
                             ProgressView()
@@ -117,15 +131,62 @@ struct DiagnosticsView: View {
             } else {
                 Text("No active server selected. Import a subscription or add a server first.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
 
             Button {
                 showNetworkTools = true
             } label: {
-                Label("Network Quality (RPM) & Leak Test", systemImage: "gauge.with.dots.needle.67percent")
+                Label("Network Quality, Unlock & MTU Tools", systemImage: "gauge.with.dots.needle.67percent")
                     .foregroundStyle(XenZTheme.emerald)
             }
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var diagnosticBundleSection: some View {
+        Section {
+            if let bundleURL = diagnosticBundleURL {
+                ShareLink(
+                    item: bundleURL,
+                    subject: Text("XenZVPN Diagnostic Bundle"),
+                    message: Text("Redacted XenZVPN diagnostics (UUIDs, passwords, keys, and tokens automatically stripped).")
+                ) {
+                    HStack {
+                        Label("Export Diagnostic Bundle", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(accent)
+                        Spacer()
+                        Text("Redacted")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(XenZTheme.emerald)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(XenZTheme.emerald.opacity(0.14), in: Capsule())
+                    }
+                }
+            } else {
+                Button {
+                    refreshDiagnosticBundle()
+                } label: {
+                    Label("Prepare Diagnostic Bundle", systemImage: "doc.badge.gearshape")
+                        .foregroundStyle(accent)
+                }
+            }
+
+            Button {
+                refreshDiagnosticBundle()
+                HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                subscriptionService.showToast("Diagnostic bundle refreshed")
+            } label: {
+                Label("Refresh Bundle Snapshot", systemImage: "arrow.clockwise")
+                    .font(.caption)
+                    .foregroundStyle(XenZTheme.textSecondary)
+            }
+        } header: {
+            Text("Support Bundle")
+        } footer: {
+            Text("Packages redacted active config, recent logs, crash report, device hardware info, and probe results with all secrets automatically stripped.")
         }
         .listRowBackground(XenZTheme.card)
     }
@@ -141,6 +202,10 @@ struct DiagnosticsView: View {
         let isInActiveSub = subscriptionService.activeSubscription?.nodes.contains(where: { $0.id == node.id }) == true
         let useRawConfig = subscriptionService.activeSubscription?.useRawConfig == true
         let nodeTag = subscriptionService.activeOutboundTagMap[node.id]
+        let allNodesSnapshot = subscriptionService.allNodes
+        let settingsSnapshot = subscriptionService.settings
+        let testURL = XrayConfigGenerator.validatedHTTPURL(settingsSnapshot.urlTestURL)
+
         Task {
             var lines: [String] = []
             var anySuccess = false
@@ -176,9 +241,29 @@ struct DiagnosticsView: View {
                             )
                         }
                     case .silentUDP:
-                        lines.append("\(node.protocol.displayName) uses silent UDP handshake — use in-tunnel URLTest when connected")
-                        if !isConnected {
-                            anySuccess = true
+                        // Real ephemeral Xray outbound probe (never fake DNS-only success for WARP+/WireGuard).
+                        if !isConnected || !isInActiveSub || useRawConfig {
+                            let probe = await LatencyTester.measureSilentUDP(
+                                node: node,
+                                allNodes: allNodesSnapshot,
+                                settings: settingsSnapshot,
+                                timeoutMs: 6000
+                            )
+                            if let ms = probe.latencyMs, ms > 0 {
+                                let warpNote: String = {
+                                    guard let status = probe.warpStatus?.lowercased(), !status.isEmpty else { return "" }
+                                    if status == "plus" { return " (WARP+ Active)" }
+                                    if status == "on" { return " (WARP Active)" }
+                                    return " (warp=\(status))"
+                                }()
+                                lines.append("\(node.protocol.displayName) tunnel probe -> \(ms) ms\(warpNote)")
+                                anySuccess = true
+                            } else {
+                                let reason = probe.error?.isEmpty == false ? probe.error! : "handshake/probe timeout"
+                                lines.append("\(node.protocol.displayName) tunnel probe -> failed (\(reason))")
+                            }
+                        } else {
+                            lines.append("\(node.protocol.displayName) uses silent UDP — verifying via fresh in-tunnel URLTest")
                         }
                     }
                 } else {
@@ -187,24 +272,23 @@ struct DiagnosticsView: View {
             }
 
             if isConnected && isInActiveSub && !useRawConfig, let tag = nodeTag {
-                var live = commandClient.groupItemDelays[tag]
-                if live == nil || live == 0 {
-                    let delays = await commandClient.runURLTest(groupTag: "auto")
-                    live = delays[tag]
-                }
+                // Always force a fresh URLTest probe, ignoring any stale cached `-1` delay.
+                let delays = await commandClient.runURLTest(groupTag: "auto", url: testURL, tags: [tag])
+                let live = delays[tag]
                 if let live, live > 0, live <= TunnelCommandClient.maxValidDelayMs {
-                    lines.append("In-tunnel URLTest -> \(live) ms")
+                    lines.append("In-tunnel URLTest (fresh) -> \(live) ms")
                     anySuccess = true
                 } else if let live, live < 0 {
-                    lines.append("In-tunnel URLTest -> timeout/failed")
+                    lines.append("In-tunnel URLTest (fresh) -> timeout/failed")
                 } else {
-                    lines.append("In-tunnel URLTest -> unavailable")
+                    lines.append("In-tunnel URLTest (fresh) -> unavailable")
                 }
             }
 
             serverCheckResult = lines.joined(separator: "\n")
             serverCheckOK = anySuccess
             isTestingServer = false
+            refreshDiagnosticBundle()
         }
     }
 
@@ -253,7 +337,7 @@ struct DiagnosticsView: View {
                 statusRow("Provisioning Profile", ok: true, okText: "None (TrollStore / ldid)", failText: "None")
                 Text("No embedded.mobileprovision found. Expected for TrollStore installs with ldid entitlements; required when re-signed via ESign/Sideloadly/Xcode.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
         }
         .listRowBackground(XenZTheme.card)
@@ -294,7 +378,7 @@ struct DiagnosticsView: View {
                 }
             } label: {
                 Label("Install / Repair VPN Profile", systemImage: "wrench.and.screwdriver.fill")
-                    .foregroundStyle(XenZTheme.cyan)
+                    .foregroundStyle(accent)
             }
 
             if vpnManager.hasInstalledProfile {
@@ -320,7 +404,7 @@ struct DiagnosticsView: View {
             case .nominal: return XenZTheme.emerald
             case .fair: return XenZTheme.amber
             case .serious, .critical: return XenZTheme.rose
-            @unknown default: return .secondary
+            @unknown default: return XenZTheme.textSecondary
             }
         }()
 
@@ -335,6 +419,7 @@ struct DiagnosticsView: View {
             HStack {
                 Text("Thermal State")
                     .font(.subheadline)
+                    .foregroundStyle(XenZTheme.textPrimary)
                 Spacer()
                 Text(hardware.thermalLabel)
                     .font(.caption.weight(.semibold))
@@ -358,6 +443,7 @@ struct DiagnosticsView: View {
                     s.liveActivityEnabled = rec.liveActivityEnabled
                 }
                 actionFeedback = rec.summary
+                HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
                 subscriptionService.showToast(rec.summary)
                 if vpnManager.isConnected {
                     Task {
@@ -386,13 +472,13 @@ struct DiagnosticsView: View {
                         .foregroundStyle(XenZTheme.rose)
                     Text(lastErr)
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.9))
+                        .foregroundStyle(XenZTheme.textPrimary.opacity(0.9))
                         .textSelection(.enabled)
                 }
             } else {
                 Text("No disconnect errors recorded.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
 
             if let crashLogTail {
@@ -402,7 +488,7 @@ struct DiagnosticsView: View {
                         .foregroundStyle(XenZTheme.amber)
                     Text(crashLogTail)
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .foregroundStyle(XenZTheme.textPrimary.opacity(0.85))
                         .textSelection(.enabled)
                 }
             }
@@ -414,10 +500,11 @@ struct DiagnosticsView: View {
         HStack(alignment: .top) {
             Text(title)
                 .font(.subheadline)
+                .foregroundStyle(XenZTheme.textPrimary)
             Spacer(minLength: 12)
             Text(value)
                 .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
                 .multilineTextAlignment(.trailing)
                 .textSelection(.enabled)
         }
@@ -427,6 +514,7 @@ struct DiagnosticsView: View {
         HStack {
             Text(title)
                 .font(.subheadline)
+                .foregroundStyle(XenZTheme.textPrimary)
             Spacer()
             HStack(spacing: 4) {
                 Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -439,74 +527,96 @@ struct DiagnosticsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
     }
 
     private var buildNumber: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "17"
     }
 
     private final class NetworkHardwareProbeState: @unchecked Sendable {
-        private let lock = NSLock()
-        private var handled = false
+        private let continuationLock: OSAllocatedUnfairLock<CheckedContinuation<(text: String, isCellular: Bool), Never>?>
         private let monitor: NWPathMonitor
-        private let onFinish: @Sendable (String, Bool) -> Void
 
-        init(monitor: NWPathMonitor, onFinish: @escaping @Sendable (String, Bool) -> Void) {
+        init(
+            monitor: NWPathMonitor,
+            continuation: CheckedContinuation<(text: String, isCellular: Bool), Never>
+        ) {
             self.monitor = monitor
-            self.onFinish = onFinish
+            self.continuationLock = OSAllocatedUnfairLock(initialState: continuation)
         }
 
         func finish(text: String, isCellular: Bool) {
-            lock.lock()
-            guard !handled else {
-                lock.unlock()
-                return
+            let pending = continuationLock.withLock { slot -> CheckedContinuation<(text: String, isCellular: Bool), Never>? in
+                let value = slot
+                slot = nil
+                return value
             }
-            handled = true
-            lock.unlock()
+            guard let pending else { return }
             monitor.pathUpdateHandler = nil
             monitor.cancel()
-            onFinish(text, isCellular)
+            pending.resume(returning: (text, isCellular))
         }
     }
 
     private func refreshNetworkHardware() {
-        let monitor = NWPathMonitor()
-        let queue = DispatchQueue(label: "com.xenzvpn.ios.diag.net", qos: .utility)
-        let state = NetworkHardwareProbeState(monitor: monitor) { text, isCellular in
-            Task { @MainActor in
-                networkHardwareText = text
-                networkIsCellular = isCellular
-            }
+        Task {
+            let result = await Self.probeNetworkPath()
+            networkHardwareText = result.text
+            networkIsCellular = result.isCellular
         }
+    }
 
-        monitor.pathUpdateHandler = { path in
-            let iface: String
-            let cellular = path.usesInterfaceType(.cellular)
-            if path.usesInterfaceType(.wifi) {
-                iface = "Wi-Fi"
-            } else if cellular {
-                iface = "Cellular"
-            } else if path.usesInterfaceType(.wiredEthernet) {
-                iface = "Ethernet"
-            } else if path.status == .satisfied {
-                iface = "Other"
-            } else {
-                iface = "Offline"
+    private nonisolated static func probeNetworkPath() async -> (text: String, isCellular: Bool) {
+        await withCheckedContinuation { continuation in
+            let monitor = NWPathMonitor()
+            let queue = DispatchQueue(label: "com.xenzvpn.ios.diag.net", qos: .utility)
+            let state = NetworkHardwareProbeState(monitor: monitor, continuation: continuation)
+
+            monitor.pathUpdateHandler = { path in
+                let iface: String
+                let cellular = path.usesInterfaceType(.cellular)
+                if path.usesInterfaceType(.wifi) {
+                    iface = "Wi-Fi"
+                } else if cellular {
+                    iface = "Cellular"
+                } else if path.usesInterfaceType(.wiredEthernet) {
+                    iface = "Ethernet"
+                } else if path.status == .satisfied {
+                    iface = "Other"
+                } else {
+                    iface = "Offline"
+                }
+                var flags: [String] = []
+                if path.supportsIPv4 { flags.append("IPv4") }
+                if path.supportsIPv6 { flags.append("IPv6") }
+                if path.isConstrained { flags.append("Low Data") }
+                if path.isExpensive && !cellular { flags.append("Expensive") }
+                let summary = flags.isEmpty ? iface : "\(iface) (\(flags.joined(separator: ", ")))"
+                state.finish(text: summary, isCellular: cellular)
             }
-            var flags: [String] = []
-            if path.supportsIPv4 { flags.append("IPv4") }
-            if path.supportsIPv6 { flags.append("IPv6") }
-            if path.isConstrained { flags.append("Low Data") }
-            if path.isExpensive && !cellular { flags.append("Expensive") }
-            let summary = flags.isEmpty ? iface : "\(iface) (\(flags.joined(separator: ", ")))"
-            state.finish(text: summary, isCellular: cellular)
+            monitor.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 2.5) {
+                state.finish(text: "Unavailable", isCellular: false)
+            }
         }
-        monitor.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + 2.5) {
-            state.finish(text: "Unavailable", isCellular: false)
-        }
+    }
+
+    private func refreshDiagnosticBundle() {
+        let previewConfig = vpnManager.previewConfig(
+            nodes: subscriptionService.activeNodesForConfig,
+            activeNodeID: subscriptionService.activeNodeID,
+            activeSubscription: subscriptionService.activeSubscription,
+            settings: subscriptionService.settings
+        )
+        diagnosticBundleURL = diagnosticsService.buildRedactedDiagnosticBundle(
+            activeConfigJSON: previewConfig,
+            logs: commandClient.logStore.logs,
+            vpnStatus: vpnManager.statusText,
+            activeServer: subscriptionService.activeNode?.displayName,
+            routingMode: subscriptionService.settings.routingMode.rawValue,
+            additionalNotes: serverCheckResult
+        )
     }
 
     private func buildDiagnosticReport() -> String {
@@ -557,10 +667,11 @@ private struct DiagnosticsTelemetryRows: View {
             HStack(alignment: .top) {
                 Text("Go Goroutines")
                     .font(.subheadline)
+                    .foregroundStyle(XenZTheme.textPrimary)
                 Spacer(minLength: 12)
                 Text("\(telemetryStore.goroutines)")
                     .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
                     .multilineTextAlignment(.trailing)
                     .textSelection(.enabled)
             }
@@ -570,6 +681,7 @@ private struct DiagnosticsTelemetryRows: View {
             HStack {
                 Text("Tunnel Memory (50 MB Cap)")
                     .font(.subheadline)
+                    .foregroundStyle(XenZTheme.textPrimary)
                 Spacer()
                 Text(
                     usedBytes > 0
@@ -577,7 +689,7 @@ private struct DiagnosticsTelemetryRows: View {
                         : "Idle"
                 )
                 .font(.caption.monospaced())
-                .foregroundStyle(usedBytes > 0 ? gaugeColor : .secondary)
+                .foregroundStyle(usedBytes > 0 ? gaugeColor : XenZTheme.textSecondary)
             }
             if usedBytes > 0 {
                 ProgressView(value: usageRatio)

@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,10 +16,13 @@ import (
 	"time"
 
 	"github.com/pion/stun/v3"
+	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/buf"
 	commonlog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/infra/conf"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestVersionAndGoVersion(t *testing.T) {
@@ -123,6 +127,12 @@ func TestLogRingBufferAndClassification(t *testing.T) {
 	delta, deltaLast := rb.Since(68)
 	if deltaLast != 70 || len(delta) != 2 || delta[0].Seq != 69 || delta[1].Seq != 70 {
 		t.Fatalf("unexpected delta since=68: %+v (last=%d)", delta, deltaLast)
+	}
+
+	// Simulate extension restart where client holds a stale cursor (since > lastSeq).
+	restarted, restartLast := rb.Since(999)
+	if restartLast != 70 || len(restarted) != 50 || restarted[0].Seq != 21 || restarted[49].Seq != 70 {
+		t.Fatalf("expected restart cursor reset to return all 50 buffered entries, got len=%d last=%d", len(restarted), restartLast)
 	}
 
 	rb.Clear()
@@ -384,6 +394,7 @@ func TestEngineLifecycleIPCUnixAndLoopbackAuth(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	sockPath := filepath.Join(sockDir, "c.sock")
 
+	const unixSecret = "unix-ipc-secret-0123456789abcdef0123456789abcdef"
 	opts := &SetupOptions{
 		BasePath:          tmpDir,
 		WorkingPath:       filepath.Join(tmpDir, "working"),
@@ -397,6 +408,14 @@ func TestEngineLifecycleIPCUnixAndLoopbackAuth(t *testing.T) {
 		GCPercent:         50,
 		CrashReportSource: "test",
 	}
+	if err := Setup(opts); err != nil {
+		t.Fatalf("Setup(unix empty secret): %v", err)
+	}
+	if err := StartIPCServer(); err == nil {
+		t.Fatalf("StartIPCServer(unix) with empty ipcSecret expected error, got nil")
+	}
+
+	opts.IPCSecret = unixSecret
 	if err := Setup(opts); err != nil {
 		t.Fatalf("Setup(unix): %v", err)
 	}
@@ -412,6 +431,25 @@ func TestEngineLifecycleIPCUnixAndLoopbackAuth(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("unix socket mode = %o, want 0600", fi.Mode().Perm())
+	}
+
+	// Verify Unix domain socket enforces Bearer authentication.
+	unixRawClient := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	respUnixNoAuth, err := unixRawClient.Get("http://unix/v1/status")
+	if err != nil {
+		t.Fatalf("Unix GET without auth: %v", err)
+	}
+	_ = respUnixNoAuth.Body.Close()
+	if respUnixNoAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("Unix status without auth = %d, want 401", respUnixNoAuth.StatusCode)
 	}
 
 	// Start Xray engine without TUN (tunFD = -1).
@@ -564,7 +602,51 @@ func TestEngineLifecycleIPCUnixAndLoopbackAuth(t *testing.T) {
 		t.Fatalf("unexpected in-tunnel STUN response: %+v", stunResp)
 	}
 
-	// 8. Switch IPC to loopback TCP with Bearer auth and verify constant-time rejection.
+	// 7b. GET /v1/dns-queries + POST /v1/dns-queries/clear
+	globalDNSQueryBuffer.Clear()
+	globalDNSQueryBuffer.Append(dnsQueryRecord{
+		Domain:    "apple.com",
+		QType:     "A",
+		Action:    "resolved",
+		Resolver:  "172.19.0.2:53",
+		Outbound:  "dns-out",
+		Answer:    "17.253.144.10",
+		RCode:     "NOERROR",
+		LatencyMs: 9,
+	})
+	dnsBytes, err := IPCRequest("GET", "/v1/dns-queries?since=0", "")
+	if err != nil {
+		t.Fatalf("IPC GET /v1/dns-queries: %v", err)
+	}
+	var dnsResp struct {
+		Queries []dnsQueryRecord `json:"queries"`
+		LastSeq int64            `json:"lastSeq"`
+	}
+	if err := json.Unmarshal(dnsBytes, &dnsResp); err != nil {
+		t.Fatalf("unmarshal dns-queries: %v", err)
+	}
+	if len(dnsResp.Queries) != 1 || dnsResp.Queries[0].Domain != "apple.com" || dnsResp.Queries[0].Action != "resolved" || dnsResp.LastSeq < 1 {
+		t.Fatalf("unexpected /v1/dns-queries response: %+v", dnsResp)
+	}
+	if _, err := IPCRequest("POST", "/v1/dns-queries/clear", `{}`); err != nil {
+		t.Fatalf("IPC POST /v1/dns-queries/clear: %v", err)
+	}
+	dnsAfterClearBytes, err := IPCRequest("GET", "/v1/dns-queries?since=0", "")
+	if err != nil {
+		t.Fatalf("IPC GET /v1/dns-queries after clear: %v", err)
+	}
+	var dnsAfterClear struct {
+		Queries []dnsQueryRecord `json:"queries"`
+		LastSeq int64            `json:"lastSeq"`
+	}
+	if err := json.Unmarshal(dnsAfterClearBytes, &dnsAfterClear); err != nil {
+		t.Fatalf("unmarshal dns-queries after clear: %v", err)
+	}
+	if len(dnsAfterClear.Queries) != 0 || dnsAfterClear.LastSeq != dnsResp.LastSeq {
+		t.Fatalf("expected 0 queries and preserved monotonic lastSeq=%d after clear, got %+v", dnsResp.LastSeq, dnsAfterClear)
+	}
+
+	// 8. Switch IPC to loopback TCP with Bearer auth, Host validation, and 401 rate-limiting.
 	StopIPCServer()
 	freePort := pickFreeTCPPort(t)
 	const secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -581,8 +663,35 @@ func TestEngineLifecycleIPCUnixAndLoopbackAuth(t *testing.T) {
 	}
 	defer StopIPCServer()
 
-	// Unauthenticated request -> 401
 	rawClient := &http.Client{Timeout: 3 * time.Second}
+
+	// DNS-rebinding Host header probe -> 403 Forbidden (even with valid Bearer token).
+	rebindReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/v1/status", freePort), nil)
+	rebindReq.Host = fmt.Sprintf("evil.example:%d", freePort)
+	rebindReq.Header.Set("Authorization", "Bearer "+secret)
+	respRebind, err := rawClient.Do(rebindReq)
+	if err != nil {
+		t.Fatalf("GET rebinding host: %v", err)
+	}
+	_ = respRebind.Body.Close()
+	if respRebind.StatusCode != http.StatusForbidden {
+		t.Fatalf("status with rebinding Host = %d, want 403", respRebind.StatusCode)
+	}
+
+	// Valid localhost:<port> Host + valid Bearer -> 200 OK.
+	localhostReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/v1/status", freePort), nil)
+	localhostReq.Host = fmt.Sprintf("localhost:%d", freePort)
+	localhostReq.Header.Set("Authorization", "Bearer "+secret)
+	respLocalhost, err := rawClient.Do(localhostReq)
+	if err != nil {
+		t.Fatalf("GET localhost host: %v", err)
+	}
+	_ = respLocalhost.Body.Close()
+	if respLocalhost.StatusCode != http.StatusOK {
+		t.Fatalf("status with localhost Host = %d, want 200", respLocalhost.StatusCode)
+	}
+
+	// Unauthenticated request -> 401
 	respNoAuth, err := rawClient.Get(fmt.Sprintf("http://127.0.0.1:%d/v1/status", freePort))
 	if err != nil {
 		t.Fatalf("GET without auth: %v", err)
@@ -604,9 +713,36 @@ func TestEngineLifecycleIPCUnixAndLoopbackAuth(t *testing.T) {
 		t.Fatalf("status with wrong auth = %d, want 401", respBadAuth.StatusCode)
 	}
 
-	// Valid Bearer token via IPCRequest -> 200
+	// Valid Bearer token via IPCRequest -> 200 (resets consecutive 401 counter)
 	if _, err := IPCRequest("GET", "/v1/status", ""); err != nil {
 		t.Fatalf("IPCRequest with valid Bearer token failed: %v", err)
+	}
+
+	// 5 consecutive 401 failures within 30s -> 6th returns 429 Too Many Requests with Retry-After: 5.
+	for i := 1; i <= 5; i++ {
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/v1/status", freePort), nil)
+		req.Header.Set("Authorization", "Bearer bad-attempt")
+		resp, err := rawClient.Do(req)
+		if err != nil {
+			t.Fatalf("401 attempt %d: %v", i, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status = %d, want 401", i, resp.StatusCode)
+		}
+	}
+	rateLimitReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/v1/status", freePort), nil)
+	rateLimitReq.Header.Set("Authorization", "Bearer "+secret)
+	respLimited, err := rawClient.Do(rateLimitReq)
+	if err != nil {
+		t.Fatalf("rate-limited request: %v", err)
+	}
+	_ = respLimited.Body.Close()
+	if respLimited.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status after 5 consecutive 401s = %d, want 429", respLimited.StatusCode)
+	}
+	if got := respLimited.Header.Get("Retry-After"); got != "5" {
+		t.Fatalf("Retry-After header = %q, want %q", got, "5")
 	}
 
 	if err := ResetNetwork(); err != nil {
@@ -717,4 +853,442 @@ func pickFreeTCPPort(t *testing.T) int {
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
 	return port
+}
+
+func TestMemoryMetricsLockFreeAndScavengerThreshold(t *testing.T) {
+	snap := readMemoryMetrics()
+	if snap.inUseBytes == 0 {
+		t.Fatalf("expected non-zero inUseBytes from runtime/metrics, got 0")
+	}
+	if snap.physicalBytes == 0 {
+		t.Fatalf("expected non-zero physicalBytes from runtime/metrics, got 0")
+	}
+	if cur := currentMemoryBytes(); cur <= 0 {
+		t.Fatalf("currentMemoryBytes() = %d, want > 0", cur)
+	}
+
+	limit := uint64(30 * 1024 * 1024)
+	if shouldScavengeMemory(1*1024*1024, 20*1024*1024, limit) {
+		t.Fatalf("expected no scavenge below idle threshold and limit")
+	}
+	if !shouldScavengeMemory(idleHeapThresholdByte+1, 20*1024*1024, limit) {
+		t.Fatalf("expected scavenge when heapFreeBytes exceeds idleHeapThresholdByte")
+	}
+	if !shouldScavengeMemory(0, limit, limit) {
+		t.Fatalf("expected scavenge when physicalBytes >= limitBytes")
+	}
+}
+
+func TestGlobalModeRulePreservation(t *testing.T) {
+	preserved := []struct {
+		ruleTag     string
+		outboundTag string
+	}{
+		{"block-ipv6-leak", ""},
+		{"apple-ota-apns", "direct"},
+		{"apns-5223", "direct"},
+		{"apns-ports", "direct"},
+		{"apns-ip", "direct"},
+		{"adblock", "block"},
+		{"speedtest-allow", "direct"},
+		{"custom-block-1", ""},
+		{"service-ai-block", ""},
+		{"service-streaming-block", ""},
+		{"ruleset-0-block", ""},
+		{"dns-hijack", "dns-out"},
+		{"ntp-direct", "direct"},
+		{"block-quic", "block"},
+		{"any-custom-rule", "block"},
+	}
+	for _, tc := range preserved {
+		if !shouldPreserveRuleInGlobalMode(tc.ruleTag, tc.outboundTag) {
+			t.Errorf("shouldPreserveRuleInGlobalMode(%q, %q) = false, want true", tc.ruleTag, tc.outboundTag)
+		}
+	}
+
+	dropped := []struct {
+		ruleTag     string
+		outboundTag string
+	}{
+		{"geoip-cn", "direct"},
+		{"service-ai-direct", "direct"},
+		{"service-streaming-proxy", "proxy-0"},
+		{"ruleset-0-direct", "direct"},
+		{"default-proxy", "proxy-0"},
+		{"direct-all", "direct"},
+	}
+	for _, tc := range dropped {
+		if shouldPreserveRuleInGlobalMode(tc.ruleTag, tc.outboundTag) {
+			t.Errorf("shouldPreserveRuleInGlobalMode(%q, %q) = true, want false", tc.ruleTag, tc.outboundTag)
+		}
+	}
+}
+
+func TestLazyRuleTagMemoization(t *testing.T) {
+	rawRouter := `{
+		"domainStrategy": "AsIs",
+		"rules": [
+			{"domain": ["full:apple.com"], "ruleTag": "apple-ota-apns", "outboundTag": "direct"},
+			{"network": "tcp,udp", "ruleTag": "default-proxy", "outboundTag": "proxy-0"}
+		]
+	}`
+	var rc conf.RouterConfig
+	if err := json.Unmarshal([]byte(rawRouter), &rc); err != nil {
+		t.Fatalf("unmarshal RouterConfig: %v", err)
+	}
+	pbRouter, err := rc.Build()
+	if err != nil {
+		t.Fatalf("build RouterConfig: %v", err)
+	}
+	r := new(router.Router)
+	if err := r.Init(context.Background(), pbRouter, nil, nil, nil); err != nil {
+		t.Fatalf("router.Init: %v", err)
+	}
+
+	table := newConnectionTable()
+	table.setRouter(r)
+
+	entry := &trackedConnection{
+		id:          "lazy-1",
+		inbound:     "tun-in",
+		network:     "tcp",
+		destination: "apple.com:443",
+		domain:      "apple.com",
+		createdAtMs: time.Now().UnixMilli(),
+		routerEpoch: table.currentRouterEpoch(),
+		routeSnap: routingSnapshot{
+			inboundTag: "tun-in",
+			target:     xnet.TCPDestination(xnet.DomainAddress("apple.com"), 443),
+		},
+	}
+	table.add(entry)
+
+	// Before snapshot(), ruleTag is not yet resolved (zero hot-path PickRoute cost).
+	entry.mu.Lock()
+	if entry.ruleResolved || entry.rule != "" {
+		entry.mu.Unlock()
+		t.Fatalf("expected unresolved rule before snapshot(), got resolved=%v rule=%q", entry.ruleResolved, entry.rule)
+	}
+	entry.mu.Unlock()
+
+	conns, active := table.snapshot()
+	if active != 1 || len(conns) != 1 || conns[0].Rule != "apple-ota-apns" {
+		t.Fatalf("expected lazy ruleTag 'apple-ota-apns', got active=%d conns=%+v", active, conns)
+	}
+
+	entry.mu.Lock()
+	if !entry.ruleResolved {
+		entry.mu.Unlock()
+		t.Fatalf("expected ruleResolved=true after first snapshot()")
+	}
+	entry.mu.Unlock()
+
+	// Memoized: even after router is cleared, subsequent snapshot keeps memoized ruleTag.
+	table.setRouter(nil)
+	conns2, _ := table.snapshot()
+	if len(conns2) != 1 || conns2[0].Rule != "apple-ota-apns" {
+		t.Fatalf("expected memoized ruleTag to persist, got %+v", conns2)
+	}
+
+	// Stale router epoch marks ruleResolved without calling stale rules.
+	entryStale := &trackedConnection{
+		id:          "lazy-stale",
+		inbound:     "tun-in",
+		network:     "tcp",
+		destination: "apple.com:443",
+		createdAtMs: time.Now().UnixMilli(),
+		routerEpoch: table.currentRouterEpoch(),
+		routeSnap: routingSnapshot{
+			inboundTag: "tun-in",
+			target:     xnet.TCPDestination(xnet.DomainAddress("apple.com"), 443),
+		},
+	}
+	table.setRouter(r)
+	table.bumpRouterEpoch()
+	table.add(entryStale)
+	conns3, _ := table.snapshot()
+	for _, c := range conns3 {
+		if c.ID == "lazy-stale" && c.Rule != "" {
+			t.Fatalf("expected stale-epoch entry to skip mismatched router rule lookup, got %q", c.Rule)
+		}
+	}
+}
+
+func TestEphemeralTestNodeProbeAndWarpTrace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "cdn-cgi/trace") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("fl=123f\nh=1.1.1.1\nwarp=plus\nloc=SG\n"))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	cfg := `{
+		"log": {"loglevel": "error"},
+		"policy": {"levels": {"0": {"handshake": 5}}},
+		"inbounds": [{"tag": "should-be-stripped", "listen": "127.0.0.1", "port": 1, "protocol": "socks"}],
+		"outbounds": [
+			{"tag": "test-proxy", "protocol": "freedom", "settings": {}}
+		]
+	}`
+
+	raw204, err := TestNode(cfg, srv.URL+"/generate_204", 3000)
+	if err != nil {
+		t.Fatalf("TestNode(204): %v", err)
+	}
+	var res204 nodeTestResult
+	if err := json.Unmarshal(raw204, &res204); err != nil {
+		t.Fatalf("unmarshal 204 result: %v", err)
+	}
+	if res204.Error != "" || res204.StatusCode != http.StatusNoContent || res204.LatencyMs < 1 || res204.WarpStatus != "" {
+		t.Fatalf("unexpected 204 TestNode result: %+v", res204)
+	}
+
+	rawTrace, err := TestNode(cfg, srv.URL+"/cdn-cgi/trace", 3000)
+	if err != nil {
+		t.Fatalf("TestNode(trace): %v", err)
+	}
+	var resTrace nodeTestResult
+	if err := json.Unmarshal(rawTrace, &resTrace); err != nil {
+		t.Fatalf("unmarshal trace result: %v", err)
+	}
+	if resTrace.Error != "" || resTrace.StatusCode != http.StatusOK || resTrace.LatencyMs < 1 || resTrace.WarpStatus != "plus" {
+		t.Fatalf("unexpected trace TestNode result: %+v", resTrace)
+	}
+
+	rawErr, err := TestNode("", srv.URL, 1000)
+	if err != nil {
+		t.Fatalf("TestNode(empty) json error: %v", err)
+	}
+	var resErr nodeTestResult
+	if err := json.Unmarshal(rawErr, &resErr); err != nil {
+		t.Fatalf("unmarshal error result: %v", err)
+	}
+	if resErr.LatencyMs != -1 || resErr.Error == "" {
+		t.Fatalf("expected failure result for empty config, got %+v", resErr)
+	}
+}
+
+func buildTestDNSQuery(t *testing.T, id uint16, domain string, qType dnsmessage.Type) []byte {
+	t.Helper()
+	name := dnsmessage.MustNewName(strings.TrimSuffix(domain, ".") + ".")
+	msg := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: id, RecursionDesired: true},
+		Questions: []dnsmessage.Question{
+			{Name: name, Type: qType, Class: dnsmessage.ClassINET},
+		},
+	}
+	packed, err := msg.Pack()
+	if err != nil {
+		t.Fatalf("pack DNS query: %v", err)
+	}
+	return packed
+}
+
+func buildTestDNSResponse(t *testing.T, id uint16, domain string, qType dnsmessage.Type, rcode dnsmessage.RCode, answers []dnsmessage.Resource) []byte {
+	t.Helper()
+	name := dnsmessage.MustNewName(strings.TrimSuffix(domain, ".") + ".")
+	msg := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: id, Response: true, RecursionDesired: true, RecursionAvailable: true, RCode: rcode},
+		Questions: []dnsmessage.Question{
+			{Name: name, Type: qType, Class: dnsmessage.ClassINET},
+		},
+		Answers: answers,
+	}
+	packed, err := msg.Pack()
+	if err != nil {
+		t.Fatalf("pack DNS response: %v", err)
+	}
+	return packed
+}
+
+type mockDNSInnerDispatcher struct {
+	outboundTag string
+	response    []byte
+	dispatchErr error
+}
+
+func (m *mockDNSInnerDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*buf.Link, error) {
+	return &buf.Link{}, nil
+}
+
+func (m *mockDNSInnerDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *buf.Link) error {
+	if obs := session.OutboundsFromContext(ctx); len(obs) > 0 {
+		obs[len(obs)-1].Tag = m.outboundTag
+	}
+	if link != nil && link.Reader != nil {
+		mb, _ := link.Reader.ReadMultiBuffer()
+		buf.ReleaseMulti(mb)
+	}
+	if link != nil && link.Writer != nil && len(m.response) > 0 {
+		b := buf.New()
+		_, _ = b.Write(m.response)
+		_ = link.Writer.WriteMultiBuffer(buf.MultiBuffer{b})
+	}
+	return m.dispatchErr
+}
+
+func TestDNSQueryBufferAndDispatcherInspection(t *testing.T) {
+	// 1. Ring buffer wraparound, restart cursor reset, and Clear monotonicity.
+	qbuf := newDNSQueryBuffer(3)
+	for i := 1; i <= 5; i++ {
+		qbuf.Append(dnsQueryRecord{Domain: fmt.Sprintf("d%d.example", i), QType: "A", Action: "resolved"})
+	}
+	all, last := qbuf.Since(0)
+	if last != 5 || len(all) != 3 || all[0].Domain != "d3.example" || all[2].Domain != "d5.example" {
+		t.Fatalf("unexpected ring buffer contents: last=%d entries=%+v", last, all)
+	}
+	delta, _ := qbuf.Since(4)
+	if len(delta) != 1 || delta[0].Seq != 5 {
+		t.Fatalf("unexpected delta since=4: %+v", delta)
+	}
+	reset, resetLast := qbuf.Since(999)
+	if resetLast != 5 || len(reset) != 3 {
+		t.Fatalf("expected restart cursor reset on since>lastSeq, got last=%d len=%d", resetLast, len(reset))
+	}
+	qbuf.Clear()
+	empty, afterClear := qbuf.Since(0)
+	if len(empty) != 0 || afterClear != 5 {
+		t.Fatalf("expected empty buffer with monotonic lastSeq=5, got len=%d last=%d", len(empty), afterClear)
+	}
+
+	// 2. End-to-end trackingDispatcher port-53 UDP + TCP inspection (resolved, fakedns v4/v6, blocked, dropped).
+	inspBuf := newDNSQueryBuffer(500)
+	table := newConnectionTable()
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
+		Tag:    "tun-in",
+		Source: xnet.UDPDestination(xnet.ParseAddress("172.19.0.1"), 55555),
+	})
+
+	runDNSFlow := func(dest xnet.Destination, queryBytes, respBytes []byte, outTag string, dispErr error) {
+		inner := &mockDNSInnerDispatcher{outboundTag: outTag, response: respBytes, dispatchErr: dispErr}
+		td := newTrackingDispatcher(inner, table, nil, map[string]outboundMeta{outTag: {protocol: "dns"}})
+		td.dnsBuf = inspBuf
+		link := &buf.Link{Reader: &sliceReader{data: queryBytes}, Writer: discardWriter{}}
+		_ = td.DispatchLink(ctx, dest, link)
+	}
+
+	// Resolved A record
+	q1 := buildTestDNSQuery(t, 1001, "example.com", dnsmessage.TypeA)
+	r1 := buildTestDNSResponse(t, 1001, "example.com", dnsmessage.TypeA, dnsmessage.RCodeSuccess, []dnsmessage.Resource{
+		{
+			Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("example.com."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+			Body:   &dnsmessage.AResource{A: [4]byte{93, 184, 216, 34}},
+		},
+	})
+	runDNSFlow(xnet.UDPDestination(xnet.ParseAddress("172.19.0.2"), 53), q1, r1, "dns-out", nil)
+
+	// FakeDNS IPv4 (198.18.0.0/15)
+	q2 := buildTestDNSQuery(t, 1002, "fake-v4.test", dnsmessage.TypeA)
+	r2 := buildTestDNSResponse(t, 1002, "fake-v4.test", dnsmessage.TypeA, dnsmessage.RCodeSuccess, []dnsmessage.Resource{
+		{
+			Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("fake-v4.test."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 1},
+			Body:   &dnsmessage.AResource{A: [4]byte{198, 18, 0, 42}},
+		},
+	})
+	runDNSFlow(xnet.UDPDestination(xnet.ParseAddress("172.19.0.2"), 53), q2, r2, "dns-out", nil)
+
+	// FakeDNS IPv6 (fc00::/18) over TCP port 53 (2-byte length framed)
+	q3Raw := buildTestDNSQuery(t, 1003, "fake-v6.test", dnsmessage.TypeAAAA)
+	r3Raw := buildTestDNSResponse(t, 1003, "fake-v6.test", dnsmessage.TypeAAAA, dnsmessage.RCodeSuccess, []dnsmessage.Resource{
+		{
+			Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("fake-v6.test."), Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: 1},
+			Body:   &dnsmessage.AAAAResource{AAAA: [16]byte{0xfc, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7}},
+		},
+	})
+	frameTCP := func(b []byte) []byte {
+		out := make([]byte, 2+len(b))
+		binary.BigEndian.PutUint16(out[:2], uint16(len(b)))
+		copy(out[2:], b)
+		return out
+	}
+	runDNSFlow(xnet.TCPDestination(xnet.ParseAddress("172.19.0.2"), 53), frameTCP(q3Raw), frameTCP(r3Raw), "dns-out", nil)
+
+	// Blocked outbound (no response written, outbound == "block")
+	q4 := buildTestDNSQuery(t, 1004, "ads.tracker.example", dnsmessage.Type(65))
+	runDNSFlow(xnet.UDPDestination(xnet.ParseAddress("172.19.0.2"), 53), q4, nil, "block", nil)
+
+	// Dropped flow (no response, non-block outbound, nil error)
+	q5 := buildTestDNSQuery(t, 1005, "timeout.example", dnsmessage.TypeA)
+	runDNSFlow(xnet.UDPDestination(xnet.ParseAddress("172.19.0.2"), 53), q5, nil, "dns-out", nil)
+
+	// Non-port-53 flow must NOT record anything in dnsQueryBuffer.
+	runDNSFlow(xnet.UDPDestination(xnet.ParseAddress("1.1.1.1"), 443), q1, r1, "proxy-0", nil)
+
+	got, lastSeq := inspBuf.Since(0)
+	if lastSeq != 5 || len(got) != 5 {
+		t.Fatalf("expected 5 recorded DNS queries, got lastSeq=%d len=%d (%+v)", lastSeq, len(got), got)
+	}
+	if got[0].Domain != "example.com" || got[0].Action != "resolved" || got[0].Answer != "93.184.216.34" || got[0].RCode != "NOERROR" {
+		t.Fatalf("unexpected record[0]: %+v", got[0])
+	}
+	if got[1].Domain != "fake-v4.test" || got[1].Action != "fakedns" || got[1].Answer != "198.18.0.42" {
+		t.Fatalf("unexpected record[1]: %+v", got[1])
+	}
+	if got[2].Domain != "fake-v6.test" || got[2].QType != "AAAA" || got[2].Action != "fakedns" {
+		t.Fatalf("unexpected record[2]: %+v", got[2])
+	}
+	if got[3].Domain != "ads.tracker.example" || got[3].QType != "HTTPS" || got[3].Action != "blocked" {
+		t.Fatalf("unexpected record[3]: %+v", got[3])
+	}
+	if got[4].Domain != "timeout.example" || got[4].Action != "dropped" {
+		t.Fatalf("unexpected record[4]: %+v", got[4])
+	}
+}
+
+func TestIPCSecurityMiddlewareHostAndRateLimit(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	limiter := &ipcAuthLimiter{
+		clients: make(map[string]*ipcAuthFailureState),
+		nowFn:   func() time.Time { return now },
+	}
+	const secret = "super-secret-ipc-token"
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	h := wrapIPCSecurityMiddleware(okHandler, secret, true, 18976, limiter)
+
+	doReq := func(host, auth, remoteAddr string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18976/v1/status", nil)
+		req.Host = host
+		req.RemoteAddr = remoteAddr
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// Host validation checks
+	for _, badHost := range []string{"evil.com:18976", "127.0.0.1", "127.0.0.1:9999", "localhost.evil:18976", "[::1]:18976", ""} {
+		if rr := doReq(badHost, "Bearer "+secret, "127.0.0.1:40001"); rr.Code != http.StatusForbidden {
+			t.Fatalf("Host %q status = %d, want 403", badHost, rr.Code)
+		}
+	}
+	for _, goodHost := range []string{"127.0.0.1:18976", "localhost:18976"} {
+		if rr := doReq(goodHost, "Bearer "+secret, "127.0.0.1:40002"); rr.Code != http.StatusOK {
+			t.Fatalf("Host %q status = %d, want 200", goodHost, rr.Code)
+		}
+	}
+
+	// 5 consecutive 401 failures from different client ports on 127.0.0.1 trigger 5s lockout (429 + Retry-After: 5).
+	for i := 0; i < 5; i++ {
+		rr := doReq("127.0.0.1:18976", "Bearer wrong", fmt.Sprintf("127.0.0.1:%d", 41000+i))
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("failure %d status = %d, want 401", i+1, rr.Code)
+		}
+	}
+	rrLocked := doReq("127.0.0.1:18976", "Bearer "+secret, "127.0.0.1:41999")
+	if rrLocked.Code != http.StatusTooManyRequests || rrLocked.Header().Get("Retry-After") != "5" {
+		t.Fatalf("expected 429 + Retry-After: 5, got code=%d retry-after=%q", rrLocked.Code, rrLocked.Header().Get("Retry-After"))
+	}
+
+	// After 5s lockout expires, valid auth succeeds and resets counter.
+	now = now.Add(6 * time.Second)
+	if rr := doReq("127.0.0.1:18976", "Bearer "+secret, "127.0.0.1:42000"); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 after lockout expires, got %d", rr.Code)
+	}
 }

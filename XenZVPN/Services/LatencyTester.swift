@@ -1,5 +1,7 @@
 import Foundation
+@preconcurrency import LibXray
 import Network
+import os
 import XenZCore
 
 enum LatencyTester {
@@ -9,49 +11,69 @@ enum LatencyTester {
         attributes: .concurrent
     )
 
-    private final class TCPProbeBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private let connection: NWConnection
+    private struct NodeTestResultDTO: Decodable, Sendable {
+        let latencyMs: Int?
+        let statusCode: Int?
+        let warpStatus: String?
+        let error: String?
+    }
+
+    private final class TCPProbeBox: Sendable {
+        private struct State {
+            var connection: NWConnection?
+            var startTime: CFAbsoluteTime
+            var continuation: CheckedContinuation<Int?, Never>?
+            var timeoutWorkItem: DispatchWorkItem?
+            var finished = false
+            var cancelledBeforeAttach = false
+        }
+
         private let rejectVPNPath: Bool
-        private var startTime: CFAbsoluteTime
-        private var continuation: CheckedContinuation<Int?, Never>?
-        private var timeoutWorkItem: DispatchWorkItem?
-        private var finished = false
-        private var cancelledBeforeAttach = false
+        private let state: OSAllocatedUnfairLock<State>
 
         init(connection: NWConnection, rejectVPNPath: Bool) {
-            self.connection = connection
             self.rejectVPNPath = rejectVPNPath
-            self.startTime = CFAbsoluteTimeGetCurrent()
+            self.state = OSAllocatedUnfairLock(uncheckedState: State(
+                connection: connection,
+                startTime: CFAbsoluteTimeGetCurrent()
+            ))
         }
 
         func attach(continuation: CheckedContinuation<Int?, Never>, timeout: TimeInterval, queue: DispatchQueue) {
             let workItem = DispatchWorkItem { [weak self] in
                 self?.finish(nil)
             }
-            lock.lock()
-            if finished || cancelledBeforeAttach || Task.isCancelled {
-                finished = true
-                lock.unlock()
-                connection.stateUpdateHandler = nil
-                connection.cancel()
+
+            let connectionToStart: NWConnection? = state.withLockUnchecked { s in
+                if s.finished || s.cancelledBeforeAttach || Task.isCancelled {
+                    s.finished = true
+                    let conn = s.connection
+                    s.connection = nil
+                    conn?.stateUpdateHandler = nil
+                    conn?.cancel()
+                    return nil
+                }
+                s.continuation = continuation
+                s.timeoutWorkItem = workItem
+                s.startTime = CFAbsoluteTimeGetCurrent()
+                return s.connection
+            }
+
+            guard let connectionToStart else {
                 continuation.resume(returning: nil)
                 return
             }
 
-            self.continuation = continuation
-            timeoutWorkItem = workItem
-            connection.stateUpdateHandler = { [weak self] state in
+            let rejectVPN = rejectVPNPath
+            connectionToStart.stateUpdateHandler = { [weak self] connState in
                 guard let self else { return }
-                switch state {
+                switch connState {
                 case .ready:
-                    if self.rejectVPNPath && self.connection.currentPath?.usesInterfaceType(.other) == true {
+                    if rejectVPN && connectionToStart.currentPath?.usesInterfaceType(.other) == true {
                         self.finish(nil)
                         return
                     }
-                    self.lock.lock()
-                    let started = self.startTime
-                    self.lock.unlock()
+                    let started: CFAbsoluteTime = self.state.withLockUnchecked { $0.startTime }
                     let elapsedMs = max(1, Int((CFAbsoluteTimeGetCurrent() - started) * 1000))
                     self.finish(elapsedMs)
                 case .waiting(let error):
@@ -64,61 +86,52 @@ enum LatencyTester {
                     break
                 }
             }
-            self.startTime = CFAbsoluteTimeGetCurrent()
-            lock.unlock()
-            connection.start(queue: queue)
+            connectionToStart.start(queue: queue)
             queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
         }
 
         func cancel() {
-            let pendingContinuation: CheckedContinuation<Int?, Never>?
-            let pendingTimeout: DispatchWorkItem?
-
-            lock.lock()
-            cancelledBeforeAttach = true
-            if !finished, let existing = continuation {
-                finished = true
-                continuation = nil
-                pendingContinuation = existing
-                pendingTimeout = timeoutWorkItem
-                timeoutWorkItem = nil
-            } else {
-                pendingContinuation = nil
-                pendingTimeout = timeoutWorkItem
-                timeoutWorkItem = nil
+            let pending: (NWConnection?, CheckedContinuation<Int?, Never>?, DispatchWorkItem?) = state.withLockUnchecked { s in
+                s.cancelledBeforeAttach = true
+                let conn = s.connection
+                s.connection = nil
+                let timeoutItem = s.timeoutWorkItem
+                s.timeoutWorkItem = nil
+                if !s.finished, let existing = s.continuation {
+                    s.finished = true
+                    s.continuation = nil
+                    return (conn, existing, timeoutItem)
+                }
+                return (conn, nil, timeoutItem)
             }
-            lock.unlock()
 
-            pendingTimeout?.cancel()
-            connection.stateUpdateHandler = nil
-            connection.cancel()
-            pendingContinuation?.resume(returning: nil)
+            pending.2?.cancel()
+            pending.0?.stateUpdateHandler = nil
+            pending.0?.cancel()
+            pending.1?.resume(returning: nil)
         }
 
         func finish(_ value: Int?) {
-            let pendingContinuation: CheckedContinuation<Int?, Never>?
-            let pendingTimeout: DispatchWorkItem?
-
-            lock.lock()
-            guard !finished else {
-                lock.unlock()
-                return
+            let pending: (NWConnection?, CheckedContinuation<Int?, Never>?, DispatchWorkItem?)? = state.withLockUnchecked { s in
+                guard !s.finished else { return nil }
+                s.finished = true
+                let conn = s.connection
+                s.connection = nil
+                let cont = s.continuation
+                s.continuation = nil
+                let timeoutItem = s.timeoutWorkItem
+                s.timeoutWorkItem = nil
+                return (conn, cont, timeoutItem)
             }
-            finished = true
-            pendingContinuation = continuation
-            continuation = nil
-            pendingTimeout = timeoutWorkItem
-            timeoutWorkItem = nil
-            lock.unlock()
-
-            pendingTimeout?.cancel()
-            connection.stateUpdateHandler = nil
-            connection.cancel()
-            pendingContinuation?.resume(returning: value)
+            guard let (conn, cont, timeoutItem) = pending else { return }
+            timeoutItem?.cancel()
+            conn?.stateUpdateHandler = nil
+            conn?.cancel()
+            cont?.resume(returning: value)
         }
     }
 
-    enum OfflineProbeKind {
+    enum OfflineProbeKind: Sendable {
         case tcp
         case quic
         case silentUDP
@@ -205,12 +218,15 @@ enum LatencyTester {
         }
     }
 
-    private final class DNSProbeBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<[String], Never>?
-        private var timeoutWorkItem: DispatchWorkItem?
-        private var finished = false
-        private var cancelledBeforeAttach = false
+    private final class DNSProbeBox: Sendable {
+        private struct State {
+            var continuation: CheckedContinuation<[String], Never>?
+            var timeoutWorkItem: DispatchWorkItem?
+            var finished = false
+            var cancelledBeforeAttach = false
+        }
+
+        private let state = OSAllocatedUnfairLock(uncheckedState: State())
 
         func attach(
             host: String,
@@ -222,16 +238,19 @@ enum LatencyTester {
             let workItem = DispatchWorkItem { [weak self] in
                 self?.finish([])
             }
-            lock.lock()
-            if finished || cancelledBeforeAttach || Task.isCancelled {
-                finished = true
-                lock.unlock()
+            let attached: Bool = state.withLockUnchecked { s in
+                if s.finished || s.cancelledBeforeAttach || Task.isCancelled {
+                    s.finished = true
+                    return false
+                }
+                s.continuation = continuation
+                s.timeoutWorkItem = workItem
+                return true
+            }
+            guard attached else {
                 continuation.resume(returning: [])
                 return
             }
-            self.continuation = continuation
-            timeoutWorkItem = workItem
-            lock.unlock()
 
             queue.asyncAfter(deadline: .now() + max(0.2, timeout), execute: workItem)
             queue.async { [weak self] in
@@ -245,26 +264,19 @@ enum LatencyTester {
         }
 
         private func finish(_ addresses: [String]) {
-            let pendingContinuation: CheckedContinuation<[String], Never>?
-            let pendingTimeout: DispatchWorkItem?
-
-            lock.lock()
-            cancelledBeforeAttach = true
-            if !finished, let existing = continuation {
-                finished = true
-                continuation = nil
-                pendingContinuation = existing
-                pendingTimeout = timeoutWorkItem
-                timeoutWorkItem = nil
-            } else {
-                pendingContinuation = nil
-                pendingTimeout = timeoutWorkItem
-                timeoutWorkItem = nil
+            let pending: (CheckedContinuation<[String], Never>?, DispatchWorkItem?) = state.withLockUnchecked { s in
+                s.cancelledBeforeAttach = true
+                let timeoutItem = s.timeoutWorkItem
+                s.timeoutWorkItem = nil
+                if !s.finished, let existing = s.continuation {
+                    s.finished = true
+                    s.continuation = nil
+                    return (existing, timeoutItem)
+                }
+                return (nil, timeoutItem)
             }
-            lock.unlock()
-
-            pendingTimeout?.cancel()
-            pendingContinuation?.resume(returning: addresses)
+            pending.1?.cancel()
+            pending.0?.resume(returning: addresses)
         }
     }
 
@@ -344,55 +356,67 @@ enum LatencyTester {
         return addresses
     }
 
-    private final class QUICProbeBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private let connection: NWConnection
+    private final class QUICProbeBox: Sendable {
+        private struct State {
+            var connection: NWConnection?
+            var startTime: CFAbsoluteTime?
+            var continuation: CheckedContinuation<Int?, Never>?
+            var timeoutWorkItem: DispatchWorkItem?
+            var finished = false
+            var cancelledBeforeAttach = false
+        }
+
         private let rejectVPNPath: Bool
         private let packet: Data
-        private var startTime: CFAbsoluteTime?
-        private var continuation: CheckedContinuation<Int?, Never>?
-        private var timeoutWorkItem: DispatchWorkItem?
-        private var finished = false
-        private var cancelledBeforeAttach = false
+        private let state: OSAllocatedUnfairLock<State>
 
         init(connection: NWConnection, packet: Data, rejectVPNPath: Bool) {
-            self.connection = connection
             self.packet = packet
             self.rejectVPNPath = rejectVPNPath
+            self.state = OSAllocatedUnfairLock(uncheckedState: State(connection: connection))
         }
 
         func attach(continuation: CheckedContinuation<Int?, Never>, timeout: TimeInterval, queue: DispatchQueue) {
             let workItem = DispatchWorkItem { [weak self] in
                 self?.finish(nil)
             }
-            lock.lock()
-            if finished || cancelledBeforeAttach || Task.isCancelled {
-                finished = true
-                lock.unlock()
-                connection.stateUpdateHandler = nil
-                connection.cancel()
+            let connectionToStart: NWConnection? = state.withLockUnchecked { s in
+                if s.finished || s.cancelledBeforeAttach || Task.isCancelled {
+                    s.finished = true
+                    let conn = s.connection
+                    s.connection = nil
+                    conn?.stateUpdateHandler = nil
+                    conn?.cancel()
+                    return nil
+                }
+                s.continuation = continuation
+                s.timeoutWorkItem = workItem
+                return s.connection
+            }
+            guard let connectionToStart else {
                 continuation.resume(returning: nil)
                 return
             }
-            self.continuation = continuation
-            timeoutWorkItem = workItem
-            connection.stateUpdateHandler = { [weak self] state in
+
+            let rejectVPN = rejectVPNPath
+            let probePacket = packet
+            connectionToStart.stateUpdateHandler = { [weak self] connState in
                 guard let self else { return }
-                switch state {
+                switch connState {
                 case .ready:
-                    if self.rejectVPNPath && self.connection.currentPath?.usesInterfaceType(.other) == true {
+                    if rejectVPN && connectionToStart.currentPath?.usesInterfaceType(.other) == true {
                         self.finish(nil)
                         return
                     }
-                    var shouldSend = false
-                    self.lock.lock()
-                    if !self.finished && self.startTime == nil {
-                        self.startTime = CFAbsoluteTimeGetCurrent()
-                        shouldSend = true
+                    let shouldSend: Bool = self.state.withLockUnchecked { s in
+                        if !s.finished && s.startTime == nil {
+                            s.startTime = CFAbsoluteTimeGetCurrent()
+                            return true
+                        }
+                        return false
                     }
-                    self.lock.unlock()
                     guard shouldSend else { return }
-                    self.connection.receiveMessage { [weak self] content, _, _, error in
+                    connectionToStart.receiveMessage { [weak self] content, _, _, error in
                         guard let self else { return }
                         if error != nil {
                             self.finish(nil)
@@ -402,13 +426,11 @@ enum LatencyTester {
                             self.finish(nil)
                             return
                         }
-                        self.lock.lock()
-                        let started = self.startTime
-                        self.lock.unlock()
+                        let started: CFAbsoluteTime? = self.state.withLockUnchecked { $0.startTime }
                         let elapsed = started.map { max(1, Int((CFAbsoluteTimeGetCurrent() - $0) * 1000)) }
                         self.finish(elapsed)
                     }
-                    self.connection.send(content: self.packet, completion: .contentProcessed { [weak self] sendError in
+                    connectionToStart.send(content: probePacket, completion: .contentProcessed { [weak self] sendError in
                         if sendError != nil {
                             self?.finish(nil)
                         }
@@ -423,56 +445,47 @@ enum LatencyTester {
                     break
                 }
             }
-            lock.unlock()
-            connection.start(queue: queue)
+            connectionToStart.start(queue: queue)
             queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
         }
 
         func cancel() {
-            let pendingContinuation: CheckedContinuation<Int?, Never>?
-            let pendingTimeout: DispatchWorkItem?
-
-            lock.lock()
-            cancelledBeforeAttach = true
-            if !finished, let existing = continuation {
-                finished = true
-                continuation = nil
-                pendingContinuation = existing
-                pendingTimeout = timeoutWorkItem
-                timeoutWorkItem = nil
-            } else {
-                pendingContinuation = nil
-                pendingTimeout = timeoutWorkItem
-                timeoutWorkItem = nil
+            let pending: (NWConnection?, CheckedContinuation<Int?, Never>?, DispatchWorkItem?) = state.withLockUnchecked { s in
+                s.cancelledBeforeAttach = true
+                let conn = s.connection
+                s.connection = nil
+                let timeoutItem = s.timeoutWorkItem
+                s.timeoutWorkItem = nil
+                if !s.finished, let existing = s.continuation {
+                    s.finished = true
+                    s.continuation = nil
+                    return (conn, existing, timeoutItem)
+                }
+                return (conn, nil, timeoutItem)
             }
-            lock.unlock()
-
-            pendingTimeout?.cancel()
-            connection.stateUpdateHandler = nil
-            connection.cancel()
-            pendingContinuation?.resume(returning: nil)
+            pending.2?.cancel()
+            pending.0?.stateUpdateHandler = nil
+            pending.0?.cancel()
+            pending.1?.resume(returning: nil)
         }
 
         private func finish(_ value: Int?) {
-            let pendingContinuation: CheckedContinuation<Int?, Never>?
-            let pendingTimeout: DispatchWorkItem?
-
-            lock.lock()
-            guard !finished else {
-                lock.unlock()
-                return
+            let pending: (NWConnection?, CheckedContinuation<Int?, Never>?, DispatchWorkItem?)? = state.withLockUnchecked { s in
+                guard !s.finished else { return nil }
+                s.finished = true
+                let conn = s.connection
+                s.connection = nil
+                let cont = s.continuation
+                s.continuation = nil
+                let timeoutItem = s.timeoutWorkItem
+                s.timeoutWorkItem = nil
+                return (conn, cont, timeoutItem)
             }
-            finished = true
-            pendingContinuation = continuation
-            continuation = nil
-            pendingTimeout = timeoutWorkItem
-            timeoutWorkItem = nil
-            lock.unlock()
-
-            pendingTimeout?.cancel()
-            connection.stateUpdateHandler = nil
-            connection.cancel()
-            pendingContinuation?.resume(returning: value)
+            guard let (conn, cont, timeoutItem) = pending else { return }
+            timeoutItem?.cancel()
+            conn?.stateUpdateHandler = nil
+            conn?.cancel()
+            cont?.resume(returning: value)
         }
     }
 
@@ -520,10 +533,206 @@ enum LatencyTester {
         }
     }
 
-    /// Pre-resolves hostnames, skips unsupported legacy nodes and silent UDP protocols (WG / obfs Hysteria2 / mKCP),
-    /// deduplicates by probe:ip:port, and fans out real RTT results to matching nodes.
+    // MARK: - Ephemeral Zero-TUN Xray Probe for Silent UDP (WARP+ / WireGuard / Obfs HY2 / mKCP)
+
+    /// Probes a node end-to-end through an ephemeral zero-TUN Xray-core instance (`LibXrayTestNode`).
+    /// Works offline and across inactive profiles for WireGuard/WARP+, obfs Hysteria2, mKCP, and chained detours.
+    static func measureSilentUDP(
+        node: VPNNode,
+        allNodes: [VPNNode] = [],
+        settings: VPNSettings = VPNSettings(),
+        testURL: String? = nil,
+        timeoutMs: Int = 5500
+    ) async -> (latencyMs: Int?, warpStatus: String?, error: String?) {
+        guard node.isXraySupported else {
+            return (nil, nil, node.xrayCompatibilityWarning ?? "Protocol is not supported by Xray-core.")
+        }
+
+        let clampedTimeout = max(500, min(15_000, timeoutMs))
+        let ipv4Only = !settings.enableIPv6
+
+        // Pre-resolve the node and any detour chain hops so Xray doesn't stall on DNS inside the test.
+        var preResolved: [String: [String]] = [:]
+        var chainNodes: [VPNNode] = [node]
+        let nodesByID = Dictionary(allNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var visited: Set<UUID> = [node.id]
+        var cursorDetour = node.detourNodeID
+        while let detourID = cursorDetour, visited.insert(detourID).inserted, let hop = nodesByID[detourID] {
+            chainNodes.append(hop)
+            cursorDetour = hop.detourNodeID
+        }
+
+        for hop in chainNodes {
+            let host = hop.server.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = host.lowercased()
+            guard !key.isEmpty, preResolved[key] == nil else { continue }
+            if ipLiteralFamily(host) == nil {
+                if let embedded = XrayConfigGenerator.extractEmbeddedIP(from: key) {
+                    preResolved[key] = [embedded]
+                } else {
+                    let resolved = await resolveHost(host, ipv4Only: ipv4Only, timeout: 1.5)
+                    if !resolved.isEmpty {
+                        preResolved[key] = resolved
+                    }
+                }
+            }
+        }
+
+        let configJSON: String
+        do {
+            configJSON = try XrayConfigGenerator.generateSingleNodeTestConfig(
+                node: node,
+                allNodes: allNodes,
+                settings: settings,
+                preResolvedHosts: preResolved,
+                timeoutSeconds: max(2, min(15, Int(ceil(Double(clampedTimeout) / 1000.0))))
+            )
+        } catch {
+            return (nil, nil, error.localizedDescription)
+        }
+
+        let targetURL = testURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveURL: String
+        if let targetURL, !targetURL.isEmpty {
+            effectiveURL = XrayConfigGenerator.validatedHTTPURL(targetURL)
+        } else {
+            effectiveURL = XrayConfigGenerator.validatedHTTPURL(settings.urlTestURL)
+        }
+
+        return await Task.detached(priority: .utility) {
+            var err: NSError?
+            let data = LibXrayTestNode(configJSON, effectiveURL, Int32(clampedTimeout), &err)
+            if let err {
+                return (nil, nil, err.localizedDescription)
+            }
+            guard let data, !data.isEmpty,
+                  let dto = try? JSONDecoder().decode(NodeTestResultDTO.self, from: data)
+            else {
+                return (nil, nil, "Unreadable probe response from Xray-core.")
+            }
+            let ms = (dto.latencyMs ?? -1) > 0 ? dto.latencyMs : nil
+            let warp = dto.warpStatus?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanWarp = (warp?.isEmpty == false) ? warp : nil
+            let errText = dto.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanErr = (errText?.isEmpty == false) ? errText : nil
+            return (ms, cleanWarp, cleanErr)
+        }.value
+    }
+
+    // MARK: - Multi-Probe Node Quality Score (Section 3.7)
+
+    /// Runs 2-3 quick probes against a node to compute median latency, jitter (ms),
+    /// packet/probe loss percentage, and a 0-100 composite quality score.
+    static func measureQuality(
+        for node: VPNNode,
+        allNodes: [VPNNode] = [],
+        settings: VPNSettings = VPNSettings(),
+        probes: Int = 3,
+        ipv4Only: Bool = true,
+        bypassVPN: Bool = true
+    ) async -> NodeQualityMetrics {
+        guard node.isXraySupported else {
+            return NodeQualityMetrics(medianLatencyMs: nil, jitterMs: nil, lossPercent: 100.0, qualityScore: 0.0)
+        }
+
+        let kind = offlineProbeKind(for: node)
+        let probeCount = kind == .silentUDP ? max(2, min(2, probes)) : max(2, min(3, probes))
+        let resolvedHost: String? = (kind == .silentUDP)
+            ? node.server
+            : await resolveIPForProbe(node.server, ipv4Only: ipv4Only, timeout: 1.5)
+
+        var samples: [Int] = []
+        samples.reserveCapacity(probeCount)
+
+        for idx in 0..<probeCount {
+            if Task.isCancelled { break }
+            let ms: Int?
+            switch kind {
+            case .tcp:
+                if let ip = resolvedHost {
+                    ms = await measureTCP(host: ip, port: node.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN, timeout: 2.0)
+                } else {
+                    ms = nil
+                }
+            case .quic:
+                if let ip = resolvedHost {
+                    ms = await measureQUICProbe(host: ip, port: node.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN, timeout: 2.0)
+                } else {
+                    ms = nil
+                }
+            case .silentUDP:
+                let res = await measureSilentUDP(
+                    node: node,
+                    allNodes: allNodes,
+                    settings: settings,
+                    timeoutMs: 4500
+                )
+                ms = res.latencyMs
+            }
+
+            if let ms, ms > 0 {
+                samples.append(ms)
+            }
+            if idx + 1 < probeCount && !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60 * NSEC_PER_MSEC)
+            }
+        }
+
+        return computeQualityMetrics(samples: samples, totalProbes: probeCount)
+    }
+
+    static func computeQualityMetrics(samples: [Int], totalProbes: Int) -> NodeQualityMetrics {
+        let safeTotal = max(1, totalProbes)
+        let valid = samples.filter { $0 > 0 }
+        let lossPercent = (Double(max(0, safeTotal - valid.count)) / Double(safeTotal)) * 100.0
+
+        guard !valid.isEmpty else {
+            return NodeQualityMetrics(
+                medianLatencyMs: nil,
+                jitterMs: nil,
+                lossPercent: min(100.0, lossPercent),
+                qualityScore: 0.0
+            )
+        }
+
+        let sorted = valid.sorted()
+        let median: Int
+        if sorted.count % 2 == 1 {
+            median = sorted[sorted.count / 2]
+        } else {
+            median = (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
+        }
+
+        let jitter: Int
+        if valid.count >= 2 {
+            var totalDiff = 0
+            for i in 1..<valid.count {
+                totalDiff += abs(valid[i] - valid[i - 1])
+            }
+            jitter = Int((Double(totalDiff) / Double(valid.count - 1)).rounded())
+        } else {
+            jitter = 0
+        }
+
+        let latencyPenalty = min(60.0, Double(median) / 10.0)
+        let jitterPenalty = min(20.0, Double(jitter) / 5.0)
+        let lossPenalty = min(50.0, lossPercent * 0.6)
+        let score = max(0.0, min(100.0, (100.0 - latencyPenalty - jitterPenalty - lossPenalty).rounded()))
+
+        return NodeQualityMetrics(
+            medianLatencyMs: median,
+            jitterMs: jitter,
+            lossPercent: (lossPercent * 10.0).rounded() / 10.0,
+            qualityScore: score
+        )
+    }
+
+    /// Pre-resolves hostnames, probes TCP/QUIC (deduplicated by kind:ip:port) AND silent UDP protocols
+    /// (WARP+/WireGuard/obfs Hysteria2/mKCP via `LibXrayTestNode`), returning real RTT results.
     static func measureAll(
         nodes: [VPNNode],
+        allNodes: [VPNNode] = [],
+        settings: VPNSettings = VPNSettings(),
         ipv4Only: Bool = true,
         bypassVPN: Bool = true,
         maxConcurrency: Int = 6
@@ -531,12 +740,16 @@ enum LatencyTester {
         var probedIDs = Set<UUID>()
         var hostnamesToResolve: [String] = []
         var hostnameSet = Set<String>()
+        var silentUDPNodes: [VPNNode] = []
 
         for node in nodes {
             guard node.isXraySupported else { continue }
             let kind = offlineProbeKind(for: node)
-            guard kind != .silentUDP else { continue }
             probedIDs.insert(node.id)
+            if kind == .silentUDP {
+                silentUDPNodes.append(node)
+                continue
+            }
             let trimmed = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = trimmed.lowercased()
             guard !key.isEmpty,
@@ -607,50 +820,94 @@ enum LatencyTester {
             }
         }
 
-        let uniqueTargets = Array(groups.values)
-        guard !uniqueTargets.isEmpty else { return ([:], probedIDs) }
-
         var results: [UUID: Int] = [:]
-        var iterator = uniqueTargets.makeIterator()
-        let concurrency = min(8, max(1, maxConcurrency))
+        let uniqueTargets = Array(groups.values)
 
-        await withTaskGroup(of: ([UUID], Int?).self) { group in
-            for _ in 0..<min(concurrency, uniqueTargets.count) {
-                if let target = iterator.next() {
-                    group.addTask {
-                        let ms: Int?
-                        if target.kind == .quic {
-                            ms = await measureQUICProbe(host: target.ip, port: target.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
-                        } else {
-                            ms = await measureTCP(host: target.ip, port: target.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
+        if !uniqueTargets.isEmpty {
+            var iterator = uniqueTargets.makeIterator()
+            let concurrency = min(8, max(1, maxConcurrency))
+
+            await withTaskGroup(of: ([UUID], Int?).self) { group in
+                for _ in 0..<min(concurrency, uniqueTargets.count) {
+                    if let target = iterator.next() {
+                        group.addTask {
+                            let ms: Int?
+                            if target.kind == .quic {
+                                ms = await measureQUICProbe(host: target.ip, port: target.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
+                            } else {
+                                ms = await measureTCP(host: target.ip, port: target.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
+                            }
+                            return (target.nodeIDs, ms)
                         }
-                        return (target.nodeIDs, ms)
                     }
                 }
-            }
-            while let (ids, ms) = await group.next() {
-                if Task.isCancelled {
-                    group.cancelAll()
-                    break
-                }
-                if let ms {
-                    for id in ids {
-                        results[id] = ms
+                while let (ids, ms) = await group.next() {
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        break
                     }
-                }
-                if let nextTarget = iterator.next() {
-                    group.addTask {
-                        let ms: Int?
-                        if nextTarget.kind == .quic {
-                            ms = await measureQUICProbe(host: nextTarget.ip, port: nextTarget.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
-                        } else {
-                            ms = await measureTCP(host: nextTarget.ip, port: nextTarget.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
+                    if let ms {
+                        for id in ids {
+                            results[id] = ms
                         }
-                        return (nextTarget.nodeIDs, ms)
+                    }
+                    if let nextTarget = iterator.next() {
+                        group.addTask {
+                            let ms: Int?
+                            if nextTarget.kind == .quic {
+                                ms = await measureQUICProbe(host: nextTarget.ip, port: nextTarget.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
+                            } else {
+                                ms = await measureTCP(host: nextTarget.ip, port: nextTarget.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
+                            }
+                            return (nextTarget.nodeIDs, ms)
+                        }
                     }
                 }
             }
         }
+
+        // Probe silent UDP nodes (WARP+ / WireGuard / obfs HY2 / mKCP) via ephemeral zero-TUN LibXrayTestNode.
+        if !silentUDPNodes.isEmpty && !Task.isCancelled {
+            let referenceNodes = allNodes.isEmpty ? nodes : allNodes
+            let silentConcurrency = min(2, silentUDPNodes.count)
+            var silentIterator = silentUDPNodes.makeIterator()
+            await withTaskGroup(of: (UUID, Int?).self) { group in
+                for _ in 0..<silentConcurrency {
+                    if let node = silentIterator.next() {
+                        group.addTask {
+                            let probe = await measureSilentUDP(
+                                node: node,
+                                allNodes: referenceNodes,
+                                settings: settings,
+                                timeoutMs: 5500
+                            )
+                            return (node.id, probe.latencyMs)
+                        }
+                    }
+                }
+                while let (id, ms) = await group.next() {
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        break
+                    }
+                    if let ms, ms > 0 {
+                        results[id] = ms
+                    }
+                    if let nextNode = silentIterator.next() {
+                        group.addTask {
+                            let probe = await measureSilentUDP(
+                                node: nextNode,
+                                allNodes: referenceNodes,
+                                settings: settings,
+                                timeoutMs: 5500
+                            )
+                            return (nextNode.id, probe.latencyMs)
+                        }
+                    }
+                }
+            }
+        }
+
         return (results, probedIDs)
     }
 }

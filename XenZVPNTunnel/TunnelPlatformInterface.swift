@@ -1,8 +1,9 @@
 import Foundation
-import LibXray
+@preconcurrency import LibXray
 import Network
-import NetworkExtension
-import os.log
+@preconcurrency import NetworkExtension
+import os
+import XenZCore
 
 public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
     private static let logger = Logger(subsystem: "com.xenzvpn.ios.tunnel", category: "TunnelPlatformInterface")
@@ -15,35 +16,55 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
     private static let ipv6PrefixLength: Int = 126
     private static let ipv6DNSServer = "fdfe:dcba:9876::2"
 
-    private unowned let tunnel: PacketTunnelProvider
-    private let stateLock = NSLock()
-    private let monitorQueue = DispatchQueue(label: "com.xenzvpn.ios.tunnel.nwmonitor", qos: .utility)
+    private struct InterfaceState: Sendable {
+        var networkSettings: UncheckedSendable<NEPacketTunnelNetworkSettings>?
+        var nwMonitor: UncheckedSendable<NWPathMonitor>?
+        var lastNetworkPath: String?
+        var lastPathStatus: Network.NWPath.Status?
+        var lastGatewaySignature: String?
+        var lastInterfaceIndex: Int32?
+        var lastInterfaceType: NWInterface.InterfaceType?
+        var isClearingDNSCache = false
+        var pendingDNSCacheClear = false
+        var dnsFlushWaiters: [CheckedContinuation<Bool, Never>] = []
+    }
 
-    private var networkSettings: NEPacketTunnelNetworkSettings?
-    private var nwMonitor: NWPathMonitor?
-    private var lastNetworkPath: String?
-    private var lastPathStatus: Network.NWPath.Status?
-    private var lastGatewaySignature: String?
-    private var lastInterfaceIndex: Int32?
-    private var lastInterfaceType: NWInterface.InterfaceType?
-    private var isClearingDNSCache = false
-    private var pendingDNSCacheClear = false
+    private struct PathTransition: Sendable {
+        let duplicate: Bool
+        let previousStatus: Network.NWPath.Status?
+        let previousInterfaceIndex: Int32?
+        let previousInterfaceType: NWInterface.InterfaceType?
+        let previousGatewaySignature: String?
+    }
+
+    private struct TeardownSnapshot: Sendable {
+        let monitor: UncheckedSendable<NWPathMonitor>?
+        let waiters: [CheckedContinuation<Bool, Never>]
+    }
+
+    private unowned let tunnel: PacketTunnelProvider
+    private let state = OSAllocatedUnfairLock(initialState: InterfaceState())
+    private let monitorQueue = DispatchQueue(label: "com.xenzvpn.ios.tunnel.nwmonitor", qos: .utility)
 
     init(_ tunnel: PacketTunnelProvider) {
         self.tunnel = tunnel
-    }
-
-    private func withStateLock<T>(_ body: () -> T) -> T {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return body()
     }
 
     // MARK: - TUN Network Settings & File Descriptor
 
     /// Builds `NEPacketTunnelNetworkSettings` matching Xray-core's native `tun` inbound (`utun0`).
     /// Auto MTU (`0`) resolves to `4064`; explicit values clamp to `1280...9000`.
-    public func buildNetworkSettings(mtu: Int, enableIPv6: Bool) -> NEPacketTunnelNetworkSettings {
+    /// When `bypassAPNs` is enabled, excludes Apple APNs IPv4 (`17.0.0.0/8`) and IPv6 `/48` ranges
+    /// at the kernel routing level so iOS push notifications bypass the tunnel even when idle.
+    /// When `enableIPv6` is false and `blockIPv6Leaks` is true, still attaches `NEIPv6Settings`
+    /// with a default route (keeping IPv4-only DNS) so iOS routes IPv6 into `utun0` where Xray's
+    /// `block-ipv6-leak` (`::/0 -> block`) drops it instead of leaking outside the tunnel.
+    public func buildNetworkSettings(
+        mtu: Int,
+        enableIPv6: Bool,
+        bypassAPNs: Bool = true,
+        blockIPv6Leaks: Bool = true
+    ) -> NEPacketTunnelNetworkSettings {
         let effectiveMTU = mtu == 0 ? 4064 : max(1280, min(9000, mtu))
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: Self.tunnelRemoteAddress)
         settings.mtu = NSNumber(value: effectiveMTU)
@@ -53,16 +74,16 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
             subnetMasks: [Self.ipv4SubnetMask]
         )
         ipv4Settings.includedRoutes = [NEIPv4Route.default()]
-        ipv4Settings.excludedRoutes = []
+        ipv4Settings.excludedRoutes = bypassAPNs ? Self.apnsExcludedIPv4Routes() : []
         settings.ipv4Settings = ipv4Settings
 
-        if enableIPv6 {
+        if enableIPv6 || blockIPv6Leaks {
             let ipv6Settings = NEIPv6Settings(
                 addresses: [Self.ipv6Address],
                 networkPrefixLengths: [NSNumber(value: Self.ipv6PrefixLength)]
             )
             ipv6Settings.includedRoutes = [NEIPv6Route.default()]
-            ipv6Settings.excludedRoutes = []
+            ipv6Settings.excludedRoutes = bypassAPNs ? Self.apnsExcludedIPv6Routes() : []
             settings.ipv6Settings = ipv6Settings
         }
 
@@ -78,8 +99,20 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
     }
 
     /// Applies `NEPacketTunnelNetworkSettings` to the tunnel provider and resolves the `utun` file descriptor.
-    public func configureTunnelNetworkSettings(mtu: Int, enableIPv6: Bool) async throws -> Int32 {
-        let settingsBox = UncheckedSendable(buildNetworkSettings(mtu: mtu, enableIPv6: enableIPv6))
+    public func configureTunnelNetworkSettings(
+        mtu: Int,
+        enableIPv6: Bool,
+        bypassAPNs: Bool = true,
+        blockIPv6Leaks: Bool = true
+    ) async throws -> Int32 {
+        let settingsBox = UncheckedSendable(
+            buildNetworkSettings(
+                mtu: mtu,
+                enableIPv6: enableIPv6,
+                bypassAPNs: bypassAPNs,
+                blockIPv6Leaks: blockIPv6Leaks
+            )
+        )
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             tunnel.setTunnelNetworkSettings(settingsBox.value) { error in
                 if let error {
@@ -90,8 +123,8 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
             }
         }
 
-        withStateLock {
-            networkSettings = settingsBox.value
+        state.withLock { state in
+            state.networkSettings = settingsBox
         }
 
         let tunFD = resolveTunnelFileDescriptor()
@@ -103,35 +136,75 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
         return tunFD
     }
 
-    /// Reads the `utun` file descriptor from `NEPacketTunnelFlow` first, falling back to `LibXrayGetTunnelFileDescriptor()`.
+    /// Resolves the `utun` file descriptor using public BSD socket scanning (`LibXrayGetTunnelFileDescriptor()`) first.
+    /// Non-App Store builds keep a fallback to `NEPacketTunnelFlow` KVC if the descriptor scan misses.
     public func resolveTunnelFileDescriptor() -> Int32 {
+        let fdFromScan = LibXrayGetTunnelFileDescriptor()
+        if fdFromScan >= 0 {
+            return fdFromScan
+        }
+
+        #if !APP_STORE
         if let tunFd = tunnel.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, tunFd >= 0 {
             return tunFd
         }
-
-        let fdFromLoop = LibXrayGetTunnelFileDescriptor()
-        if fdFromLoop != -1, fdFromLoop >= 0 {
-            return fdFromLoop
-        }
+        #endif
 
         return -1
+    }
+
+    private static func apnsExcludedIPv4Routes() -> [NEIPv4Route] {
+        XrayConfigGenerator.appleAPNsIPv4CIDRs.compactMap(makeIPv4Route(fromCIDR:))
+    }
+
+    private static func apnsExcludedIPv6Routes() -> [NEIPv6Route] {
+        XrayConfigGenerator.appleAPNsIPv6CIDRs.compactMap(makeIPv6Route(fromCIDR:))
+    }
+
+    private static func makeIPv4Route(fromCIDR cidr: String) -> NEIPv4Route? {
+        let parts = cidr.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let prefix = Int(parts[1]),
+              (0...32).contains(prefix)
+        else {
+            return nil
+        }
+        let address = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !address.isEmpty else { return nil }
+        let maskBits: UInt32 = prefix == 0 ? 0 : (~UInt32(0) << UInt32(32 - prefix))
+        let subnetMask = "\((maskBits >> 24) & 0xFF).\((maskBits >> 16) & 0xFF).\((maskBits >> 8) & 0xFF).\(maskBits & 0xFF)"
+        return NEIPv4Route(destinationAddress: address, subnetMask: subnetMask)
+    }
+
+    private static func makeIPv6Route(fromCIDR cidr: String) -> NEIPv6Route? {
+        let parts = cidr.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let prefix = Int(parts[1]),
+              (0...128).contains(prefix)
+        else {
+            return nil
+        }
+        let address = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !address.isEmpty else { return nil }
+        return NEIPv6Route(destinationAddress: address, networkPrefixLength: NSNumber(value: prefix))
     }
 
     // MARK: - Network Path Monitoring
 
     public func startNetworkPathMonitor() {
         let monitor = NWPathMonitor()
-        let previousMonitor: NWPathMonitor? = withStateLock {
-            let old = nwMonitor
-            nwMonitor = monitor
-            lastNetworkPath = nil
-            lastPathStatus = nil
-            lastGatewaySignature = nil
-            lastInterfaceIndex = nil
-            lastInterfaceType = nil
+        let monitorBox = UncheckedSendable(monitor)
+        let previousMonitor = state.withLock { state -> UncheckedSendable<NWPathMonitor>? in
+            let old = state.nwMonitor
+            state.nwMonitor = monitorBox
+            state.lastNetworkPath = nil
+            state.lastPathStatus = nil
+            state.lastGatewaySignature = nil
+            state.lastInterfaceIndex = nil
+            state.lastInterfaceType = nil
             return old
         }
-        previousMonitor?.cancel()
+        previousMonitor?.value.cancel()
 
         monitor.pathUpdateHandler = { [weak self] path in
             self?.handleNetworkPathUpdate(path)
@@ -140,17 +213,17 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
     }
 
     public func stopNetworkPathMonitor() {
-        let monitor: NWPathMonitor? = withStateLock {
-            let existing = nwMonitor
-            nwMonitor = nil
-            lastNetworkPath = nil
-            lastPathStatus = nil
-            lastGatewaySignature = nil
-            lastInterfaceIndex = nil
-            lastInterfaceType = nil
+        let monitor = state.withLock { state -> UncheckedSendable<NWPathMonitor>? in
+            let existing = state.nwMonitor
+            state.nwMonitor = nil
+            state.lastNetworkPath = nil
+            state.lastPathStatus = nil
+            state.lastGatewaySignature = nil
+            state.lastInterfaceIndex = nil
+            state.lastInterfaceType = nil
             return existing
         }
-        monitor?.cancel()
+        monitor?.value.cancel()
     }
 
     private func handleNetworkPathUpdate(_ path: Network.NWPath) {
@@ -163,26 +236,32 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
         let currentType = primaryInterface?.type
         let gateways = path.gateways.map { "\($0)" }.sorted().joined(separator: ",")
 
-        let transition = withStateLock { () -> (
-            duplicate: Bool,
-            previousStatus: Network.NWPath.Status?,
-            previousInterfaceIndex: Int32?,
-            previousInterfaceType: NWInterface.InterfaceType?,
-            previousGatewaySignature: String?
-        ) in
-            if description == lastNetworkPath {
-                return (true, nil, nil, nil, nil)
+        let transition = state.withLock { state -> PathTransition in
+            if description == state.lastNetworkPath {
+                return PathTransition(
+                    duplicate: true,
+                    previousStatus: nil,
+                    previousInterfaceIndex: nil,
+                    previousInterfaceType: nil,
+                    previousGatewaySignature: nil
+                )
             }
-            let prevStatus = lastPathStatus
-            let prevIndex = lastInterfaceIndex
-            let prevType = lastInterfaceType
-            let prevGateway = lastGatewaySignature
-            lastNetworkPath = description
-            lastPathStatus = status
-            lastInterfaceIndex = currentIndex
-            lastInterfaceType = currentType
-            lastGatewaySignature = gateways
-            return (false, prevStatus, prevIndex, prevType, prevGateway)
+            let prevStatus = state.lastPathStatus
+            let prevIndex = state.lastInterfaceIndex
+            let prevType = state.lastInterfaceType
+            let prevGateway = state.lastGatewaySignature
+            state.lastNetworkPath = description
+            state.lastPathStatus = status
+            state.lastInterfaceIndex = currentIndex
+            state.lastInterfaceType = currentType
+            state.lastGatewaySignature = gateways
+            return PathTransition(
+                duplicate: false,
+                previousStatus: prevStatus,
+                previousInterfaceIndex: prevIndex,
+                previousInterfaceType: prevType,
+                previousGatewaySignature: prevGateway
+            )
         }
 
         guard !transition.duplicate else { return }
@@ -242,50 +321,76 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
 
     // MARK: - Coalesced Async DNS Cache Flush
 
-    public func clearDNSCache() {
-        let shouldLaunch = withStateLock { () -> Bool in
-            guard networkSettings != nil, !tunnel.isServiceStopped else {
-                return false
-            }
-            if isClearingDNSCache {
-                pendingDNSCacheClear = true
-                return false
-            }
-            isClearingDNSCache = true
-            pendingDNSCacheClear = false
-            return true
-        }
-        guard shouldLaunch else { return }
+    /// Flushes iOS `mDNSResponder` DNS cache by toggling `reasserting`, applying `nil` settings,
+    /// and restoring the active `NEPacketTunnelNetworkSettings`. Overlapping callers coalesce onto
+    /// a single follow-up pass and suspend until the flush finishes.
+    public func performDNSCacheFlush() async {
+        guard !tunnel.isServiceStopped else { return }
 
-        Task(priority: .utility) { [weak self] in
-            await self?.drainDNSCacheClearQueue()
+        let isLeader = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let immediateResult: Bool? = state.withLock { state in
+                guard state.networkSettings != nil else {
+                    return false
+                }
+                if state.isClearingDNSCache {
+                    state.pendingDNSCacheClear = true
+                    state.dnsFlushWaiters.append(continuation)
+                    return nil
+                }
+                state.isClearingDNSCache = true
+                state.pendingDNSCacheClear = false
+                return true
+            }
+            if let immediateResult {
+                continuation.resume(returning: immediateResult)
+            }
         }
+
+        guard isLeader else { return }
+        await drainDNSCacheClearQueue()
     }
 
     private func drainDNSCacheClearQueue() async {
-        while true {
-            let shouldProceed = withStateLock { () -> Bool in
-                guard networkSettings != nil, !tunnel.isServiceStopped else {
-                    pendingDNSCacheClear = false
-                    isClearingDNSCache = false
-                    return false
+        var completedCleanup = false
+        defer {
+            if !completedCleanup {
+                let waiters = state.withLock { state -> [CheckedContinuation<Bool, Never>] in
+                    state.pendingDNSCacheClear = false
+                    state.isClearingDNSCache = false
+                    let pending = state.dnsFlushWaiters
+                    state.dnsFlushWaiters.removeAll()
+                    return pending
                 }
-                return true
+                for waiter in waiters {
+                    waiter.resume(returning: false)
+                }
             }
-            guard shouldProceed else { return }
+        }
+
+        while true {
+            let stoppedBefore = tunnel.isServiceStopped
+            let canProceed = state.withLock { $0.networkSettings != nil && !stoppedBefore }
+            guard canProceed else { return }
 
             await performSingleDNSCacheFlush()
 
-            let shouldContinue = withStateLock { () -> Bool in
-                if pendingDNSCacheClear, networkSettings != nil, !tunnel.isServiceStopped {
-                    pendingDNSCacheClear = false
-                    return true
+            let stoppedAfter = tunnel.isServiceStopped
+            let waitersToResume: [CheckedContinuation<Bool, Never>]? = state.withLock { state in
+                if state.pendingDNSCacheClear, state.networkSettings != nil, !stoppedAfter {
+                    state.pendingDNSCacheClear = false
+                    return nil
                 }
-                pendingDNSCacheClear = false
-                isClearingDNSCache = false
-                return false
+                state.pendingDNSCacheClear = false
+                state.isClearingDNSCache = false
+                let pending = state.dnsFlushWaiters
+                state.dnsFlushWaiters.removeAll()
+                return pending
             }
-            if !shouldContinue {
+            if let waitersToResume {
+                completedCleanup = true
+                for waiter in waitersToResume {
+                    waiter.resume(returning: false)
+                }
                 return
             }
         }
@@ -301,10 +406,9 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
             }
         }
 
-        let settingsToRestoreBox = withStateLock {
-            networkSettings.map(UncheckedSendable.init)
-        }
-        guard let settingsToRestoreBox, !tunnel.isServiceStopped else {
+        guard !tunnel.isServiceStopped else { return }
+        let settingsToRestoreBox = state.withLock { $0.networkSettings }
+        guard let settingsToRestoreBox else {
             return
         }
 
@@ -321,18 +425,23 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
     // MARK: - Teardown
 
     func reset() {
-        let monitor: NWPathMonitor? = withStateLock {
-            networkSettings = nil
-            pendingDNSCacheClear = false
-            let existing = nwMonitor
-            nwMonitor = nil
-            lastNetworkPath = nil
-            lastPathStatus = nil
-            lastGatewaySignature = nil
-            lastInterfaceIndex = nil
-            lastInterfaceType = nil
-            return existing
+        let teardown = state.withLock { state -> TeardownSnapshot in
+            state.networkSettings = nil
+            state.pendingDNSCacheClear = false
+            let existingMonitor = state.nwMonitor
+            state.nwMonitor = nil
+            state.lastNetworkPath = nil
+            state.lastPathStatus = nil
+            state.lastGatewaySignature = nil
+            state.lastInterfaceIndex = nil
+            state.lastInterfaceType = nil
+            let pendingWaiters = state.dnsFlushWaiters
+            state.dnsFlushWaiters.removeAll()
+            return TeardownSnapshot(monitor: existingMonitor, waiters: pendingWaiters)
         }
-        monitor?.cancel()
+        teardown.monitor?.value.cancel()
+        for waiter in teardown.waiters {
+            waiter.resume(returning: false)
+        }
     }
 }

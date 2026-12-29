@@ -55,7 +55,7 @@ public enum XrayConfigGenerator {
     ]
 
     internal static let reservedTags: Set<String> = [
-        "direct", "block", "dns-out", "proxy", "auto", "tun-in",
+        "direct", "block", "dns-out", "proxy", "auto", "tun-in", "lan-in",
         "dns-remote", "dns-direct", "dns-bootstrap", "dns-internal",
     ]
 
@@ -83,6 +83,22 @@ public enum XrayConfigGenerator {
         "captive.apple.com",
         "push.apple.com",
         "push-apple.com.akadns.net",
+        "ess.apple.com",
+        "init.ess.apple.com",
+        "identity.ess.apple.com",
+    ]
+
+    /// Apple APNs IPv4 CIDR block (AS714, Apple HT203609) for kernel and Xray Push Fast-Lane bypass.
+    public static let appleAPNsIPv4CIDRs: [String] = [
+        "17.0.0.0/8",
+    ]
+
+    /// Apple APNs IPv6 CIDR prefixes for kernel and Xray Push Fast-Lane bypass.
+    public static let appleAPNsIPv6CIDRs: [String] = [
+        "2620:149:a44::/48",
+        "2403:300:a42::/48",
+        "2403:300:a51::/48",
+        "2a01:b740:a42::/48",
     ]
 
     /// Speedtest and Apple Mensura domains protected from AdBlock false positives and FakeDNS bogons.
@@ -113,7 +129,11 @@ public enum XrayConfigGenerator {
         "dns.google": ["8.8.8.8", "8.8.4.4"],
         "cloudflare-dns.com": ["1.1.1.1", "1.0.0.1"],
         "one.one.one.one": ["1.1.1.1", "1.0.0.1"],
+        "security.cloudflare-dns.com": ["1.1.1.2", "1.0.0.2"],
         "dns.quad9.net": ["9.9.9.9", "149.112.112.112"],
+        "dns.adguard-dns.com": ["94.140.14.14", "94.140.15.15"],
+        "dns.nextdns.io": ["45.90.28.0", "45.90.30.0"],
+        "freedns.controld.com": ["76.76.2.2", "76.76.10.2"],
     ]
 
     internal static func effectiveSpeedtestAllowDomains(
@@ -264,6 +284,10 @@ public enum XrayConfigGenerator {
         )
 
         let tunInbound = buildTUNInbound(settings: settings, useFakeIP: useFakeIP)
+        var inbounds: [[String: Any]] = [tunInbound]
+        if settings.lanSharingEnabled {
+            inbounds.append(buildLANInbound(settings: settings))
+        }
 
         let routingConfig = buildRoutingConfig(
             settings: settings,
@@ -289,7 +313,7 @@ public enum XrayConfigGenerator {
                 "levels": [
                     "0": [
                         "handshake": 5,
-                        "connIdle": 300,
+                        "connIdle": 600,
                         "uplinkOnly": 2,
                         "downlinkOnly": 5,
                         "bufferSize": 128,
@@ -303,7 +327,7 @@ public enum XrayConfigGenerator {
                 ],
             ] as [String: Any],
             "dns": dnsConfig,
-            "inbounds": [tunInbound],
+            "inbounds": inbounds,
             "outbounds": outbounds,
             "routing": routingConfig,
         ]
@@ -325,6 +349,106 @@ public enum XrayConfigGenerator {
                 ] as [String: Any],
             ] as [String: Any]
         }
+
+        return try serialize(root)
+    }
+
+    /// Generates a minimal zero-TUN, zero-log Xray-core v26.12.22 configuration containing only
+    /// the target node outbound (tag `"test-proxy"`), any cycle-free detour chain hops, and the
+    /// `"direct"` freedom outbound for ephemeral `LibXrayTestNode` latency and WARP+ verification.
+    public static func generateSingleNodeTestConfig(
+        node: VPNNode,
+        allNodes: [VPNNode] = [],
+        settings: VPNSettings = VPNSettings(),
+        preResolvedHosts: [String: [String]] = [:],
+        timeoutSeconds: Int = 6
+    ) throws -> String {
+        guard node.isXraySupported else {
+            let reason = node.xrayCompatibilityWarning
+                ?? "The selected node '\(node.name)' is not supported by Xray-core v26."
+            throw GeneratorError.noSupportedNodes(reason)
+        }
+
+        var supportedByID: [UUID: VPNNode] = [:]
+        var supportedList: [VPNNode] = []
+        for candidate in [node] + allNodes where candidate.isXraySupported {
+            if supportedByID[candidate.id] == nil {
+                supportedByID[candidate.id] = candidate
+                supportedList.append(candidate)
+            }
+        }
+
+        var chain: [VPNNode] = [node]
+        var visited: Set<UUID> = [node.id]
+        var current = node
+        while let nextID = current.detourNodeID,
+              !visited.contains(nextID),
+              let nextNode = supportedByID[nextID],
+              !wouldCreateDetourCycle(nodeID: current.id, proposedDetourID: nextID, in: supportedList)
+        {
+            chain.append(nextNode)
+            visited.insert(nextID)
+            current = nextNode
+        }
+
+        let normalizedPreResolved = Dictionary(
+            preResolvedHosts.map { (cleanHost($0.key).lowercased(), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var bootstrapHosts: [String: [String]] = [:]
+        for chainNode in chain {
+            let key = cleanHost(chainNode.server).lowercased()
+            guard !key.isEmpty, !isIPAddress(key), bootstrapHosts[key] == nil else { continue }
+            if let embeddedIP = extractEmbeddedIP(from: key) {
+                bootstrapHosts[key] = [embeddedIP]
+            } else if let resolved = normalizedPreResolved[key] {
+                let filtered = resolved.filter { addr in
+                    let trimmed = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard isIPAddress(trimmed) else { return false }
+                    return settings.enableIPv6 || !trimmed.contains(":")
+                }
+                if !filtered.isEmpty {
+                    bootstrapHosts[key] = deduplicated(filtered)
+                }
+            }
+        }
+
+        var outbounds: [[String: Any]] = []
+        for idx in chain.indices {
+            let tag = idx == 0 ? "test-proxy" : "test-detour-\(idx)"
+            let detourTag: String? = (idx + 1 < chain.count) ? "test-detour-\(idx + 1)" : nil
+            outbounds.append(buildOutbound(node: chain[idx], tag: tag, detour: detourTag, settings: settings))
+        }
+        outbounds.append(buildDirectOutbound(settings: settings))
+
+        var dns: [String: Any] = [
+            "servers": ["localhost"],
+            "queryStrategy": settings.enableIPv6 ? "UseIP" : "UseIPv4",
+        ]
+        if !bootstrapHosts.isEmpty {
+            dns["hosts"] = bootstrapHosts
+        }
+
+        let handshakeTimeout = max(4, timeoutSeconds)
+        let root: [String: Any] = [
+            "policy": [
+                "levels": [
+                    "0": [
+                        "handshake": handshakeTimeout,
+                        "connIdle": 30,
+                        "uplinkOnly": 2,
+                        "downlinkOnly": 2,
+                    ] as [String: Any],
+                ],
+            ] as [String: Any],
+            "dns": dns,
+            "outbounds": outbounds,
+            "routing": [
+                "domainStrategy": "AsIs",
+                "rules": [] as [[String: Any]],
+            ] as [String: Any],
+        ]
 
         return try serialize(root)
     }
@@ -400,6 +524,9 @@ public enum XrayConfigGenerator {
             inbounds[tunIndex] = tun
         } else {
             inbounds.insert(buildTUNInbound(settings: settings, useFakeIP: hasFakeDNS), at: 0)
+        }
+        if settings.lanSharingEnabled && !inbounds.contains(where: { ($0["tag"] as? String) == "lan-in" }) {
+            inbounds.append(buildLANInbound(settings: settings))
         }
         root["inbounds"] = inbounds
 
@@ -1141,6 +1268,8 @@ public enum XrayConfigGenerator {
     private static let sensitiveJSONKeys: Set<String> = [
         "id",
         "uuid",
+        "user",
+        "username",
         "password",
         "pass",
         "auth",
@@ -1160,6 +1289,10 @@ public enum XrayConfigGenerator {
         "client_id",
         "seed",
         "mldsa65verify",
+        "nextdnsprofileid",
+        "next_dns_profile_id",
+        "lansharingusername",
+        "lansharingpassword",
     ]
 
     /// Replaces sensitive credential fields with bullet masks for safe UI preview or sharing.
@@ -1196,6 +1329,8 @@ public enum XrayConfigGenerator {
                     } else {
                         copy[k] = v
                     }
+                } else if lowerKey == "address", let str = v as? String, let masked = redactNextDNSAddressIfNeeded(str) {
+                    copy[k] = masked
                 } else if sensitiveJSONKeys.contains(lowerKey), let str = v as? String, !str.isEmpty {
                     copy[k] = "••••••••"
                 } else {
@@ -1207,5 +1342,18 @@ public enum XrayConfigGenerator {
             return arr.map { redactValue($0) }
         }
         return value
+    }
+
+    private static func redactNextDNSAddressIfNeeded(_ address: String) -> String? {
+        guard let range = address.range(of: "dns.nextdns.io/", options: [.caseInsensitive]) else {
+            return nil
+        }
+        let pathStart = range.upperBound
+        let profilePart = String(address[pathStart...]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !profilePart.isEmpty, profilePart.lowercased() != "dns-query" else {
+            return nil
+        }
+        let prefix = String(address[..<pathStart])
+        return "\(prefix)••••••••"
     }
 }

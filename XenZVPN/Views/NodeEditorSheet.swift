@@ -3,6 +3,7 @@ import XenZCore
 
 struct NodeEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
 
@@ -90,6 +91,7 @@ struct NodeEditorSheet: View {
             pool = subscriptionService.activeNodesForConfig
         }
         return pool.filter { candidate in
+            guard candidate.isXraySupported else { return false }
             guard let currentID = editingNode?.id else { return true }
             return !XrayConfigGenerator.wouldCreateDetourCycle(
                 nodeID: currentID,
@@ -97,6 +99,36 @@ struct NodeEditorSheet: View {
                 in: pool
             )
         }
+    }
+
+    private var selectedDetourNode: VPNNode? {
+        guard let detourNodeID else { return nil }
+        return candidateDetourNodes.first(where: { $0.id == detourNodeID })
+    }
+
+    private var quickPairRelays: [VPNNode] {
+        let ranked = candidateDetourNodes
+            .filter { $0.protocol != .wireguard }
+            .sorted { lhs, rhs in
+                let lScore = lhs.quality?.qualityScore ?? -1
+                let rScore = rhs.quality?.qualityScore ?? -1
+                if lScore != rScore, (lScore > 0 || rScore > 0) {
+                    return lScore > rScore
+                }
+                let lMs = (lhs.latencyMs ?? -1) > 0 ? (lhs.latencyMs ?? .max) : .max
+                let rMs = (rhs.latencyMs ?? -1) > 0 ? (rhs.latencyMs ?? .max) : .max
+                if lMs != rMs {
+                    return lMs < rMs
+                }
+                if lhs.isFavorite != rhs.isFavorite {
+                    return lhs.isFavorite && !rhs.isFavorite
+                }
+                return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+            }
+        if !ranked.isEmpty {
+            return Array(ranked.prefix(3))
+        }
+        return Array(candidateDetourNodes.prefix(3))
     }
 
     private var isUnsupportedLegacyProtocol: Bool {
@@ -154,7 +186,7 @@ struct NodeEditorSheet: View {
                                         : "Legacy HTTP/2 (http/h2) transport was removed in Xray-core v26. Switch Transport to XHTTP (SplitHTTP), WebSocket, HTTPUpgrade, gRPC, or TCP (RAW)."
                                 )
                                 .font(.caption2)
-                                .foregroundStyle(.white.opacity(0.9))
+                                .foregroundStyle(XenZTheme.textPrimary.opacity(0.9))
                             }
                         }
                         .padding(.vertical, 2)
@@ -212,20 +244,7 @@ struct NodeEditorSheet: View {
                 }
 
                 if !candidateDetourNodes.isEmpty {
-                    Section {
-                        Picker("Entry Hop (Detour)", selection: $detourNodeID) {
-                            Text("None (Direct)").tag(UUID?.none)
-                            ForEach(candidateDetourNodes) { candidate in
-                                Text("\(candidate.name) (\(candidate.protocol.shortTag))")
-                                    .tag(Optional(candidate.id))
-                            }
-                        }
-                    } header: {
-                        Text("Proxy Chaining")
-                    } footer: {
-                        Text("Route this node through another entry node via Xray dialerProxy for multi-hop connections (e.g. entry relay → exit server).")
-                    }
-                    .listRowBackground(XenZTheme.card)
+                    multiHopChainSection
                 }
 
                 if let errorMessage {
@@ -479,6 +498,140 @@ struct NodeEditorSheet: View {
         .listRowBackground(XenZTheme.card)
     }
 
+    private var multiHopChainSection: some View {
+        let exitTitle = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "This Server" : server.trimmingCharacters(in: .whitespacesAndNewlines))
+            : name.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    chainHopBadge(
+                        icon: "iphone",
+                        title: "Device",
+                        subtitle: "TUN",
+                        tint: XenZTheme.textSecondary,
+                        highlighted: false
+                    )
+                    Image(systemName: "arrow.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(selectedDetourNode != nil ? accent : XenZTheme.textSecondary)
+
+                    if let entry = selectedDetourNode {
+                        chainHopBadge(
+                            icon: "arrow.triangle.branch",
+                            title: entry.displayName,
+                            subtitle: "Entry • \(entry.protocol.shortTag)",
+                            tint: accent,
+                            highlighted: true
+                        )
+                        Image(systemName: "arrow.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(accent)
+                    }
+
+                    chainHopBadge(
+                        icon: "globe",
+                        title: exitTitle,
+                        subtitle: "Exit • \(selectedProtocol.shortTag)",
+                        tint: XenZTheme.emerald,
+                        highlighted: selectedDetourNode != nil
+                    )
+                }
+
+                if !quickPairRelays.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Quick 2-Tap Relay Pairing")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(XenZTheme.textSecondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                Button {
+                                    detourNodeID = nil
+                                } label: {
+                                    Text("Direct")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(detourNodeID == nil ? XenZTheme.onAccent : XenZTheme.textPrimary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(detourNodeID == nil ? accent : XenZTheme.surfaceInset, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                ForEach(quickPairRelays) { relay in
+                                    let isChosen = detourNodeID == relay.id
+                                    let msSuffix = (relay.latencyMs ?? -1) > 0 ? " • \(relay.latencyMs ?? 0)ms" : ""
+                                    Button {
+                                        detourNodeID = relay.id
+                                    } label: {
+                                        Text("\(relay.displayName)\(msSuffix)")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(isChosen ? XenZTheme.onAccent : XenZTheme.textPrimary)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(isChosen ? accent : XenZTheme.surfaceInset, in: Capsule())
+                                            .overlay(
+                                                Capsule().stroke(isChosen ? Color.clear : XenZTheme.cardBorder, lineWidth: 1)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 1)
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+
+            Picker("Entry Node (Detour)", selection: $detourNodeID) {
+                Text("None (Direct)").tag(UUID?.none)
+                ForEach(candidateDetourNodes) { candidate in
+                    Text("\(candidate.displayName) (\(candidate.protocol.shortTag))")
+                        .tag(Optional(candidate.id))
+                }
+            }
+        } header: {
+            Text("Visual Multi-Hop / Proxy Chain")
+        } footer: {
+            Text("Pairs an Entry Node → Exit Node via Xray dialerProxy (e.g. fast relay → Cloudflare WARP). Cycle-checked automatically.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private func chainHopBadge(
+        icon: String,
+        title: String,
+        subtitle: String,
+        tint: Color,
+        highlighted: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.caption2)
+                    .foregroundStyle(tint)
+                Text(subtitle)
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+            }
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(XenZTheme.textPrimary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(highlighted ? tint.opacity(0.65) : XenZTheme.cardBorder, lineWidth: 1)
+        )
+    }
+
     private func populateIfEditing() {
         guard let node = editingNode else { return }
         name = node.name
@@ -716,7 +869,10 @@ struct NodeEditorSheet: View {
             tls: tls,
             subscriptionID: subscriptionID ?? editingNode?.subscriptionID,
             latencyMs: endpointChanged ? nil : editingNode?.latencyMs,
-            originalURI: nil
+            originalURI: nil,
+            isFavorite: editingNode?.isFavorite ?? false,
+            quality: endpointChanged ? nil : editingNode?.quality,
+            customDisplayName: (editingNode?.name == displayName) ? editingNode?.customDisplayName : nil
         )
         if selectedProtocol == .vless, !cleanVLESSEncryption.isEmpty, cleanVLESSEncryption.lowercased() != "none" {
             node.vlessEncryption = cleanVLESSEncryption

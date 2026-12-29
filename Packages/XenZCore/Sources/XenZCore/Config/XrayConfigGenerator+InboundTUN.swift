@@ -29,4 +29,39 @@ extension XrayConfigGenerator {
             ] as [String: Any],
         ]
     }
+
+    /// Builds the optional `mixed` (SOCKS5 + HTTP CONNECT) LAN Sharing inbound for Wi-Fi proxy sharing.
+    internal static func buildLANInbound(settings: VPNSettings) -> [String: Any] {
+        let port = max(1024, min(65535, settings.lanSharingPort))
+        let user = settings.lanSharingUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pass = settings.lanSharingPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var inboundSettings: [String: Any] = [
+            "udp": true,
+        ]
+        if !user.isEmpty && !pass.isEmpty {
+            inboundSettings["auth"] = "password"
+            inboundSettings["accounts"] = [
+                [
+                    "user": user,
+                    "pass": pass,
+                ] as [String: Any],
+            ]
+        } else {
+            inboundSettings["auth"] = "noauth"
+        }
+
+        return [
+            "tag": "lan-in",
+            "listen": "0.0.0.0",
+            "port": port,
+            "protocol": "mixed",
+            "settings": inboundSettings,
+            "sniffing": [
+                "enabled": true,
+                "destOverride": ["http", "tls", "quic"],
+                "routeOnly": true,
+            ] as [String: Any],
+        ]
+    }
 }

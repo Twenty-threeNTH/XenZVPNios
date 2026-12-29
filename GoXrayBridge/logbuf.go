@@ -81,6 +81,9 @@ func (b *logRingBuffer) Append(level int32, msg string) {
 func (b *logRingBuffer) Since(since int64) ([]logEntry, int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if since < 0 || since > b.lastSeq {
+		since = 0
+	}
 	out := make([]logEntry, 0, len(b.entries))
 	for _, entry := range b.entries {
 		if entry.Seq > since {
