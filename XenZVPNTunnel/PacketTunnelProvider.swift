@@ -178,15 +178,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         // Prefer explicit start options, then the latest persisted hot-reload config in App Group
         // (avoids stale NETunnelProviderProtocol configContent on On-Demand restarts).
         let configContent: String
-        var shouldPersistConfig = false
+        let initialShouldPersistConfig: Bool
         if let provided = providedConfig, !provided.isEmpty {
             configContent = provided
-            shouldPersistConfig = true
+            initialShouldPersistConfig = true
         } else if let persisted = store.loadActiveConfig(), !persisted.isEmpty {
             configContent = persisted
+            initialShouldPersistConfig = false
         } else if let fromProto = protoConfigContent, !fromProto.isEmpty {
             configContent = fromProto
-            shouldPersistConfig = true
+            initialShouldPersistConfig = true
         } else {
             throw makeError("Missing VPN configuration. Open XenZVPN and select a server node.")
         }
@@ -246,13 +247,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             }
 
             // Pre-flight validation before starting IPC or applying system network settings.
-            var selectedConfig = configContent
+            let selectedConfig: String
+            let shouldPersistConfig: Bool
             do {
-                try engine.checkConfig(selectedConfig)
+                try engine.checkConfig(configContent)
+                selectedConfig = configContent
+                shouldPersistConfig = initialShouldPersistConfig
             } catch {
                 if let fallbackProto = protoConfigContent,
                    !fallbackProto.isEmpty,
-                   fallbackProto != selectedConfig,
+                   fallbackProto != configContent,
                    (try? engine.checkConfig(fallbackProto)) != nil
                 {
                     Self.logger.warning("Primary tunnel config failed pre-flight check; falling back to profile config.")
