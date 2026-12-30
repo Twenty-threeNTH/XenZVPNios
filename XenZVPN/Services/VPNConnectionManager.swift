@@ -2038,7 +2038,8 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     /// Sole Exit IP verification entrypoint. Delegates to `exitIPDiagnostics`'s single-flight
-    /// state machine (`ipwho.is` -> `api.ip.sb` -> `api4.ipify.org`), enforcing a 15s same-node
+    /// state machine (`ipinfo.io` -> `api.ipapi.is` -> `ipwho.is` -> `api.ip.sb` ->
+    /// `checkip.amazonaws.com` -> `ifconfig.me` -> `api4.ipify.org`), enforcing a 15s same-node
     /// session cooldown on non-forced calls and an optional 1.5s tunnel settle delay on automatic triggers.
     func verifyExitIP(force: Bool = false, waitForTunnelSettle: Bool = false) async {
         guard status == .connected else {

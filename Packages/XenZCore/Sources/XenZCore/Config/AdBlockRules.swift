@@ -20,9 +20,12 @@ public enum AdBlockRules {
 
     /// Exit-IP verification endpoints that must never be blocked by AdBlock or AdGuard DoH.
     public static let exitIPProbeDomains: [String] = [
+        "ipinfo.io",
+        "api.ipapi.is",
         "ipwho.is",
         "api.ip.sb",
-        "ipinfo.io",
+        "checkip.amazonaws.com",
+        "ifconfig.me",
         "api64.ipify.org",
         "api4.ipify.org",
         "api6.ipify.org",
