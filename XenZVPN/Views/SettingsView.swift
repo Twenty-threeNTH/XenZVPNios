@@ -484,7 +484,10 @@ struct SettingsView: View {
                 Toggle("Block IPv6 Leaks", isOn: binding(\.blockIPv6Leaks))
             }
 
-            Toggle(isOn: binding(\.warpSelectiveMode)) {
+            Toggle(isOn: Binding(
+                get: { subscriptionService.settings.warpSelectiveMode },
+                set: { setWARPSelectiveMode($0) }
+            )) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Selective WARP Routing")
                         .foregroundStyle(XenZTheme.textPrimary)
@@ -1307,6 +1310,47 @@ struct SettingsView: View {
             subscriptionService.showToast(
                 ok
                     ? (dnsChanged ? String(localized: "Settings applied & DNS cache flushed") : String(localized: "Settings applied to active tunnel"))
+                    : (vpnManager.lastError ?? String(localized: "Reload failed"))
+            )
+        }
+    }
+
+    @MainActor
+    private func setWARPSelectiveMode(_ enabled: Bool) {
+        guard enabled != subscriptionService.settings.warpSelectiveMode else { return }
+        subscriptionService.updateSettings { $0.warpSelectiveMode = enabled }
+        HapticsManager.selection()
+        guard vpnManager.isConnected else { return }
+        let settings = subscriptionService.settings
+        let nodes = subscriptionService.activeNodesForConfig
+        let activeNodeID = subscriptionService.activeNodeID
+        let activeSubscription = subscriptionService.activeSubscription
+        let dnsChanged = settings.remoteDNS != lastAppliedRemoteDNS ||
+            settings.directDNS != lastAppliedDirectDNS ||
+            settings.enableFakeIP != lastAppliedFakeIP
+        Task {
+            let ok = await vpnManager.hotReload(
+                nodes: nodes,
+                activeNodeID: activeNodeID,
+                activeSubscription: activeSubscription,
+                settings: settings
+            )
+            if ok && dnsChanged {
+                _ = await vpnManager.flushLiveDNSCache()
+                snapshotAppliedDNSSettings()
+            } else if ok {
+                snapshotAppliedDNSSettings()
+            }
+            if ok {
+                HapticsManager.connectSuccess()
+            } else {
+                HapticsManager.error()
+            }
+            subscriptionService.showToast(
+                ok
+                    ? (enabled
+                        ? String(localized: "Selective WARP Routing enabled")
+                        : String(localized: "Selective WARP Routing disabled"))
                     : (vpnManager.lastError ?? String(localized: "Reload failed"))
             )
         }

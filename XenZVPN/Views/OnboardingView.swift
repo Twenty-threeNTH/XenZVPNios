@@ -481,10 +481,23 @@ struct OnboardingView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(XenZTheme.textPrimary)
                         Spacer()
-                        if vpnManager.isCheckingIP {
+                        switch vpnManager.exitIPState {
+                        case .verifying:
                             ProgressView().tint(accent)
-                        } else {
+                        case .verified:
                             Button("Refresh") {
+                                Task { await vpnManager.verifyExitIP(force: true) }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accent)
+                        case .failed:
+                            Button("Retry") {
+                                Task { await vpnManager.verifyExitIP(force: true) }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(XenZTheme.amber)
+                        case .idle:
+                            Button("Verify IP") {
                                 Task { await vpnManager.verifyExitIP(force: true) }
                             }
                             .font(.caption.weight(.semibold))
@@ -492,25 +505,36 @@ struct OnboardingView: View {
                         }
                     }
 
-                    if vpnManager.isCheckingIP {
+                    switch vpnManager.exitIPState {
+                    case .verifying:
                         Text("Verifying Exit IP…")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    } else if let info = vpnManager.ipInfo, !info.isError {
-                        Text(info.country.isEmpty ? info.ip : "\(info.ip) • \(info.country)")
-                            .font(.subheadline.monospaced().weight(.semibold))
-                            .foregroundStyle(XenZTheme.emerald)
-                        if !info.isp.isEmpty {
-                            Text(info.isp)
+                    case .verified(let result):
+                        if let country = result.country, !country.isEmpty {
+                            Text("\(result.ip) • \(country)")
+                                .font(.subheadline.monospaced().weight(.semibold))
+                                .foregroundStyle(XenZTheme.emerald)
+                        } else {
+                            Text(result.ip)
+                                .font(.subheadline.monospaced().weight(.semibold))
+                                .foregroundStyle(XenZTheme.emerald)
+                        }
+                        if let isp = result.isp, !isp.isEmpty {
+                            Text(isp)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if (result.country ?? "").isEmpty {
+                            Text(String(localized: "Exit IP verified (location unavailable)"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                    } else if let info = vpnManager.ipInfo, info.isError {
-                        Text(info.isp.isEmpty ? String(localized: "Exit IP Unverified") : info.isp)
+                    case .failed(let message):
+                        Text(message.isEmpty ? String(localized: "Exit IP Unverified") : message)
                             .font(.caption)
                             .foregroundStyle(XenZTheme.amber)
-                    } else {
-                        Text("Verifying Exit IP…")
+                    case .idle:
+                        Text("Tap Verify IP to check your public exit address.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

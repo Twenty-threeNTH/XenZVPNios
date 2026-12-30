@@ -383,6 +383,8 @@ struct WARPGeneratorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
+    @EnvironmentObject private var vpnManager: VPNConnectionManager
+    @EnvironmentObject private var commandClient: TunnelCommandClient
 
     let targetSubscriptionID: UUID?
 
@@ -802,6 +804,24 @@ struct WARPGeneratorSheet: View {
                     subscriptionService.showToast("Added \"\(node.displayName)\"")
                 } else {
                     subscriptionService.addManualNode(node)
+                }
+                if vpnManager.isConnected {
+                    let quota: String? = {
+                        guard let info = subscriptionService.activeSubscription?.userInfo else { return nil }
+                        if info.total > 0 {
+                            return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
+                        }
+                        return SubscriptionUserInfo.formatBytes(info.usedBytes)
+                    }()
+                    await vpnManager.switchNodeOrReload(
+                        targetNode: subscriptionService.activeNode ?? node,
+                        nodes: subscriptionService.activeNodesForConfig,
+                        activeNodeID: subscriptionService.activeNodeID,
+                        activeSubscription: subscriptionService.activeSubscription,
+                        settings: subscriptionService.settings,
+                        commandClient: commandClient,
+                        quotaSummary: quota
+                    )
                 }
                 HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
                 dismiss()

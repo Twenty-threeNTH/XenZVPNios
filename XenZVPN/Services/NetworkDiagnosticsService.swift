@@ -625,7 +625,11 @@ final class NetworkDiagnosticsService: ObservableObject {
             }
         }
         activeExitIPTask = task
-        await task.value
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     func cancelAndReset() {
@@ -671,34 +675,32 @@ final class NetworkDiagnosticsService: ObservableObject {
     }
 
     /// Strictly sequential multi-cloud Exit IP probe:
-    /// `ipinfo.io` (GCP) -> `api.ipapi.is` (Hetzner/Akamai SG) -> `ipwho.is` (Cloudflare) ->
-    /// `api.ip.sb` (Cloudflare) -> `checkip.amazonaws.com` (AWS) -> `ifconfig.me` (GCP) ->
-    /// `api4.ipify.org` (Cloudflare).
+    /// `ipwho.is` -> `api.ip.sb/geoip` -> `api4.ipify.org` (primary, clears location/ISP metadata),
+    /// followed by non-Cloudflare safety-net fallbacks `ipinfo.io/json` and `checkip.amazonaws.com`
+    /// (clears location/ISP metadata).
     /// Uses fresh ephemeral delegate-backed URLSessions (`TLS 1.2+`, HTTP/3 off, `waitsForConnectivity = false`),
-    /// always invalidating sessions in `defer`, under a hard monotonic budget so Cloudflare Worker nodes
-    /// succeed immediately on non-Cloudflare endpoints and dead nodes fail cleanly.
+    /// always invalidating sessions in `defer`, under a hard monotonic budget with immediate skip on
+    /// HTTP 403/429 and across distinct fallback hosts so dead nodes fail cleanly.
     nonisolated static func probeExitIPSequential(
         isWARPExit: Bool = false,
-        totalBudgetSeconds: TimeInterval = 19.5
+        totalBudgetSeconds: TimeInterval = 18.5
     ) async -> ExitIPResult? {
         let deadline = ProcessInfo.processInfo.systemUptime + max(3.0, totalBudgetSeconds)
         let providers: [(url: String, kind: ExitIPProviderKind, accept: String)] = [
-            ("https://ipinfo.io/json", .ipInfo, "application/json"),
-            ("https://api.ipapi.is/", .ipApiIs, "application/json"),
             ("https://ipwho.is/", .ipWhois, "application/json"),
             ("https://api.ip.sb/geoip", .ipSB, "application/json"),
-            ("https://checkip.amazonaws.com/", .plainTextIP, "text/plain, */*;q=0.8"),
-            ("https://ifconfig.me/all.json", .ifconfigMe, "application/json"),
             ("https://api4.ipify.org?format=json", .ipify, "application/json"),
+            ("https://ipinfo.io/json", .ipInfo, "application/json"),
+            ("https://checkip.amazonaws.com/", .plainTextIP, "text/plain, */*;q=0.8"),
         ]
 
-        for (index, provider) in providers.enumerated() {
+        for provider in providers {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
-            if Task.isCancelled || remaining < 0.8 { return nil }
+            if Task.isCancelled || remaining < 1.0 { return nil }
             guard let url = URL(string: provider.url) else { continue }
 
-            let reqTimeout = min(index == 0 ? 4.0 : 3.0, remaining)
-            let resTimeout = min(index == 0 ? 4.5 : 3.5, remaining)
+            let reqTimeout = min(5.0, remaining)
+            let resTimeout = min(6.0, remaining)
             let request = makeExitIPRequest(url: url, timeout: reqTimeout, accept: provider.accept)
 
             do {
@@ -708,41 +710,11 @@ final class NetworkDiagnosticsService: ObservableObject {
                     resourceTimeout: resTimeout,
                     maxBytes: 64 * 1024
                 )
-                guard let http else {
-                    if index + 1 < providers.count {
-                        await sleepIfBudgetAllows(exitIPErrorBackoffSeconds(attemptIndex: index), deadline: deadline)
-                    }
-                    continue
-                }
-                if http.statusCode == 403 || http.statusCode == 429 {
-                    if index + 1 < providers.count {
-                        let delaySeconds: TimeInterval
-                        if let retryDelay = parseRetryAfterSeconds(from: http, bodyData: data) {
-                            delaySeconds = min(1.5, max(0.1, retryDelay))
-                        } else {
-                            delaySeconds = 0.25
-                        }
-                        await sleepIfBudgetAllows(delaySeconds, deadline: deadline)
-                    }
-                    continue
-                }
-                if !(200...299).contains(http.statusCode) {
-                    if index + 1 < providers.count {
-                        let delaySeconds: TimeInterval
-                        if let retryDelay = parseRetryAfterSeconds(from: http, bodyData: data) {
-                            delaySeconds = min(1.5, max(0.3, retryDelay))
-                        } else {
-                            delaySeconds = exitIPErrorBackoffSeconds(attemptIndex: index)
-                        }
-                        await sleepIfBudgetAllows(delaySeconds, deadline: deadline)
-                    }
+                guard let http, (200...299).contains(http.statusCode) else {
                     continue
                 }
                 if let parsed = parseExitIPResponse(kind: provider.kind, data: data, isWARPExit: isWARPExit) {
                     return parsed
-                }
-                if index + 1 < providers.count {
-                    await sleepIfBudgetAllows(0.15, deadline: deadline)
                 }
             } catch is CancellationError {
                 return nil
@@ -750,64 +722,17 @@ final class NetworkDiagnosticsService: ObservableObject {
                 if Task.isCancelled {
                     return nil
                 }
-                if index + 1 < providers.count {
-                    await sleepIfBudgetAllows(exitIPErrorBackoffSeconds(attemptIndex: index), deadline: deadline)
-                }
             }
         }
         return nil
     }
 
     private enum ExitIPProviderKind: Sendable {
-        case ipInfo
-        case ipApiIs
         case ipWhois
         case ipSB
-        case plainTextIP
-        case ifconfigMe
         case ipify
-    }
-
-    nonisolated private static func sleepIfBudgetAllows(_ delaySeconds: TimeInterval, deadline: TimeInterval) async {
-        guard !Task.isCancelled else { return }
-        let budgetLeft = deadline - ProcessInfo.processInfo.systemUptime
-        guard budgetLeft > 1.2 else { return }
-        let clamped = min(delaySeconds, budgetLeft - 1.0)
-        guard clamped > 0 else { return }
-        try? await Task.sleep(nanoseconds: UInt64((clamped * Double(NSEC_PER_SEC)).rounded()))
-    }
-
-    nonisolated private static func exitIPErrorBackoffSeconds(attemptIndex: Int) -> TimeInterval {
-        let raw = 0.30 * pow(1.25, Double(attemptIndex)) + Double.random(in: -0.05...0.08)
-        return min(0.75, max(0.25, raw))
-    }
-
-    nonisolated private static func parseRetryAfterSeconds(from response: HTTPURLResponse, bodyData: Data) -> Double? {
-        if let header = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !header.isEmpty
-        {
-            if let secs = Double(header), secs.isFinite, secs > 0 {
-                return secs
-            }
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = TimeZone(secondsFromGMT: 0)
-            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-            if let retryDate = formatter.date(from: header) {
-                let delta = retryDate.timeIntervalSinceNow
-                if delta.isFinite, delta > 0 {
-                    return delta
-                }
-            }
-        }
-        if let text = String(data: bodyData.prefix(2048), encoding: .utf8),
-           text.contains("1013") || text.localizedCaseInsensitiveContains("retry in"),
-           let match = firstRegexCapture(pattern: #"(?i)retry\s+in\s+(\d+(?:\.\d+)?)\s*s"#, in: text),
-           let secs = Double(match), secs.isFinite, secs > 0
-        {
-            return secs
-        }
-        return nil
+        case ipInfo
+        case plainTextIP
     }
 
     nonisolated private static func isValidExitIP(_ candidate: String) -> Bool {
@@ -919,25 +844,6 @@ final class NetworkDiagnosticsService: ObservableObject {
             return nil
         }
 
-        if kind == .ifconfigMe {
-            guard let ip = trimmedNonEmpty(json["ip_addr"]) ?? trimmedNonEmpty(json["ip"]),
-                  isValidExitIP(ip)
-            else {
-                return nil
-            }
-            return ExitIPResult(
-                ip: ip,
-                country: nil,
-                countryCode: nil,
-                city: nil,
-                isp: nil,
-                latitude: nil,
-                longitude: nil,
-                isWARPExit: isWARPExit,
-                checkedAt: Date()
-            )
-        }
-
         guard let ip = trimmedNonEmpty(json["ip"]),
               isValidExitIP(ip)
         else {
@@ -965,36 +871,6 @@ final class NetworkDiagnosticsService: ObservableObject {
                     longitude = validLongitude(Double(lonStr))
                 }
             }
-            return ExitIPResult(
-                ip: ip,
-                country: country,
-                countryCode: countryCode,
-                city: city,
-                isp: isp,
-                latitude: latitude,
-                longitude: longitude,
-                isWARPExit: isWARPExit,
-                checkedAt: Date()
-            )
-
-        case .ipApiIs:
-            guard (json["is_bogon"] as? Bool) != true else { return nil }
-            let locDict = json["location"] as? [String: Any]
-            let rawCountry = trimmedNonEmpty(locDict?["country"]) ?? trimmedNonEmpty(json["country"])
-            let rawCodeCandidate = trimmedNonEmpty(locDict?["country_code"])
-                ?? rawCountry.flatMap { $0.count == 2 ? $0 : nil }
-            let countryCode = rawCodeCandidate?.uppercased()
-            let resolved = resolvedCountry(rawCountry: rawCountry, countryCode: countryCode)
-            let country: String? = resolved.isEmpty ? nil : resolved
-            let city = trimmedNonEmpty(locDict?["city"]) ?? trimmedNonEmpty(json["city"])
-            let companyDict = json["company"] as? [String: Any]
-            let asnDict = json["asn"] as? [String: Any]
-            let isp = trimmedNonEmpty(companyDict?["name"])
-                ?? trimmedNonEmpty(json["company"])
-                ?? trimmedNonEmpty(asnDict?["org"])
-                ?? trimmedNonEmpty(json["asn"])
-            let latitude = validLatitude(numericDouble(locDict?["latitude"]) ?? numericDouble(json["lat"]))
-            let longitude = validLongitude(numericDouble(locDict?["longitude"]) ?? numericDouble(json["lon"]))
             return ExitIPResult(
                 ip: ip,
                 country: country,
@@ -1067,7 +943,7 @@ final class NetworkDiagnosticsService: ObservableObject {
                 checkedAt: Date()
             )
 
-        case .plainTextIP, .ifconfigMe:
+        case .plainTextIP:
             return nil
         }
     }
@@ -1192,17 +1068,6 @@ final class NetworkDiagnosticsService: ObservableObject {
         if lower.hasPrefix("udp://") || lower.hasPrefix("udp+local://") { return "DNS over UDP" }
         if lower == "local" || lower == "localhost" { return "System DNS" }
         return "UDP / DoH Default"
-    }
-
-    private nonisolated func makeEphemeralSession(timeout: TimeInterval = 7) -> URLSession {
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.tlsMinimumSupportedProtocolVersion = .TLSv12
-        config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = timeout + 3
-        return URLSession(configuration: config)
     }
 
     nonisolated private func fetchIPv4WithFallback(timeout: TimeInterval = 5) async -> String? {
@@ -1540,14 +1405,16 @@ final class NetworkDiagnosticsService: ObservableObject {
         config.httpShouldSetCookies = false
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 6
         config.timeoutIntervalForResource = 7
         let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        defer { session.invalidateAndCancel() }
 
         var request = URLRequest(url: url, timeoutInterval: 6)
         request.httpMethod = "HEAD"
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.assumesHTTP3Capable = false
 
         let start = CFAbsoluteTimeGetCurrent()
         do {
@@ -2052,12 +1919,13 @@ final class NetworkDiagnosticsService: ObservableObject {
         config.httpShouldSetCookies = false
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 6
         config.timeoutIntervalForResource = 8
         let session = URLSession(configuration: config)
         registry.register(session)
         defer {
-            session.finishTasksAndInvalidate()
+            session.invalidateAndCancel()
             registry.remove(session)
         }
 
@@ -2100,12 +1968,13 @@ final class NetworkDiagnosticsService: ObservableObject {
         config.httpShouldSetCookies = false
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 4
         config.timeoutIntervalForResource = 5
         let session = URLSession(configuration: config)
         registry.register(session)
         defer {
-            session.finishTasksAndInvalidate()
+            session.invalidateAndCancel()
             registry.remove(session)
         }
 
@@ -2151,6 +2020,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         loadConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         loadConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
         loadConfig.httpMaximumConnectionsPerHost = 8
+        loadConfig.waitsForConnectivity = false
         loadConfig.timeoutIntervalForRequest = max(8, duration + 2)
         loadConfig.timeoutIntervalForResource = max(10, duration + 4)
 
@@ -2165,11 +2035,14 @@ final class NetworkDiagnosticsService: ObservableObject {
         probeConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         probeConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
         probeConfig.httpMaximumConnectionsPerHost = 2
+        probeConfig.waitsForConnectivity = false
         probeConfig.timeoutIntervalForRequest = 3
         probeConfig.timeoutIntervalForResource = 3.5
         let probeSession = URLSession(configuration: probeConfig)
         registry.register(probeSession)
         defer {
+            loadSession.invalidateAndCancel()
+            probeSession.invalidateAndCancel()
             registry.remove(loadSession)
             registry.remove(probeSession)
         }
@@ -2486,6 +2359,7 @@ final class NetworkDiagnosticsService: ObservableObject {
                 s.continuation = cont
                 var request = URLRequest(url: url, timeoutInterval: 10)
                 request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                request.assumesHTTP3Capable = false
                 let created = session.dataTask(with: request)
                 s.task = created
                 return created
@@ -2661,6 +2535,7 @@ final class NetworkDiagnosticsService: ObservableObject {
                 downConfig.httpShouldSetCookies = false
                 downConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
                 downConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
+                downConfig.waitsForConnectivity = false
                 downConfig.timeoutIntervalForRequest = 10
                 downConfig.timeoutIntervalForResource = 14
 
@@ -2682,10 +2557,10 @@ final class NetworkDiagnosticsService: ObservableObject {
                     }
                 }
                 let downSession = URLSession(configuration: downConfig, delegate: delegate, delegateQueue: delegateQueue)
+                defer { downSession.invalidateAndCancel() }
 
                 do {
                     let outcome = try await delegate.start(session: downSession, url: downURL)
-                    downSession.finishTasksAndInvalidate()
                     guard self.quickSpeedToken == token, !Task.isCancelled else { return }
 
                     if outcome.receivedBytes >= 32 * 1024 {
@@ -2694,7 +2569,6 @@ final class NetworkDiagnosticsService: ObservableObject {
                     }
                     lastDownloadError = "\(downURL.host ?? "Mirror") returned incomplete payload."
                 } catch {
-                    downSession.invalidateAndCancel()
                     if Task.isCancelled || self.quickSpeedToken != token { return }
                     lastDownloadError = "\(downURL.host ?? "Mirror"): \(error.localizedDescription)"
                     self.quickDownloadMbps = 0
@@ -2739,16 +2613,18 @@ final class NetworkDiagnosticsService: ObservableObject {
                 upConfig.httpShouldSetCookies = false
                 upConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
                 upConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
+                upConfig.waitsForConnectivity = false
                 upConfig.timeoutIntervalForRequest = 12
                 upConfig.timeoutIntervalForResource = 15
 
                 let upDelegate = UploadTimingDelegate()
                 let upSession = URLSession(configuration: upConfig, delegate: upDelegate, delegateQueue: delegateQueue)
-                defer { upSession.finishTasksAndInvalidate() }
+                defer { upSession.invalidateAndCancel() }
 
                 var upReq = URLRequest(url: upURL, timeoutInterval: 12)
                 upReq.httpMethod = endpoint.method
                 upReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                upReq.assumesHTTP3Capable = false
                 upReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
 
                 do {
@@ -2913,6 +2789,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         config.httpShouldSetCookies = false
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout + 2
         return URLSession(configuration: config)
@@ -2924,10 +2801,11 @@ final class NetworkDiagnosticsService: ObservableObject {
     ) async -> (statusCode: Int, finalURL: URL?, body: String, headers: [String: String], latencyMs: Int)? {
         guard let url = URL(string: urlString) else { return nil }
         let session = makeUnlockSession(timeout: timeout)
-        defer { session.finishTasksAndInvalidate() }
+        defer { session.invalidateAndCancel() }
 
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.assumesHTTP3Capable = false
         request.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
             forHTTPHeaderField: "User-Agent"
@@ -3475,9 +3353,10 @@ final class NetworkDiagnosticsService: ObservableObject {
     nonisolated private static func measurePayloadProbeMs(urlString: String, timeout: TimeInterval) async -> Int? {
         guard let url = URL(string: urlString) else { return nil }
         let session = makeUnlockSession(timeout: timeout)
-        defer { session.finishTasksAndInvalidate() }
+        defer { session.invalidateAndCancel() }
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.assumesHTTP3Capable = false
         let start = CFAbsoluteTimeGetCurrent()
         guard let (_, response) = try? await fetchBoundedBytes(session: session, request: request, maxBytes: 1024),
               let http = response as? HTTPURLResponse,

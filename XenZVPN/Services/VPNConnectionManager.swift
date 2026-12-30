@@ -331,6 +331,7 @@ final class VPNConnectionManager: ObservableObject {
     nonisolated(unsafe) private var pathHandoffDebounceTask: Task<Void, Never>?
     private var lastObservedPathKind: String?
     private var previousStatus: NEVPNStatus = .disconnected
+    private var lastObservedConnectedDate: Date?
     private var userInitiatedStop = false
     nonisolated(unsafe) private var connectTask: Task<Void, Never>?
     private var connectGeneration: UInt64 = 0
@@ -518,6 +519,7 @@ final class VPNConnectionManager: ObservableObject {
                 previousStatus = status
                 connectedDate = existing.connection.connectedDate
                 if status == .connected {
+                    lastObservedConnectedDate = connectedDate
                     syncLoadedStateFromStore()
                     startPathHandoffMonitor()
                     _ = await resyncIPCSecretFromProfile()
@@ -527,7 +529,8 @@ final class VPNConnectionManager: ObservableObject {
                     {
                         scheduleExitIPVerification(waitForTunnelSettle: false, force: false)
                     }
-                } else if status == .disconnected || status == .invalid || status == .reasserting || status == .disconnecting {
+                } else if status == .disconnected || status == .invalid || status == .reasserting || status == .disconnecting || status == .connecting {
+                    lastObservedConnectedDate = nil
                     cancelIPCheck()
                 }
             } else {
@@ -1359,6 +1362,7 @@ final class VPNConnectionManager: ObservableObject {
     nonisolated private static func probeCaptivePortalNow() async -> Bool {
         guard let url = URL(string: "http://captive.apple.com/hotspot-detect.html") else { return false }
         let config = URLSessionConfiguration.ephemeral
+        config.waitsForConnectivity = false
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
@@ -1368,9 +1372,10 @@ final class VPNConnectionManager: ObservableObject {
         config.timeoutIntervalForResource = 5
         let delegate = CaptivePortalDataDelegate(maxBytes: 8192)
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        defer { session.invalidateAndCancel() }
 
         var request = URLRequest(url: url, timeoutInterval: 4)
+        request.assumesHTTP3Capable = false
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.setValue("CaptiveNetworkSupport-450 wispr", forHTTPHeaderField: "User-Agent")
 
@@ -1703,6 +1708,7 @@ final class VPNConnectionManager: ObservableObject {
         let candidates = (upgraded.lowercased() == fallbackURL.lowercased()) ? [upgraded] : [upgraded, fallbackURL]
 
         let config = URLSessionConfiguration.ephemeral
+        config.waitsForConnectivity = false
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
@@ -1711,12 +1717,13 @@ final class VPNConnectionManager: ObservableObject {
         config.timeoutIntervalForRequest = 4
         config.timeoutIntervalForResource = 5
         let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        defer { session.invalidateAndCancel() }
 
         for candidate in candidates {
             guard let url = URL(string: candidate) else { continue }
             var request = URLRequest(url: url, timeoutInterval: 4)
             request.httpMethod = "HEAD"
+            request.assumesHTTP3Capable = false
             request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             if let (_, response) = try? await session.data(for: request),
                let http = response as? HTTPURLResponse,
@@ -1828,25 +1835,39 @@ final class VPNConnectionManager: ObservableObject {
         }
         try? await manager.loadFromPreferences()
         let liveStatus = manager.connection.status
+        let liveConnectedDate = manager.connection.connectedDate
         let wasConnected = (previousStatus == .connected)
         previousStatus = liveStatus
         status = liveStatus
-        connectedDate = manager.connection.connectedDate
+        connectedDate = liveConnectedDate
         if liveStatus == .connected {
+            let connectedDateChanged = (lastObservedConnectedDate != liveConnectedDate)
+            lastObservedConnectedDate = liveConnectedDate
             startPathHandoffMonitor()
-            if !wasConnected || loadedSubscriptionID == nil || loadedNodeTagMap.isEmpty {
+            if !wasConnected || connectedDateChanged || loadedSubscriptionID == nil || loadedNodeTagMap.isEmpty {
                 syncLoadedStateFromStore()
             }
             _ = await resyncIPCSecretFromProfile()
-            if status == .connected,
-               exitIPState == .idle,
-               UIApplication.shared.applicationState == .active
-            {
-                scheduleExitIPVerification(waitForTunnelSettle: false, force: false)
+            guard status == .connected else { return }
+            if UIApplication.shared.applicationState != .active {
+                if connectedDateChanged {
+                    connectionGeneration &+= 1
+                    cancelIPCheck()
+                }
+                return
+            }
+            if connectedDateChanged {
+                connectionGeneration &+= 1
+                exitIPDiagnostics.resetExitIPCooldown()
+                scheduleExitIPVerification(waitForTunnelSettle: false, force: true)
+            } else if exitIPState != .verifying {
+                scheduleExitIPVerification(waitForTunnelSettle: false, force: exitIPState == .failed)
             }
         } else if liveStatus == .reasserting || liveStatus == .disconnecting || liveStatus == .connecting {
+            lastObservedConnectedDate = nil
             cancelIPCheck()
         } else if liveStatus == .disconnected || liveStatus == .invalid {
+            lastObservedConnectedDate = nil
             stopPathHandoffMonitor()
             cancelIPCheck()
             loadedSubscriptionID = nil
@@ -1949,6 +1970,7 @@ final class VPNConnectionManager: ObservableObject {
             status = .disconnected
             previousStatus = .disconnected
             connectedDate = nil
+            lastObservedConnectedDate = nil
             lastError = nil
             lastDisconnectDetail = nil
             cancelIPCheck()
@@ -1967,6 +1989,7 @@ final class VPNConnectionManager: ObservableObject {
 
     private func bindExitIPDiagnostics() {
         exitIPDiagnostics.$exitIPState
+            .removeDuplicates()
             .sink { [weak self] newState in
                 guard let strongSelf = self else { return }
                 if Thread.isMainThread {
@@ -1976,21 +1999,6 @@ final class VPNConnectionManager: ObservableObject {
                 } else {
                     Task { @MainActor [weak strongSelf] in
                         strongSelf?.applyExitIPState(newState)
-                    }
-                }
-            }
-            .store(in: &exitIPObservationCancellables)
-
-        exitIPDiagnostics.objectWillChange
-            .sink { [weak self] _ in
-                guard let strongSelf = self else { return }
-                if Thread.isMainThread {
-                    MainActor.assumeIsolated {
-                        strongSelf.objectWillChange.send()
-                    }
-                } else {
-                    Task { @MainActor [weak strongSelf] in
-                        strongSelf?.objectWillChange.send()
                     }
                 }
             }
@@ -2012,7 +2020,7 @@ final class VPNConnectionManager: ObservableObject {
             }
         case .verified(let res):
             if isCheckingIP { isCheckingIP = false }
-            ipInfo = ExternalIPInfo(
+            let nextInfo = ExternalIPInfo(
                 ip: res.ip,
                 country: res.country ?? "",
                 isp: res.isp ?? "",
@@ -2024,6 +2032,9 @@ final class VPNConnectionManager: ObservableObject {
                 longitude: res.longitude,
                 isWARPExit: res.isWARPExit
             )
+            if ipInfo != nextInfo {
+                ipInfo = nextInfo
+            }
         case .failed(let msg):
             if isCheckingIP { isCheckingIP = false }
             ipInfo = ExternalIPInfo(
@@ -2064,6 +2075,9 @@ final class VPNConnectionManager: ObservableObject {
         }
         scheduledExitIPToken &+= 1
         scheduledExitIPTask?.cancel()
+        if force {
+            exitIPDiagnostics.cancelAndReset()
+        }
         let token = scheduledExitIPToken
         scheduledExitIPTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -2078,15 +2092,31 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     private func runExitIPVerification(force: Bool, waitForTunnelSettle: Bool) async {
+        let expectedConnGen = connectionGeneration
         await exitIPDiagnostics.verifyExitIP(
             force: force,
             waitForTunnelSettle: waitForTunnelSettle,
             nodeID: loadedActiveNodeID,
             isWARPExit: isWARPExitActive,
             isTunnelConnected: { [weak self] in
-                self?.status == .connected
+                self?.status == .connected && self?.connectionGeneration == expectedConnGen
             }
         )
+    }
+
+    /// Invalidates any in-flight Exit IP probe and schedules a settled forced re-verification
+    /// when Xray's Auto-Select (`urltest`) group switches to a different outbound node.
+    @MainActor
+    func onAutoSelectedNodeChanged() {
+        guard status == .connected, loadedAutoSelectFastest != false else { return }
+        connectionGeneration &+= 1
+        if UIApplication.shared.applicationState == .active {
+            exitIPDiagnostics.resetExitIPCooldown()
+            ipInfo = nil
+            scheduleExitIPVerification(waitForTunnelSettle: true, force: true)
+        } else {
+            cancelIPCheck()
+        }
     }
 
     /// Compatibility forwarder enforcing single-flight + 15s same-node cooldown + settle delay.
@@ -2095,10 +2125,22 @@ final class VPNConnectionManager: ObservableObject {
         scheduleExitIPVerification(waitForTunnelSettle: delayMs > 0, force: force)
     }
 
-    /// Re-verifies Exit IP on foreground return ONLY when connected and `exitIPState == .idle` (no settle delay).
+    /// Re-verifies Exit IP on foreground return when connected: forces immediately if
+    /// `connectedDate` changed while backgrounded or state is `.failed`, and respects
+    /// the 15s same-node cooldown when already `.verified`.
     func reverifyIPOnForegroundIfNeeded() {
-        guard status == .connected, exitIPState == .idle else { return }
-        scheduleExitIPVerification(waitForTunnelSettle: false, force: false)
+        guard status == .connected else { return }
+        let liveConnectedDate = manager?.connection.connectedDate ?? connectedDate
+        if liveConnectedDate != lastObservedConnectedDate {
+            lastObservedConnectedDate = liveConnectedDate
+            connectedDate = liveConnectedDate
+            connectionGeneration &+= 1
+            exitIPDiagnostics.resetExitIPCooldown()
+            scheduleExitIPVerification(waitForTunnelSettle: false, force: true)
+            return
+        }
+        guard exitIPState != .verifying else { return }
+        scheduleExitIPVerification(waitForTunnelSettle: false, force: exitIPState == .failed)
     }
 
     func clearIPInfo() {
@@ -2509,6 +2551,7 @@ final class VPNConnectionManager: ObservableObject {
                     self.stageText = nil
                     self.startPathHandoffMonitor()
                     if oldStatus != .connected {
+                        self.lastObservedConnectedDate = newConnectedDate
                         self.connectionGeneration &+= 1
                         if self.loadedSubscriptionID == nil || self.loadedNodeTagMap.isEmpty || (self.loadedActiveNodeID == nil && self.exitNodeLabel == nil) {
                             self.syncLoadedStateFromStore()
@@ -2521,12 +2564,25 @@ final class VPNConnectionManager: ObservableObject {
                         } else {
                             self.cancelIPCheck()
                         }
-                    } else if self.loadedSubscriptionID == nil || self.loadedNodeTagMap.isEmpty {
-                        self.syncLoadedStateFromStore()
+                    } else {
+                        if self.loadedSubscriptionID == nil || self.loadedNodeTagMap.isEmpty {
+                            self.syncLoadedStateFromStore()
+                        }
+                        if self.lastObservedConnectedDate != newConnectedDate,
+                           UIApplication.shared.applicationState == .active
+                        {
+                            self.lastObservedConnectedDate = newConnectedDate
+                            self.connectionGeneration &+= 1
+                            self.exitIPDiagnostics.resetExitIPCooldown()
+                            self.ipInfo = nil
+                            self.scheduleExitIPVerification(waitForTunnelSettle: true, force: true)
+                        }
                     }
                 } else if newStatus == .reasserting || newStatus == .disconnecting || newStatus == .connecting {
+                    self.lastObservedConnectedDate = nil
                     self.cancelIPCheck()
                 } else if newStatus == .disconnected || newStatus == .invalid {
+                    self.lastObservedConnectedDate = nil
                     let wasUserStop = self.userInitiatedStop
                     self.userInitiatedStop = false
                     let capturedConnectGen = self.connectGeneration
