@@ -30,7 +30,7 @@ private final class BoundedExitIPDelegate: NSObject, URLSessionDataDelegate, URL
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let taskToResume: URLSessionDataTask? = state.withLockUnchecked { s in
-                    if s.finished || Task.isCancelled {
+                    if s.finished || s.cancelledByClient || Task.isCancelled {
                         s.finished = true
                         return nil
                     }
@@ -155,6 +155,25 @@ private final class BoundedExitIPDelegate: NSObject, URLSessionDataDelegate, URL
     }
 }
 
+struct ExitIPResult: Equatable, Sendable {
+    let ip: String
+    let country: String?
+    let countryCode: String?
+    let city: String?
+    let isp: String?
+    let latitude: Double?
+    let longitude: Double?
+    let isWARPExit: Bool
+    let checkedAt: Date
+}
+
+enum ExitIPState: Equatable, Sendable {
+    case idle
+    case verifying
+    case verified(ExitIPResult)
+    case failed(String)
+}
+
 enum LeakVerdict: String, Sendable {
     case safe
     case warning
@@ -244,6 +263,8 @@ final class NetworkDiagnosticsService: ObservableObject {
 
     nonisolated static let defaultNQConfigURL = "https://mensura.cdn-apple.com/api/v1/gm/config"
     nonisolated static let defaultSTUNServer = "stun.l.google.com:19302"
+    nonisolated static let exitIPSettleDelayNs: UInt64 = 1_500_000_000
+    nonisolated static let exitIPCooldownSeconds: TimeInterval = 15.0
 
     private static let nqPhaseIdle: Int32 = 0
     private static let nqPhaseDownload: Int32 = 1
@@ -258,6 +279,13 @@ final class NetworkDiagnosticsService: ObservableObject {
     private static let stunPhaseNATMapping: Int32 = 1
     private static let stunPhaseNATFiltering: Int32 = 2
     private static let stunPhaseDone: Int32 = 3
+
+    // MARK: - Exit IP Verification State
+    @Published private(set) var exitIPState: ExitIPState = .idle
+    nonisolated(unsafe) private var activeExitIPTask: Task<Void, Never>?
+    private var exitIPGeneration: UInt64 = 0
+    private var exitIPCooldownUntil: Date = .distantPast
+    private var lastVerifiedNodeID: UUID?
 
     // MARK: - Leak Test, Reachability, Unlock Checker, MTU Probe & WARP Diagnostics State
     @Published private(set) var isRunningLeakTest = false
@@ -329,6 +357,7 @@ final class NetworkDiagnosticsService: ObservableObject {
     private var quickSpeedToken: UInt64 = 0
 
     deinit {
+        activeExitIPTask?.cancel()
         nqSessionRegistry?.cancelAll()
         nqTask?.cancel()
         stunTask?.cancel()
@@ -341,6 +370,7 @@ final class NetworkDiagnosticsService: ObservableObject {
     }
 
     func cancelAllDiagnostics() {
+        cancelAndReset()
         cancelNetworkQualityTest()
         cancelSTUNTest()
         cancelQuickSpeedTest()
@@ -526,10 +556,97 @@ final class NetworkDiagnosticsService: ObservableObject {
 
     // MARK: - Sequential Auto-Verify Exit IP Engine ([0.1])
 
+    /// Verifies the active tunnel's public Exit IP through a single-flight state machine.
+    /// Guarantees `exitIPState` can never remain stuck on `.verifying` across cancellations,
+    /// generation changes, or tunnel status bounces.
+    func verifyExitIP(
+        force: Bool = false,
+        waitForTunnelSettle: Bool = true,
+        nodeID: UUID? = nil,
+        isWARPExit: Bool = false,
+        isTunnelConnected: @MainActor @escaping () -> Bool
+    ) async {
+        guard isTunnelConnected() else {
+            cancelAndReset()
+            return
+        }
+
+        if let existing = activeExitIPTask {
+            if !force {
+                await existing.value
+                return
+            }
+            existing.cancel()
+            activeExitIPTask = nil
+        }
+
+        if !force,
+           lastVerifiedNodeID == nodeID,
+           Date() < exitIPCooldownUntil,
+           case .verified = exitIPState
+        {
+            return
+        }
+
+        exitIPGeneration &+= 1
+        let expectedGeneration = exitIPGeneration
+        exitIPState = .verifying
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.exitIPGeneration == expectedGeneration {
+                    self.activeExitIPTask = nil
+                    if self.exitIPState == .verifying {
+                        self.exitIPState = .idle
+                    }
+                }
+            }
+
+            if waitForTunnelSettle {
+                try? await Task.sleep(nanoseconds: Self.exitIPSettleDelayNs)
+            }
+            guard !Task.isCancelled, self.exitIPGeneration == expectedGeneration, isTunnelConnected() else {
+                return
+            }
+
+            let result = await Self.probeExitIPSequential(isWARPExit: isWARPExit)
+
+            guard !Task.isCancelled, self.exitIPGeneration == expectedGeneration, isTunnelConnected() else {
+                return
+            }
+
+            if let result {
+                self.exitIPState = .verified(result)
+                self.lastVerifiedNodeID = nodeID
+                self.exitIPCooldownUntil = Date().addingTimeInterval(Self.exitIPCooldownSeconds)
+            } else {
+                self.exitIPState = .failed("Could not reach IP verification servers. Tap Retry.")
+            }
+        }
+        activeExitIPTask = task
+        await task.value
+    }
+
+    func cancelAndReset() {
+        exitIPGeneration &+= 1
+        activeExitIPTask?.cancel()
+        activeExitIPTask = nil
+        exitIPCooldownUntil = .distantPast
+        lastVerifiedNodeID = nil
+        exitIPState = .idle
+    }
+
+    func resetExitIPCooldown() {
+        exitIPCooldownUntil = .distantPast
+        lastVerifiedNodeID = nil
+    }
+
     nonisolated private static func makeExitIPRequest(url: URL, timeout: TimeInterval) -> URLRequest {
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.assumesHTTP3Capable = false
+        request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("XenZVPN/2.1 (iOS)", forHTTPHeaderField: "User-Agent")
         return request
@@ -542,75 +659,80 @@ final class NetworkDiagnosticsService: ObservableObject {
         config.httpShouldSetCookies = false
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.tlsMinimumSupportedProtocolVersion = .TLSv12
-        config.timeoutIntervalForRequest = requestTimeout
-        config.timeoutIntervalForResource = resourceTimeout
         config.httpMaximumConnectionsPerHost = 1
         config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
         return config
     }
 
-    /// Strictly sequential Exit IP probe (`ipinfo.io` -> `ipwho.is` -> `api.ip.sb` -> `1.1.1.1/cdn-cgi/trace` -> `api64.ipify.org` -> `api4.ipify.org`)
-    /// using per-request ephemeral delegate-backed URLSessions (`TLS 1.2+`, HTTP/3 off, `waitsForConnectivity = false`),
-    /// enforcing a hard monotonic total budget, immediate `403`/`429` abort in `didReceive response`,
-    /// and Worker `1013` `Retry in Xs` backoff.
-    nonisolated static func probeExitIPSequential(totalBudgetSeconds: TimeInterval = 14.0) async -> ExternalIPInfo? {
-        let deadline = ProcessInfo.processInfo.systemUptime + max(2.0, totalBudgetSeconds)
-
+    /// Strictly sequential Exit IP probe (`ipwho.is` -> `api.ip.sb` -> `api4.ipify.org`)
+    /// using fresh ephemeral delegate-backed URLSessions (`TLS 1.2+`, HTTP/3 off, `waitsForConnectivity = false`,
+    /// `timeoutIntervalForRequest = 5.0`, `timeoutIntervalForResource = 6.0`), always invalidating sessions in `defer`,
+    /// honoring short `Retry-After`/Worker `1013` delays on `403`/`429`, and exponential jitter backoff on other errors.
+    nonisolated static func probeExitIPSequential(isWARPExit: Bool = false) async -> ExitIPResult? {
         let providers: [(url: String, kind: ExitIPProviderKind)] = [
-            ("https://ipinfo.io/json", .ipInfo),
             ("https://ipwho.is/", .ipWhois),
             ("https://api.ip.sb/geoip", .ipSB),
-            ("https://1.1.1.1/cdn-cgi/trace", .cloudflareTrace),
-            ("https://api64.ipify.org?format=json", .ipify),
             ("https://api4.ipify.org?format=json", .ipify),
         ]
 
         for (index, provider) in providers.enumerated() {
-            let remaining = deadline - ProcessInfo.processInfo.systemUptime
-            if Task.isCancelled || remaining < 0.8 { return nil }
+            if Task.isCancelled { return nil }
             guard let url = URL(string: provider.url) else { continue }
 
-            let reqTimeout = min(3.5, remaining)
-            let resTimeout = min(5.0, remaining)
-            let config = makeExitIPSessionConfig(requestTimeout: reqTimeout, resourceTimeout: resTimeout)
-            var request = makeExitIPRequest(url: url, timeout: reqTimeout)
-            if provider.kind == .cloudflareTrace {
-                request.setValue("text/plain", forHTTPHeaderField: "Accept")
-            }
+            let request = makeExitIPRequest(url: url, timeout: 5.0)
 
             do {
-                let (data, http) = try await fetchExitIPResponse(config: config, request: request, maxBytes: 64 * 1024)
+                let (data, http) = try await fetchExitIPResponse(
+                    request: request,
+                    requestTimeout: 5.0,
+                    resourceTimeout: 6.0,
+                    maxBytes: 64 * 1024
+                )
                 guard let http else {
-                    continue
-                }
-                if http.statusCode == 429 || http.statusCode == 403 {
-                    // Immediate failover to the next provider with zero sleep and zero body drain.
-                    continue
-                }
-                if !(200...299).contains(http.statusCode) {
-                    let afterRemaining = deadline - ProcessInfo.processInfo.systemUptime
-                    if index + 1 < providers.count, !Task.isCancelled, afterRemaining > 1.2 {
-                        if let retryDelay = parseRetryAfterSeconds(from: http, bodyData: data) {
-                            let capped = min(2.5, max(0.3, min(retryDelay, afterRemaining - 1.0)))
-                            try? await Task.sleep(nanoseconds: UInt64(capped * Double(NSEC_PER_SEC)))
-                        } else {
-                            try? await Task.sleep(nanoseconds: exitIPFailoverStaggerNs())
-                        }
+                    if index + 1 < providers.count, !Task.isCancelled {
+                        let delaySeconds = exitIPErrorBackoffSeconds(attemptIndex: index)
+                        try? await Task.sleep(nanoseconds: UInt64((delaySeconds * Double(NSEC_PER_SEC)).rounded()))
                     }
                     continue
                 }
-                if let parsed = parseExitIPResponse(kind: provider.kind, data: data) {
+                if http.statusCode == 403 || http.statusCode == 429 {
+                    if index + 1 < providers.count, !Task.isCancelled {
+                        let delaySeconds: TimeInterval
+                        if let retryDelay = parseRetryAfterSeconds(from: http, bodyData: data) {
+                            delaySeconds = min(2.0, max(0.1, retryDelay))
+                        } else {
+                            delaySeconds = 0.3
+                        }
+                        try? await Task.sleep(nanoseconds: UInt64((delaySeconds * Double(NSEC_PER_SEC)).rounded()))
+                    }
+                    continue
+                }
+                if !(200...299).contains(http.statusCode) {
+                    if index + 1 < providers.count, !Task.isCancelled {
+                        let delaySeconds: TimeInterval
+                        if let retryDelay = parseRetryAfterSeconds(from: http, bodyData: data) {
+                            delaySeconds = min(2.5, max(0.5, retryDelay))
+                        } else {
+                            delaySeconds = exitIPErrorBackoffSeconds(attemptIndex: index)
+                        }
+                        try? await Task.sleep(nanoseconds: UInt64((delaySeconds * Double(NSEC_PER_SEC)).rounded()))
+                    }
+                    continue
+                }
+                if let parsed = parseExitIPResponse(kind: provider.kind, data: data, isWARPExit: isWARPExit) {
                     return parsed
                 }
             } catch is CancellationError {
                 return nil
             } catch {
-                if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                if Task.isCancelled {
                     return nil
                 }
-                let afterRemaining = deadline - ProcessInfo.processInfo.systemUptime
-                if index + 1 < providers.count && !Task.isCancelled && afterRemaining > 1.2 {
-                    try? await Task.sleep(nanoseconds: exitIPFailoverStaggerNs())
+                if index + 1 < providers.count {
+                    let delaySeconds = exitIPErrorBackoffSeconds(attemptIndex: index)
+                    try? await Task.sleep(nanoseconds: UInt64((delaySeconds * Double(NSEC_PER_SEC)).rounded()))
                 }
             }
         }
@@ -618,28 +740,38 @@ final class NetworkDiagnosticsService: ObservableObject {
     }
 
     private enum ExitIPProviderKind: Sendable {
-        case ipInfo
         case ipWhois
         case ipSB
-        case cloudflareTrace
         case ipify
     }
 
-    nonisolated private static func exitIPFailoverStaggerNs() -> UInt64 {
-        let ms = Double.random(in: 150...300)
-        return UInt64(ms * Double(NSEC_PER_MSEC))
+    nonisolated private static func exitIPErrorBackoffSeconds(attemptIndex: Int) -> TimeInterval {
+        let raw = 1.2 * pow(1.5, Double(attemptIndex)) + Double.random(in: -0.15...0.25)
+        return min(2.5, max(0.5, raw))
     }
 
     nonisolated private static func parseRetryAfterSeconds(from response: HTTPURLResponse, bodyData: Data) -> Double? {
         if let header = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
-           let secs = Double(header), secs > 0
+           !header.isEmpty
         {
-            return secs
+            if let secs = Double(header), secs.isFinite, secs > 0 {
+                return secs
+            }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            if let retryDate = formatter.date(from: header) {
+                let delta = retryDate.timeIntervalSinceNow
+                if delta.isFinite, delta > 0 {
+                    return delta
+                }
+            }
         }
         if let text = String(data: bodyData.prefix(2048), encoding: .utf8),
            text.contains("1013") || text.localizedCaseInsensitiveContains("retry in"),
            let match = firstRegexCapture(pattern: #"(?i)retry\s+in\s+(\d+(?:\.\d+)?)\s*s"#, in: text),
-           let secs = Double(match), secs > 0
+           let secs = Double(match), secs.isFinite, secs > 0
         {
             return secs
         }
@@ -657,10 +789,24 @@ final class NetworkDiagnosticsService: ObservableObject {
     }
 
     nonisolated private static func numericDouble(_ value: Any?) -> Double? {
-        if let d = value as? Double { return d }
-        if let n = value as? NSNumber { return n.doubleValue }
-        if let s = value as? String { return Double(s) }
+        if value is Bool { return nil }
+        if let d = value as? Double { return d.isFinite ? d : nil }
+        if let n = value as? NSNumber {
+            let d = n.doubleValue
+            return d.isFinite ? d : nil
+        }
+        if let s = value as? String, let d = Double(s), d.isFinite { return d }
         return nil
+    }
+
+    nonisolated private static func validLatitude(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, (-90.0...90.0).contains(value) else { return nil }
+        return value
+    }
+
+    nonisolated private static func validLongitude(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, (-180.0...180.0).contains(value) else { return nil }
+        return value
     }
 
     nonisolated private static func trimmedNonEmpty(_ value: Any?) -> String? {
@@ -696,37 +842,29 @@ final class NetworkDiagnosticsService: ObservableObject {
         return fields
     }
 
-    nonisolated private static func parseExitIPResponse(kind: ExitIPProviderKind, data: Data) -> ExternalIPInfo? {
-        if kind == .cloudflareTrace {
-            let fields = parseCloudflareTraceFields(from: data)
-            guard let ip = fields["ip"], isValidExitIP(ip) else { return nil }
-            let rawLoc = fields["loc"]?.uppercased()
-            let countryCode: String? = rawLoc.flatMap { code in
-                (code.count == 2 && code != "XX" && code != "T1") ? code : nil
-            }
-            let country = countryCode.flatMap { Locale.current.localizedString(forRegionCode: $0) }
-                ?? countryCode
-                ?? ""
-            let warp = fields["warp"]?.lowercased() ?? ""
-            let isp: String
-            switch warp {
-            case "plus": isp = "Cloudflare WARP+"
-            case "on": isp = "Cloudflare WARP"
-            default: isp = ""
-            }
-            return ExternalIPInfo(
-                ip: ip,
-                country: country,
-                isp: isp,
-                isError: false,
-                checkedAt: Date(),
-                city: nil,
-                countryCode: countryCode,
-                latitude: nil,
-                longitude: nil
-            )
+    nonisolated private static func parseCloudflareTraceGeo(from data: Data) -> (ip: String, country: String?, isp: String?)? {
+        let fields = parseCloudflareTraceFields(from: data)
+        guard let ip = fields["ip"], isValidExitIP(ip) else { return nil }
+        let rawLoc = fields["loc"]?.uppercased()
+        let countryCode: String? = rawLoc.flatMap { code in
+            (code.count == 2 && code != "XX" && code != "T1") ? code : nil
         }
+        let country = countryCode.flatMap { Locale.current.localizedString(forRegionCode: $0) } ?? countryCode
+        let warp = fields["warp"]?.lowercased() ?? ""
+        let isp: String?
+        switch warp {
+        case "plus": isp = "Cloudflare WARP+"
+        case "on": isp = "Cloudflare WARP"
+        default: isp = nil
+        }
+        return (ip, country, isp)
+    }
 
+    nonisolated private static func parseExitIPResponse(
+        kind: ExitIPProviderKind,
+        data: Data,
+        isWARPExit: Bool
+    ) -> ExitIPResult? {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let ip = trimmedNonEmpty(json["ip"]),
               isValidExitIP(ip)
@@ -740,103 +878,70 @@ final class NetworkDiagnosticsService: ObservableObject {
             let rawCode = trimmedNonEmpty(json["country_code"])
             let countryCode = rawCode?.uppercased()
             let rawCountry = trimmedNonEmpty(json["country"])
-            let country = resolvedCountry(rawCountry: rawCountry, countryCode: countryCode)
+            let resolved = resolvedCountry(rawCountry: rawCountry, countryCode: countryCode)
+            let country: String? = resolved.isEmpty ? nil : resolved
             let conn = json["connection"] as? [String: Any]
             let isp = trimmedNonEmpty(conn?["isp"])
                 ?? trimmedNonEmpty(conn?["org"])
                 ?? trimmedNonEmpty(json["isp"])
-                ?? ""
             let city = trimmedNonEmpty(json["city"])
-            return ExternalIPInfo(
+            return ExitIPResult(
                 ip: ip,
                 country: country,
-                isp: isp,
-                isError: false,
-                checkedAt: Date(),
-                city: city,
                 countryCode: countryCode,
-                latitude: numericDouble(json["latitude"]),
-                longitude: numericDouble(json["longitude"])
+                city: city,
+                isp: isp,
+                latitude: validLatitude(numericDouble(json["latitude"])),
+                longitude: validLongitude(numericDouble(json["longitude"])),
+                isWARPExit: isWARPExit,
+                checkedAt: Date()
             )
 
         case .ipSB:
             let rawCode = trimmedNonEmpty(json["country_code"])
             let countryCode = rawCode?.uppercased()
             let rawCountry = trimmedNonEmpty(json["country"])
-            let country = resolvedCountry(rawCountry: rawCountry, countryCode: countryCode)
+            let resolved = resolvedCountry(rawCountry: rawCountry, countryCode: countryCode)
+            let country: String? = resolved.isEmpty ? nil : resolved
             let isp = trimmedNonEmpty(json["isp"])
                 ?? trimmedNonEmpty(json["organization"])
                 ?? trimmedNonEmpty(json["asn_organization"])
-                ?? ""
             let city = trimmedNonEmpty(json["city"])
-            return ExternalIPInfo(
+            return ExitIPResult(
                 ip: ip,
                 country: country,
-                isp: isp,
-                isError: false,
-                checkedAt: Date(),
-                city: city,
                 countryCode: countryCode,
-                latitude: numericDouble(json["latitude"]),
-                longitude: numericDouble(json["longitude"])
-            )
-
-        case .ipInfo:
-            let rawCountry = trimmedNonEmpty(json["country"])
-            let countryCode: String? = rawCountry.flatMap { code in
-                code.count == 2 ? code.uppercased() : nil
-            }
-            let country = resolvedCountry(rawCountry: rawCountry, countryCode: countryCode)
-            let city = trimmedNonEmpty(json["city"])
-            let isp = trimmedNonEmpty(json["org"]) ?? ""
-            var latitude: Double?
-            var longitude: Double?
-            if let loc = json["loc"] as? String {
-                let parts = loc.split(separator: ",", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                if parts.count == 2,
-                   let lat = Double(parts[0]), lat.isFinite, (-90.0...90.0).contains(lat),
-                   let lon = Double(parts[1]), lon.isFinite, (-180.0...180.0).contains(lon)
-                {
-                    latitude = lat
-                    longitude = lon
-                }
-            }
-            return ExternalIPInfo(
-                ip: ip,
-                country: country,
-                isp: isp,
-                isError: false,
-                checkedAt: Date(),
                 city: city,
-                countryCode: countryCode,
-                latitude: latitude,
-                longitude: longitude
+                isp: isp,
+                latitude: validLatitude(numericDouble(json["latitude"])),
+                longitude: validLongitude(numericDouble(json["longitude"])),
+                isWARPExit: isWARPExit,
+                checkedAt: Date()
             )
-
-        case .cloudflareTrace:
-            return nil
 
         case .ipify:
-            // Clear stale country/flag/ISP metadata whenever ipify succeeds alone.
-            return ExternalIPInfo(
+            // Explicitly clear location & ISP metadata so stale fields from a previous node never remain.
+            return ExitIPResult(
                 ip: ip,
-                country: "",
-                isp: "",
-                isError: false,
-                checkedAt: Date(),
-                city: nil,
+                country: nil,
                 countryCode: nil,
+                city: nil,
+                isp: nil,
                 latitude: nil,
-                longitude: nil
+                longitude: nil,
+                isWARPExit: isWARPExit,
+                checkedAt: Date()
             )
         }
     }
 
     nonisolated private static func fetchExitIPResponse(
-        config: URLSessionConfiguration,
         request: URLRequest,
+        requestTimeout: TimeInterval,
+        resourceTimeout: TimeInterval,
         maxBytes: Int
     ) async throws -> (Data, HTTPURLResponse?) {
+        let config = makeExitIPSessionConfig(requestTimeout: requestTimeout, resourceTimeout: resourceTimeout)
         let delegate = BoundedExitIPDelegate(maxBytes: maxBytes)
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
@@ -963,11 +1068,15 @@ final class NetworkDiagnosticsService: ObservableObject {
         return URLSession(configuration: config)
     }
 
-    private func fetchSimpleIP(_ urlString: String, timeout: TimeInterval = 5) async -> String? {
+    nonisolated private func fetchSimpleIP(_ urlString: String, timeout: TimeInterval = 5) async -> String? {
         guard let url = URL(string: urlString) else { return nil }
-        let config = Self.makeExitIPSessionConfig(requestTimeout: timeout, resourceTimeout: timeout + 2)
         let request = Self.makeExitIPRequest(url: url, timeout: timeout)
-        guard let (data, http) = try? await Self.fetchExitIPResponse(config: config, request: request, maxBytes: 16 * 1024),
+        guard let (data, http) = try? await Self.fetchExitIPResponse(
+                  request: request,
+                  requestTimeout: timeout,
+                  resourceTimeout: timeout + 2,
+                  maxBytes: 16 * 1024
+              ),
               let http,
               (200...299).contains(http.statusCode),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -979,12 +1088,15 @@ final class NetworkDiagnosticsService: ObservableObject {
         return ip
     }
 
-    private func fetchGeoASN() async -> (ip: String?, country: String?, isp: String?, asn: String?) {
-        let config = Self.makeExitIPSessionConfig(requestTimeout: 5.5, resourceTimeout: 7.5)
-
+    nonisolated private func fetchGeoASN() async -> (ip: String?, country: String?, isp: String?, asn: String?) {
         if let url = URL(string: "https://ipinfo.io/json") {
             let request = Self.makeExitIPRequest(url: url, timeout: 5.5)
-            if let (data, http) = try? await Self.fetchExitIPResponse(config: config, request: request, maxBytes: 32 * 1024),
+            if let (data, http) = try? await Self.fetchExitIPResponse(
+                   request: request,
+                   requestTimeout: 5.5,
+                   resourceTimeout: 7.5,
+                   maxBytes: 32 * 1024
+               ),
                let http,
                (200...299).contains(http.statusCode),
                let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -1004,7 +1116,12 @@ final class NetworkDiagnosticsService: ObservableObject {
 
         if let url = URL(string: "https://ipwho.is/") {
             let request = Self.makeExitIPRequest(url: url, timeout: 5.5)
-            if let (data, http) = try? await Self.fetchExitIPResponse(config: config, request: request, maxBytes: 32 * 1024),
+            if let (data, http) = try? await Self.fetchExitIPResponse(
+                   request: request,
+                   requestTimeout: 5.5,
+                   resourceTimeout: 7.5,
+                   maxBytes: 32 * 1024
+               ),
                let http,
                (200...299).contains(http.statusCode),
                let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -1028,7 +1145,12 @@ final class NetworkDiagnosticsService: ObservableObject {
 
         if let url = URL(string: "https://api.ip.sb/geoip") {
             let request = Self.makeExitIPRequest(url: url, timeout: 5.5)
-            if let (data, http) = try? await Self.fetchExitIPResponse(config: config, request: request, maxBytes: 32 * 1024),
+            if let (data, http) = try? await Self.fetchExitIPResponse(
+                   request: request,
+                   requestTimeout: 5.5,
+                   resourceTimeout: 7.5,
+                   maxBytes: 32 * 1024
+               ),
                let http,
                (200...299).contains(http.statusCode),
                let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -1052,28 +1174,32 @@ final class NetworkDiagnosticsService: ObservableObject {
         if let url = URL(string: "https://1.1.1.1/cdn-cgi/trace") {
             var request = Self.makeExitIPRequest(url: url, timeout: 5.5)
             request.setValue("text/plain", forHTTPHeaderField: "Accept")
-            if let (data, http) = try? await Self.fetchExitIPResponse(config: config, request: request, maxBytes: 16 * 1024),
+            if let (data, http) = try? await Self.fetchExitIPResponse(
+                   request: request,
+                   requestTimeout: 5.5,
+                   resourceTimeout: 7.5,
+                   maxBytes: 16 * 1024
+               ),
                let http,
                (200...299).contains(http.statusCode),
-               let parsed = Self.parseExitIPResponse(kind: .cloudflareTrace, data: data)
+               let parsed = Self.parseCloudflareTraceGeo(from: data)
             {
-                return (
-                    parsed.ip,
-                    parsed.country.isEmpty ? nil : parsed.country,
-                    parsed.isp.isEmpty ? nil : parsed.isp,
-                    nil
-                )
+                return (parsed.ip, parsed.country, parsed.isp, nil)
             }
         }
 
         return (nil, nil, nil, nil)
     }
 
-    private func fetchDNSResolver() async -> (ip: String?, geo: String?) {
+    nonisolated private func fetchDNSResolver() async -> (ip: String?, geo: String?) {
         guard let url = URL(string: "https://edns.ip-api.com/json") else { return (nil, nil) }
-        let config = Self.makeExitIPSessionConfig(requestTimeout: 6, resourceTimeout: 8)
         let request = Self.makeExitIPRequest(url: url, timeout: 6)
-        guard let (data, http) = try? await Self.fetchExitIPResponse(config: config, request: request, maxBytes: 16 * 1024),
+        guard let (data, http) = try? await Self.fetchExitIPResponse(
+                  request: request,
+                  requestTimeout: 6,
+                  resourceTimeout: 8,
+                  maxBytes: 16 * 1024
+              ),
               let http,
               (200...299).contains(http.statusCode),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],

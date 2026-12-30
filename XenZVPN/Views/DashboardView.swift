@@ -25,6 +25,13 @@ struct DashboardView: View {
     @State private var pulseExpanded = false
     @State private var spinDegrees: Double = 0
 
+    private var qualityGaugeSymbolName: String {
+        if #available(iOS 17.0, *) {
+            return "gauge.with.dots.needle.67percent"
+        }
+        return "gauge.medium"
+    }
+
     private var currentQuotaSummary: String? {
         guard let info = subscriptionService.activeSubscription?.userInfo else { return nil }
         if info.total > 0 {
@@ -54,12 +61,12 @@ struct DashboardView: View {
                     if vpnManager.isConnected {
                         ipVerifyCard
 
-                        if let info = vpnManager.ipInfo,
-                           !info.isError,
-                           let resolved = ExitLocationCoordinateResolver.resolve(from: info)
+                        if case .verified(let result) = vpnManager.exitIPState,
+                           result.country != nil || result.latitude != nil || result.longitude != nil,
+                           let resolved = ExitLocationCoordinateResolver.resolve(from: result)
                         {
                             ExitLocationMapCard(
-                                info: info,
+                                result: result,
                                 coordinate: resolved.coordinate,
                                 placeLabel: resolved.label,
                                 accent: accent,
@@ -542,7 +549,7 @@ struct DashboardView: View {
             HStack(spacing: 10) {
                 quickToolButton(
                     title: String(localized: "Quality"),
-                    icon: "gauge.with.dots.needle.67percent",
+                    icon: qualityGaugeSymbolName,
                     color: accent,
                     accessibilityHint: String(localized: "Run DNS leak, streaming unlock, MTU, and speed tests.")
                 ) {
@@ -695,36 +702,68 @@ struct DashboardView: View {
     }
 
     private var ipVerifyCard: some View {
-        let isChecking = vpnManager.isCheckingIP
-        let info = vpnManager.ipInfo
-        let isErrorState = !isChecking && (info?.isError == true)
-        let isVerifiedState = !isChecking && info != nil && info?.isError == false
-        let statusAccent: Color = isChecking
-            ? accent
-            : (isErrorState ? XenZTheme.amber : XenZTheme.emerald)
+        let exitState = vpnManager.exitIPState
+        let isFailed: Bool = {
+            if case .failed = exitState { return true }
+            return false
+        }()
+        let statusAccent: Color = {
+            switch exitState {
+            case .verifying:
+                return accent
+            case .failed:
+                return XenZTheme.amber
+            case .verified, .idle:
+                return XenZTheme.emerald
+            }
+        }()
 
         let accessibilitySummary: String = {
-            if isChecking { return String(localized: "Verifying exit IP address") }
-            if let info, !info.isError {
-                let parts = [info.ip, info.country, info.isp, vpnManager.exitNodeLabel ?? ""].filter { !$0.isEmpty }
+            switch exitState {
+            case .verifying:
+                return String(localized: "Verifying exit IP address")
+            case .verified(let result):
+                let exitTag: String = {
+                    if let label = vpnManager.exitNodeLabel, !label.isEmpty {
+                        return label
+                    }
+                    return result.isWARPExit ? String(localized: "WARP Exit") : ""
+                }()
+                let parts = [result.ip, result.country ?? "", result.isp ?? "", exitTag].filter { !$0.isEmpty }
                 return parts.joined(separator: ", ")
+            case .failed(let message):
+                return message.isEmpty ? String(localized: "Exit IP verification failed") : message
+            case .idle:
+                return String(localized: "Tunnel active")
             }
-            if isErrorState { return String(localized: "Exit IP verification failed") }
-            return String(localized: "Tunnel active")
+        }()
+
+        let manualButtonAccessibilityLabel: String = {
+            switch exitState {
+            case .verifying:
+                return String(localized: "Verifying Exit IP")
+            case .verified:
+                return String(localized: "Refresh Exit IP")
+            case .failed:
+                return String(localized: "Retry Exit IP Verification")
+            case .idle:
+                return String(localized: "Verify Exit IP")
+            }
         }()
 
         return HStack(spacing: 12) {
-            Image(systemName: isErrorState ? "exclamationmark.triangle.fill" : "network.badge.shield.half.filled")
+            Image(systemName: isFailed ? "exclamationmark.triangle.fill" : "network.badge.shield.half.filled")
                 .font(.title3)
                 .foregroundStyle(statusAccent)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
-                if isChecking {
+                switch exitState {
+                case .verifying:
                     Text("Verifying Exit IP…")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(XenZTheme.textPrimary)
-                    if let info, !info.isError {
+                    if let info = vpnManager.ipInfo, !info.isError, !info.ip.isEmpty {
                         Text(info.country.isEmpty ? info.ip : "\(info.ip) • \(info.country)")
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
@@ -740,26 +779,24 @@ struct DashboardView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                } else if let info, info.isError {
-                    Text(info.ip.isEmpty ? String(localized: "Exit IP Unverified") : info.ip)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(XenZTheme.amber)
-                        .lineLimit(1)
-                    Text(info.isp.isEmpty ? String(localized: "Could not reach IP verification servers. Tap Retry.") : info.isp)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                } else if let info, isVerifiedState {
-                    Text(info.country.isEmpty ? info.ip : "\(info.ip) • \(info.country)")
-                        .font(.subheadline.monospaced().weight(.semibold))
-                        .foregroundStyle(XenZTheme.textPrimary)
-                        .lineLimit(1)
-                    if !info.isp.isEmpty {
-                        Text(info.isp)
+                case .verified(let result):
+                    if let country = result.country, !country.isEmpty {
+                        Text("\(result.ip) • \(country)")
+                            .font(.subheadline.monospaced().weight(.semibold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                            .lineLimit(1)
+                    } else {
+                        Text(result.ip)
+                            .font(.subheadline.monospaced().weight(.semibold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                            .lineLimit(1)
+                    }
+                    if let isp = result.isp, !isp.isEmpty {
+                        Text(isp)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                    } else if info.country.isEmpty {
+                    } else if (result.country ?? "").isEmpty {
                         Text(String(localized: "Exit IP verified (location unavailable)"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -770,18 +807,37 @@ struct DashboardView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    if let exitLabel = vpnManager.exitNodeLabel, !exitLabel.isEmpty {
+                    let resolvedExitLabel: String? = {
+                        if let exitLabel = vpnManager.exitNodeLabel, !exitLabel.isEmpty {
+                            return exitLabel
+                        }
+                        if result.isWARPExit {
+                            return String(localized: "WARP Exit")
+                        }
+                        return nil
+                    }()
+                    if let exitLabel = resolvedExitLabel {
+                        let isWARP = result.isWARPExit || vpnManager.isWARPExitActive
                         HStack(spacing: 4) {
-                            Image(systemName: vpnManager.isWARPExitActive ? "bolt.shield.fill" : "arrow.triangle.branch")
+                            Image(systemName: isWARP ? "bolt.shield.fill" : "arrow.triangle.branch")
                                 .font(.caption2)
                                 .accessibilityHidden(true)
                             Text(exitLabel)
                                 .font(.caption2.weight(.medium))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(vpnManager.isWARPExitActive ? accent : .secondary)
+                        .foregroundStyle(isWARP ? accent : .secondary)
                     }
-                } else {
+                case .failed(let message):
+                    Text(String(localized: "Unavailable"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(XenZTheme.amber)
+                        .lineLimit(1)
+                    Text(message.isEmpty ? String(localized: "Could not reach IP verification servers. Tap Retry.") : message)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                case .idle:
                     Text("Tunnel Active")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(XenZTheme.textPrimary)
@@ -796,7 +852,7 @@ struct DashboardView: View {
             Button {
                 showNetworkTools = true
             } label: {
-                Image(systemName: "gauge.with.dots.needle.67percent")
+                Image(systemName: qualityGaugeSymbolName)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(accent)
                     .padding(7)
@@ -807,25 +863,40 @@ struct DashboardView: View {
 
             Button {
                 HapticsManager.selection()
-                Task { await vpnManager.verifyExitIP(force: true) }
+                Task { await vpnManager.verifyExitIP(force: true, waitForTunnelSettle: false) }
             } label: {
-                if isChecking {
+                switch exitState {
+                case .verifying:
                     ProgressView().tint(accent)
-                } else {
-                    Text(isErrorState ? "Retry" : (isVerifiedState ? "Refresh" : "Verify IP"))
+                case .verified:
+                    Text("Refresh")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(XenZTheme.onAccent)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(isErrorState ? XenZTheme.amber : XenZTheme.emerald, in: Capsule())
+                        .background(XenZTheme.emerald, in: Capsule())
+                case .failed:
+                    Text("Retry")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(XenZTheme.onAccent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(XenZTheme.amber, in: Capsule())
+                case .idle:
+                    Text("Verify IP")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(XenZTheme.onAccent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(XenZTheme.emerald, in: Capsule())
                 }
             }
-            .disabled(isChecking)
-            .accessibilityLabel(isErrorState ? String(localized: "Retry Exit IP Verification") : String(localized: "Refresh Exit IP"))
+            .disabled(vpnManager.exitIPState == .verifying)
+            .accessibilityLabel(manualButtonAccessibilityLabel)
         }
         .padding(12)
         .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(statusAccent.opacity(isErrorState ? 0.5 : 0.35), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(statusAccent.opacity(isFailed ? 0.5 : 0.35), lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(String(localized: "Exit IP Verification"))
         .accessibilityValue(accessibilitySummary)
@@ -1069,20 +1140,21 @@ private struct ExitMapPin: Identifiable {
 
 @MainActor
 private enum ExitLocationCoordinateResolver {
-    static func resolve(from info: ExternalIPInfo) -> (coordinate: CLLocationCoordinate2D, label: String)? {
+    static func resolve(from result: ExitIPResult) -> (coordinate: CLLocationCoordinate2D, label: String)? {
+        let city = result.city?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let country = result.country?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
         let locationLabel: String = {
-            let city = info.city?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let country = info.country.trimmingCharacters(in: .whitespacesAndNewlines)
             if !city.isEmpty && !country.isEmpty && city.caseInsensitiveCompare(country) != .orderedSame {
                 return "\(city), \(country)"
             }
             if !country.isEmpty { return country }
             if !city.isEmpty { return city }
-            return info.ip
+            return result.ip
         }()
 
-        if let lat = info.latitude,
-           let lon = info.longitude,
+        if let lat = result.latitude,
+           let lon = result.longitude,
            lat.isFinite,
            lon.isFinite,
            (-90.0...90.0).contains(lat),
@@ -1092,14 +1164,17 @@ private enum ExitLocationCoordinateResolver {
             return (CLLocationCoordinate2D(latitude: lat, longitude: lon), locationLabel)
         }
 
-        if let code = info.countryCode?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
-           let pair = fallbackByCode[code]
-        {
-            return (CLLocationCoordinate2D(latitude: pair.0, longitude: pair.1), locationLabel)
+        if let rawCode = result.countryCode {
+            let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if !code.isEmpty, let pair = fallbackByCode[code] {
+                return (CLLocationCoordinate2D(latitude: pair.0, longitude: pair.1), locationLabel)
+            }
         }
 
-        let normalizedCountry = info.country.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let pair = fallbackByName.first(where: { normalizedCountry.contains($0.key) })?.value {
+        let normalizedCountry = country.lowercased()
+        if !normalizedCountry.isEmpty,
+           let pair = fallbackByName.first(where: { normalizedCountry.contains($0.key) })?.value
+        {
             return (CLLocationCoordinate2D(latitude: pair.0, longitude: pair.1), locationLabel)
         }
 
@@ -1165,7 +1240,7 @@ private enum ExitLocationCoordinateResolver {
 }
 
 private struct ExitLocationMapCard: View {
-    let info: ExternalIPInfo
+    let result: ExitIPResult
     let coordinate: CLLocationCoordinate2D
     let placeLabel: String
     let accent: Color
@@ -1179,13 +1254,13 @@ private struct ExitLocationMapCard: View {
     }
 
     init(
-        info: ExternalIPInfo,
+        result: ExitIPResult,
         coordinate: CLLocationCoordinate2D,
         placeLabel: String,
         accent: Color,
         isPowerSaving: Bool
     ) {
-        self.info = info
+        self.result = result
         self.coordinate = coordinate
         self.placeLabel = placeLabel
         self.accent = accent
@@ -1237,8 +1312,8 @@ private struct ExitLocationMapCard: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.white)
                         .lineLimit(1)
-                    if !info.isp.isEmpty {
-                        Text(info.isp)
+                    if let isp = result.isp, !isp.isEmpty {
+                        Text(isp)
                             .font(.caption2)
                             .foregroundStyle(Color.white.opacity(0.78))
                             .lineLimit(1)
@@ -1276,7 +1351,7 @@ private struct ExitLocationMapCard: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(String(localized: "Exit Location"))
-        .accessibilityValue("\(placeLabel), \(info.ip)")
+        .accessibilityValue("\(placeLabel), \(result.ip)")
     }
 
     private func updatePulse() {
