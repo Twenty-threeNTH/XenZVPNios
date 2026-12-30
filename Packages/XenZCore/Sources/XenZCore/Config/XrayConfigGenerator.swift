@@ -56,7 +56,7 @@ public enum XrayConfigGenerator {
 
     internal static let reservedTags: Set<String> = [
         "direct", "block", "dns-out", "proxy", "auto", "tun-in", "lan-in",
-        "dns-remote", "dns-speedtest", "dns-allowlist", "dns-direct", "dns-bootstrap", "dns-internal",
+        "dns-remote", "dns-speedtest", "dns-allowlist", "dns-allowlist-direct", "dns-direct", "dns-bootstrap", "dns-internal",
     ]
 
     internal static let validUTLSFingerprints: Set<String> = [
@@ -319,14 +319,19 @@ public enum XrayConfigGenerator {
         }
 
         let bypassDomains = settings.customBypassDomains.compactMap { AdBlockRules.normalizeDomain($0) }
+        let enabledCustomRules = settings.customRules.filter { $0.enabled && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if isAllowlisted {
-            if settings.routingMode == .rule && shouldRouteDomainDirect(candidate, settings: settings, bypassDomains: bypassDomains) {
-                return RouteMatchResult(input: candidate, ruleTag: "allowlist-bypass-direct", outboundTarget: "direct", dnsLayer: "dns-allowlist", isAllowlisted: true, reason: "Allowlisted by user; bypasses AdBlock & AdGuard DoH and routes direct.")
+            if settings.routingMode == .rule && shouldRouteDomainDirect(
+                candidate,
+                settings: settings,
+                bypassDomains: bypassDomains,
+                enabledCustomRules: enabledCustomRules
+            ) {
+                return RouteMatchResult(input: candidate, ruleTag: "allowlist-bypass-direct", outboundTarget: "direct", dnsLayer: "dns-allowlist-direct", isAllowlisted: true, reason: "Allowlisted by user; bypasses AdBlock & AdGuard DoH and routes direct.")
             }
             return RouteMatchResult(input: candidate, ruleTag: "allowlist-bypass", outboundTarget: "proxy", dnsLayer: "dns-allowlist", isAllowlisted: true, reason: "Allowlisted by user; bypasses AdBlock & AdGuard DoH and routes via proxy.")
         }
 
-        let enabledCustomRules = settings.customRules.filter { $0.enabled && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let speedtestDomains = effectiveSpeedtestAllowDomains(bypassDomains: bypassDomains, enabledCustomRules: enabledCustomRules, serviceOverrides: settings.serviceRoutingOverrides)
         let includeSpeedtest = settings.adBlockEnabled
             || (!settings.enableIPv6 && settings.blockIPv6Leaks)

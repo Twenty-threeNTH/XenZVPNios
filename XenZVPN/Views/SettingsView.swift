@@ -92,7 +92,7 @@ struct SettingsView: View {
             s.enableFakeIP == true &&
             s.enableTCPFastOpen == false &&
             s.enableMultiplex == false &&
-            s.remoteDNS == "tcp://8.8.8.8" &&
+            s.remoteDNS == "https://dns.google/dns-query" &&
             s.urlTestURL == "https://www.gstatic.com/generate_204"
         {
             return .lowLatency
@@ -112,7 +112,7 @@ struct SettingsView: View {
             s.enableFakeIP == false &&
             s.enableTCPFastOpen == false &&
             s.enableMultiplex == false &&
-            s.remoteDNS == "tcp://8.8.8.8" &&
+            s.remoteDNS == "https://dns.google/dns-query" &&
             s.urlTestURL == "https://www.gstatic.com/generate_204"
         {
             return .compat
@@ -552,8 +552,7 @@ struct SettingsView: View {
                     s.enableFakeIP = true
                     s.enableTCPFastOpen = false
                     s.enableMultiplex = false
-                    s.dnsPreset = .custom
-                    s.remoteDNS = "tcp://8.8.8.8"
+                    s.applyDNSPreset(.google)
                     s.urlTestURL = "https://www.gstatic.com/generate_204"
                 }
                 speedProfileButton("Balanced", preset: .balanced) { s in
@@ -571,8 +570,7 @@ struct SettingsView: View {
                     s.enableFakeIP = false
                     s.enableTCPFastOpen = false
                     s.enableMultiplex = false
-                    s.dnsPreset = .custom
-                    s.remoteDNS = "tcp://8.8.8.8"
+                    s.applyDNSPreset(.google)
                     s.urlTestURL = "https://www.gstatic.com/generate_204"
                 }
             }
@@ -586,7 +584,7 @@ struct SettingsView: View {
         } header: {
             Text("Speed & Protocol Tuning")
         } footer: {
-            Text("Low Latency uses FakeIP (0ms DNS), MTU 1360, Block QUIC, and TCP 8.8.8.8 without TFO/Mux. Balanced uses Auto MTU (1400/1380/1280), Block QUIC, and Google DoH. Compat uses MTU 1280 and allows QUIC for restrictive networks.")
+            Text("Low Latency uses FakeIP (0ms DNS), MTU 1360, Block QUIC, and Google DoH without TFO/Mux. Balanced uses Auto MTU (1400/1380/1280), Block QUIC, and Google DoH. Compat uses MTU 1280, Google DoH, and allows QUIC for restrictive networks.")
         }
         .listRowBackground(XenZTheme.card)
     }

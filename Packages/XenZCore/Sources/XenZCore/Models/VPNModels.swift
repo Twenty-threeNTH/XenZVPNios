@@ -2233,6 +2233,13 @@ public struct VPNSettings: Codable, Hashable, Sendable {
                 decodedURLTestURL = "https://www.gstatic.com/generate_204"
             }
         }
+        let lowerDecodedRemoteDNS = decodedRemoteDNS.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerDecodedRemoteDNS == "tcp://8.8.8.8" || lowerDecodedRemoteDNS == "tcp://8.8.8.8:53" {
+            decodedRemoteDNS = Self.defaultRemoteDNS
+            if dnsPreset == .custom {
+                dnsPreset = .google
+            }
+        }
         remoteDNS = decodedRemoteDNS
         urlTestURL = decodedURLTestURL
         settingsSchemaVersion = Self.currentSchemaVersion
@@ -2240,11 +2247,11 @@ public struct VPNSettings: Codable, Hashable, Sendable {
 
     /// Resolves the effective remote DNS URL while preserving explicit custom `remoteDNS` overrides.
     /// Defaults to AdGuard DoH when `adBlockEnabled == true` (unless a custom or filtering preset is selected)
-    /// and never returns `tcp://8.8.8.8:53`.
+    /// and never returns legacy plain TCP `tcp://8.8.8.8` or `tcp://8.8.8.8:53`.
     public var effectiveRemoteDNS: String {
         let trimmedRemote = remoteDNS.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowerRemote = trimmedRemote.lowercased()
-        let isLegacyPlainTCP = lowerRemote == "tcp://8.8.8.8:53"
+        let isLegacyPlainTCP = lowerRemote == "tcp://8.8.8.8:53" || lowerRemote == "tcp://8.8.8.8"
 
         if dnsPreset == .nextdns {
             let trimmedProfile = nextDNSProfileID.trimmingCharacters(in: .whitespacesAndNewlines)

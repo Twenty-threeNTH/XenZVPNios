@@ -21,13 +21,16 @@ import (
 	"time"
 
 	"github.com/pion/stun/v3"
+	dnstypes "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/router"
 	routing_session "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/common/buf"
 	commonlog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf"
+	confserial "github.com/xtls/xray-core/infra/conf/serial"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -2144,5 +2147,162 @@ func TestLayer4ProxyHostLimiterAndJitterWeightedScore(t *testing.T) {
 	liveScore := probeOutboundQuality(context.Background(), inst, "proxy-b", probeSrv.URL, 0)
 	if liveScore.MedianMs < 1 || liveScore.LossPercent != 0 || liveScore.Score < float64(liveScore.MedianMs) {
 		t.Fatalf("unexpected live probeOutboundQuality score: %+v", liveScore)
+	}
+}
+
+func startCountingUDPServer(t *testing.T, answerIP net.IP, hits *atomic.Int32) (int, func()) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket udp4: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pkt := make([]byte, 2048)
+		for {
+			n, addr, rErr := pc.ReadFrom(pkt)
+			if rErr != nil {
+				return
+			}
+			hits.Add(1)
+			var req dnsmessage.Message
+			if uErr := req.Unpack(pkt[:n]); uErr != nil || len(req.Questions) == 0 {
+				continue
+			}
+			q := req.Questions[0]
+			var answers []dnsmessage.Resource
+			if q.Type == dnsmessage.TypeA && answerIP.To4() != nil {
+				var ip4 [4]byte
+				copy(ip4[:], answerIP.To4())
+				answers = append(answers, dnsmessage.Resource{
+					Header: dnsmessage.ResourceHeader{
+						Name:  q.Name,
+						Type:  dnsmessage.TypeA,
+						Class: dnsmessage.ClassINET,
+						TTL:   60,
+					},
+					Body: &dnsmessage.AResource{A: ip4},
+				})
+			}
+			resp := dnsmessage.Message{
+				Header: dnsmessage.Header{
+					ID:                 req.ID,
+					Response:           true,
+					RecursionDesired:   true,
+					RecursionAvailable: true,
+					RCode:              dnsmessage.RCodeSuccess,
+				},
+				Questions: []dnsmessage.Question{q},
+				Answers:   answers,
+			}
+			if packed, pErr := resp.Pack(); pErr == nil {
+				_, _ = pc.WriteTo(packed, addr)
+			}
+		}
+	}()
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+	return port, func() {
+		_ = pc.Close()
+		<-done
+	}
+}
+
+func TestFakeDNSPriorityWithSkipFallbackSpeedtest(t *testing.T) {
+	var speedtestHits atomic.Int32
+	var remoteHits atomic.Int32
+	speedtestPort, closeSpeedtest := startCountingUDPServer(t, net.ParseIP("203.0.113.42"), &speedtestHits)
+	defer closeSpeedtest()
+	remotePort, closeRemote := startCountingUDPServer(t, net.ParseIP("198.51.100.99"), &remoteHits)
+	defer closeRemote()
+
+	cfg := fmt.Sprintf(`{
+		"log": {"loglevel": "warning", "access": "none"},
+		"fakedns": [{"ipPool": "198.18.0.0/15", "poolSize": 4096}],
+		"dns": {
+			"tag": "dns-internal",
+			"queryStrategy": "UseIPv4",
+			"serveStale": true,
+			"serveExpiredTTL": 300,
+			"disableFallbackIfMatch": true,
+			"servers": [
+				{
+					"address": "udp+local://127.0.0.1:%d",
+					"tag": "dns-speedtest",
+					"domains": ["domain:ipwho.is", "domain:speedtest.net"],
+					"skipFallback": true
+				},
+				"fakedns",
+				{
+					"address": "udp+local://127.0.0.1:%d",
+					"tag": "dns-remote"
+				}
+			]
+		},
+		"inbounds": [],
+		"outbounds": [
+			{"tag": "direct", "protocol": "freedom", "settings": {}}
+		]
+	}`, speedtestPort, remotePort)
+
+	if err := CheckConfig(cfg); err != nil {
+		t.Fatalf("CheckConfig: %v", err)
+	}
+	pbConfig, err := confserial.LoadJSONConfig(strings.NewReader(cfg))
+	if err != nil {
+		t.Fatalf("LoadJSONConfig: %v", err)
+	}
+	server, err := core.New(pbConfig)
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatalf("server.Start: %v", err)
+	}
+	defer func() { _ = server.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// 1. Unmatched domain must bypass dns-speedtest and resolve immediately from FakeDNS (198.18.0.0/15).
+	_, fakePool, err := net.ParseCIDR("198.18.0.0/15")
+	if err != nil {
+		t.Fatalf("ParseCIDR: %v", err)
+	}
+	ips, _, err := server.DNS.LookupIP(ctx, "videotolink.net", dnstypes.IPOption{
+		IPv4Enable: true,
+		IPv6Enable: false,
+		FakeEnable: true,
+	})
+	if err != nil {
+		t.Fatalf("LookupIP(videotolink.net): %v", err)
+	}
+	if len(ips) == 0 || !fakePool.Contains(ips[0]) {
+		t.Fatalf("LookupIP(videotolink.net) = %v, want FakeDNS IP in 198.18.0.0/15", ips)
+	}
+	if got := speedtestHits.Load(); got != 0 {
+		t.Fatalf("dns-speedtest was unexpectedly queried %d time(s) for unmatched domain videotolink.net", got)
+	}
+	if got := remoteHits.Load(); got != 0 {
+		t.Fatalf("dns-remote was unexpectedly queried %d time(s) for videotolink.net with FakeEnable=true", got)
+	}
+
+	// 2. Protected domain (ipwho.is) must match dns-speedtest and must not hit FakeDNS or dns-remote.
+	probeIPs, _, err := server.DNS.LookupIP(ctx, "ipwho.is", dnstypes.IPOption{
+		IPv4Enable: true,
+		IPv6Enable: false,
+		FakeEnable: true,
+	})
+	if err != nil {
+		t.Fatalf("LookupIP(ipwho.is): %v", err)
+	}
+	if len(probeIPs) == 0 || !probeIPs[0].Equal(net.ParseIP("203.0.113.42")) {
+		t.Fatalf("LookupIP(ipwho.is) = %v, want [203.0.113.42] from dns-speedtest", probeIPs)
+	}
+	if got := speedtestHits.Load(); got == 0 {
+		t.Fatalf("expected dns-speedtest to be queried for ipwho.is, got 0 hits")
+	}
+	if got := remoteHits.Load(); got != 0 {
+		t.Fatalf("dns-remote was unexpectedly queried %d time(s) for ipwho.is (disableFallbackIfMatch=true)", got)
 	}
 }

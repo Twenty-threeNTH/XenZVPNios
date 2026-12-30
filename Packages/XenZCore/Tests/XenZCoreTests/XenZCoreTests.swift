@@ -2311,13 +2311,27 @@ final class XenZCoreTests: XCTestCase {
     }
 
     func testEffectiveRemoteDNSSimulateRouteMatchRulePackStoreAndParserGuards() throws {
-        // effectiveRemoteDNS defaults to AdGuard DoH when AdBlock is ON and never returns tcp://8.8.8.8:53
+        // effectiveRemoteDNS defaults to AdGuard DoH when AdBlock is ON and never returns legacy tcp://8.8.8.8 or tcp://8.8.8.8:53
         var s = VPNSettings()
         s.adBlockEnabled = false
         s.remoteDNS = "tcp://8.8.8.8:53"
         XCTAssertEqual(s.effectiveRemoteDNS, VPNSettings.defaultRemoteDNS)
-        s.adBlockEnabled = true
+        s.remoteDNS = "tcp://8.8.8.8"
+        XCTAssertEqual(s.effectiveRemoteDNS, VPNSettings.defaultRemoteDNS)
+        s.dnsPreset = .custom
+        s.remoteDNS = " tcp://8.8.8.8 "
+        XCTAssertEqual(s.effectiveRemoteDNS, VPNSettings.defaultRemoteDNS)
+        let legacyTCPJSON = #"{"settingsSchemaVersion":2,"dnsPreset":"custom","remoteDNS":"tcp://8.8.8.8"}"#
+        let decodedLegacyTCP = try JSONDecoder().decode(VPNSettings.self, from: Data(legacyTCPJSON.utf8))
+        XCTAssertEqual(decodedLegacyTCP.remoteDNS, VPNSettings.defaultRemoteDNS)
+        XCTAssertEqual(decodedLegacyTCP.effectiveRemoteDNS, VPNSettings.defaultRemoteDNS)
+        XCTAssertEqual(decodedLegacyTCP.dnsPreset, .google)
+        let legacyTCPPortJSON = #"{"settingsSchemaVersion":2,"dnsPreset":"custom","remoteDNS":"TCP://8.8.8.8:53"}"#
+        let decodedLegacyTCPPort = try JSONDecoder().decode(VPNSettings.self, from: Data(legacyTCPPortJSON.utf8))
+        XCTAssertEqual(decodedLegacyTCPPort.remoteDNS, VPNSettings.defaultRemoteDNS)
+        XCTAssertEqual(decodedLegacyTCPPort.dnsPreset, .google)
         s.dnsPreset = .cloudflare
+        s.adBlockEnabled = true
         s.remoteDNS = VPNSettings.defaultRemoteDNS
         XCTAssertEqual(s.effectiveRemoteDNS, "https://dns.adguard-dns.com/dns-query")
         s.dnsPreset = .adguardFamily
@@ -2338,6 +2352,7 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "192.168.1.10", settings: simSettings).ruleTag, "lan-bypass")
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "push.apple.com", settings: simSettings).ruleTag, "apple-ota-apns")
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "doubleclick.net", settings: simSettings).ruleTag, "allowlist-bypass")
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "doubleclick.net", settings: simSettings).dnsLayer, "dns-allowlist")
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "ipwho.is", settings: simSettings).ruleTag, "speedtest-allow")
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "ipinfo.io", settings: simSettings).ruleTag, "speedtest-allow")
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "ipinfo.io", settings: simSettings).dnsLayer, "dns-speedtest")
@@ -2353,9 +2368,10 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "chatgpt.com", settings: simSettings, warpNodeTag: "WARP+").outboundTarget, "warp")
         XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "2001:db8::1", settings: simSettings, networkHasIPv4: false).ruleTag, "default-proxy")
 
-        // Cloudflare DoH must also route dns-speedtest via dns.google with pinned bootstrap host.
+        // Cloudflare DoH must also route dns-speedtest via dns.google with pinned bootstrap host and skipFallback: true (FakeIP OFF & ON).
         var cfSettings = VPNSettings()
         cfSettings.adBlockEnabled = false
+        cfSettings.enableFakeIP = false
         cfSettings.applyDNSPreset(.cloudflare)
         let cfNode = VPNNode(name: "CF Test", protocol: .vless, server: "example.com", port: 443, uuid: "11111111-1111-1111-1111-111111111111", tls: VPNTLSConfig(enabled: true))
         let cfCfgStr = try XrayConfigGenerator.generate(nodes: [cfNode], activeNodeID: cfNode.id, settings: cfSettings, geoAssets: .none)
@@ -2367,6 +2383,15 @@ final class XenZCoreTests: XCTestCase {
         let cfServers = try XCTUnwrap(cfDNS["servers"] as? [[String: Any]])
         let cfSpeedtest = try XCTUnwrap(cfServers.first(where: { $0["tag"] as? String == "dns-speedtest" }))
         XCTAssertEqual(cfSpeedtest["address"] as? String, "https://dns.google/dns-query")
+        XCTAssertEqual(cfSpeedtest["skipFallback"] as? Bool, true)
+        var fakeIPSettings = cfSettings
+        fakeIPSettings.enableFakeIP = true
+        let fakeIPCfgStr = try XrayConfigGenerator.generate(nodes: [cfNode], activeNodeID: cfNode.id, settings: fakeIPSettings, geoAssets: .none)
+        let fakeIPRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(fakeIPCfgStr.utf8)) as? [String: Any])
+        let fakeIPDNS = try XCTUnwrap(fakeIPRoot["dns"] as? [String: Any])
+        let fakeIPServers = try XCTUnwrap(fakeIPDNS["servers"] as? [Any])
+        let fakeIPSpeedtest = try XCTUnwrap(fakeIPServers.compactMap { $0 as? [String: Any] }.first(where: { $0["tag"] as? String == "dns-speedtest" }))
+        XCTAssertEqual(fakeIPSpeedtest["skipFallback"] as? Bool, true)
         let cfSpeedtestDomains = try XCTUnwrap(cfSpeedtest["domains"] as? [String])
         XCTAssertTrue(cfSpeedtestDomains.contains("domain:ipinfo.io"))
         XCTAssertTrue(cfSpeedtestDomains.contains("domain:api.ipapi.is"))
@@ -3162,6 +3187,15 @@ final class XenZCoreTests: XCTestCase {
         let remoteInbounds = try XCTUnwrap(splitRemoteRule["inboundTag"] as? [String])
         XCTAssertTrue(remoteInbounds.contains("dns-allowlist"))
         XCTAssertFalse(remoteInbounds.contains("dns-allowlist-direct"))
+
+        let directCustomMatch = XrayConfigGenerator.simulateRouteMatch(input: "mybank.local", settings: splitSettings)
+        XCTAssertEqual(directCustomMatch.ruleTag, "allowlist-bypass-direct")
+        XCTAssertEqual(directCustomMatch.outboundTarget, "direct")
+        XCTAssertEqual(directCustomMatch.dnsLayer, "dns-allowlist-direct")
+        let proxyAllowMatch = XrayConfigGenerator.simulateRouteMatch(input: "doubleclick.net", settings: splitSettings)
+        XCTAssertEqual(proxyAllowMatch.ruleTag, "allowlist-bypass")
+        XCTAssertEqual(proxyAllowMatch.outboundTarget, "proxy")
+        XCTAssertEqual(proxyAllowMatch.dnsLayer, "dns-allowlist")
 
         // When all allowlisted domains are direct, dns-allowlist must be omitted from both DNS and dns-remote-proxy.
         splitSettings.adBlockAllowlist = ["ababank.com"]

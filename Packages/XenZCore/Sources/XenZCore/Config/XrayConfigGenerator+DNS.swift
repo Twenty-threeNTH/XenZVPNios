@@ -258,7 +258,7 @@ extension XrayConfigGenerator {
                 "address": speedtestAddress,
                 "tag": "dns-speedtest",
                 "domains": protectedRemoteDomains.map { "domain:\($0)" },
-                "skipFallback": false,
+                "skipFallback": true,
             ] as [String: Any])
         }
 

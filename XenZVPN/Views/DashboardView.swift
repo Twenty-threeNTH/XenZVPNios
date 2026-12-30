@@ -128,7 +128,8 @@ struct DashboardView: View {
                     .padding(.top, 2)
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 28)
             }
             .background(
                 LinearGradient(
@@ -786,6 +787,18 @@ struct DashboardView: View {
             }
         }()
 
+        let ws1008FailureMessage: String? = {
+            guard isFailed else { return nil }
+            let matched = commandClient.logStore.logs.suffix(60).contains { entry in
+                let lowered = entry.message.lowercased()
+                return lowered.contains("websocket: close 1008")
+                    || lowered.contains("policy violation")
+                    || lowered.contains("failed to read response version")
+            }
+            guard matched else { return nil }
+            return String(localized: "Server rejected tunnel (WebSocket 1008: Unavailable). Check UUID, server quota/status, or switch node.")
+        }()
+
         let accessibilitySummary: String = {
             switch exitState {
             case .verifying:
@@ -800,6 +813,9 @@ struct DashboardView: View {
                 let parts = [result.ip, result.country ?? "", result.isp ?? "", exitTag].filter { !$0.isEmpty }
                 return parts.joined(separator: ", ")
             case .failed(let message):
+                if let ws1008FailureMessage {
+                    return ws1008FailureMessage
+                }
                 return message.isEmpty ? String(localized: "Exit IP verification failed") : message
             case .idle:
                 return String(localized: "Tunnel active")
@@ -901,10 +917,10 @@ struct DashboardView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(XenZTheme.amber)
                         .lineLimit(1)
-                    Text(message.isEmpty ? String(localized: "Could not reach IP verification servers. Tap Retry.") : message)
+                    Text(ws1008FailureMessage ?? (message.isEmpty ? String(localized: "Could not reach IP verification servers. Tap Retry.") : message))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(3)
                 case .idle:
                     Text("Tunnel Active")
                         .font(.subheadline.weight(.semibold))
