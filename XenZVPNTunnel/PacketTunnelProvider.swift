@@ -47,7 +47,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     private static let criticalResetCooldownSeconds: TimeInterval = 15.0
     private static let criticalFreeCooldownSeconds: TimeInterval = 5.0
     private static let warningPressureCooldownSeconds: TimeInterval = 10.0
-    private static let networkResetDebounceSeconds: TimeInterval = 1.5
+    private static let networkResetCooldownSeconds: TimeInterval = 1.5
+    private static let networkResetTrailingDelaySeconds: TimeInterval = 0.3
 
     private struct TunnelParameters: Equatable, Sendable {
         let mtu: Int
@@ -87,6 +88,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         var memoryPressureSource: UncheckedSendable<any DispatchSourceMemoryPressure>?
         var footprintTimer: UncheckedSendable<any DispatchSourceTimer>?
         var lastNetworkResetAt: TimeInterval = 0
+        var trailingNetworkResetScheduled = false
+        var pendingNetworkResetReason: String?
         var lastProactiveFreeAt: TimeInterval = 0
         var lastWarningPressureAt: TimeInterval = 0
         var lastCriticalFreeAt: TimeInterval = 0
@@ -222,6 +225,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 state.lastCriticalFreeAt = 0
                 state.lastCriticalPressureAt = 0
                 state.lastNetworkResetAt = 0
+                state.trailingNetworkResetScheduled = false
+                state.pendingNetworkResetReason = nil
                 return state.sessionGeneration
             }
 
@@ -545,7 +550,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             guard let generation else {
                 throw makeError("Service is already stopped.")
             }
-            guard let baseConfig = newConfig ?? state.withLock({ $0.activeConfigContent }) ?? store.loadActiveConfig() else {
+            let previousConfig = state.withLock { $0.activeConfigContent }
+            let persistedConfig = store.loadActiveConfig().flatMap { $0.isEmpty ? nil : $0 }
+            guard let baseConfig = newConfig ?? persistedConfig ?? previousConfig else {
                 throw makeError("Missing configuration for reload.")
             }
 
@@ -637,7 +644,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     }
                     throw wrapped
                 }
-                // Immediately reflect the newly applied OS network settings even if engine reload subsequently throws.
+                // Immediately reflect the newly applied OS network settings until engine reload succeeds or rolls back.
                 state.withLock { state in
                     guard state.sessionGeneration == generation else { return }
                     state.activeTunFD = targetTunFD
@@ -675,6 +682,35 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     }
                     platformInterface.reset()
                     cancelTunnelWithError(wrapped)
+                } else if needsNetworkSettingsUpdate && isSessionActive(generation) {
+                    let iface = platformInterface
+                    let rollbackFD: Int32 = TunnelPlatformInterface.isValidFileDescriptor(current.tunFD)
+                        ? current.tunFD
+                        : (TunnelPlatformInterface.isValidFileDescriptor(targetTunFD) ? targetTunFD : -1)
+                    do {
+                        let restoredTunFD = try await withAsyncTimeout(seconds: 8.0) {
+                            try await iface.configureTunnelNetworkSettings(
+                                mtu: current.mtu,
+                                enableIPv6: current.enableIPv6,
+                                bypassAPNs: current.bypassAPNs,
+                                blockIPv6Leaks: current.blockIPv6Leaks,
+                                networkHasIPv4: current.networkHasIPv4,
+                                markReasserting: true,
+                                existingTunFD: rollbackFD
+                            )
+                        }
+                        state.withLock { state in
+                            guard state.sessionGeneration == generation else { return }
+                            state.activeTunFD = restoredTunFD
+                            state.activeMTU = current.mtu
+                            state.activeIPv6 = current.enableIPv6
+                            state.activeBypassAPNs = current.bypassAPNs
+                            state.activeBlockIPv6Leaks = current.blockIPv6Leaks
+                            state.activeNetworkHasIPv4 = current.networkHasIPv4
+                        }
+                    } catch {
+                        Self.logger.error("Failed to roll back tunnel network settings after reload failure: \(error.localizedDescription, privacy: .public)")
+                    }
                 }
                 throw wrapped
             }
@@ -692,6 +728,23 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 state.activeBlockIPv6Leaks = desired.blockIPv6Leaks
                 state.activeNetworkHasIPv4 = desired.networkHasIPv4
             }
+
+            let shouldFlushDNS = settings.enableFakeIP
+                || Self.configUsesFakeIP(configContent)
+                || Self.configDNSSectionChanged(from: previousConfig, to: configContent)
+            if shouldFlushDNS && isSessionActive(generation) {
+                let iface = platformInterface
+                do {
+                    try await withAsyncTimeout(seconds: 3.0) {
+                        await iface.performDNSCacheFlush()
+                    }
+                } catch is TunnelTimeoutError {
+                    Self.logger.warning("Post-reload DNS cache flush timed out after 3.0s.")
+                } catch {
+                    Self.logger.debug("Post-reload DNS cache flush skipped: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+
             let ipv6Summary = desired.enableIPv6 ? "on" : ((desired.blockIPv6Leaks && desired.networkHasIPv4) ? "sinkhole" : "off")
             writeMessage(
                 "(XenZVPN) Xray-core reloaded [mode: \(needsNetworkSettingsUpdate ? "network-reconfigure" : "fast-hot-reload"), MTU: \(desired.mtu), IPv6: \(ipv6Summary), IPv4: \(desired.networkHasIPv4 ? "yes" : "no"), APNs bypass: \(desired.bypassAPNs ? "on" : "off")]"
@@ -718,6 +771,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             state.activeBypassAPNs = true
             state.activeBlockIPv6Leaks = true
             state.activeNetworkHasIPv4 = true
+            state.trailingNetworkResetScheduled = false
+            state.pendingNetworkResetReason = nil
             state.isSleeping = false
             state.pendingWakeNetworkReset = false
         }
@@ -774,7 +829,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         guard !snapshot.stopped, !snapshot.sleeping else { return }
 
         let networkHasIPv4 = platformInterface.currentNetworkHasIPv4
-        if let configContent = snapshot.activeConfig ?? store.loadActiveConfig() {
+        let persistedConfig = store.loadActiveConfig().flatMap { $0.isEmpty ? nil : $0 }
+        if let configContent = persistedConfig ?? snapshot.activeConfig {
             let desired = extractTunnelParameters(from: configContent, networkHasIPv4: networkHasIPv4)
             if desired.mtu != snapshot.activeMTU || desired.networkHasIPv4 != snapshot.activeNetworkHasIPv4 {
                 let generation = snapshot.generation
@@ -801,21 +857,76 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
     func resetNetworkDebounced(reason: String = "network path change") {
         let now = Self.monotonicNow()
-        let generation = state.withLock { state -> UInt64? in
-            guard !state.isServiceStopped,
-                  now - state.lastNetworkResetAt >= Self.networkResetDebounceSeconds
-            else {
-                return nil
-            }
-            state.lastNetworkResetAt = now
-            return state.sessionGeneration
+        enum ResetAction: Sendable {
+            case ignore
+            case immediate(UInt64)
+            case scheduleTrailing(UInt64)
+            case coalesced
         }
-        guard let generation else { return }
+        let action = state.withLock { state -> ResetAction in
+            guard !state.isServiceStopped else { return .ignore }
+            if now - state.lastNetworkResetAt >= Self.networkResetCooldownSeconds {
+                state.lastNetworkResetAt = now
+                state.trailingNetworkResetScheduled = false
+                state.pendingNetworkResetReason = nil
+                return .immediate(state.sessionGeneration)
+            }
+            state.pendingNetworkResetReason = reason
+            if state.trailingNetworkResetScheduled {
+                return .coalesced
+            }
+            state.trailingNetworkResetScheduled = true
+            return .scheduleTrailing(state.sessionGeneration)
+        }
 
-        maintenanceQueue.async { [self] in
-            guard isSessionActive(generation) else { return }
-            writeMessage("(XenZVPN) Resetting outbound sockets (\(reason))")
-            try? engine.resetNetwork()
+        switch action {
+        case .ignore, .coalesced:
+            return
+        case .immediate(let generation):
+            maintenanceQueue.async { [self] in
+                performNetworkResetAndDNSFlush(generation: generation, reason: reason)
+            }
+        case .scheduleTrailing(let generation):
+            maintenanceQueue.asyncAfter(deadline: .now() + Self.networkResetTrailingDelaySeconds) { [weak self] in
+                guard let self else { return }
+                let pendingReason = self.state.withLock { state -> String? in
+                    guard state.sessionGeneration == generation else { return nil }
+                    state.trailingNetworkResetScheduled = false
+                    let captured = state.pendingNetworkResetReason
+                    state.pendingNetworkResetReason = nil
+                    guard !state.isServiceStopped, let captured else { return nil }
+                    state.lastNetworkResetAt = Self.monotonicNow()
+                    return captured
+                }
+                guard let pendingReason else { return }
+                self.performNetworkResetAndDNSFlush(generation: generation, reason: pendingReason)
+            }
+        }
+    }
+
+    private func performNetworkResetAndDNSFlush(generation: UInt64, reason: String) {
+        guard isSessionActive(generation) else { return }
+        writeMessage("(XenZVPN) Resetting outbound sockets (\(reason))")
+        try? engine.resetNetwork()
+        flushDNSCacheAsync(generation: generation, reason: reason)
+    }
+
+    private func flushDNSCacheAsync(generation: UInt64, reason: String) {
+        Task { [weak self] in
+            guard let self else { return }
+            await self.serviceGate.run { [self] () -> Void in
+                guard self.isSessionActive(generation) else { return }
+                let iface = self.platformInterface
+                do {
+                    try await withAsyncTimeout(seconds: 4.0) {
+                        await iface.performDNSCacheFlush()
+                    }
+                } catch is TunnelTimeoutError {
+                    Self.logger.warning("DNS cache flush on \(reason, privacy: .public) timed out after 4.0s.")
+                } catch {
+                    Self.logger.debug("DNS cache flush on \(reason, privacy: .public) skipped: \(error.localizedDescription, privacy: .public)")
+                }
+            }
         }
     }
 
@@ -1231,6 +1342,53 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             return false
         }
         return strategy == "useip"
+    }
+
+    private static func configUsesFakeIP(_ configJSON: String) -> Bool {
+        guard let data = configJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return false
+        }
+        if let fakeDns = (root["fakeDns"] as? [[String: Any]]) ?? (root["fakedns"] as? [[String: Any]]),
+           !fakeDns.isEmpty
+        {
+            return true
+        }
+        if let dns = root["dns"] as? [String: Any],
+           let servers = dns["servers"] as? [Any]
+        {
+            return servers.contains { entry in
+                if let value = entry as? String {
+                    return value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "fakedns"
+                }
+                if let dict = entry as? [String: Any],
+                   let address = dict["address"] as? String
+                {
+                    return address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "fakedns"
+                }
+                return false
+            }
+        }
+        return false
+    }
+
+    private static func dnsConfigSnapshotData(from configJSON: String) -> Data? {
+        guard let data = configJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        let payload: [String: Any] = [
+            "dns": root["dns"] ?? NSNull(),
+            "fakeDns": (root["fakeDns"] ?? root["fakedns"]) ?? NSNull(),
+        ]
+        return try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    }
+
+    private static func configDNSSectionChanged(from previousConfig: String?, to nextConfig: String) -> Bool {
+        guard let previousConfig, previousConfig != nextConfig else { return false }
+        return dnsConfigSnapshotData(from: previousConfig) != dnsConfigSnapshotData(from: nextConfig)
     }
 
     private func extractTunnelParameters(from configContent: String, networkHasIPv4: Bool? = nil) -> TunnelParameters {

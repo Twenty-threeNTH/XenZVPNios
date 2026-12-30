@@ -329,7 +329,7 @@ final class VPNConnectionManager: ObservableObject {
     nonisolated(unsafe) private var powerObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) private var pathMonitor: NWPathMonitor?
     nonisolated(unsafe) private var pathHandoffDebounceTask: Task<Void, Never>?
-    private var lastObservedPathKind: String?
+    private var lastObservedPathFingerprint: String?
     private var previousStatus: NEVPNStatus = .disconnected
     private var lastObservedConnectedDate: Date?
     private var userInitiatedStop = false
@@ -957,8 +957,22 @@ final class VPNConnectionManager: ObservableObject {
                     if switched {
                         consecutiveFailures = 0
                         connectionGeneration &+= 1
-                        loadedActiveNodeID = activeNodeID ?? targetNode?.id
-                        updateWARPExitMetadata(nodes: nodes, activeNodeID: loadedActiveNodeID, settings: settings)
+                        let resolvedActiveNodeID = activeNodeID ?? targetNode?.id
+                        loadedActiveNodeID = resolvedActiveNodeID
+                        updateWARPExitMetadata(nodes: nodes, activeNodeID: resolvedActiveNodeID, settings: settings)
+                        if let updatedConfig = try? generateConfig(
+                            nodes: nodes,
+                            activeNodeID: resolvedActiveNodeID,
+                            activeSubscription: activeSubscription,
+                            settings: settings
+                        ) {
+                            try? store.saveActiveConfig(updatedConfig)
+                            activeConfigJSON = updatedConfig
+                            if let mgr = manager {
+                                await syncPersistedConfigToProfileIfNeeded(mgr: mgr, configJSON: updatedConfig)
+                            }
+                        }
+                        guard tunnelUpdateGeneration == generation, status == .connected else { return false }
                         exitIPDiagnostics.resetExitIPCooldown()
                         ipInfo = nil
                         if let id = targetNode?.id {
@@ -1475,8 +1489,23 @@ final class VPNConnectionManager: ObservableObject {
             } else {
                 kind = "other"
             }
+            let fingerprint: String
+            if kind == "offline" || kind == "other" {
+                fingerprint = kind
+            } else {
+                let interfaces = path.availableInterfaces
+                    .filter { $0.type != .other && $0.type != .loopback && path.usesInterfaceType($0.type) }
+                    .map(\.name)
+                    .sorted()
+                    .joined(separator: ",")
+                let gateways = path.gateways
+                    .map(\.debugDescription)
+                    .sorted()
+                    .joined(separator: ",")
+                fingerprint = "\(kind)|if=\(interfaces)|gw=\(gateways)"
+            }
             Task { @MainActor [weak self] in
-                self?.handleNetworkPathChange(kind: kind)
+                self?.handleNetworkPathChange(kind: kind, fingerprint: fingerprint)
             }
         }
         pathMonitor = monitor
@@ -1489,38 +1518,39 @@ final class VPNConnectionManager: ObservableObject {
         pathMonitor?.pathUpdateHandler = nil
         pathMonitor?.cancel()
         pathMonitor = nil
-        lastObservedPathKind = nil
+        lastObservedPathFingerprint = nil
     }
 
-    private func handleNetworkPathChange(kind: String) {
+    private func handleNetworkPathChange(kind: String, fingerprint: String) {
         guard kind != "other" else { return }
         guard status == .connected else {
             pathHandoffDebounceTask?.cancel()
             pathHandoffDebounceTask = nil
-            lastObservedPathKind = kind
+            lastObservedPathFingerprint = fingerprint
             return
         }
         guard kind != "offline" else {
             pathHandoffDebounceTask?.cancel()
             pathHandoffDebounceTask = nil
-            lastObservedPathKind = "offline"
+            lastObservedPathFingerprint = "offline"
             return
         }
-        let previous = lastObservedPathKind
-        lastObservedPathKind = kind
-        guard let previous, previous != kind else { return }
+        let previous = lastObservedPathFingerprint
+        lastObservedPathFingerprint = fingerprint
+        guard let previous, previous != fingerprint else { return }
 
-        // Debounce real interface handoffs (e.g. Wi-Fi <-> 5G) so transient flaps don't cancel in-flight probes.
+        // Debounce real interface/gateway handoffs (e.g. Wi-Fi A -> Wi-Fi B, Wi-Fi <-> 5G) with a single
+        // 450ms window and skip the extra 1.5s tunnel settle sleep so Exit IP re-verification stays fast.
         pathHandoffDebounceTask?.cancel()
         pathHandoffDebounceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 600 * NSEC_PER_MSEC)
+            try? await Task.sleep(nanoseconds: 450 * NSEC_PER_MSEC)
             guard let self, !Task.isCancelled, self.status == .connected else { return }
             self.pathHandoffDebounceTask = nil
             self.connectionGeneration &+= 1
             if UIApplication.shared.applicationState == .active {
                 self.exitIPDiagnostics.resetExitIPCooldown()
                 self.ipInfo = nil
-                self.scheduleExitIPVerification(waitForTunnelSettle: true, force: true)
+                self.scheduleExitIPVerification(waitForTunnelSettle: false, force: true)
             } else {
                 self.cancelIPCheck()
             }

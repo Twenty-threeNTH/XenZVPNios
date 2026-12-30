@@ -26,6 +26,7 @@ const (
 type outboundMeta struct {
 	protocol    string
 	dialerProxy string
+	proxyHost   string
 }
 
 type connectionDTO struct {
@@ -395,6 +396,7 @@ func (t *connectionTable) totals() (uplink int64, downlink int64) {
 type trackingDispatcher struct {
 	inner        routing.Dispatcher
 	table        *connectionTable
+	metaMu       sync.RWMutex
 	outboundMeta map[string]outboundMeta
 	dnsBuf       *dnsQueryBuffer
 }
@@ -418,6 +420,23 @@ func newTrackingDispatcher(
 		outboundMeta: metaCopy,
 		dnsBuf:       globalDNSQueryBuffer,
 	}
+}
+
+func (d *trackingDispatcher) setOutboundMeta(meta map[string]outboundMeta) {
+	metaCopy := make(map[string]outboundMeta, len(meta))
+	for k, v := range meta {
+		metaCopy[k] = v
+	}
+	d.metaMu.Lock()
+	d.outboundMeta = metaCopy
+	d.metaMu.Unlock()
+}
+
+func (d *trackingDispatcher) getOutboundMeta(tag string) (outboundMeta, bool) {
+	d.metaMu.RLock()
+	m, ok := d.outboundMeta[tag]
+	d.metaMu.RUnlock()
+	return m, ok
 }
 
 func (d *trackingDispatcher) disableDNSNTPSniff(ctx context.Context, dest xnet.Destination) context.Context {
@@ -487,7 +506,7 @@ func (d *trackingDispatcher) buildChain(tag string) []string {
 	if tag == "" {
 		return nil
 	}
-	meta, ok := d.outboundMeta[tag]
+	meta, ok := d.getOutboundMeta(tag)
 	if !ok || meta.dialerProxy == "" {
 		return []string{tag}
 	}
@@ -506,7 +525,7 @@ func (d *trackingDispatcher) buildChain(tag string) []string {
 			break
 		}
 		chain = append(chain, cur)
-		nextMeta, exists := d.outboundMeta[cur]
+		nextMeta, exists := d.getOutboundMeta(cur)
 		if !exists {
 			break
 		}
@@ -537,7 +556,7 @@ func (d *trackingDispatcher) syncEntryMetadata(entry *trackedConnection, ob *ses
 		protoName = content.Protocol
 	}
 	if outTag != "" {
-		if meta, ok := d.outboundMeta[outTag]; ok {
+		if meta, ok := d.getOutboundMeta(outTag); ok {
 			outType = meta.protocol
 		}
 		chain = d.buildChain(outTag)

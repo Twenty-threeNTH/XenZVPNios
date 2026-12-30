@@ -31,7 +31,10 @@ struct RoutingRulesView: View {
         Form {
             routeMatchTesterSection
             Section {
-                Toggle("Ad & Tracker Blocker", isOn: binding(\.adBlockEnabled))
+                Toggle("Ad & Tracker Blocker", isOn: Binding(
+                    get: { subscriptionService.settings.adBlockEnabled },
+                    set: { setAdBlockEnabled($0) }
+                ))
                 Toggle("Block QUIC (UDP/443)", isOn: binding(\.blockQUIC))
                 Picker("Regional Direct Bypass", selection: binding(\.regionalBypass)) {
                     ForEach(RegionalBypassCountry.allCases) { country in
@@ -331,6 +334,7 @@ struct RoutingRulesView: View {
                                 settings: subscriptionService.settings
                             )
                             if ok {
+                                _ = await vpnManager.flushLiveDNSCache()
                                 HapticsManager.connectSuccess()
                             } else {
                                 HapticsManager.error()
@@ -756,6 +760,39 @@ struct RoutingRulesView: View {
                 geoAssetError = error.localizedDescription
                 subscriptionService.showToast(String(localized: "Geo database download failed"))
             }
+        }
+    }
+
+    @MainActor
+    private func setAdBlockEnabled(_ enabled: Bool) {
+        guard enabled != subscriptionService.settings.adBlockEnabled else { return }
+        subscriptionService.updateSettings { $0.adBlockEnabled = enabled }
+        HapticsManager.selection()
+        guard vpnManager.isConnected else { return }
+        let settings = subscriptionService.settings
+        let nodes = subscriptionService.activeNodesForConfig
+        let activeNodeID = subscriptionService.activeNodeID
+        let activeSubscription = subscriptionService.activeSubscription
+        Task {
+            let ok = await vpnManager.hotReload(
+                nodes: nodes,
+                activeNodeID: activeNodeID,
+                activeSubscription: activeSubscription,
+                settings: settings
+            )
+            if ok {
+                _ = await vpnManager.flushLiveDNSCache()
+                HapticsManager.connectSuccess()
+            } else {
+                HapticsManager.error()
+            }
+            subscriptionService.showToast(
+                ok
+                    ? (enabled
+                        ? String(localized: "Ad & Tracker Blocker enabled")
+                        : String(localized: "Ad & Tracker Blocker disabled"))
+                    : (vpnManager.lastError ?? String(localized: "Reload failed"))
+            )
         }
     }
 

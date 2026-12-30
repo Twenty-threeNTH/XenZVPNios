@@ -7,7 +7,9 @@ extension XrayConfigGenerator {
         [
             "tag": "direct",
             "protocol": "freedom",
-            "settings": [:] as [String: Any],
+            "settings": [
+                "userLevel": settings.gamingModeEnabled ? 1 : 0,
+            ] as [String: Any],
             "streamSettings": [
                 "sockopt": [
                     "domainStrategy": (!settings.enableIPv6 && networkHasIPv4) ? "UseIPv4" : "UseIP",
@@ -45,6 +47,7 @@ extension XrayConfigGenerator {
         settings: VPNSettings = VPNSettings(),
         networkHasIPv4: Bool = true
     ) -> [String: Any] {
+        let activeLevel = settings.gamingModeEnabled ? 1 : 0
         let fallbackHost: String? = {
             guard let sni = node.tls?.serverName?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !sni.isEmpty,
@@ -60,6 +63,7 @@ extension XrayConfigGenerator {
             var protoSettings: [String: Any] = [
                 "address": cleanHost(node.server),
                 "port": node.port,
+                "level": activeLevel,
                 "id": node.uuid ?? "",
                 "encryption": nonEmpty(node.vlessEncryption) ?? "none",
             ]
@@ -77,6 +81,7 @@ extension XrayConfigGenerator {
             } else {
                 flowActive = false
             }
+            // In Gaming Mode, keep multiplex suppressed so Xray-core v26.12.22 uses native single-stream VLESS XUDP automatically.
             if settings.enableMultiplex, !settings.gamingModeEnabled, !flowActive, node.transport?.type != .xhttp {
                 protoSettings["multiplex"] = [
                     "maxInnerConns": 8,
@@ -103,6 +108,7 @@ extension XrayConfigGenerator {
             var protoSettings: [String: Any] = [
                 "address": cleanHost(node.server),
                 "port": node.port,
+                "level": activeLevel,
                 "id": node.uuid ?? "",
                 "security": nonEmpty(node.security) ?? "auto",
             ]
@@ -132,6 +138,7 @@ extension XrayConfigGenerator {
             let protoSettings: [String: Any] = [
                 "address": cleanHost(node.server),
                 "port": node.port,
+                "level": activeLevel,
                 "password": node.password ?? "",
             ]
             let stream = buildStreamSettings(
@@ -152,6 +159,7 @@ extension XrayConfigGenerator {
             let protoSettings: [String: Any] = [
                 "address": cleanHost(node.server),
                 "port": node.port,
+                "level": activeLevel,
                 "method": nonEmpty(node.method) ?? "aes-256-gcm",
                 "password": node.password ?? "",
             ]
@@ -300,6 +308,7 @@ extension XrayConfigGenerator {
             var protoSettings: [String: Any] = [
                 "address": cleanHost(node.server),
                 "port": node.port,
+                "level": activeLevel,
             ]
             if let user = nonEmpty(node.username) {
                 protoSettings["user"] = user
@@ -328,6 +337,7 @@ extension XrayConfigGenerator {
             var protoSettings: [String: Any] = [
                 "address": cleanHost(node.server),
                 "port": node.port,
+                "level": activeLevel,
             ]
             if let user = nonEmpty(node.username) {
                 protoSettings["user"] = user

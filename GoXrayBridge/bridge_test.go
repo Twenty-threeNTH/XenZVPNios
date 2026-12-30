@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/pion/stun/v3"
 	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/common/buf"
 	commonlog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -1663,4 +1665,484 @@ func TestLayer3MemoryScavengerFootprintAndDefaults(t *testing.T) {
 	stopDisabled()
 	stopActive := startMemoryScavenger(ctx, 28)
 	stopActive()
+}
+
+func TestLayer4InPlaceHotReloadPreservesInstanceAndFakeDNS(t *testing.T) {
+	cfgA := `{
+		"log": {"loglevel": "warning", "access": "none"},
+		"stats": {},
+		"policy": {
+			"levels": {
+				"0": {"handshake": 5, "connIdle": 90, "uplinkOnly": 2, "downlinkOnly": 5, "bufferSize": 64},
+				"1": {"handshake": 5, "connIdle": 180, "uplinkOnly": 2, "downlinkOnly": 5, "bufferSize": 64}
+			}
+		},
+		"fakeDns": {"ipPool": "198.18.0.0/15", "poolSize": 65535},
+		"dns": {"servers": ["fakedns"]},
+		"inbounds": [],
+		"outbounds": [
+			{"tag": "proxy-a", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": 1081}},
+			{"tag": "proxy-b", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": 1082}},
+			{"tag": "direct", "protocol": "freedom", "settings": {}},
+			{"tag": "block", "protocol": "blackhole", "settings": {}},
+			{"tag": "dns-out", "protocol": "dns", "settings": {"userLevel": 0}}
+		],
+		"routing": {
+			"domainStrategy": "AsIs",
+			"rules": [
+				{"port": "53", "ruleTag": "dns-hijack", "outboundTag": "dns-out"},
+				{"network": "tcp,udp", "ruleTag": "default-proxy", "outboundTag": "proxy-a"}
+			]
+		}
+	}`
+	if err := Start(cfgA, -1); err != nil {
+		t.Fatalf("Start(cfgA): %v", err)
+	}
+	defer func() { _ = Stop() }()
+
+	instBefore := globalEngine.getActiveInstance()
+	if instBefore == nil {
+		t.Fatalf("expected active instance after Start(cfgA)")
+	}
+	if instBefore.FakeDNS == nil {
+		t.Fatalf("expected FakeDNS engine to be initialized")
+	}
+	fakeIPs := instBefore.FakeDNS.GetFakeIPForDomain("example.org")
+	if len(fakeIPs) == 0 {
+		t.Fatalf("expected FakeDNS to allocate at least one IP for example.org")
+	}
+	fakeIP := fakeIPs[0]
+	if got := instBefore.FakeDNS.GetDomainFromFakeDNS(fakeIP); got != "example.org" {
+		t.Fatalf("FakeDNS reverse lookup before reload = %q, want example.org", got)
+	}
+
+	// Same structural fields (with lowercase "fakedns" and reordered policy keys),
+	// but replaces proxy-a with proxy-c, updates proxy-b port, and updates dns-out userLevel.
+	cfgB := `{
+		"stats": {},
+		"log": {"access": "none", "loglevel": "warning"},
+		"fakedns": {"poolSize": 65535, "ipPool": "198.18.0.0/15"},
+		"dns": {"servers": ["fakedns"]},
+		"policy": {
+			"levels": {
+				"1": {"bufferSize": 64, "downlinkOnly": 5, "uplinkOnly": 2, "connIdle": 180, "handshake": 5},
+				"0": {"bufferSize": 64, "downlinkOnly": 5, "uplinkOnly": 2, "connIdle": 90, "handshake": 5}
+			}
+		},
+		"inbounds": [],
+		"outbounds": [
+			{"tag": "proxy-c", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": 1083}},
+			{"tag": "proxy-b", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": 1099}},
+			{"tag": "direct", "protocol": "freedom", "settings": {}},
+			{"tag": "block", "protocol": "blackhole", "settings": {}},
+			{"tag": "dns-out", "protocol": "dns", "settings": {"userLevel": 1}}
+		],
+		"routing": {
+			"domainStrategy": "AsIs",
+			"rules": [
+				{"port": "53", "ruleTag": "dns-hijack", "outboundTag": "dns-out"},
+				{"network": "tcp,udp", "ruleTag": "default-proxy", "outboundTag": "proxy-c"}
+			]
+		}
+	}`
+	if err := Reload(cfgB, -1); err != nil {
+		t.Fatalf("Reload(cfgB): %v", err)
+	}
+
+	instAfter := globalEngine.getActiveInstance()
+	if instAfter != instBefore {
+		t.Fatalf("expected in-place reload to preserve *core.Instance pointer: before=%p after=%p", instBefore, instAfter)
+	}
+	if got := instAfter.FakeDNS.GetDomainFromFakeDNS(fakeIP); got != "example.org" {
+		t.Fatalf("FakeDNS mapping lost across in-place reload: got %q, want example.org", got)
+	}
+	if instAfter.Outbound.GetHandler("proxy-c") == nil {
+		t.Fatalf("expected proxy-c outbound after in-place reload")
+	}
+	if instAfter.Outbound.GetHandler("proxy-a") != nil {
+		t.Fatalf("expected obsolete proxy-a outbound to be removed after in-place reload")
+	}
+	if instAfter.Outbound.GetHandler("dns-out") == nil {
+		t.Fatalf("expected updated dns-out outbound to remain present after in-place reload")
+	}
+	if got := globalEngine.status().SelectedTag; got != "proxy-c" {
+		t.Fatalf("SelectedTag after in-place reload = %q, want proxy-c", got)
+	}
+
+	globalEngine.mu.Lock()
+	td := globalEngine.dispatcher
+	globalEngine.mu.Unlock()
+	if td != nil {
+		if _, ok := td.getOutboundMeta("proxy-c"); !ok {
+			t.Fatalf("expected trackingDispatcher metadata to contain proxy-c")
+		}
+		if _, ok := td.getOutboundMeta("proxy-a"); ok {
+			t.Fatalf("expected trackingDispatcher metadata to drop proxy-a")
+		}
+	}
+
+	// Pre-mutation failure (duplicate ruleTag) must fail cleanly without disturbing the live instance.
+	cfgBadRule := strings.Replace(cfgB, `"default-proxy"`, `"dns-hijack"`, 1)
+	if err := Reload(cfgBadRule, -1); err == nil {
+		t.Fatalf("expected error reloading config with duplicate ruleTag")
+	}
+	if globalEngine.getActiveInstance() != instBefore {
+		t.Fatalf("expected live instance pointer unchanged after pre-mutation reload failure")
+	}
+	if got := instBefore.FakeDNS.GetDomainFromFakeDNS(fakeIP); got != "example.org" {
+		t.Fatalf("expected FakeDNS mapping unchanged after pre-mutation reload failure, got %q", got)
+	}
+}
+
+func TestLayer4FullReloadRuntimeRollback(t *testing.T) {
+	occupiedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen occupied port: %v", err)
+	}
+	defer occupiedLn.Close()
+	occupiedPort := occupiedLn.Addr().(*net.TCPAddr).Port
+
+	cfgA := testEngineConfigJSON()
+	if err := Start(cfgA, -1); err != nil {
+		t.Fatalf("Start(cfgA): %v", err)
+	}
+	defer func() { _ = Stop() }()
+
+	if got := globalEngine.status().SelectedTag; got != "proxy-a" {
+		t.Fatalf("initial SelectedTag = %q, want proxy-a", got)
+	}
+
+	// Structural change (new inbound) bound to an already-occupied port passes
+	// serial.LoadJSONConfig and core.New, then fails at server.Start().
+	cfgBadBind := fmt.Sprintf(`{
+		"log": {"loglevel": "warning", "access": "none"},
+		"stats": {},
+		"policy": {
+			"levels": {"0": {"handshake": 5, "connIdle": 60, "uplinkOnly": 2, "downlinkOnly": 5, "bufferSize": 64}}
+		},
+		"inbounds": [
+			{"tag": "conflict-in", "listen": "127.0.0.1", "port": %d, "protocol": "socks", "settings": {"udp": false}}
+		],
+		"outbounds": [
+			{"tag": "proxy-x", "protocol": "freedom", "settings": {}},
+			{"tag": "direct", "protocol": "freedom", "settings": {}}
+		],
+		"routing": {
+			"domainStrategy": "AsIs",
+			"rules": [
+				{"network": "tcp,udp", "ruleTag": "default-proxy", "outboundTag": "proxy-x"}
+			]
+		}
+	}`, occupiedPort)
+
+	if err := Reload(cfgBadBind, -1); err == nil {
+		t.Fatalf("Reload(cfgBadBind) expected bind failure error, got nil")
+	}
+	if !IsRunning() || globalEngine.getActiveInstance() == nil {
+		t.Fatalf("expected engine to roll back to previous healthy instance after server.Start failure")
+	}
+	if got := globalEngine.status().SelectedTag; got != "proxy-a" {
+		t.Fatalf("SelectedTag after rollback = %q, want proxy-a", got)
+	}
+	if inst := globalEngine.getActiveInstance(); inst.Outbound.GetHandler("proxy-a") == nil || inst.Outbound.GetHandler("proxy-x") != nil {
+		t.Fatalf("expected rolled-back instance outbounds to match cfgA")
+	}
+}
+
+func TestLayer4SelectiveWARPPreservedAcrossSelectAndGlobalMode(t *testing.T) {
+	cfg := `{
+		"log": {"loglevel": "warning", "access": "none"},
+		"stats": {},
+		"policy": {
+			"levels": {"0": {"handshake": 5, "connIdle": 60, "uplinkOnly": 2, "downlinkOnly": 5, "bufferSize": 64}}
+		},
+		"inbounds": [],
+		"outbounds": [
+			{"tag": "proxy-a", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": 1081}},
+			{"tag": "proxy-b", "protocol": "freedom", "settings": {}},
+			{"tag": "warp-proxy", "protocol": "freedom", "settings": {}},
+			{"tag": "direct", "protocol": "freedom", "settings": {}},
+			{"tag": "block", "protocol": "blackhole", "settings": {}}
+		],
+		"routing": {
+			"domainStrategy": "AsIs",
+			"rules": [
+				{"domain": ["domain:openai.com"], "ruleTag": "selective-warp", "outboundTag": "warp-proxy"},
+				{"network": "tcp,udp", "ruleTag": "default-proxy", "outboundTag": "proxy-a"}
+			]
+		}
+	}`
+	if err := Start(cfg, -1); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = Stop() }()
+
+	if _, err := globalEngine.selectOutbound("proxy-b"); err != nil {
+		t.Fatalf("selectOutbound(proxy-b): %v", err)
+	}
+
+	pickDomain := func(domain string) (ruleTag, outboundTag string) {
+		t.Helper()
+		inst := globalEngine.getActiveInstance()
+		rc := &routing_session.Context{
+			Ctx: context.Background(),
+			Outbound: &session.Outbound{
+				Target: xnet.TCPDestination(xnet.DomainAddress(domain), 443),
+			},
+			Content: &session.Content{SkipDNSResolve: true},
+		}
+		r, err := inst.Router.PickRoute(rc)
+		if err != nil {
+			t.Fatalf("PickRoute(%s): %v", domain, err)
+		}
+		return r.GetRuleTag(), r.GetOutboundTag()
+	}
+
+	if rt, ot := pickDomain("api.openai.com"); rt != "selective-warp" || ot != "warp-proxy" {
+		t.Fatalf("after selectOutbound: openai route = (%q, %q), want (selective-warp, warp-proxy)", rt, ot)
+	}
+	if rt, ot := pickDomain("example.com"); rt != "default-proxy" || ot != "proxy-b" {
+		t.Fatalf("after selectOutbound: example route = (%q, %q), want (default-proxy, proxy-b)", rt, ot)
+	}
+
+	if !shouldPreserveRuleInGlobalMode("selective-warp", "warp-proxy") {
+		t.Fatalf("expected shouldPreserveRuleInGlobalMode(selective-warp, warp-proxy) == true")
+	}
+	if _, err := globalEngine.setMode("global"); err != nil {
+		t.Fatalf("setMode(global): %v", err)
+	}
+	if rt, ot := pickDomain("api.openai.com"); rt != "selective-warp" || ot != "warp-proxy" {
+		t.Fatalf("in global mode: openai route = (%q, %q), want (selective-warp, warp-proxy)", rt, ot)
+	}
+	if rt, ot := pickDomain("example.com"); rt != "global-proxy" || ot != "proxy-b" {
+		t.Fatalf("in global mode: example route = (%q, %q), want (global-proxy, proxy-b)", rt, ot)
+	}
+}
+
+func TestLayer4IPCNetworkReset(t *testing.T) {
+	prevTmpDir := os.Getenv("TMPDIR")
+	prevAsset := os.Getenv("XRAY_LOCATION_ASSET")
+	t.Cleanup(func() {
+		_ = os.Setenv("TMPDIR", prevTmpDir)
+		_ = os.Setenv("XRAY_LOCATION_ASSET", prevAsset)
+	})
+
+	// Earlier tests may leave TMPDIR pointing at a cleaned-up t.TempDir(); allocate directly under /tmp.
+	tmpDir, err := os.MkdirTemp("/tmp", "xz-l4-base-")
+	if err != nil {
+		t.Fatalf("MkdirTemp(/tmp): %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	sockDir, err := os.MkdirTemp("/tmp", "xz-l4-")
+	if err != nil {
+		t.Fatalf("MkdirTemp(/tmp): %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "c.sock")
+
+	const secret = "layer4-ipc-secret-0123456789abcdef0123456789abcdef"
+	opts := &SetupOptions{
+		BasePath:          tmpDir,
+		WorkingPath:       filepath.Join(tmpDir, "working"),
+		TempPath:          filepath.Join(tmpDir, "temp"),
+		AssetPath:         filepath.Join(tmpDir, "working"),
+		IPCSocketPath:     sockPath,
+		IPCSecret:         secret,
+		LogMaxLines:       100,
+		GCPercent:         50,
+		CrashReportSource: "test-l4",
+	}
+	if err := Setup(opts); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	if err := StartIPCServer(); err != nil {
+		t.Fatalf("StartIPCServer: %v", err)
+	}
+	defer StopIPCServer()
+
+	respBytes, err := IPCRequest("POST", "/v1/network/reset", "{}")
+	if err != nil {
+		t.Fatalf("IPC POST /v1/network/reset: %v", err)
+	}
+	var resp struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal(respBytes, &resp); err != nil || !resp.OK {
+		t.Fatalf("unexpected /v1/network/reset response: %s (%v)", string(respBytes), err)
+	}
+
+	rawClient := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	getReq, _ := http.NewRequest(http.MethodGet, "http://unix/v1/network/reset", nil)
+	getReq.Header.Set("Authorization", "Bearer "+secret)
+	getResp, err := rawClient.Do(getReq)
+	if err != nil {
+		t.Fatalf("GET /v1/network/reset: %v", err)
+	}
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /v1/network/reset status = %d, want 405", getResp.StatusCode)
+	}
+}
+
+func TestLayer4ProxyHostLimiterAndJitterWeightedScore(t *testing.T) {
+	// 1. Verify proxyHost extraction precedence and normalization.
+	cfg := `{
+		"outbounds": [
+			{
+				"tag": "ws-hdr",
+				"protocol": "vless",
+				"settings": {"address": "addr.example.com", "port": 443},
+				"streamSettings": {
+					"wsSettings": {"host": "ws-host.example.com", "headers": {"host": "WS-Header.Workers.Dev:443"}},
+					"xhttpSettings": {"host": "xhttp.example.com"},
+					"tlsSettings": {"serverName": "tls.example.com"}
+				}
+			},
+			{
+				"tag": "ws-host",
+				"protocol": "vless",
+				"settings": {"address": "addr.example.com"},
+				"streamSettings": {
+					"wsSettings": {"host": "ws-only.workers.dev."},
+					"tlsSettings": {"serverName": "tls.example.com"}
+				}
+			},
+			{
+				"tag": "xhttp-host",
+				"protocol": "vless",
+				"settings": {"address": "addr.example.com"},
+				"streamSettings": {
+					"xhttpSettings": {"host": "xhttp.workers.dev"},
+					"httpupgradeSettings": {"host": "hup.workers.dev"}
+				}
+			},
+			{
+				"tag": "hup-host",
+				"protocol": "vless",
+				"settings": {"address": "addr.example.com"},
+				"streamSettings": {
+					"httpupgradeSettings": {"host": "hup.workers.dev"},
+					"tlsSettings": {"serverName": "tls.example.com"}
+				}
+			},
+			{
+				"tag": "tls-sni",
+				"protocol": "vless",
+				"settings": {"address": "addr.example.com"},
+				"streamSettings": {
+					"tlsSettings": {"serverName": "TLS.Example.Com"},
+					"realitySettings": {"serverName": "reality.example.com"}
+				}
+			},
+			{
+				"tag": "reality-sni",
+				"protocol": "vless",
+				"settings": {"address": "addr.example.com"},
+				"streamSettings": {
+					"realitySettings": {"serverName": "Reality.Example.Com"}
+				}
+			},
+			{
+				"tag": "wg-endpoint",
+				"protocol": "wireguard",
+				"settings": {"peers": [{"endpoint": "[2606:4700:d0::a29f:c001]:2408"}]}
+			},
+			{
+				"tag": "vnext-addr",
+				"protocol": "vmess",
+				"settings": {"vnext": [{"address": "vnext.example.com"}]}
+			},
+			{
+				"tag": "servers-addr",
+				"protocol": "trojan",
+				"settings": {"servers": [{"address": "srv.example.com"}]}
+			}
+		]
+	}`
+	meta, err := parseConfigMetadata(cfg)
+	if err != nil {
+		t.Fatalf("parseConfigMetadata: %v", err)
+	}
+	wantHosts := map[string]string{
+		"ws-hdr":       "ws-header.workers.dev",
+		"ws-host":      "ws-only.workers.dev",
+		"xhttp-host":   "xhttp.workers.dev",
+		"hup-host":     "hup.workers.dev",
+		"tls-sni":      "tls.example.com",
+		"reality-sni":  "reality.example.com",
+		"wg-endpoint":  "2606:4700:d0::a29f:c001",
+		"vnext-addr":   "vnext.example.com",
+		"servers-addr": "srv.example.com",
+	}
+	for tag, want := range wantHosts {
+		if got := meta.outboundMeta[tag].proxyHost; got != want {
+			t.Fatalf("proxyHost[%s] = %q, want %q", tag, got, want)
+		}
+	}
+
+	// 2. Verify globalHostLimiter keys on proxyHost rather than target.Hostname().
+	const workerHost = "worker-cap.example.workers.dev"
+	targetURL, _ := url.Parse("http://cp.cloudflare.com/generate_204")
+	rel1, err := globalHostLimiter.acquire(context.Background(), workerHost)
+	if err != nil {
+		t.Fatalf("acquire slot 1: %v", err)
+	}
+	rel2, err := globalHostLimiter.acquire(context.Background(), workerHost)
+	if err != nil {
+		rel1()
+		t.Fatalf("acquire slot 2: %v", err)
+	}
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	res := probeOutboundHTTPDetailedWithHost(shortCtx, nil, "proxy-worker", workerHost, targetURL, 200*time.Millisecond, false)
+	rel2()
+	rel1()
+	if res.LatencyMs != -1 || !strings.Contains(res.Error, context.DeadlineExceeded.Error()) {
+		t.Fatalf("expected probe to block on proxyHost limiter (%q), got %+v", workerHost, res)
+	}
+
+	// Fallback to target hostname when proxyHost is absent.
+	if got := resolveProbeHostKey(nil, "unknown-tag", "", targetURL); got != "cp.cloudflare.com" {
+		t.Fatalf("fallback resolveProbeHostKey = %q, want cp.cloudflare.com", got)
+	}
+
+	// 3. Verify unsorted consecutive jitter & Median + 2*Jitter + 5*Loss%.
+	scoreAll := computeJitterWeightedScore([]int{100, 20, 100, 20}, 4)
+	if scoreAll.MedianMs != 60 || scoreAll.JitterMs != 80 || scoreAll.LossPercent != 0 || scoreAll.Score != 220 {
+		t.Fatalf("computeJitterWeightedScore([100,20,100,20], 4) = %+v, want median=60 jitter=80 loss=0 score=220", scoreAll)
+	}
+	scoreLoss := computeJitterWeightedScore([]int{100, 20, -1, 100}, 4)
+	if scoreLoss.MedianMs != 100 || scoreLoss.JitterMs != 80 || scoreLoss.LossPercent != 25 || scoreLoss.Score != 385 {
+		t.Fatalf("computeJitterWeightedScore([100,20,-1,100], 4) = %+v, want median=100 jitter=80 loss=25 score=385", scoreLoss)
+	}
+	scoreEmpty := computeJitterWeightedScore(nil, 4)
+	if scoreEmpty.MedianMs != -1 || scoreEmpty.LossPercent != 100 || scoreEmpty.Score != -1 {
+		t.Fatalf("computeJitterWeightedScore(nil, 4) = %+v, want median=-1 loss=100 score=-1", scoreEmpty)
+	}
+
+	// 4. Verify live 4-probe helper against local HTTP 204 server.
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer probeSrv.Close()
+
+	if err := Start(testEngineConfigJSON(), -1); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = Stop() }()
+
+	inst := globalEngine.getActiveInstance()
+	liveScore := probeOutboundQuality(context.Background(), inst, "proxy-b", probeSrv.URL, 0)
+	if liveScore.MedianMs < 1 || liveScore.LossPercent != 0 || liveScore.Score < float64(liveScore.MedianMs) {
+		t.Fatalf("unexpected live probeOutboundQuality score: %+v", liveScore)
+	}
 }

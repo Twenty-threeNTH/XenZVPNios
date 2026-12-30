@@ -333,7 +333,10 @@ public enum NodeCountryResolver {
                 || lowerServer.contains("cloudflareclient.com")
                 || lowerServer.hasPrefix("162.159.192.")
                 || lowerServer.hasPrefix("162.159.193.")
+                || lowerServer.hasPrefix("162.159.194.")
                 || lowerServer.hasPrefix("162.159.195.")
+                || lowerServer.hasPrefix("162.159.196.")
+                || lowerServer.hasPrefix("162.159.197.")
                 || lowerServer.hasPrefix("162.159.198.")
             {
                 return warpGroup

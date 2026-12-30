@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"runtime"
 	"strconv"
@@ -20,13 +22,16 @@ import (
 )
 
 type parsedConfigMeta struct {
-	outboundMeta     map[string]outboundMeta
-	proxyTags        []string
-	proxyTagSet      map[string]bool
-	balancerTag      string
-	initialMode      string
-	initialSelected  string
-	baseRouterConfig *conf.RouterConfig
+	outboundMeta            map[string]outboundMeta
+	outboundJSON            map[string]string
+	hasUntaggedOutbound     bool
+	hasDuplicateOutboundTag bool
+	proxyTags               []string
+	proxyTagSet             map[string]bool
+	balancerTag             string
+	initialMode             string
+	initialSelected         string
+	baseRouterConfig        *conf.RouterConfig
 }
 
 type statusSnapshot struct {
@@ -48,15 +53,19 @@ type statusSnapshot struct {
 }
 
 type xrayEngine struct {
-	mu              sync.Mutex
-	opts            SetupOptions
-	instance        *core.Instance
-	activeInst      atomic.Pointer[core.Instance]
-	connTable       *connectionTable
-	meta            parsedConfigMeta
-	activeMode      string
-	selectedTag     string
-	scavengerCancel context.CancelFunc
+	mu                sync.Mutex
+	opts              SetupOptions
+	instance          *core.Instance
+	activeInst        atomic.Pointer[core.Instance]
+	connTable         *connectionTable
+	dispatcher        *trackingDispatcher
+	meta              parsedConfigMeta
+	activeMode        string
+	selectedTag       string
+	lastConfigJSON    string
+	lastTunFD         int32
+	lastStructuralSig string
+	scavengerCancel   context.CancelFunc
 
 	lastSampleAt   time.Time
 	lastUpTotal    int64
@@ -68,6 +77,7 @@ type xrayEngine struct {
 
 var globalEngine = &xrayEngine{
 	activeMode:     "rule",
+	lastTunFD:      -1,
 	measuredDelays: make(map[string]int),
 }
 
@@ -98,32 +108,208 @@ func validateXrayConfig(configJSON string) error {
 	return nil
 }
 
+type outboundRawSpec struct {
+	Tag      string `json:"tag"`
+	Protocol string `json:"protocol"`
+	Settings *struct {
+		Address string `json:"address"`
+		Vnext   []struct {
+			Address string `json:"address"`
+		} `json:"vnext"`
+		Servers []struct {
+			Address string `json:"address"`
+		} `json:"servers"`
+		Peers []struct {
+			Endpoint string `json:"endpoint"`
+		} `json:"peers"`
+	} `json:"settings"`
+	StreamSettings *struct {
+		WSSettings *struct {
+			Host    string            `json:"host"`
+			Headers map[string]string `json:"headers"`
+		} `json:"wsSettings"`
+		XHTTPSettings *struct {
+			Host string `json:"host"`
+		} `json:"xhttpSettings"`
+		HTTPUpgradeSettings *struct {
+			Host string `json:"host"`
+		} `json:"httpupgradeSettings"`
+		TLSSettings *struct {
+			ServerName string `json:"serverName"`
+		} `json:"tlsSettings"`
+		RealitySettings *struct {
+			ServerName string `json:"serverName"`
+		} `json:"realitySettings"`
+		Sockopt *struct {
+			DialerProxy string `json:"dialerProxy"`
+		} `json:"sockopt"`
+	} `json:"streamSettings"`
+}
+
+func normalizeHostKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil {
+			s = u.Hostname()
+		}
+	} else if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	} else if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		s = s[1 : len(s)-1]
+	}
+	s = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+	return s
+}
+
+func extractProxyHost(ob outboundRawSpec) string {
+	if ss := ob.StreamSettings; ss != nil {
+		if ss.WSSettings != nil {
+			for k, v := range ss.WSSettings.Headers {
+				if strings.EqualFold(k, "host") {
+					if h := normalizeHostKey(v); h != "" {
+						return h
+					}
+				}
+			}
+			if h := normalizeHostKey(ss.WSSettings.Host); h != "" {
+				return h
+			}
+		}
+		if ss.XHTTPSettings != nil {
+			if h := normalizeHostKey(ss.XHTTPSettings.Host); h != "" {
+				return h
+			}
+		}
+		if ss.HTTPUpgradeSettings != nil {
+			if h := normalizeHostKey(ss.HTTPUpgradeSettings.Host); h != "" {
+				return h
+			}
+		}
+		if ss.TLSSettings != nil {
+			if h := normalizeHostKey(ss.TLSSettings.ServerName); h != "" {
+				return h
+			}
+		}
+		if ss.RealitySettings != nil {
+			if h := normalizeHostKey(ss.RealitySettings.ServerName); h != "" {
+				return h
+			}
+		}
+	}
+	if st := ob.Settings; st != nil {
+		if len(st.Vnext) > 0 {
+			if h := normalizeHostKey(st.Vnext[0].Address); h != "" {
+				return h
+			}
+		}
+		if len(st.Servers) > 0 {
+			if h := normalizeHostKey(st.Servers[0].Address); h != "" {
+				return h
+			}
+		}
+		if h := normalizeHostKey(st.Address); h != "" {
+			return h
+		}
+		if len(st.Peers) > 0 {
+			if h := normalizeHostKey(st.Peers[0].Endpoint); h != "" {
+				return h
+			}
+		}
+	}
+	return ""
+}
+
+func canonicalJSONString(raw []byte) (string, error) {
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return "", err
+	}
+	canon, err := json.Marshal(decoded)
+	if err != nil {
+		return "", err
+	}
+	return string(canon), nil
+}
+
+func computeStructuralSignature(configJSON string) (string, error) {
+	var root map[string]any
+	if err := json.Unmarshal([]byte(configJSON), &root); err != nil {
+		return "", err
+	}
+	structural := make(map[string]any)
+	for k, v := range root {
+		if v == nil {
+			continue
+		}
+		lk := strings.ToLower(k)
+		switch lk {
+		case "inbounds", "dns", "fakedns", "policy", "observatory", "burstobservatory", "log", "api", "stats":
+			structural[lk] = v
+		case "routing":
+			rm, ok := v.(map[string]any)
+			if !ok {
+				continue
+			}
+			for rk, rv := range rm {
+				if rv == nil {
+					continue
+				}
+				switch strings.ToLower(rk) {
+				case "domainstrategy":
+					if s, ok := rv.(string); ok {
+						ds := strings.ToLower(strings.TrimSpace(s))
+						if ds != "" && ds != "asis" {
+							structural["routing.domainStrategy"] = ds
+						}
+					}
+				case "script":
+					structural["routing.script"] = rv
+				}
+			}
+		}
+	}
+	canon, err := json.Marshal(structural)
+	if err != nil {
+		return "", err
+	}
+	return string(canon), nil
+}
+
 func parseConfigMetadata(configJSON string) (parsedConfigMeta, error) {
 	meta := parsedConfigMeta{
 		outboundMeta: make(map[string]outboundMeta),
+		outboundJSON: make(map[string]string),
 		proxyTagSet:  make(map[string]bool),
 		initialMode:  "rule",
 	}
 
 	var raw struct {
-		Outbounds []struct {
-			Tag            string `json:"tag"`
-			Protocol       string `json:"protocol"`
-			StreamSettings *struct {
-				Sockopt *struct {
-					DialerProxy string `json:"dialerProxy"`
-				} `json:"sockopt"`
-			} `json:"streamSettings"`
-		} `json:"outbounds"`
-		Routing *conf.RouterConfig `json:"routing"`
+		Outbounds []json.RawMessage  `json:"outbounds"`
+		Routing   *conf.RouterConfig `json:"routing"`
 	}
 	if err := json.Unmarshal([]byte(configJSON), &raw); err != nil {
 		return meta, err
 	}
 
-	for _, ob := range raw.Outbounds {
+	for _, obRaw := range raw.Outbounds {
+		var ob outboundRawSpec
+		if err := json.Unmarshal(obRaw, &ob); err != nil {
+			return meta, err
+		}
 		if ob.Tag == "" {
+			meta.hasUntaggedOutbound = true
 			continue
+		}
+		if _, exists := meta.outboundJSON[ob.Tag]; exists {
+			meta.hasDuplicateOutboundTag = true
+		}
+		if canon, err := canonicalJSONString(obRaw); err == nil {
+			meta.outboundJSON[ob.Tag] = canon
+		} else {
+			meta.outboundJSON[ob.Tag] = string(obRaw)
 		}
 		dp := ""
 		if ob.StreamSettings != nil && ob.StreamSettings.Sockopt != nil {
@@ -132,6 +318,7 @@ func parseConfigMetadata(configJSON string) (parsedConfigMeta, error) {
 		meta.outboundMeta[ob.Tag] = outboundMeta{
 			protocol:    strings.ToLower(ob.Protocol),
 			dialerProxy: dp,
+			proxyHost:   extractProxyHost(ob),
 		}
 		if !isReservedOutboundTag(ob.Tag, ob.Protocol) {
 			meta.proxyTags = append(meta.proxyTags, ob.Tag)
@@ -199,7 +386,159 @@ func (e *xrayEngine) start(configJSON string, tunFD int32) error {
 func (e *xrayEngine) reload(configJSON string, tunFD int32) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.startLocked(configJSON, tunFD)
+
+	trimmed := strings.TrimSpace(configJSON)
+	if trimmed == "" {
+		return fmt.Errorf("xray start: config JSON is empty")
+	}
+
+	// Build and validate config BEFORE mutating or tearing down an active instance.
+	pbConfig, err := serial.LoadJSONConfig(strings.NewReader(trimmed))
+	if err != nil {
+		return fmt.Errorf("xray start: load config: %w", err)
+	}
+	meta, err := parseConfigMetadata(trimmed)
+	if err != nil {
+		return fmt.Errorf("xray start: parse metadata: %w", err)
+	}
+	newSig, sigErr := computeStructuralSignature(trimmed)
+	if sigErr != nil {
+		newSig = ""
+	}
+
+	prevConfigJSON := e.lastConfigJSON
+	prevTunFD := e.lastTunFD
+	hadRunning := e.instance != nil && e.instance.IsRunning()
+
+	if hadRunning && sigErr == nil && e.canReloadInPlaceLocked(meta, tunFD, newSig) {
+		mutated, err := e.reloadInPlaceLocked(trimmed, tunFD, pbConfig, meta, newSig)
+		if err == nil {
+			return nil
+		}
+		if !mutated {
+			return err
+		}
+		globalLogBuffer.Append(logLevelWarning, fmt.Sprintf("(XenZVPN) in-place reload failed mid-mutation (%v); falling back to full reload", err))
+	}
+
+	if !hadRunning {
+		prevConfigJSON = ""
+	}
+	return e.startPreparedLocked(trimmed, tunFD, pbConfig, meta, newSig, prevConfigJSON, prevTunFD)
+}
+
+func (e *xrayEngine) canReloadInPlaceLocked(meta parsedConfigMeta, tunFD int32, newSig string) bool {
+	return e.instance != nil &&
+		e.instance.IsRunning() &&
+		e.instance.Router != nil &&
+		e.instance.Router.Enabled() &&
+		e.instance.Outbound != nil &&
+		tunFD == e.lastTunFD &&
+		e.lastStructuralSig != "" &&
+		newSig != "" &&
+		newSig == e.lastStructuralSig &&
+		!e.meta.hasUntaggedOutbound &&
+		!meta.hasUntaggedOutbound &&
+		meta.baseRouterConfig != nil
+}
+
+func (e *xrayEngine) reloadInPlaceLocked(trimmed string, tunFD int32, pbConfig *core.Config, meta parsedConfigMeta, newSig string) (bool, error) {
+	if meta.hasDuplicateOutboundTag {
+		return false, fmt.Errorf("xray reload: duplicate outbound tag in config")
+	}
+
+	// Build routing protobuf BEFORE mutating the running instance so invalid rules
+	// leave the live tunnel completely untouched.
+	builtRouter, err := meta.baseRouterConfig.Build()
+	if err != nil {
+		return false, fmt.Errorf("xray reload: build routing config: %w", err)
+	}
+
+	var toAdd []*core.OutboundHandlerConfig
+	var toUpdate []*core.OutboundHandlerConfig
+	var toRemove []string
+	newTags := make(map[string]bool, len(pbConfig.Outbound))
+	for _, obCfg := range pbConfig.Outbound {
+		if obCfg == nil || obCfg.Tag == "" {
+			return false, fmt.Errorf("xray reload: untagged outbound in config")
+		}
+		tag := obCfg.Tag
+		newTags[tag] = true
+		oldJSON, existed := e.meta.outboundJSON[tag]
+		if !existed {
+			toAdd = append(toAdd, obCfg)
+		} else if oldJSON != meta.outboundJSON[tag] {
+			toUpdate = append(toUpdate, obCfg)
+		}
+	}
+	for oldTag := range e.meta.outboundJSON {
+		if !newTags[oldTag] {
+			toRemove = append(toRemove, oldTag)
+		}
+	}
+
+	mutated := false
+	// 1. Add brand-new outbounds first so updated routing rules never reference missing tags.
+	for _, obCfg := range toAdd {
+		if e.instance.Outbound.GetHandler(obCfg.Tag) != nil {
+			mutated = true
+			if err := e.instance.Outbound.RemoveHandler(e.instance.Ctx, obCfg.Tag); err != nil {
+				return mutated, fmt.Errorf("xray reload: remove existing outbound %q: %w", obCfg.Tag, err)
+			}
+		}
+		mutated = true
+		if err := core.AddOutboundHandler(e.instance, obCfg); err != nil {
+			return mutated, fmt.Errorf("xray reload: add outbound %q: %w", obCfg.Tag, err)
+		}
+	}
+
+	// 2. Replace changed outbounds (including dns-out when DNS rules change).
+	// Xray's outbound.Manager.AddHandler rejects duplicate tags, so remove before add.
+	for _, obCfg := range toUpdate {
+		mutated = true
+		if err := e.instance.Outbound.RemoveHandler(e.instance.Ctx, obCfg.Tag); err != nil {
+			return mutated, fmt.Errorf("xray reload: remove changed outbound %q: %w", obCfg.Tag, err)
+		}
+		if err := core.AddOutboundHandler(e.instance, obCfg); err != nil {
+			return mutated, fmt.Errorf("xray reload: re-add changed outbound %q: %w", obCfg.Tag, err)
+		}
+	}
+
+	// 3. Atomically swap routing rules and balancers.
+	if err := e.instance.Router.ReloadRules(builtRouter, false); err != nil {
+		return mutated, fmt.Errorf("xray reload: reload router rules: %w", err)
+	}
+	mutated = true
+
+	// 4. Remove obsolete outbounds no longer referenced by the new routing table.
+	for _, oldTag := range toRemove {
+		if err := e.instance.Outbound.RemoveHandler(e.instance.Ctx, oldTag); err != nil {
+			return mutated, fmt.Errorf("xray reload: remove obsolete outbound %q: %w", oldTag, err)
+		}
+	}
+
+	if e.dispatcher != nil {
+		e.dispatcher.setOutboundMeta(meta.outboundMeta)
+	}
+	if e.connTable != nil {
+		e.connTable.bumpRouterEpoch()
+	}
+	if e.measuredDelays != nil {
+		for _, oldTag := range toRemove {
+			delete(e.measuredDelays, oldTag)
+		}
+		for _, obCfg := range toUpdate {
+			delete(e.measuredDelays, obCfg.Tag)
+		}
+	}
+
+	e.meta = meta
+	e.activeMode = meta.initialMode
+	e.selectedTag = meta.initialSelected
+	e.lastConfigJSON = trimmed
+	e.lastTunFD = tunFD
+	e.lastStructuralSig = newSig
+	return true, nil
 }
 
 func (e *xrayEngine) startLocked(configJSON string, tunFD int32) error {
@@ -218,10 +557,55 @@ func (e *xrayEngine) startLocked(configJSON string, tunFD int32) error {
 	if err != nil {
 		return fmt.Errorf("xray start: parse metadata: %w", err)
 	}
+	newSig, sigErr := computeStructuralSignature(trimmed)
+	if sigErr != nil {
+		newSig = ""
+	}
 
+	prevConfigJSON := ""
+	prevTunFD := e.lastTunFD
+	if e.instance != nil && e.instance.IsRunning() {
+		prevConfigJSON = e.lastConfigJSON
+	}
+	return e.startPreparedLocked(trimmed, tunFD, pbConfig, meta, newSig, prevConfigJSON, prevTunFD)
+}
+
+func (e *xrayEngine) startPreparedLocked(trimmed string, tunFD int32, pbConfig *core.Config, meta parsedConfigMeta, newSig, prevConfigJSON string, prevTunFD int32) error {
 	// Shut down any existing instance cleanly before starting the new one.
 	e.stopInstanceLocked()
 
+	origErr := e.bootInstanceLocked(trimmed, tunFD, pbConfig, meta, newSig)
+	if origErr == nil {
+		return nil
+	}
+
+	if prevConfigJSON != "" {
+		globalLogBuffer.Append(logLevelWarning, fmt.Sprintf("(XenZVPN) start/reload failed (%v); rolling back to previous config", origErr))
+		if rbErr := e.restoreConfigLocked(prevConfigJSON, prevTunFD); rbErr != nil {
+			globalLogBuffer.Append(logLevelError, fmt.Sprintf("(XenZVPN) rollback failed: %v", rbErr))
+			return fmt.Errorf("%w (rollback failed: %v)", origErr, rbErr)
+		}
+	}
+	return origErr
+}
+
+func (e *xrayEngine) restoreConfigLocked(configJSON string, tunFD int32) error {
+	pbConfig, err := serial.LoadJSONConfig(strings.NewReader(configJSON))
+	if err != nil {
+		return fmt.Errorf("load previous config: %w", err)
+	}
+	meta, err := parseConfigMetadata(configJSON)
+	if err != nil {
+		return fmt.Errorf("parse previous metadata: %w", err)
+	}
+	sig, sigErr := computeStructuralSignature(configJSON)
+	if sigErr != nil {
+		sig = ""
+	}
+	return e.bootInstanceLocked(configJSON, tunFD, pbConfig, meta, sig)
+}
+
+func (e *xrayEngine) bootInstanceLocked(trimmed string, tunFD int32, pbConfig *core.Config, meta parsedConfigMeta, newSig string) error {
 	if tunFD >= 0 {
 		_ = os.Setenv("XRAY_TUN_FD", strconv.Itoa(int(tunFD)))
 	} else {
@@ -242,8 +626,10 @@ func (e *xrayEngine) startLocked(configJSON string, tunFD int32) error {
 	}
 
 	table := newConnectionTable()
+	var td *trackingDispatcher
 	if server.Dispatcher != nil {
-		server.Dispatcher = newTrackingDispatcher(server.Dispatcher, table, server.Router, meta.outboundMeta)
+		td = newTrackingDispatcher(server.Dispatcher, table, server.Router, meta.outboundMeta)
+		server.Dispatcher = td
 	}
 
 	for _, ib := range inbounds {
@@ -267,9 +653,13 @@ func (e *xrayEngine) startLocked(configJSON string, tunFD int32) error {
 	e.instance = server
 	e.activeInst.Store(server)
 	e.connTable = table
+	e.dispatcher = td
 	e.meta = meta
 	e.activeMode = meta.initialMode
 	e.selectedTag = meta.initialSelected
+	e.lastConfigJSON = trimmed
+	e.lastTunFD = tunFD
+	e.lastStructuralSig = newSig
 	e.lastSampleAt = time.Now()
 	e.lastUpTotal = 0
 	e.lastDownTotal = 0
@@ -289,6 +679,9 @@ func (e *xrayEngine) stop() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	err := e.stopInstanceLocked()
+	e.lastConfigJSON = ""
+	e.lastStructuralSig = ""
+	e.lastTunFD = -1
 	ephemeralTestMu.Lock()
 	internet.InitSystemDialer(nil, nil)
 	ephemeralTestMu.Unlock()
@@ -311,6 +704,7 @@ func (e *xrayEngine) stopInstanceLocked() error {
 		e.instance = nil
 	}
 	e.connTable = nil
+	e.dispatcher = nil
 	e.lastUpBps = 0
 	e.lastDownBps = 0
 	return err
@@ -342,6 +736,15 @@ func (e *xrayEngine) getInstanceAndProxyTags() (*core.Instance, []string) {
 	tags := make([]string, len(e.meta.proxyTags))
 	copy(tags, e.meta.proxyTags)
 	return e.instance, tags
+}
+
+func (e *xrayEngine) getProxyHost(inst *core.Instance, tag string) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if inst != nil && e.instance != inst {
+		return ""
+	}
+	return e.meta.outboundMeta[tag].proxyHost
 }
 
 func (e *xrayEngine) getActiveInstance() *core.Instance {
@@ -642,6 +1045,8 @@ func (e *xrayEngine) applyRoutingLocked(mode, selectedTag string) error {
 				// Convert initial direct-all / global-proxy config back to rule-mode proxy default.
 				ruleMap["ruleTag"] = "default-proxy"
 				applyProxyTarget(ruleMap)
+			} else if rt == "selective-warp" {
+				// Preserve dedicated WARP outbound target across regular node switches.
 			} else if rt == "default-proxy" || rt == "dns-remote-proxy" || rt == "speedtest-allow" || hasBalRef || e.meta.proxyTagSet[ot] {
 				applyProxyTarget(ruleMap)
 			}
@@ -738,7 +1143,7 @@ func shouldPreserveRuleInGlobalMode(ruleTag, outboundTag string) bool {
 	case "dns-hijack", "ntp-direct", "block-quic", "block-ipv6-leak",
 		"apple-ota-apns", "apns-5223", "apns-ports", "apns-ip",
 		"lan-bypass", "allowlist-bypass",
-		"adblock", "speedtest-allow":
+		"adblock", "speedtest-allow", "selective-warp":
 		return true
 	}
 	if outboundTag == "dns-out" || outboundTag == "block" {

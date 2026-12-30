@@ -875,7 +875,28 @@ public enum XrayConfigGenerator {
             root["stats"] = [:] as [String: Any]
         }
 
+        let activeLevel = settings.gamingModeEnabled ? 1 : 0
         var policy = (root["policy"] as? [String: Any]) ?? [:]
+        var levels = (policy["levels"] as? [String: Any]) ?? [:]
+        if (levels["0"] as? [String: Any]) == nil {
+            levels["0"] = [
+                "handshake": 4,
+                "connIdle": 90,
+                "uplinkOnly": 1,
+                "downlinkOnly": 2,
+                "bufferSize": 64,
+            ] as [String: Any]
+        }
+        if (levels["1"] as? [String: Any]) == nil {
+            levels["1"] = [
+                "handshake": 4,
+                "connIdle": 180,
+                "uplinkOnly": 2,
+                "downlinkOnly": 5,
+                "bufferSize": 64,
+            ] as [String: Any]
+        }
+        policy["levels"] = levels
         var systemPolicy = (policy["system"] as? [String: Any]) ?? [:]
         systemPolicy["statsInboundUplink"] = false
         systemPolicy["statsInboundDownlink"] = false
@@ -895,13 +916,24 @@ public enum XrayConfigGenerator {
             var tunSettings = (tun["settings"] as? [String: Any]) ?? [:]
             tunSettings["name"] = "utun0"
             tunSettings["mtu"] = effectiveTUNMTU(for: settings)
-            tunSettings["userLevel"] = settings.gamingModeEnabled ? 1 : 0
+            tunSettings["userLevel"] = activeLevel
             tunSettings.removeValue(forKey: "autoOutboundsInterface")
             tunSettings.removeValue(forKey: "autoSystemRoutingTable")
             tun["settings"] = tunSettings
             inbounds[tunIndex] = tun
         } else {
             inbounds.insert(buildTUNInbound(settings: settings, useFakeIP: hasFakeDNS), at: 0)
+        }
+        for idx in inbounds.indices {
+            var inbound = inbounds[idx]
+            let inboundTag = (inbound["tag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let inboundProto = (inbound["protocol"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            if inboundTag == "lan-in" || inboundProto == "mixed" {
+                var lanSettings = (inbound["settings"] as? [String: Any]) ?? [:]
+                lanSettings["userLevel"] = activeLevel
+                inbound["settings"] = lanSettings
+                inbounds[idx] = inbound
+            }
         }
         if settings.lanSharingEnabled,
            !inbounds.contains(where: { ($0["tag"] as? String) == "lan-in" }),
@@ -926,7 +958,9 @@ public enum XrayConfigGenerator {
 
         // 4. Upgrade legacy Xray outbounds to v26.12.22 schema
         if let rawOutbounds = root["outbounds"] as? [[String: Any]] {
-            root["outbounds"] = rawOutbounds.map { normalizeRawOutbound($0, networkHasIPv4: networkHasIPv4) }
+            root["outbounds"] = rawOutbounds.map {
+                normalizeRawOutbound($0, networkHasIPv4: networkHasIPv4, activeLevel: activeLevel)
+            }
         }
 
         // 5. Normalize DNS config (relax UseIPv4 when !networkHasIPv4, strip localhost & geosite:category-ads-all, deduplicate tags, pin DoH hosts)
@@ -1135,7 +1169,7 @@ public enum XrayConfigGenerator {
         return false
     }
 
-    private static func normalizeRawOutbound(_ outbound: [String: Any], networkHasIPv4: Bool = true) -> [String: Any] {
+    private static func normalizeRawOutbound(_ outbound: [String: Any], networkHasIPv4: Bool = true, activeLevel: Int = 0) -> [String: Any] {
         var copy = outbound
         let proto = (copy["protocol"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 
@@ -1293,6 +1327,20 @@ public enum XrayConfigGenerator {
         settings.removeValue(forKey: "blockDelay")
         settings.removeValue(forKey: "nonIPQuery")
         settings.removeValue(forKey: "blockTypes")
+        switch proto {
+        case "vless", "vmess", "trojan", "shadowsocks", "socks", "http":
+            settings["level"] = activeLevel
+        case "freedom":
+            let tag = (copy["tag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let isBlockFirewall = (settings["firewall"] as? [[String: Any]])?.contains {
+                (($0["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) == "block"
+            } ?? false
+            if tag != "block" && !isBlockFirewall {
+                settings["userLevel"] = activeLevel
+            }
+        default:
+            break
+        }
         copy["settings"] = settings
 
         // Strip removed allowInsecure from tlsSettings

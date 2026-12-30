@@ -1259,7 +1259,7 @@ final class SubscriptionService: ObservableObject {
             for: node,
             allNodes: allNodes,
             settings: settings,
-            probes: 3,
+            probes: 4,
             ipv4Only: !settings.enableIPv6,
             bypassVPN: true
         )

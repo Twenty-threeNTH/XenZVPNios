@@ -350,8 +350,19 @@ public enum VPNIntentController {
         let nextValue = enabled ?? !state.settings.adBlockEnabled
         state.settings.adBlockEnabled = nextValue
 
-        try await hotReloadIfConnected(state: state, store: store)
+        let liveStatus = try await hotReloadIfConnected(state: state, store: store)
         try? store.saveAppState(state)
+        if liveStatus == .connected,
+           let manager = try? await loadManager(),
+           manager.connection.status == .connected,
+           let session = manager.connection as? NETunnelProviderSession
+        {
+            try? await sendProviderMessageWithTimeout(
+                session: session,
+                data: Data("CLEAR_DNS_CACHE".utf8),
+                timeoutSeconds: 5
+            )
+        }
         reloadSystemSurfaces()
         return nextValue
     }

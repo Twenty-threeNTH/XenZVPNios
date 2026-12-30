@@ -239,9 +239,16 @@ public struct NodeQualityMetrics: Codable, Hashable, Sendable {
         qualityScore = min(100, max(0, try c.decodeIfPresent(Double.self, forKey: .qualityScore) ?? 0))
     }
 
-    /// Computes median latency, jitter (MAD / mean absolute deviation), packet loss percentage, and a 0...100 quality score.
+    /// Computes composite jitter/loss-weighted latency cost (lower is better):
+    /// `Median RTT + 2 * Jitter + 5 * PacketLoss%`.
+    public static func weightedLatencyCost(medianLatencyMs: Int, jitterMs: Int, lossPercent: Double) -> Double {
+        Double(max(0, medianLatencyMs)) + 2.0 * Double(max(0, jitterMs)) + 5.0 * max(0.0, lossPercent)
+    }
+
+    /// Computes median latency, consecutive inter-probe jitter, packet loss percentage, and a 0...100 quality score
+    /// matching `LatencyTester.computeQualityMetrics` (`Median + 2 * Jitter + 5 * Loss%`).
     public static func compute(samplesMs: [Int], totalProbes: Int) -> NodeQualityMetrics {
-        let validSamples = samplesMs.filter { $0 > 0 }.sorted()
+        let validSamples = samplesMs.filter { $0 > 0 }
         let probes = max(totalProbes, validSamples.count, 1)
         let lost = max(0, probes - validSamples.count)
         let lossPercent = (Double(lost) / Double(probes)) * 100.0
@@ -250,41 +257,40 @@ public struct NodeQualityMetrics: Codable, Hashable, Sendable {
             return NodeQualityMetrics(
                 medianLatencyMs: nil,
                 jitterMs: nil,
-                lossPercent: lossPercent,
+                lossPercent: min(100.0, lossPercent),
                 qualityScore: 0
             )
         }
 
-        let mid = validSamples.count / 2
+        let sortedSamples = validSamples.sorted()
+        let mid = sortedSamples.count / 2
         let median: Int
-        if validSamples.count % 2 == 1 {
-            median = validSamples[mid]
+        if sortedSamples.count % 2 == 1 {
+            median = sortedSamples[mid]
         } else {
-            median = (validSamples[mid - 1] + validSamples[mid]) / 2
+            median = (sortedSamples[mid - 1] + sortedSamples[mid]) / 2
         }
 
+        // Preserve probe order when computing consecutive jitter differences.
         let jitter: Int
         if validSamples.count >= 2 {
             var diffSum = 0
             for idx in 1..<validSamples.count {
                 diffSum += abs(validSamples[idx] - validSamples[idx - 1])
             }
-            jitter = diffSum / (validSamples.count - 1)
+            jitter = Int((Double(diffSum) / Double(validSamples.count - 1)).rounded())
         } else {
             jitter = 0
         }
 
-        // 0...100 higher-is-better score penalizing high latency, jitter, and probe loss
-        let latencyPenalty = min(65.0, Double(max(0, median - 20)) * 0.14)
-        let jitterPenalty = min(20.0, Double(jitter) * 0.25)
-        let lossPenalty = min(100.0, lossPercent * 1.2)
-        let score = max(0.0, min(100.0, 100.0 - latencyPenalty - jitterPenalty - lossPenalty))
+        let cost = weightedLatencyCost(medianLatencyMs: median, jitterMs: jitter, lossPercent: lossPercent)
+        let score = max(0.0, min(100.0, (100.0 - cost / 10.0).rounded()))
 
         return NodeQualityMetrics(
             medianLatencyMs: median,
             jitterMs: jitter,
-            lossPercent: lossPercent,
-            qualityScore: (score * 10.0).rounded() / 10.0
+            lossPercent: (lossPercent * 10.0).rounded() / 10.0,
+            qualityScore: score
         )
     }
 }

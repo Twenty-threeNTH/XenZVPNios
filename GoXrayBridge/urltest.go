@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,9 +26,11 @@ import (
 )
 
 const (
-	defaultURLTestTarget = "http://cp.cloudflare.com/generate_204"
-	urlTestMaxConcurrent = 4
-	urlTestMaxPerHost    = 2
+	defaultURLTestTarget      = "http://cp.cloudflare.com/generate_204"
+	urlTestMaxConcurrent      = 4
+	urlTestMaxPerHost         = 2
+	defaultQualityProbeCount  = 4
+	qualityProbeInterInterval = 100 * time.Millisecond
 )
 
 var (
@@ -190,7 +194,7 @@ func runEphemeralNodeTest(configJSON, testURL string, timeoutMs int32) nodeTestR
 	pbConfig.App = stripLogApps(pbConfig.App)
 	pbConfig.Inbound = nil
 
-	outboundTag := selectTestOutboundTag(trimmed, pbConfig)
+	outboundTag, proxyHost := selectTestOutboundTagAndHost(trimmed, pbConfig)
 	if outboundTag == "" {
 		return nodeTestResult{LatencyMs: -1, Error: "config has no testable outbound"}
 	}
@@ -228,7 +232,7 @@ func runEphemeralNodeTest(configJSON, testURL string, timeoutMs int32) nodeTestR
 		return nodeTestResult{LatencyMs: -1, Error: fmt.Sprintf("outbound tag %q not found", outboundTag)}
 	}
 
-	return probeOutboundHTTPDetailed(context.Background(), inst, outboundTag, parsed, timeout, parseTrace)
+	return probeOutboundHTTPDetailedWithHost(context.Background(), inst, outboundTag, proxyHost, parsed, timeout, parseTrace)
 }
 
 func stripLogApps(apps []*xserial.TypedMessage) []*xserial.TypedMessage {
@@ -251,11 +255,16 @@ func stripLogApps(apps []*xserial.TypedMessage) []*xserial.TypedMessage {
 }
 
 func selectTestOutboundTag(configJSON string, pbConfig *core.Config) string {
+	tag, _ := selectTestOutboundTagAndHost(configJSON, pbConfig)
+	return tag
+}
+
+func selectTestOutboundTagAndHost(configJSON string, pbConfig *core.Config) (string, string) {
 	meta, err := parseConfigMetadata(configJSON)
 	if err == nil && len(meta.proxyTags) > 0 {
 		for _, tag := range meta.proxyTags {
 			if tag == "test-proxy" || tag == "proxy" {
-				return tag
+				return tag, meta.outboundMeta[tag].proxyHost
 			}
 		}
 		referencedAsDetour := make(map[string]bool, len(meta.outboundMeta))
@@ -266,20 +275,21 @@ func selectTestOutboundTag(configJSON string, pbConfig *core.Config) string {
 		}
 		for _, tag := range meta.proxyTags {
 			if !referencedAsDetour[tag] {
-				return tag
+				return tag, meta.outboundMeta[tag].proxyHost
 			}
 		}
-		return meta.proxyTags[0]
+		first := meta.proxyTags[0]
+		return first, meta.outboundMeta[first].proxyHost
 	}
 
 	if pbConfig != nil {
 		for _, ob := range pbConfig.Outbound {
 			if ob != nil && strings.TrimSpace(ob.Tag) != "" {
-				return ob.Tag
+				return ob.Tag, ""
 			}
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func parseProbeTargetURL(rawURL string) *url.URL {
@@ -317,15 +327,129 @@ func parseWarpTraceStatus(body string) string {
 	return ""
 }
 
+func resolveProbeHostKey(inst *core.Instance, outboundTag, proxyHost string, target *url.URL) string {
+	if h := normalizeHostKey(proxyHost); h != "" {
+		return h
+	}
+	if h := normalizeHostKey(globalEngine.getProxyHost(inst, outboundTag)); h != "" {
+		return h
+	}
+	if target != nil {
+		return normalizeHostKey(target.Hostname())
+	}
+	return ""
+}
+
+type probeQualityScore struct {
+	MedianMs    int     `json:"medianMs"`
+	JitterMs    int     `json:"jitterMs"`
+	LossPercent float64 `json:"lossPercent"`
+	Score       float64 `json:"score"`
+}
+
+func computeJitterWeightedScore(samplesMs []int, totalProbes int) probeQualityScore {
+	safeTotal := totalProbes
+	if safeTotal < 1 {
+		safeTotal = 1
+	}
+	valid := make([]int, 0, len(samplesMs))
+	for _, ms := range samplesMs {
+		if ms > 0 {
+			valid = append(valid, ms)
+		}
+	}
+	rawLossPct := (float64(max(0, safeTotal-len(valid))) / float64(safeTotal)) * 100.0
+	if rawLossPct > 100.0 {
+		rawLossPct = 100.0
+	}
+	roundedLossPct := math.Round(rawLossPct*10.0) / 10.0
+
+	if len(valid) == 0 {
+		return probeQualityScore{
+			MedianMs:    -1,
+			JitterMs:    0,
+			LossPercent: roundedLossPct,
+			Score:       -1,
+		}
+	}
+
+	sorted := make([]int, len(valid))
+	copy(sorted, valid)
+	sort.Ints(sorted)
+	var median int
+	mid := len(sorted) / 2
+	if len(sorted)%2 == 1 {
+		median = sorted[mid]
+	} else {
+		median = (sorted[mid-1] + sorted[mid]) / 2
+	}
+
+	jitter := 0
+	if len(valid) >= 2 {
+		totalDiff := 0
+		for i := 1; i < len(valid); i++ {
+			diff := valid[i] - valid[i-1]
+			if diff < 0 {
+				diff = -diff
+			}
+			totalDiff += diff
+		}
+		jitter = int(math.Round(float64(totalDiff) / float64(len(valid)-1)))
+	}
+
+	// Lower is better: Median RTT + 2 * Jitter + 5 * Loss%.
+	score := float64(median) + 2.0*float64(jitter) + 5.0*rawLossPct
+	return probeQualityScore{
+		MedianMs:    median,
+		JitterMs:    jitter,
+		LossPercent: roundedLossPct,
+		Score:       score,
+	}
+}
+
+func probeOutboundQuality(parentCtx context.Context, inst *core.Instance, outboundTag, rawURL string, probes int) probeQualityScore {
+	if probes <= 0 {
+		probes = defaultQualityProbeCount
+	}
+	target := parseProbeTargetURL(rawURL)
+	timeout := clampProbeTimeout(5000, 5000)
+
+	samples := make([]int, 0, probes)
+	for i := 0; i < probes; i++ {
+		if parentCtx.Err() != nil {
+			break
+		}
+		res := probeOutboundHTTPDetailed(parentCtx, inst, outboundTag, target, timeout, false)
+		if res.LatencyMs > 0 {
+			samples = append(samples, res.LatencyMs)
+		}
+		if i+1 < probes && parentCtx.Err() == nil {
+			timer := time.NewTimer(qualityProbeInterInterval)
+			select {
+			case <-timer.C:
+			case <-parentCtx.Done():
+				timer.Stop()
+				return computeJitterWeightedScore(samples, probes)
+			}
+		}
+	}
+	return computeJitterWeightedScore(samples, probes)
+}
+
 func probeOutboundHTTP(parentCtx context.Context, inst *core.Instance, outboundTag string, target *url.URL, timeout time.Duration) int {
 	return probeOutboundHTTPDetailed(parentCtx, inst, outboundTag, target, timeout, false).LatencyMs
 }
 
 func probeOutboundHTTPDetailed(parentCtx context.Context, inst *core.Instance, outboundTag string, target *url.URL, timeout time.Duration, parseTrace bool) nodeTestResult {
+	return probeOutboundHTTPDetailedWithHost(parentCtx, inst, outboundTag, "", target, timeout, parseTrace)
+}
+
+func probeOutboundHTTPDetailedWithHost(parentCtx context.Context, inst *core.Instance, outboundTag, proxyHost string, target *url.URL, timeout time.Duration, parseTrace bool) nodeTestResult {
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
-	releaseHost, err := globalHostLimiter.acquire(ctx, target.Hostname())
+	hostKey := resolveProbeHostKey(inst, outboundTag, proxyHost, target)
+	releaseHost, err := globalHostLimiter.acquire(ctx, hostKey)
 	if err != nil {
 		return nodeTestResult{LatencyMs: -1, Error: err.Error()}
 	}

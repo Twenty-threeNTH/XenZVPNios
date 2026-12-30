@@ -2850,4 +2850,183 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertEqual(normDNSOutRules[1]["action"] as? String, "hijack")
         XCTAssertEqual(normDNSOutRules[1]["qType"] as? String, "1,28")
     }
+
+    func testLayer4PolicyLevelsUnsortedJitterAndWARPSubnets() throws {
+        let nodes: [VPNNode] = [
+            VPNNode(
+                name: "VLESS-GM",
+                protocol: .vless,
+                server: "vless.example.com",
+                port: 443,
+                uuid: "11111111-1111-4111-8111-111111111111",
+                transport: VPNTransportConfig(type: .ws, path: "/ws", host: "worker.example.com"),
+                tls: VPNTLSConfig(enabled: true, serverName: "worker.example.com")
+            ),
+            VPNNode(
+                name: "VMess-GM",
+                protocol: .vmess,
+                server: "vmess.example.com",
+                port: 443,
+                uuid: "22222222-2222-4222-8222-222222222222",
+                tls: VPNTLSConfig(enabled: true, serverName: "vmess.example.com")
+            ),
+            VPNNode(
+                name: "Trojan-GM",
+                protocol: .trojan,
+                server: "trojan.example.com",
+                port: 443,
+                password: "pw",
+                tls: VPNTLSConfig(enabled: true, serverName: "trojan.example.com")
+            ),
+            VPNNode(
+                name: "SS-GM",
+                protocol: .shadowsocks,
+                server: "203.0.113.50",
+                port: 8388,
+                password: "pw",
+                method: "aes-256-gcm"
+            ),
+            VPNNode(
+                name: "SOCKS-GM",
+                protocol: .socks,
+                server: "203.0.113.51",
+                port: 1080
+            ),
+            VPNNode(
+                name: "HTTP-GM",
+                protocol: .http,
+                server: "203.0.113.52",
+                port: 8080
+            ),
+        ]
+
+        // 1. Gaming Mode ON -> level 1 / userLevel 1, policy levels 0 (90s/64) & 1 (180s/64), multiplex suppressed, zero packetEncoding
+        var onSettings = VPNSettings()
+        onSettings.gamingModeEnabled = true
+        onSettings.enableMultiplex = true
+        onSettings.lanSharingEnabled = true
+        let onJSON = try XrayConfigGenerator.generate(nodes: nodes, activeNodeID: nodes[0].id, settings: onSettings)
+        XCTAssertFalse(onJSON.contains("\"packetEncoding\""))
+        let onRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(onJSON.utf8)) as? [String: Any])
+        let onLevels = try XCTUnwrap((onRoot["policy"] as? [String: Any])?["levels"] as? [String: Any])
+        let onLevel0 = try XCTUnwrap(onLevels["0"] as? [String: Any])
+        let onLevel1 = try XCTUnwrap(onLevels["1"] as? [String: Any])
+        XCTAssertEqual(onLevel0["connIdle"] as? Int, 90)
+        XCTAssertEqual(onLevel0["bufferSize"] as? Int, 64)
+        XCTAssertEqual(onLevel1["connIdle"] as? Int, 180)
+        XCTAssertEqual(onLevel1["bufferSize"] as? Int, 64)
+
+        let onInbounds = try XCTUnwrap(onRoot["inbounds"] as? [[String: Any]])
+        let onTun = try XCTUnwrap(onInbounds.first(where: { $0["tag"] as? String == "tun-in" }))
+        XCTAssertEqual((onTun["settings"] as? [String: Any])?["userLevel"] as? Int, 1)
+        let onLAN = try XCTUnwrap(onInbounds.first(where: { $0["tag"] as? String == "lan-in" }))
+        XCTAssertEqual((onLAN["settings"] as? [String: Any])?["userLevel"] as? Int, 1)
+
+        let onOBs = try XCTUnwrap(onRoot["outbounds"] as? [[String: Any]])
+        func ob(_ list: [[String: Any]], _ tag: String) throws -> [String: Any] {
+            try XCTUnwrap(list.first(where: { $0["tag"] as? String == tag }))
+        }
+        for tag in ["VLESS-GM", "VMess-GM", "Trojan-GM", "SS-GM", "SOCKS-GM", "HTTP-GM"] {
+            XCTAssertEqual((try ob(onOBs, tag)["settings"] as? [String: Any])?["level"] as? Int, 1)
+        }
+        XCTAssertNil((try ob(onOBs, "VLESS-GM")["settings"] as? [String: Any])?["multiplex"])
+        XCTAssertNil((try ob(onOBs, "VMess-GM")["settings"] as? [String: Any])?["multiplex"])
+        XCTAssertEqual((try ob(onOBs, "direct")["settings"] as? [String: Any])?["userLevel"] as? Int, 1)
+        XCTAssertNil((try ob(onOBs, "block")["settings"] as? [String: Any])?["userLevel"])
+
+        // 2. Gaming Mode OFF -> level 0 / userLevel 0
+        var offSettings = VPNSettings()
+        offSettings.gamingModeEnabled = false
+        offSettings.lanSharingEnabled = true
+        let offJSON = try XrayConfigGenerator.generate(nodes: nodes, activeNodeID: nodes[0].id, settings: offSettings)
+        XCTAssertFalse(offJSON.contains("\"packetEncoding\""))
+        let offRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(offJSON.utf8)) as? [String: Any])
+        let offInbounds = try XCTUnwrap(offRoot["inbounds"] as? [[String: Any]])
+        let offTun = try XCTUnwrap(offInbounds.first(where: { $0["tag"] as? String == "tun-in" }))
+        XCTAssertEqual((offTun["settings"] as? [String: Any])?["userLevel"] as? Int, 0)
+        let offLAN = try XCTUnwrap(offInbounds.first(where: { $0["tag"] as? String == "lan-in" }))
+        XCTAssertEqual((offLAN["settings"] as? [String: Any])?["userLevel"] as? Int, 0)
+        let offOBs = try XCTUnwrap(offRoot["outbounds"] as? [[String: Any]])
+        for tag in ["VLESS-GM", "VMess-GM", "Trojan-GM", "SS-GM", "SOCKS-GM", "HTTP-GM"] {
+            XCTAssertEqual((try ob(offOBs, tag)["settings"] as? [String: Any])?["level"] as? Int, 0)
+        }
+        XCTAssertEqual((try ob(offOBs, "direct")["settings"] as? [String: Any])?["userLevel"] as? Int, 0)
+
+        // 3. normalizeRawXrayConfig populates missing policy.levels["0"]/["1"] & propagates Gaming Mode level/userLevel
+        let rawNoPolicy = """
+        {
+          "inbounds": [
+            { "tag": "tun-in", "protocol": "tun", "settings": {} },
+            { "tag": "lan-in", "protocol": "mixed", "port": 10808, "settings": { "auth": "noauth", "udp": true } }
+          ],
+          "outbounds": [
+            { "tag": "v", "protocol": "vless", "settings": { "address": "v.example.com", "port": 443, "id": "11111111-1111-4111-8111-111111111111", "encryption": "none" } },
+            { "tag": "vm", "protocol": "vmess", "settings": { "vnext": [{ "address": "vm.example.com", "port": 443, "users": [{ "id": "22222222-2222-4222-8222-222222222222" }] }] } },
+            { "tag": "tr", "protocol": "trojan", "settings": { "address": "t.example.com", "port": 443, "password": "pw" } },
+            { "tag": "ss", "protocol": "shadowsocks", "settings": { "address": "203.0.113.50", "port": 8388, "method": "aes-256-gcm", "password": "pw" } },
+            { "tag": "sk", "protocol": "socks", "settings": { "address": "203.0.113.51", "port": 1080 } },
+            { "tag": "hp", "protocol": "http", "settings": { "address": "203.0.113.52", "port": 8080 } },
+            { "tag": "direct", "protocol": "freedom", "settings": {} },
+            { "tag": "block", "protocol": "freedom", "settings": { "firewall": [{ "action": "block", "delay": "0", "logLevel": "none" }] } },
+            { "tag": "blk-legacy", "protocol": "blackhole" }
+          ]
+        }
+        """
+        let normGMJSON = try XrayConfigGenerator.normalizeRawXrayConfig(rawNoPolicy, settings: onSettings, geoAssets: .none)
+        let normGMRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(normGMJSON.utf8)) as? [String: Any])
+        let normLevels = try XCTUnwrap((normGMRoot["policy"] as? [String: Any])?["levels"] as? [String: Any])
+        let normL0 = try XCTUnwrap(normLevels["0"] as? [String: Any])
+        let normL1 = try XCTUnwrap(normLevels["1"] as? [String: Any])
+        XCTAssertEqual(normL0["handshake"] as? Int, 4)
+        XCTAssertEqual(normL0["connIdle"] as? Int, 90)
+        XCTAssertEqual(normL0["uplinkOnly"] as? Int, 1)
+        XCTAssertEqual(normL0["downlinkOnly"] as? Int, 2)
+        XCTAssertEqual(normL0["bufferSize"] as? Int, 64)
+        XCTAssertEqual(normL1["handshake"] as? Int, 4)
+        XCTAssertEqual(normL1["connIdle"] as? Int, 180)
+        XCTAssertEqual(normL1["uplinkOnly"] as? Int, 2)
+        XCTAssertEqual(normL1["downlinkOnly"] as? Int, 5)
+        XCTAssertEqual(normL1["bufferSize"] as? Int, 64)
+
+        let normInbounds = try XCTUnwrap(normGMRoot["inbounds"] as? [[String: Any]])
+        XCTAssertEqual((normInbounds.first(where: { $0["tag"] as? String == "tun-in" })?["settings"] as? [String: Any])?["userLevel"] as? Int, 1)
+        XCTAssertEqual((normInbounds.first(where: { $0["tag"] as? String == "lan-in" })?["settings"] as? [String: Any])?["userLevel"] as? Int, 1)
+
+        let normGMOBs = try XCTUnwrap(normGMRoot["outbounds"] as? [[String: Any]])
+        for tag in ["v", "vm", "tr", "ss", "sk", "hp"] {
+            XCTAssertEqual((try ob(normGMOBs, tag)["settings"] as? [String: Any])?["level"] as? Int, 1)
+        }
+        XCTAssertEqual((try ob(normGMOBs, "direct")["settings"] as? [String: Any])?["userLevel"] as? Int, 1)
+        XCTAssertNil((try ob(normGMOBs, "block")["settings"] as? [String: Any])?["userLevel"])
+        XCTAssertNil((try ob(normGMOBs, "blk-legacy")["settings"] as? [String: Any])?["userLevel"])
+
+        // 4. NodeQualityMetrics.compute preserves probe order for jitter & aligns with Median + 2*Jitter + 5*Loss%
+        let oscillating = NodeQualityMetrics.compute(samplesMs: [100, 10, 100, 10], totalProbes: 4)
+        XCTAssertEqual(oscillating.medianLatencyMs, 55)
+        XCTAssertEqual(oscillating.jitterMs, 90)
+        XCTAssertEqual(oscillating.lossPercent, 0)
+        XCTAssertEqual(NodeQualityMetrics.weightedLatencyCost(medianLatencyMs: 55, jitterMs: 90, lossPercent: 0), 235)
+        XCTAssertEqual(oscillating.qualityScore, 77)
+
+        let withLoss = NodeQualityMetrics.compute(samplesMs: [50, 70, 60], totalProbes: 4)
+        XCTAssertEqual(withLoss.medianLatencyMs, 60)
+        XCTAssertEqual(withLoss.jitterMs, 15)
+        XCTAssertEqual(withLoss.lossPercent, 25)
+        XCTAssertEqual(NodeQualityMetrics.weightedLatencyCost(medianLatencyMs: 60, jitterMs: 15, lossPercent: 25), 215)
+        XCTAssertEqual(withLoss.qualityScore, 79)
+
+        let empty = NodeQualityMetrics.compute(samplesMs: [0, -5], totalProbes: 4)
+        XCTAssertNil(empty.medianLatencyMs)
+        XCTAssertNil(empty.jitterMs)
+        XCTAssertEqual(empty.lossPercent, 100)
+        XCTAssertEqual(empty.qualityScore, 0)
+
+        // 5. NodeCountryResolver matches full 162.159.192.x–162.159.198.x WARP range
+        for host in ["162.159.192.1", "162.159.193.1", "162.159.194.1", "162.159.195.1", "162.159.196.1", "162.159.197.1", "162.159.198.1"] {
+            let wg = VPNNode(name: "Edge", protocol: .wireguard, server: host, port: 2408, privateKey: "priv", publicKey: "pub")
+            XCTAssertEqual(NodeCountryResolver.resolve(for: wg), NodeCountryResolver.warpGroup, "Expected WARP group for \(host)")
+        }
+        let nonWARP = VPNNode(name: "Edge", protocol: .wireguard, server: "162.159.199.1", port: 2408, privateKey: "priv", publicKey: "pub")
+        XCTAssertNotEqual(NodeCountryResolver.resolve(for: nonWARP), NodeCountryResolver.warpGroup)
+    }
 }

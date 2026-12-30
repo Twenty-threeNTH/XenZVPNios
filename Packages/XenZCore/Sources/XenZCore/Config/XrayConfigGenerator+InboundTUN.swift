@@ -43,6 +43,7 @@ extension XrayConfigGenerator {
 
         var inboundSettings: [String: Any] = [
             "udp": true,
+            "userLevel": settings.gamingModeEnabled ? 1 : 0,
         ]
         if !user.isEmpty && !pass.isEmpty {
             inboundSettings["auth"] = "password"

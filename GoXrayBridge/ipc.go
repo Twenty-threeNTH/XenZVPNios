@@ -350,6 +350,7 @@ func (s *ipcServer) buildMux() *http.ServeMux {
 	mux.HandleFunc("/v1/mode", s.handleMode)
 	mux.HandleFunc("/v1/urltest", s.handleURLTest)
 	mux.HandleFunc("/v1/stun", s.handleSTUN)
+	mux.HandleFunc("/v1/network/reset", s.handleNetworkReset)
 	return mux
 }
 
@@ -549,6 +550,18 @@ func (s *ipcServer) handleSTUN(w http.ResponseWriter, r *http.Request) {
 	}
 	res := runInTunnelSTUNTest(r.Context(), req.Server, req.OutboundTag)
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *ipcServer) handleNetworkReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w)
+		return
+	}
+	if err := globalEngine.resetNetwork(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *ipcServer) getTransport(opts SetupOptions) (*http.Transport, string, error) {

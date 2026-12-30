@@ -196,10 +196,146 @@ enum LatencyTester {
         }
     }
 
+    actor ProbeHostLimiter {
+        static let shared = ProbeHostLimiter(maxPerHost: 2)
+
+        private struct Waiter: Sendable {
+            let id: UUID
+            let keys: [String]
+            let continuation: CheckedContinuation<Bool, Never>
+        }
+
+        private let maxPerHost: Int
+        private var activeCounts: [String: Int] = [:]
+        private var waiters: [Waiter] = []
+
+        init(maxPerHost: Int = 2) {
+            self.maxPerHost = max(1, maxPerHost)
+        }
+
+        func withPermit<T: Sendable>(
+            keys rawKeys: [String],
+            operation: @Sendable () async -> T?
+        ) async -> T? {
+            var uniqueKeys = Set<String>()
+            for raw in rawKeys {
+                if let normalized = LatencyTester.normalizedHostKey(raw) {
+                    uniqueKeys.insert(normalized)
+                }
+            }
+            let keys = Array(uniqueKeys).sorted()
+            guard !keys.isEmpty else {
+                return await operation()
+            }
+            guard await acquire(keys: keys) else {
+                return nil
+            }
+            defer { release(keys: keys) }
+            return await operation()
+        }
+
+        private func canAcquire(_ keys: [String]) -> Bool {
+            keys.allSatisfy { (activeCounts[$0] ?? 0) < maxPerHost }
+        }
+
+        private func markAcquired(_ keys: [String]) {
+            for key in keys {
+                activeCounts[key, default: 0] += 1
+            }
+        }
+
+        private func acquire(keys: [String]) async -> Bool {
+            if Task.isCancelled { return false }
+            if canAcquire(keys) {
+                markAcquired(keys)
+                return true
+            }
+            let id = UUID()
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                    if Task.isCancelled {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    if canAcquire(keys) {
+                        markAcquired(keys)
+                        continuation.resume(returning: true)
+                        return
+                    }
+                    waiters.append(Waiter(id: id, keys: keys, continuation: continuation))
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(id: id) }
+            }
+        }
+
+        private func cancelWaiter(id: UUID) {
+            guard let idx = waiters.firstIndex(where: { $0.id == id }) else { return }
+            let waiter = waiters.remove(at: idx)
+            waiter.continuation.resume(returning: false)
+            drainWaiters()
+        }
+
+        private func release(keys: [String]) {
+            for key in keys {
+                let next = (activeCounts[key] ?? 0) - 1
+                if next <= 0 {
+                    activeCounts.removeValue(forKey: key)
+                } else {
+                    activeCounts[key] = next
+                }
+            }
+            drainWaiters()
+        }
+
+        private func drainWaiters() {
+            var idx = 0
+            while idx < waiters.count {
+                let candidate = waiters[idx]
+                if canAcquire(candidate.keys) {
+                    waiters.remove(at: idx)
+                    markAcquired(candidate.keys)
+                    candidate.continuation.resume(returning: true)
+                } else {
+                    idx += 1
+                }
+            }
+        }
+    }
+
+    static func normalizedHostKey(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while normalized.hasSuffix(".") {
+            normalized.removeLast()
+        }
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    static func hostLimiterKeys(for node: VPNNode, resolvedIP: String? = nil) -> [String] {
+        var keys = Set<String>()
+        for candidate in [node.transport?.host, node.tls?.serverName, node.server, resolvedIP] {
+            if let key = normalizedHostKey(candidate) {
+                keys.insert(key)
+            }
+        }
+        return Array(keys).sorted()
+    }
+
     static func measureTCP(host: String, port: Int, ipv4Only: Bool = true, bypassVPN: Bool = true, timeout: TimeInterval = 2.5) async -> Int? {
         guard (1...65535).contains(port),
-              let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
               let resolvedIP = await resolveIPForProbe(host, ipv4Only: ipv4Only, timeout: timeout)
+        else {
+            return nil
+        }
+        return await ProbeHostLimiter.shared.withPermit(keys: [host, resolvedIP]) {
+            await measureTCPResolved(ip: resolvedIP, port: port, bypassVPN: bypassVPN, timeout: timeout)
+        }
+    }
+
+    private static func measureTCPResolved(ip resolvedIP: String, port: Int, bypassVPN: Bool, timeout: TimeInterval) async -> Int? {
+        guard (1...65535).contains(port),
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(port))
         else {
             return nil
         }
@@ -528,8 +664,18 @@ enum LatencyTester {
 
     static func measureQUICProbe(host: String, port: Int, ipv4Only: Bool = true, bypassVPN: Bool = true, timeout: TimeInterval = 2.0) async -> Int? {
         guard (1...65535).contains(port),
-              let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
               let resolvedIP = await resolveIPForProbe(host, ipv4Only: ipv4Only, timeout: timeout)
+        else {
+            return nil
+        }
+        return await ProbeHostLimiter.shared.withPermit(keys: [host, resolvedIP]) {
+            await measureQUICProbeResolved(ip: resolvedIP, port: port, bypassVPN: bypassVPN, timeout: timeout)
+        }
+    }
+
+    private static func measureQUICProbeResolved(ip resolvedIP: String, port: Int, bypassVPN: Bool, timeout: TimeInterval) async -> Int? {
+        guard (1...65535).contains(port),
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(port))
         else {
             return nil
         }
@@ -692,45 +838,48 @@ enum LatencyTester {
         let resolvedHost: String? = (kind == .silentUDP)
             ? node.server
             : await resolveIPForProbe(node.server, ipv4Only: ipv4Only, timeout: 1.5)
+        let hostKeys = hostLimiterKeys(for: node, resolvedIP: kind == .silentUDP ? nil : resolvedHost)
 
-        var samples: [Int] = []
-        samples.reserveCapacity(probeCount)
+        return await ProbeHostLimiter.shared.withPermit(keys: hostKeys) {
+            var samples: [Int] = []
+            samples.reserveCapacity(probeCount)
 
-        for idx in 0..<probeCount {
-            if Task.isCancelled { break }
-            let ms: Int?
-            switch kind {
-            case .tcp:
-                if let ip = resolvedHost {
-                    ms = await measureTCP(host: ip, port: node.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN, timeout: 2.0)
-                } else {
-                    ms = nil
+            for idx in 0..<probeCount {
+                if Task.isCancelled { break }
+                let ms: Int?
+                switch kind {
+                case .tcp:
+                    if let ip = resolvedHost {
+                        ms = await measureTCPResolved(ip: ip, port: node.port, bypassVPN: bypassVPN, timeout: 2.0)
+                    } else {
+                        ms = nil
+                    }
+                case .quic:
+                    if let ip = resolvedHost {
+                        ms = await measureQUICProbeResolved(ip: ip, port: node.port, bypassVPN: bypassVPN, timeout: 2.0)
+                    } else {
+                        ms = nil
+                    }
+                case .silentUDP:
+                    let res = await measureSilentUDP(
+                        node: node,
+                        allNodes: allNodes,
+                        settings: settings,
+                        timeoutMs: 4500
+                    )
+                    ms = res.latencyMs
                 }
-            case .quic:
-                if let ip = resolvedHost {
-                    ms = await measureQUICProbe(host: ip, port: node.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN, timeout: 2.0)
-                } else {
-                    ms = nil
+
+                if let ms, ms > 0 {
+                    samples.append(ms)
                 }
-            case .silentUDP:
-                let res = await measureSilentUDP(
-                    node: node,
-                    allNodes: allNodes,
-                    settings: settings,
-                    timeoutMs: 4500
-                )
-                ms = res.latencyMs
+                if idx + 1 < probeCount && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 60 * NSEC_PER_MSEC)
+                }
             }
 
-            if let ms, ms > 0 {
-                samples.append(ms)
-            }
-            if idx + 1 < probeCount && !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 60 * NSEC_PER_MSEC)
-            }
-        }
-
-        return computeQualityMetrics(samples: samples, totalProbes: probeCount)
+            return computeQualityMetrics(samples: samples, totalProbes: probeCount)
+        } ?? computeQualityMetrics(samples: [], totalProbes: probeCount)
     }
 
     static func computeQualityMetrics(samples: [Int], totalProbes: Int) -> NodeQualityMetrics {
@@ -843,7 +992,7 @@ enum LatencyTester {
             }
         }
 
-        var groups: [String: (ip: String, port: Int, kind: OfflineProbeKind, nodeIDs: [UUID])] = [:]
+        var groups: [String: (ip: String, port: Int, kind: OfflineProbeKind, nodeIDs: [UUID], hostKeys: Set<String>)] = [:]
         for node in nodes {
             guard node.isXraySupported else { continue }
             let kind = offlineProbeKind(for: node)
@@ -858,15 +1007,17 @@ enum LatencyTester {
             } else {
                 resolvedIP = resolvedHosts[key]
             }
-            guard let resolvedIP else { continue }
+            guard let resolvedIP, !resolvedIP.isEmpty else { continue }
 
+            let nodeHostKeys = Set(hostLimiterKeys(for: node, resolvedIP: resolvedIP))
             let kindPrefix = (kind == .quic) ? "quic" : "tcp"
             let groupKey = "\(kindPrefix):\(resolvedIP):\(node.port)"
             if var existing = groups[groupKey] {
                 existing.nodeIDs.append(node.id)
+                existing.hostKeys.formUnion(nodeHostKeys)
                 groups[groupKey] = existing
             } else {
-                groups[groupKey] = (ip: resolvedIP, port: node.port, kind: kind, nodeIDs: [node.id])
+                groups[groupKey] = (ip: resolvedIP, port: node.port, kind: kind, nodeIDs: [node.id], hostKeys: nodeHostKeys)
             }
         }
 
@@ -879,31 +1030,44 @@ enum LatencyTester {
             var activePerHost: [String: Int] = [:]
             var inFlight = 0
 
-            await withTaskGroup(of: (String, [UUID], Int?).self) { group in
+            await withTaskGroup(of: (Set<String>, [UUID], Int?).self) { group in
                 func scheduleAvailable() {
                     while inFlight < concurrency && !Task.isCancelled {
-                        guard let idx = pendingTargets.firstIndex(where: { (activePerHost[$0.ip] ?? 0) < maxPerHost }) else {
+                        guard let idx = pendingTargets.firstIndex(where: { target in
+                            target.hostKeys.allSatisfy { (activePerHost[$0] ?? 0) < maxPerHost }
+                        }) else {
                             break
                         }
                         let target = pendingTargets.remove(at: idx)
-                        activePerHost[target.ip, default: 0] += 1
+                        for hostKey in target.hostKeys {
+                            activePerHost[hostKey, default: 0] += 1
+                        }
                         inFlight += 1
+                        let hostKeysList = Array(target.hostKeys).sorted()
                         group.addTask {
-                            let ms: Int?
-                            if target.kind == .quic {
-                                ms = await measureQUICProbe(host: target.ip, port: target.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
-                            } else {
-                                ms = await measureTCP(host: target.ip, port: target.port, ipv4Only: ipv4Only, bypassVPN: bypassVPN)
+                            let ms = await ProbeHostLimiter.shared.withPermit(keys: hostKeysList) {
+                                if target.kind == .quic {
+                                    return await measureQUICProbeResolved(ip: target.ip, port: target.port, bypassVPN: bypassVPN, timeout: 2.0)
+                                } else {
+                                    return await measureTCPResolved(ip: target.ip, port: target.port, bypassVPN: bypassVPN, timeout: 2.5)
+                                }
                             }
-                            return (target.ip, target.nodeIDs, ms)
+                            return (target.hostKeys, target.nodeIDs, ms)
                         }
                     }
                 }
 
                 scheduleAvailable()
-                while let (hostIP, ids, ms) = await group.next() {
+                while let (completedHostKeys, ids, ms) = await group.next() {
                     inFlight -= 1
-                    activePerHost[hostIP] = max(0, (activePerHost[hostIP] ?? 1) - 1)
+                    for hostKey in completedHostKeys {
+                        let next = (activePerHost[hostKey] ?? 1) - 1
+                        if next <= 0 {
+                            activePerHost.removeValue(forKey: hostKey)
+                        } else {
+                            activePerHost[hostKey] = next
+                        }
+                    }
                     if Task.isCancelled {
                         group.cancelAll()
                         break

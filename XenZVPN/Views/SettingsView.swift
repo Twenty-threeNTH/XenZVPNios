@@ -61,6 +61,8 @@ struct SettingsView: View {
     @State private var lastAppliedRemoteDNS = ""
     @State private var lastAppliedDirectDNS = ""
     @State private var lastAppliedFakeIP = false
+    @State private var lastAppliedAdBlockEnabled = false
+    @State private var lastAppliedDNSPreset: DNSPreset = .cloudflare
     @State private var wifiIPv4Address: String?
     @State private var iCloudSyncPassword = ""
     @State private var iCloudStatusMessage: String?
@@ -398,15 +400,7 @@ struct SettingsView: View {
 
             Toggle(isOn: Binding(
                 get: { subscriptionService.settings.gamingModeEnabled },
-                set: { enabled in
-                    HapticsManager.selection()
-                    subscriptionService.updateSettings { s in
-                        s.gamingModeEnabled = enabled
-                        if enabled {
-                            s.enableMultiplex = false
-                        }
-                    }
-                }
+                set: { setGamingMode($0) }
             )) {
                 VStack(alignment: .leading, spacing: 2) {
                     Label("One-Tap Gaming Mode", systemImage: "gamecontroller.fill")
@@ -1253,7 +1247,9 @@ struct SettingsView: View {
         let s = subscriptionService.settings
         return s.remoteDNS != lastAppliedRemoteDNS ||
             s.directDNS != lastAppliedDirectDNS ||
-            s.enableFakeIP != lastAppliedFakeIP
+            s.enableFakeIP != lastAppliedFakeIP ||
+            s.adBlockEnabled != lastAppliedAdBlockEnabled ||
+            s.dnsPreset != lastAppliedDNSPreset
     }
 
     private func addAllowlistDomain() {
@@ -1275,6 +1271,8 @@ struct SettingsView: View {
         lastAppliedRemoteDNS = subscriptionService.settings.remoteDNS
         lastAppliedDirectDNS = subscriptionService.settings.directDNS
         lastAppliedFakeIP = subscriptionService.settings.enableFakeIP
+        lastAppliedAdBlockEnabled = subscriptionService.settings.adBlockEnabled
+        lastAppliedDNSPreset = subscriptionService.settings.dnsPreset
     }
 
     @MainActor
@@ -1283,9 +1281,7 @@ struct SettingsView: View {
         isApplyingChanges = true
         HapticsManager.selection()
         let settings = subscriptionService.settings
-        let dnsChanged = settings.remoteDNS != lastAppliedRemoteDNS ||
-            settings.directDNS != lastAppliedDirectDNS ||
-            settings.enableFakeIP != lastAppliedFakeIP
+        let dnsChanged = hasUnsyncedDNSSettings
 
         Task {
             defer { isApplyingChanges = false }
@@ -1316,6 +1312,57 @@ struct SettingsView: View {
     }
 
     @MainActor
+    private func setGamingMode(_ enabled: Bool) {
+        guard enabled != subscriptionService.settings.gamingModeEnabled else { return }
+        HapticsManager.selection()
+        subscriptionService.updateSettings { s in
+            s.gamingModeEnabled = enabled
+            if enabled {
+                s.enableMultiplex = false
+            }
+        }
+        guard vpnManager.isConnected else {
+            subscriptionService.showToast(
+                enabled
+                    ? String(localized: "Gaming Mode enabled (Mux disabled)")
+                    : String(localized: "Gaming Mode disabled")
+            )
+            return
+        }
+        let settings = subscriptionService.settings
+        let nodes = subscriptionService.activeNodesForConfig
+        let activeNodeID = subscriptionService.activeNodeID
+        let activeSubscription = subscriptionService.activeSubscription
+        let dnsChanged = hasUnsyncedDNSSettings
+        Task {
+            let ok = await vpnManager.hotReload(
+                nodes: nodes,
+                activeNodeID: activeNodeID,
+                activeSubscription: activeSubscription,
+                settings: settings
+            )
+            if ok && dnsChanged {
+                _ = await vpnManager.flushLiveDNSCache()
+                snapshotAppliedDNSSettings()
+            } else if ok {
+                snapshotAppliedDNSSettings()
+            }
+            if ok {
+                HapticsManager.connectSuccess()
+            } else {
+                HapticsManager.error()
+            }
+            subscriptionService.showToast(
+                ok
+                    ? (enabled
+                        ? String(localized: "Gaming Mode enabled (Mux disabled)")
+                        : String(localized: "Gaming Mode disabled"))
+                    : (vpnManager.lastError ?? String(localized: "Reload failed"))
+            )
+        }
+    }
+
+    @MainActor
     private func setWARPSelectiveMode(_ enabled: Bool) {
         guard enabled != subscriptionService.settings.warpSelectiveMode else { return }
         subscriptionService.updateSettings { $0.warpSelectiveMode = enabled }
@@ -1325,9 +1372,7 @@ struct SettingsView: View {
         let nodes = subscriptionService.activeNodesForConfig
         let activeNodeID = subscriptionService.activeNodeID
         let activeSubscription = subscriptionService.activeSubscription
-        let dnsChanged = settings.remoteDNS != lastAppliedRemoteDNS ||
-            settings.directDNS != lastAppliedDirectDNS ||
-            settings.enableFakeIP != lastAppliedFakeIP
+        let dnsChanged = hasUnsyncedDNSSettings
         Task {
             let ok = await vpnManager.hotReload(
                 nodes: nodes,
