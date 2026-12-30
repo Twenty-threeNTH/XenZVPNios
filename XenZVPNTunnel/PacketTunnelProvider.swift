@@ -39,8 +39,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     #if !APP_STORE
     private static let memorystatusCmdSetJetsamTaskLimit: Int32 = 6
     private static let trollStoreJetsamLimitMB: Int32 = 192
-    #endif
     private static let trollStoreAvailableThresholdBytes: UInt64 = 120 * 1024 * 1024
+    #endif
 
     private static let footprintCheckIntervalSeconds: Int = 15
     private static let proactiveFreeCooldownSeconds: TimeInterval = 15.0
@@ -96,7 +96,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     }
 
     private let state = OSAllocatedUnfairLock(initialState: TunnelState())
-    private let serviceQueue = DispatchQueue(label: "com.xenzvpn.ios.tunnel.service")
+    private let serviceGate = AsyncSerialGate()
     private let maintenanceQueue = DispatchQueue(label: "com.xenzvpn.ios.tunnel.maintenance", qos: .utility)
     private let engine: any ProxyEngineProtocol = LibXrayProxyEngine()
     private let store = SharedContainerStore.shared
@@ -199,7 +199,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         )
         let memoryProfile = Self.detectAndConfigureMemoryProfile()
 
-        let sessionGeneration: UInt64 = try await runOnServiceQueue { [self] () -> UInt64 in
+        let sessionGeneration: UInt64 = try await serviceGate.withLock { [self] () -> UInt64 in
             store.clearLastTunnelError()
             cancelMemoryMonitors()
 
@@ -253,7 +253,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let iface = platformInterface
         let detectedIPv4 = await iface.awaitInitialPathSnapshot(timeoutSeconds: 0.4)
 
-        try await runOnServiceQueue { [self] () -> Void in
+        try await serviceGate.withLock { [self] () -> Void in
             guard isSessionActive(sessionGeneration) else {
                 throw makeError("Tunnel startup was cancelled.")
             }
@@ -269,10 +269,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
             // Pre-flight validation before starting IPC or applying system network settings.
             let selectedConfig: String
+            let baseSelectedConfig: String
             let configToPersist: String?
             do {
                 try engine.checkConfig(primaryAdaptation.config)
                 selectedConfig = primaryAdaptation.config
+                baseSelectedConfig = primaryAdaptation.wasTransientAdaptation ? configContent : primaryAdaptation.config
                 if primaryAdaptation.wasTransientAdaptation {
                     configToPersist = initialShouldPersistConfig ? configContent : nil
                 } else {
@@ -294,6 +296,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     if (try? engine.checkConfig(protoAdaptation.config)) != nil {
                         Self.logger.warning("Primary tunnel config failed pre-flight check; falling back to profile config.")
                         selectedConfig = protoAdaptation.config
+                        baseSelectedConfig = protoAdaptation.wasTransientAdaptation ? fallbackProto : protoAdaptation.config
                         configToPersist = protoAdaptation.wasTransientAdaptation ? fallbackProto : protoAdaptation.config
                     } else {
                         isServiceStopped = true
@@ -320,7 +323,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
             let tunFD: Int32
             do {
-                tunFD = try runBlocking(timeout: 8.0) {
+                tunFD = try await withAsyncTimeout(seconds: 8.0) {
                     try await iface.configureTunnelNetworkSettings(
                         mtu: desired.mtu,
                         enableIPv6: desired.enableIPv6,
@@ -334,13 +337,21 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 state.withLock { state in
                     state.ipcStarted = false
                     state.isServiceStopped = true
+                    state.activeTunFD = -1
                 }
                 iface.reset()
                 throw makeError("Failed to configure tunnel network settings: \(error.localizedDescription)")
             }
 
+            // Persist NE's original utun FD BEFORE starting Xray so subsequent reloads never scan Xray's dup.
+            state.withLock { state in
+                guard state.sessionGeneration == sessionGeneration else { return }
+                state.activeTunFD = tunFD
+            }
+
+            let runtimeConfig = Self.rewritingTUNInboundMTU(desired.mtu, in: selectedConfig)
             do {
-                try engine.start(configJSON: selectedConfig, tunFD: tunFD)
+                try engine.start(configJSON: runtimeConfig, tunFD: tunFD)
             } catch {
                 engine.stopIPCServer()
                 state.withLock { state in
@@ -362,7 +373,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             }
 
             state.withLock { state in
-                state.activeConfigContent = selectedConfig
+                state.activeConfigContent = baseSelectedConfig
                 state.activeTunFD = tunFD
                 state.activeMTU = desired.mtu
                 state.activeIPv6 = desired.enableIPv6
@@ -388,7 +399,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let completionBox = UncheckedSendable(completionHandler)
         Task { [self] in
             writeMessage("(XenZVPN) stopping tunnel, reason: \(reasonCode)")
-            let stopSnapshot: (hadIPCServer: Bool, generation: UInt64) = (try? await runOnServiceQueue { [self] () -> (Bool, UInt64) in
+            let stopSnapshot: (hadIPCServer: Bool, generation: UInt64) = await serviceGate.run { [self] () -> (Bool, UInt64) in
                 store.markTunnelCleanShutdown()
                 let generation = state.withLock { state -> UInt64 in
                     state.isServiceStopped = true
@@ -398,11 +409,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 stopEngineLocked()
                 persistWidgetStatus(isConnected: false, statusText: "Disconnected")
                 return (state.withLock { $0.ipcStarted }, generation)
-            }) ?? (false, 0)
+            }
 
             if stopSnapshot.hadIPCServer {
                 try? await Task.sleep(nanoseconds: 100 * NSEC_PER_MSEC)
-                _ = try? await runOnServiceQueue { [self] () -> Void in
+                await serviceGate.run { [self] () -> Void in
                     let shouldStop = state.withLock { state -> Bool in
                         guard state.isServiceStopped,
                               state.ipcStarted,
@@ -471,7 +482,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     }
 
     private func clearDNSCacheSerialized() async throws {
-        try await runOnServiceQueue { [self] () -> Void in
+        try await serviceGate.withLock { [self] () -> Void in
             let generation = state.withLock { state -> UInt64? in
                 guard !state.isServiceStopped else { return nil }
                 return state.sessionGeneration
@@ -481,12 +492,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             }
             writeMessage("(XenZVPN) Clearing DNS cache on app request")
 
+            let savedTunFD = state.withLock { $0.activeTunFD }
             let iface = platformInterface
-            let flushed = runBlocking(timeout: 8.0) {
-                await iface.performDNSCacheFlush()
-                return true
-            }
-            if flushed == nil {
+            do {
+                try await withAsyncTimeout(seconds: 8.0) {
+                    await iface.performDNSCacheFlush()
+                }
+            } catch is TunnelTimeoutError {
                 Self.logger.warning("DNS cache flush timed out after 8.0s; serialized settings gate keeps subsequent updates safe.")
             }
 
@@ -494,37 +506,38 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 throw makeError("Tunnel service is already stopped.")
             }
 
-            let refreshedFD = iface.resolveTunnelFileDescriptor()
-            if refreshedFD >= 0 {
-                let previousFD = state.withLock { state -> Int32 in
-                    let old = state.activeTunFD
-                    if !state.isServiceStopped, state.sessionGeneration == generation, old != refreshedFD {
-                        state.activeTunFD = refreshedFD
+            if TunnelPlatformInterface.isValidFileDescriptor(savedTunFD) {
+                // Reuse NE's saved utun FD without scanning for the lowest FD while Xray holds its dup.
+                state.withLock { state in
+                    guard !state.isServiceStopped, state.sessionGeneration == generation else { return }
+                    if state.activeTunFD != savedTunFD {
+                        state.activeTunFD = savedTunFD
                     }
-                    return old
                 }
-                if previousFD != refreshedFD {
-                    Self.logger.info("Updated active TUN file descriptor after DNS flush: \(previousFD) -> \(refreshedFD)")
+            } else if !engine.isRunning() {
+                let resolvedFD = iface.resolveTunnelFileDescriptor()
+                state.withLock { state in
+                    guard !state.isServiceStopped, state.sessionGeneration == generation else { return }
+                    state.activeTunFD = resolvedFD
+                }
+            } else {
+                Self.logger.warning("Saved active TUN file descriptor (\(savedTunFD)) is invalid after DNS flush; clearing cached FD without scanning while Xray is running.")
+                state.withLock { state in
+                    guard !state.isServiceStopped, state.sessionGeneration == generation else { return }
+                    state.activeTunFD = -1
                 }
             }
 
-            let resetErrorMessage: String? = maintenanceQueue.sync {
-                guard isSessionActive(generation) else { return nil }
-                do {
-                    try engine.resetNetwork()
-                    return nil
-                } catch {
-                    return error.localizedDescription
-                }
-            }
-            if let resetErrorMessage {
+            if let resetErrorMessage = await resetNetworkOnMaintenanceQueue(generation: generation),
+               isSessionActive(generation)
+            {
                 Self.logger.warning("Post-DNS-flush network reset warning: \(resetErrorMessage, privacy: .public)")
             }
         }
     }
 
-    func reloadService(newConfig: String? = nil) async throws {
-        try await runOnServiceQueue { [self] () -> Void in
+    func reloadService(newConfig: String? = nil, onlyIfNetworkParamsChanged: Bool = false) async throws {
+        try await serviceGate.withLock { [self] () -> Void in
             let generation = state.withLock { state -> UInt64? in
                 guard !state.isServiceStopped else { return nil }
                 return state.sessionGeneration
@@ -532,9 +545,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             guard let generation else {
                 throw makeError("Service is already stopped.")
             }
-            guard let configContent = newConfig ?? state.withLock({ $0.activeConfigContent }) ?? store.loadActiveConfig() else {
+            guard let baseConfig = newConfig ?? state.withLock({ $0.activeConfigContent }) ?? store.loadActiveConfig() else {
                 throw makeError("Missing configuration for reload.")
             }
+
+            let settings = store.loadSettings()
+            let detectedIPv4 = platformInterface.currentNetworkHasIPv4
+            let adaptation = adaptConfigForIPv4Availability(
+                baseConfig,
+                settings: settings,
+                networkHasIPv4: detectedIPv4,
+                isFromPersistedOrProto: newConfig == nil
+            )
+            let configContent = adaptation.config
 
             // Pre-flight validate before touching NEPacketTunnelNetworkSettings, active config, or disk.
             do {
@@ -543,7 +566,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 throw makeError("Invalid Xray configuration for reload: \(error.localizedDescription)")
             }
 
-            let desired = extractTunnelParameters(from: configContent)
+            let desired = extractTunnelParameters(from: configContent, networkHasIPv4: detectedIPv4)
             let current = state.withLock { state in
                 ActiveNetworkState(
                     tunFD: state.activeTunFD,
@@ -554,25 +577,65 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     networkHasIPv4: state.activeNetworkHasIPv4
                 )
             }
-            let needsNetworkSettingsUpdate = current.tunFD < 0
+            let hasValidSavedTunFD = TunnelPlatformInterface.isValidFileDescriptor(current.tunFD)
+            let needsNetworkSettingsUpdate = !hasValidSavedTunFD
                 || current.mtu != desired.mtu
                 || current.enableIPv6 != desired.enableIPv6
                 || current.bypassAPNs != desired.bypassAPNs
                 || current.blockIPv6Leaks != desired.blockIPv6Leaks
                 || current.networkHasIPv4 != desired.networkHasIPv4
 
+            if onlyIfNetworkParamsChanged && !needsNetworkSettingsUpdate {
+                return
+            }
+
             let targetTunFD: Int32
             if needsNetworkSettingsUpdate {
+                if !hasValidSavedTunFD {
+                    state.withLock { state in
+                        guard state.sessionGeneration == generation else { return }
+                        state.activeTunFD = -1
+                    }
+                    // Ensure Xray releases any duplicated utun FD before re-scanning for NE's descriptor.
+                    if engine.isRunning() {
+                        try? engine.stop()
+                    }
+                }
                 let iface = platformInterface
-                targetTunFD = try runBlocking(timeout: 8.0) {
-                    try await iface.configureTunnelNetworkSettings(
-                        mtu: desired.mtu,
-                        enableIPv6: desired.enableIPv6,
-                        bypassAPNs: desired.bypassAPNs,
-                        blockIPv6Leaks: desired.blockIPv6Leaks,
-                        networkHasIPv4: desired.networkHasIPv4,
-                        markReasserting: true
-                    )
+                let existingFD: Int32 = hasValidSavedTunFD ? current.tunFD : -1
+                do {
+                    targetTunFD = try await withAsyncTimeout(seconds: 8.0) {
+                        try await iface.configureTunnelNetworkSettings(
+                            mtu: desired.mtu,
+                            enableIPv6: desired.enableIPv6,
+                            bypassAPNs: desired.bypassAPNs,
+                            blockIPv6Leaks: desired.blockIPv6Leaks,
+                            networkHasIPv4: desired.networkHasIPv4,
+                            markReasserting: true,
+                            existingTunFD: existingFD
+                        )
+                    }
+                } catch {
+                    let wrapped = makeError("Failed to configure tunnel network settings: \(error.localizedDescription)")
+                    if !engine.isRunning() {
+                        Self.logger.error("Xray-core is stopped after failed network reconfigure; cancelling tunnel to avoid blackhole.")
+                        state.withLock { state in
+                            guard state.sessionGeneration == generation else { return }
+                            state.isServiceStopped = true
+                            state.activeTunFD = -1
+                        }
+                        cancelMemoryMonitors()
+                        if state.withLock({ state -> Bool in
+                            guard state.ipcStarted else { return false }
+                            state.ipcStarted = false
+                            return true
+                        }) {
+                            engine.stopIPCServer()
+                        }
+                        platformInterface.reset()
+                        cancelTunnelWithError(wrapped)
+                    }
+                    throw wrapped
                 }
                 // Immediately reflect the newly applied OS network settings even if engine reload subsequently throws.
                 state.withLock { state in
@@ -585,14 +648,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     state.activeNetworkHasIPv4 = desired.networkHasIPv4
                 }
             } else {
-                // Fast zero-teardown hot-reload: Xray duplicates tunFD via F_DUPFD_CLOEXEC,
-                // so utun remains intact and reloads without dropping system routes.
-                let liveFD = platformInterface.resolveTunnelFileDescriptor()
-                targetTunFD = liveFD >= 0 ? liveFD : current.tunFD
+                // Fast zero-teardown hot-reload: reuse NE's saved original utun FD without scanning
+                // while Xray holds its F_DUPFD_CLOEXEC duplicate.
+                targetTunFD = current.tunFD
             }
 
+            let runtimeConfig = Self.rewritingTUNInboundMTU(desired.mtu, in: configContent)
             do {
-                try engine.reload(configJSON: configContent, tunFD: targetTunFD)
+                try engine.reload(configJSON: runtimeConfig, tunFD: targetTunFD)
             } catch {
                 let wrapped = makeError("Failed to reload Xray-core service: \(error.localizedDescription)")
                 if !engine.isRunning() {
@@ -617,11 +680,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             }
 
             if newConfig != nil {
-                try? store.saveActiveConfig(configContent)
+                try? store.saveActiveConfig(baseConfig)
             }
             state.withLock { state in
                 guard state.sessionGeneration == generation else { return }
-                state.activeConfigContent = configContent
+                state.activeConfigContent = adaptation.wasTransientAdaptation ? baseConfig : configContent
                 state.activeTunFD = targetTunFD
                 state.activeMTU = desired.mtu
                 state.activeIPv6 = desired.enableIPv6
@@ -679,29 +742,61 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     }
 
     override public func wake() {
-        let shouldReset = state.withLock { state -> Bool in
+        let shouldHandle = state.withLock { state -> Bool in
             state.isSleeping = false
             let pending = state.pendingWakeNetworkReset
             state.pendingWakeNetworkReset = false
             return pending && !state.isServiceStopped
         }
-        if shouldReset {
-            resetNetworkDebounced(reason: "wake after network change")
+        if shouldHandle {
+            handleNetworkPathChange(reason: "wake after network change")
         }
     }
 
     func handleNetworkPathChange(reason: String) {
-        let sleeping = state.withLock { state -> Bool in
-            guard !state.isServiceStopped else { return true }
+        let snapshot = state.withLock { state -> (stopped: Bool, sleeping: Bool, generation: UInt64, activeConfig: String?, activeMTU: Int, activeNetworkHasIPv4: Bool) in
+            guard !state.isServiceStopped else {
+                return (true, false, state.sessionGeneration, nil, 0, true)
+            }
             if state.isSleeping {
                 state.pendingWakeNetworkReset = true
-                return true
+                return (false, true, state.sessionGeneration, nil, 0, true)
             }
-            return false
+            return (
+                false,
+                false,
+                state.sessionGeneration,
+                state.activeConfigContent,
+                state.activeMTU,
+                state.activeNetworkHasIPv4
+            )
         }
-        if !sleeping {
-            resetNetworkDebounced(reason: reason)
+        guard !snapshot.stopped, !snapshot.sleeping else { return }
+
+        let networkHasIPv4 = platformInterface.currentNetworkHasIPv4
+        if let configContent = snapshot.activeConfig ?? store.loadActiveConfig() {
+            let desired = extractTunnelParameters(from: configContent, networkHasIPv4: networkHasIPv4)
+            if desired.mtu != snapshot.activeMTU || desired.networkHasIPv4 != snapshot.activeNetworkHasIPv4 {
+                let generation = snapshot.generation
+                let previousMTU = snapshot.activeMTU
+                let previousIPv4Label = snapshot.activeNetworkHasIPv4 ? "yes" : "no"
+                let nextIPv4Label = desired.networkHasIPv4 ? "yes" : "no"
+                Task { [weak self] in
+                    guard let self, self.isSessionActive(generation) else { return }
+                    Self.logger.info(
+                        "Network path changed (\(reason, privacy: .public)); reloading tunnel (MTU \(previousMTU) -> \(desired.mtu), IPv4 \(previousIPv4Label, privacy: .public) -> \(nextIPv4Label, privacy: .public))."
+                    )
+                    do {
+                        try await self.reloadService(newConfig: nil, onlyIfNetworkParamsChanged: true)
+                    } catch {
+                        Self.logger.warning("Dynamic network parameter reload failed: \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+                return
+            }
         }
+
+        resetNetworkDebounced(reason: reason)
     }
 
     func resetNetworkDebounced(reason: String = "network path change") {
@@ -744,22 +839,26 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     // MARK: - Dual-Profile Memory Pressure Guard & Proactive Footprint Watchdog
 
     private static func detectAndConfigureMemoryProfile() -> MemoryProfile {
-        #if !APP_STORE
+        #if APP_STORE
+        return .standard
+        #else
+        var raisedViaMemorystatus = false
         let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
         if let sym = dlsym(rtldDefault, "memorystatus_control") {
             typealias MemorystatusControlFn = @convention(c) (Int32, pid_t, UInt32, UnsafeMutableRawPointer?, Int) -> Int32
             let fn = unsafeBitCast(sym, to: MemorystatusControlFn.self)
             let rc = fn(memorystatusCmdSetJetsamTaskLimit, getpid(), UInt32(trollStoreJetsamLimitMB), nil, 0)
             if rc == 0 {
+                raisedViaMemorystatus = true
                 logger.info("Raised Jetsam task limit to \(trollStoreJetsamLimitMB) MB via memorystatus_control.")
             }
         }
-        #endif
 
         let footprint = currentMemoryFootprintBytes() ?? 0
         let available = UInt64(clamping: os_proc_available_memory())
         let totalBudget = footprint &+ available
-        return totalBudget >= trollStoreAvailableThresholdBytes ? .trollStore : .standard
+        return (raisedViaMemorystatus && totalBudget >= trollStoreAvailableThresholdBytes) ? .trollStore : .standard
+        #endif
     }
 
     private static func currentMemoryFootprintBytes() -> UInt64? {
@@ -1156,14 +1255,24 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             )
         }
 
-        let isWARPMultiHop: Bool = {
-            guard let outbounds = root["outbounds"] as? [[String: Any]] else { return false }
+        let requiresWireGuardMTU: Bool = {
+            guard let outbounds = root["outbounds"] as? [[String: Any]], !outbounds.isEmpty else {
+                return false
+            }
+            guard outbounds.contains(where: { ($0["protocol"] as? String)?.lowercased() == "wireguard" }) else {
+                return false
+            }
             let wireguardTags = Set(outbounds.compactMap { outbound -> String? in
-                guard (outbound["protocol"] as? String)?.lowercased() == "wireguard" else { return nil }
-                return outbound["tag"] as? String
+                guard (outbound["protocol"] as? String)?.lowercased() == "wireguard",
+                      let tag = outbound["tag"] as? String,
+                      !tag.isEmpty
+                else {
+                    return nil
+                }
+                return tag
             })
-            guard !wireguardTags.isEmpty else { return false }
-            return outbounds.contains { outbound in
+            // Multi-hop WARP/WireGuard chain (either hop is WireGuard).
+            let hasWireGuardChain = outbounds.contains { outbound in
                 let dialerProxy = ((outbound["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])?["dialerProxy"] as? String
                 guard let dp = dialerProxy?.trimmingCharacters(in: .whitespacesAndNewlines), !dp.isEmpty else {
                     return false
@@ -1171,22 +1280,56 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 let isWG = (outbound["protocol"] as? String)?.lowercased() == "wireguard"
                 return isWG || wireguardTags.contains(dp)
             }
+            if hasWireGuardChain {
+                return true
+            }
+            // First (default) outbound is WireGuard (also covers untagged single-hop raw configs).
+            if (outbounds.first?["protocol"] as? String)?.lowercased() == "wireguard" {
+                return true
+            }
+            // Any routing rule targeting a WireGuard outbound (default-proxy, global-proxy, selective-warp, etc.)
+            // or a balancer whose selector/fallbackTag can select a WireGuard outbound.
+            if let routing = root["routing"] as? [String: Any] {
+                let rules = (routing["rules"] as? [[String: Any]]) ?? []
+                let referencedTags = Set(rules.compactMap { $0["outboundTag"] as? String })
+                if !wireguardTags.isDisjoint(with: referencedTags) {
+                    return true
+                }
+                let referencedBalancers = Set(rules.compactMap { $0["balancerTag"] as? String })
+                if !referencedBalancers.isEmpty, let balancers = routing["balancers"] as? [[String: Any]] {
+                    for balancer in balancers {
+                        guard let tag = balancer["tag"] as? String, referencedBalancers.contains(tag) else {
+                            continue
+                        }
+                        if let fallback = balancer["fallbackTag"] as? String, wireguardTags.contains(fallback) {
+                            return true
+                        }
+                        if let selectors = balancer["selector"] as? [String],
+                           selectors.contains(where: { sel in !sel.isEmpty && wireguardTags.contains(where: { $0.hasPrefix(sel) }) })
+                        {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
         }()
 
         if settings.tunMTU == 0 {
-            resolvedMTU = platformInterface.recommendedAutoMTU(isWARPMultiHop: isWARPMultiHop)
+            resolvedMTU = platformInterface.recommendedAutoMTU(isWARPMultiHop: requiresWireGuardMTU)
         }
 
         if let inbounds = root["inbounds"] as? [[String: Any]] {
             let tunInbound = inbounds.first(where: { ($0["protocol"] as? String)?.lowercased() == "tun" })
                 ?? inbounds.first(where: { ($0["tag"] as? String) == "tun-in" })
             if let tunSettings = tunInbound?["settings"] as? [String: Any],
-               let rawMTU = (tunSettings["mtu"] as? NSNumber)?.intValue,
+               let rawMTUKey = tunSettings.keys.first(where: { $0.lowercased() == "mtu" }),
+               let rawMTU = (tunSettings[rawMTUKey] as? NSNumber)?.intValue,
                rawMTU > 0
             {
-                // Treat Auto sentinel 4064 as dynamic MTU when user left MTU on Auto (0).
-                if settings.tunMTU == 0 && rawMTU == 4064 {
-                    resolvedMTU = platformInterface.recommendedAutoMTU(isWARPMultiHop: isWARPMultiHop)
+                // Treat Auto sentinels (1400 and legacy 4064) as dynamic MTU when user left MTU on Auto (0).
+                if settings.tunMTU == 0 && (rawMTU == TunnelPlatformInterface.autoMTUWiFi || rawMTU == 4064) {
+                    resolvedMTU = platformInterface.recommendedAutoMTU(isWARPMultiHop: requiresWireGuardMTU)
                 } else {
                     resolvedMTU = max(1280, min(9000, rawMTU))
                 }
@@ -1328,12 +1471,45 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         ))
     }
 
-    private func runOnServiceQueue<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
-            serviceQueue.async {
-                continuation.resume(with: Result { try body() })
-            }
+    private static func rewritingTUNInboundMTU(_ mtu: Int, in configJSON: String) -> String {
+        guard let data = configJSON.data(using: .utf8),
+              var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              var inbounds = root["inbounds"] as? [[String: Any]]
+        else {
+            return configJSON
         }
+        guard let tunIndex = inbounds.firstIndex(where: {
+            ($0["tag"] as? String) == "tun-in"
+        }) ?? inbounds.firstIndex(where: {
+            ($0["protocol"] as? String)?.lowercased() == "tun"
+        }) else {
+            return configJSON
+        }
+        var tunInbound = inbounds[tunIndex]
+        var tunSettings = (tunInbound["settings"] as? [String: Any]) ?? [:]
+        let clampedMTU = max(1280, min(9000, mtu))
+        // Preserve existing non-lowercase key if used alone, and never emit duplicate case keys.
+        let existingAltKeys = tunSettings.keys.filter { $0 != "mtu" && $0.lowercased() == "mtu" }
+        if tunSettings["mtu"] == nil, let firstAltKey = existingAltKeys.first {
+            tunSettings[firstAltKey] = clampedMTU
+            for extraKey in existingAltKeys.dropFirst() {
+                tunSettings.removeValue(forKey: extraKey)
+            }
+        } else {
+            for altKey in existingAltKeys {
+                tunSettings.removeValue(forKey: altKey)
+            }
+            tunSettings["mtu"] = clampedMTU
+        }
+        tunInbound["settings"] = tunSettings
+        inbounds[tunIndex] = tunInbound
+        root["inbounds"] = inbounds
+        guard let rewritten = try? JSONSerialization.data(withJSONObject: root),
+              let output = String(data: rewritten, encoding: .utf8)
+        else {
+            return configJSON
+        }
+        return output
     }
 
     private func makeError(_ message: String) -> NSError {

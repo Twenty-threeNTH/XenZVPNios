@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
 	"sync"
@@ -60,6 +61,9 @@ func readMemoryMetrics() memoryMetricsSnapshot {
 	if total > heapReleased {
 		physical = total - heapReleased
 	}
+	if phys, ok := darwinPhysFootprintBytes(); ok && phys > 0 {
+		physical = phys
+	}
 
 	return memoryMetricsSnapshot{
 		inUseBytes:    heapObjects + heapUnused + heapStacks + mspanInuse + mcacheInuse,
@@ -102,14 +106,15 @@ func setupCrashOutput(path string) {
 	_ = f.Close()
 }
 
-// startMemoryScavenger runs a lightweight idle watcher that avoids periodic
-// stop-the-world runtime.GC()/FreeOSMemory() storms on battery. Go's soft
-// GOMEMLIMIT and iOS phys_footprint warnings drive proactive trims; this loop
-// only returns unused heap pages when substantial free heap accumulates.
+// startMemoryScavenger watches Go free heap and process physical footprint
+// (task_info phys_footprint on Darwin) and trims memory when idle free heap
+// accumulates or footprint reaches memoryLimitMB, backing off when trims stop
+// making meaningful progress to avoid battery-draining GC storms.
 func startMemoryScavenger(parent context.Context, memoryLimitMB int32) context.CancelFunc {
 	if memoryLimitMB <= 0 {
 		return func() {}
 	}
+	limitBytes := uint64(memoryLimitMB) << 20
 	ctx, cancel := context.WithCancel(parent)
 
 	go func() {
@@ -121,39 +126,56 @@ func startMemoryScavenger(parent context.Context, memoryLimitMB int32) context.C
 			{Name: "/memory/classes/heap/released:bytes"},
 			{Name: "/memory/classes/total:bytes"},
 		}
+		readSample := func() (heapFree, physical uint64) {
+			metrics.Read(samples[:])
+			heapFree = sampleUint64(samples[0])
+			heapReleased := sampleUint64(samples[1])
+			total := sampleUint64(samples[2])
+			if total > heapReleased {
+				physical = total - heapReleased
+			}
+			if phys, ok := darwinPhysFootprintBytes(); ok && phys > 0 {
+				physical = phys
+			}
+			return heapFree, physical
+		}
+
 		var lastNoProgressHeapFree uint64
+		var lastNoProgressPhysical uint64
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				metrics.Read(samples[:])
-				heapFree := sampleUint64(samples[0])
-				heapReleased := sampleUint64(samples[1])
-				total := sampleUint64(samples[2])
-				var physical uint64
-				if total > heapReleased {
-					physical = total - heapReleased
-				}
-				if heapFree <= idleHeapThresholdByte {
+				heapFree, physical := readSample()
+				pressure := limitBytes > 0 && physical >= limitBytes
+				if !shouldScavengeMemory(heapFree, physical, limitBytes) {
 					lastNoProgressHeapFree = 0
+					lastNoProgressPhysical = 0
 					continue
 				}
-				if lastNoProgressHeapFree > 0 && heapFree <= lastNoProgressHeapFree+scavengeMinProgress {
-					continue
+				if pressure {
+					if lastNoProgressPhysical > 0 && physical <= lastNoProgressPhysical+scavengeMinProgress {
+						continue
+					}
+					runtime.GC()
+					debug.FreeOSMemory()
+				} else {
+					lastNoProgressPhysical = 0
+					if lastNoProgressHeapFree > 0 && heapFree <= lastNoProgressHeapFree+scavengeMinProgress {
+						continue
+					}
+					debug.FreeOSMemory()
 				}
-				debug.FreeOSMemory()
-				metrics.Read(samples[:])
-				afterReleased := sampleUint64(samples[1])
-				afterTotal := sampleUint64(samples[2])
-				var afterPhysical uint64
-				if afterTotal > afterReleased {
-					afterPhysical = afterTotal - afterReleased
-				}
+				afterHeapFree, afterPhysical := readSample()
 				if physical > afterPhysical && physical-afterPhysical >= scavengeMinProgress {
 					lastNoProgressHeapFree = 0
+					lastNoProgressPhysical = 0
 				} else {
-					lastNoProgressHeapFree = sampleUint64(samples[0])
+					lastNoProgressHeapFree = afterHeapFree
+					if pressure {
+						lastNoProgressPhysical = afterPhysical
+					}
 				}
 			}
 		}
@@ -163,5 +185,8 @@ func startMemoryScavenger(parent context.Context, memoryLimitMB int32) context.C
 }
 
 func currentMemoryBytes() int64 {
+	if phys, ok := darwinPhysFootprintBytes(); ok && phys > 0 {
+		return int64(phys)
+	}
 	return int64(readMemoryMetrics().inUseBytes)
 }

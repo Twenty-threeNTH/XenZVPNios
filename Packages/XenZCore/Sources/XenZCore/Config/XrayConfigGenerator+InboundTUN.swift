@@ -1,9 +1,9 @@
 import Foundation
 
 extension XrayConfigGenerator {
-    /// Computes effective TUN MTU: `0` (Auto) maps to `4064`; explicit values clamp to `1280...9000`.
+    /// Computes effective TUN MTU: `0` (Auto) maps to `1400`; explicit values clamp to `1280...9000`.
     public static func effectiveTUNMTU(for settings: VPNSettings) -> Int {
-        settings.tunMTU == 0 ? 4064 : max(1280, min(9000, settings.tunMTU))
+        settings.tunMTU == 0 ? 1400 : max(1280, min(9000, settings.tunMTU))
     }
 
     /// Builds the Xray-core v26.12.22 native iOS TUN inbound (`proxy/tun/tun_darwin.go`).

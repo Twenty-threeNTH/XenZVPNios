@@ -46,12 +46,39 @@ func tunnelScanFDLimit() int {
 	return int(rlim.Cur)
 }
 
+func isUtunInterfaceName(name string) bool {
+	trimmed := strings.TrimRight(name, "\x00")
+	suffix, ok := strings.CutPrefix(trimmed, "utun")
+	if !ok || len(suffix) == 0 {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func findTunnelFileDescriptor() int32 {
+	maxFD := tunnelScanFDLimit()
+
+	// Fast path: getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME) works inside
+	// the iOS App Store NE sandbox without opening an AF_SYSTEM socket or issuing
+	// CTLIOCGINFO ioctl.
+	for fd := 0; fd < maxFD; fd++ {
+		if name, err := unix.GetsockoptString(fd, darwinSysprotoControl, darwinUtunOptIfname); err == nil {
+			if isUtunInterfaceName(name) {
+				return int32(fd)
+			}
+		}
+	}
+
+	// Fallback for environments where UTUN_OPT_IFNAME is unavailable.
 	var ctlInfo unix.CtlInfo
 	copy(ctlInfo.Name[:], darwinUtunControlName)
 	ctlInfo.Id = resolveUtunControlID()
 
-	maxFD := tunnelScanFDLimit()
 	for fd := 0; fd < maxFD; fd++ {
 		sa, err := unix.Getpeername(fd)
 		if err != nil {
@@ -70,7 +97,7 @@ func findTunnelFileDescriptor() int32 {
 			continue
 		}
 		if name, err := unix.GetsockoptString(fd, darwinSysprotoControl, darwinUtunOptIfname); err == nil {
-			if strings.HasPrefix(name, "utun") {
+			if isUtunInterfaceName(name) {
 				return int32(fd)
 			}
 		} else {

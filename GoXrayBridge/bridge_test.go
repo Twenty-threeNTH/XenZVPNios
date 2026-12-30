@@ -1606,3 +1606,61 @@ func TestMemoryPolicyDefaultsAndCircularRingBuffers(t *testing.T) {
 		t.Fatalf("expected cleared ring with preserved seq 120, got len=%d seq=%d", len(cleared), clrSeq)
 	}
 }
+
+func TestLayer3MemoryScavengerFootprintAndDefaults(t *testing.T) {
+	prevLimit := debug.SetMemoryLimit(-1)
+	prevGC := debug.SetGCPercent(-1)
+	defer func() {
+		debug.SetMemoryLimit(prevLimit)
+		debug.SetGCPercent(prevGC)
+	}()
+
+	applyMemoryPolicy(-1, -1)
+	if got := debug.SetMemoryLimit(-1); got != int64(28<<20) {
+		t.Fatalf("default memory limit for negative input = %d, want %d", got, int64(28<<20))
+	}
+	if got := debug.SetGCPercent(-1); got != 25 {
+		t.Fatalf("default GOGC for negative input = %d, want 25", got)
+	}
+
+	if cur := currentMemoryBytes(); cur <= 0 {
+		t.Fatalf("currentMemoryBytes() = %d, want > 0", cur)
+	}
+
+	const limit = uint64(28 << 20)
+	// Below both idle heap threshold and footprint limit: no scavenge.
+	if shouldScavengeMemory(256<<10, limit-1, limit) {
+		t.Fatalf("expected no scavenge when heapFree=256KiB and physical=limit-1")
+	}
+	// At or above footprint limit with small heapFree: must trigger scavenge.
+	if !shouldScavengeMemory(256<<10, limit, limit) {
+		t.Fatalf("expected scavenge when physical == limit even with small heapFree")
+	}
+	if !shouldScavengeMemory(1<<10, limit+1, limit) {
+		t.Fatalf("expected scavenge when physical > limit even with small heapFree")
+	}
+	// Disabled limit relies solely on idle heap threshold.
+	if shouldScavengeMemory(256<<10, limit*2, 0) {
+		t.Fatalf("expected no scavenge when limitBytes == 0 and heapFree is small")
+	}
+	if !shouldScavengeMemory(idleHeapThresholdByte+1, 0, 0) {
+		t.Fatalf("expected scavenge when limitBytes == 0 and heapFree exceeds idle threshold")
+	}
+
+	// Non-Darwin/non-cgo stub reports unavailable; Darwin reports a positive footprint.
+	if phys, ok := darwinPhysFootprintBytes(); ok {
+		if phys == 0 {
+			t.Fatalf("darwinPhysFootprintBytes() returned ok=true with 0 bytes")
+		}
+	} else if phys != 0 {
+		t.Fatalf("darwinPhysFootprintBytes() returned ok=false with non-zero bytes=%d", phys)
+	}
+
+	// Scavenger lifecycle guards.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stopDisabled := startMemoryScavenger(ctx, 0)
+	stopDisabled()
+	stopActive := startMemoryScavenger(ctx, 28)
+	stopActive()
+}

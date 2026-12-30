@@ -34,6 +34,48 @@ go install "github.com/sagernet/gomobile/cmd/gomobile@${GOMOBILE_VERSION}"
 go install "github.com/sagernet/gomobile/cmd/gobind@${GOMOBILE_VERSION}"
 export PATH="$(go env GOPATH)/bin:${PATH}"
 
+STAGED_BUILD_ROOT=""
+STAGED_GOROOT=""
+PATCH_TMP_FILE=""
+cleanup_tmp() {
+  if [[ -n "${PATCH_TMP_FILE}" && -f "${PATCH_TMP_FILE}" ]]; then
+    rm -f "${PATCH_TMP_FILE}"
+  fi
+  if [[ -n "${STAGED_BUILD_ROOT}" && -d "${STAGED_BUILD_ROOT}" ]]; then
+    chmod -R u+w "${STAGED_BUILD_ROOT}" 2>/dev/null || true
+    rm -rf "${STAGED_BUILD_ROOT}"
+  fi
+}
+trap cleanup_tmp EXIT
+
+stage_goroot() {
+  local source_goroot source_real staged_real active_real
+  source_goroot="$(go env GOROOT)"
+  if [[ -z "${source_goroot}" || ! -d "${source_goroot}" ]]; then
+    echo "ERROR: Could not resolve valid Go GOROOT (got '${source_goroot}')." >&2
+    exit 1
+  fi
+
+  STAGED_BUILD_ROOT="$(mktemp -d)"
+  STAGED_GOROOT="${STAGED_BUILD_ROOT}/goroot"
+  echo "==> Cloning Go toolchain from ${source_goroot} to ${STAGED_GOROOT}"
+  cp -R "${source_goroot%/}" "${STAGED_GOROOT}"
+  chmod -R u+w "${STAGED_GOROOT}"
+
+  export GOROOT="${STAGED_GOROOT}"
+  export PATH="${STAGED_GOROOT}/bin:${PATH}"
+  export GOTOOLCHAIN=local
+
+  source_real="$(cd "${source_goroot}" && pwd -P)"
+  staged_real="$(cd "${STAGED_GOROOT}" && pwd -P)"
+  active_real="$(cd "$(go env GOROOT)" && pwd -P)"
+  if [[ "${active_real}" != "${staged_real}" || "${active_real}" == "${source_real}" ]]; then
+    echo "ERROR: Expected active GOROOT to be staged copy (${staged_real}), got ${active_real}." >&2
+    exit 1
+  fi
+  echo "==> Using staged Go toolchain: $(go version) (GOROOT=${active_real})"
+}
+
 verify_ios_crypto_patch() {
   local cpu_other="$1"
   local cpu_ios="$2"
@@ -66,7 +108,7 @@ verify_ios_crypto_patch() {
 }
 
 apply_ios_crypto_patch() {
-  local goroot_dir cpu_other cpu_ios patch_tmp strict_patch=0
+  local goroot_dir cpu_other cpu_ios strict_patch=0
   if [[ "${CI:-false}" == "true" ]] || [[ "${STRICT_CPU_PATCH:-0}" == "1" ]]; then
     strict_patch=1
   fi
@@ -100,23 +142,25 @@ apply_ios_crypto_patch() {
   fi
 
   # Adapt patch context automatically if GOROOT predates Go 1.27's && !windows build tag.
-  patch_tmp="$(mktemp)"
-  cp "${PATCH_FILE}" "${patch_tmp}"
+  PATCH_TMP_FILE="$(mktemp)"
+  cp "${PATCH_FILE}" "${PATCH_TMP_FILE}"
   if ! grep -q '&& !windows' "${cpu_other}"; then
-    sed -i.bak 's| && !windows||g' "${patch_tmp}"
-    rm -f "${patch_tmp}.bak"
+    sed -i.bak 's| && !windows||g' "${PATCH_TMP_FILE}"
+    rm -f "${PATCH_TMP_FILE}.bak"
   fi
 
   echo "==> Dry-running Go iOS ARM64 hardware crypto patch against ${goroot_dir}"
-  if ! patch --dry-run -d "${goroot_dir}" -p1 --forward --batch < "${patch_tmp}"; then
-    rm -f "${patch_tmp}"
+  if ! patch --dry-run -d "${goroot_dir}" -p1 --forward --batch < "${PATCH_TMP_FILE}"; then
+    rm -f "${PATCH_TMP_FILE}"
+    PATCH_TMP_FILE=""
     fail_or_warn "go_ios_cpu_features.patch --dry-run failed against ${goroot_dir}."
     return $?
   fi
 
   echo "==> Applying Go iOS ARM64 hardware crypto patch to ${goroot_dir}"
-  if ! patch -d "${goroot_dir}" -p1 --forward --batch < "${patch_tmp}"; then
-    rm -f "${patch_tmp}"
+  if ! patch -d "${goroot_dir}" -p1 --forward --batch < "${PATCH_TMP_FILE}"; then
+    rm -f "${PATCH_TMP_FILE}"
+    PATCH_TMP_FILE=""
     # Rollback guard: never leave cpu_arm64_ios.go alongside an unpatched cpu_arm64_other.go
     # (both would define osInit() on ios/arm64 and fail compilation).
     if grep -q '(!darwin || ios)' "${cpu_other}" && [[ -f "${cpu_ios}" ]]; then
@@ -126,7 +170,8 @@ apply_ios_crypto_patch() {
     fail_or_warn "go_ios_cpu_features.patch did not apply cleanly."
     return $?
   fi
-  rm -f "${patch_tmp}"
+  rm -f "${PATCH_TMP_FILE}"
+  PATCH_TMP_FILE=""
 
   if ! verify_ios_crypto_patch "${cpu_other}" "${cpu_ios}"; then
     if grep -q '(!darwin || ios)' "${cpu_other}" && [[ -f "${cpu_ios}" ]]; then
@@ -138,18 +183,6 @@ apply_ios_crypto_patch() {
 
   echo "==> Applied and verified Go iOS ARM64 hardware crypto patch (HasAES/HasPMULL/HasSHA1/HasSHA2 enabled)"
 }
-
-STAGED_BUILD_ROOT=""
-PATCH_TMP_FILE=""
-cleanup_tmp() {
-  if [[ -n "${PATCH_TMP_FILE}" && -f "${PATCH_TMP_FILE}" ]]; then
-    rm -f "${PATCH_TMP_FILE}"
-  fi
-  if [[ -n "${STAGED_BUILD_ROOT}" && -d "${STAGED_BUILD_ROOT}" ]]; then
-    rm -rf "${STAGED_BUILD_ROOT}"
-  fi
-}
-trap cleanup_tmp EXIT
 
 apply_ios_http2_memory_patch() {
   local goroot_dir strict_patch=0
@@ -283,10 +316,23 @@ PYEOF
 
 prepare_staged_http2_bridge() {
   local xnet_src xray_src xnet_dst xray_dst bridge_dst
+  echo "==> Ensuring Go module cache is populated"
+  go mod download
+
   xnet_src="$(go list -m -f '{{.Dir}}' golang.org/x/net)"
   xray_src="$(go list -m -f '{{.Dir}}' github.com/xtls/xray-core)"
+  if [[ -z "${xnet_src}" || ! -d "${xnet_src}" ]]; then
+    echo "ERROR: Could not resolve golang.org/x/net directory (got '${xnet_src}')." >&2
+    exit 1
+  fi
+  if [[ -z "${xray_src}" || ! -d "${xray_src}" ]]; then
+    echo "ERROR: Could not resolve github.com/xtls/xray-core directory (got '${xray_src}')." >&2
+    exit 1
+  fi
+  if [[ -z "${STAGED_BUILD_ROOT}" || ! -d "${STAGED_BUILD_ROOT}" ]]; then
+    STAGED_BUILD_ROOT="$(mktemp -d)"
+  fi
 
-  STAGED_BUILD_ROOT="$(mktemp -d)"
   bridge_dst="${STAGED_BUILD_ROOT}/GoXrayBridge"
   xnet_dst="${STAGED_BUILD_ROOT}/xnet"
   xray_dst="${STAGED_BUILD_ROOT}/xray-core"
@@ -331,6 +377,7 @@ PYEOF
   STAGED_BRIDGE_DIR="${bridge_dst}"
 }
 
+stage_goroot
 apply_ios_crypto_patch
 apply_ios_http2_memory_patch
 prepare_staged_http2_bridge

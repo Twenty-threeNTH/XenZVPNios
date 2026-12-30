@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 @preconcurrency import LibXray
 import Network
@@ -345,6 +346,11 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
         return settings
     }
 
+    /// Returns `true` when `fd` is non-negative and refers to an open descriptor in this process.
+    static func isValidFileDescriptor(_ fd: Int32) -> Bool {
+        fd >= 0 && fcntl(fd, F_GETFD, 0) != -1
+    }
+
     /// Applies `NEPacketTunnelNetworkSettings` to the tunnel provider and resolves the `utun` file descriptor.
     /// Serialized against DNS cache flushes so timed-out operations can never interleave or clobber newer settings.
     public func configureTunnelNetworkSettings(
@@ -353,7 +359,8 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
         bypassAPNs: Bool = true,
         blockIPv6Leaks: Bool = true,
         networkHasIPv4: Bool = true,
-        markReasserting: Bool = false
+        markReasserting: Bool = false,
+        existingTunFD: Int32 = -1
     ) async throws -> Int32 {
         await acquireSettingsGate()
         defer { releaseSettingsGate() }
@@ -401,6 +408,16 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
 
         state.withLock { state in
             state.networkSettings = settingsBox
+        }
+
+        if existingTunFD >= 0 {
+            if Self.isValidFileDescriptor(existingTunFD) {
+                return existingTunFD
+            }
+            // NE closed the original utun descriptor; stop Xray before re-scanning so we never alias its dup.
+            if engine.isRunning() {
+                try? engine.stop()
+            }
         }
 
         let tunFD = resolveTunnelFileDescriptor()
@@ -564,9 +581,11 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
 
         let description = describeNetworkPath(path)
         let status = path.status
-        let primaryInterface = (status != .unsatisfied)
-            ? path.availableInterfaces.first(where: { $0.type != .other && $0.type != .loopback })
-            : nil
+        let physicalInterfaces = (status != .unsatisfied)
+            ? path.availableInterfaces.filter { $0.type != .other && $0.type != .loopback }
+            : []
+        let primaryInterface = physicalInterfaces.first(where: { path.usesInterfaceType($0.type) })
+            ?? physicalInterfaces.first
         if status == .satisfied && primaryInterface == nil {
             return
         }
@@ -774,7 +793,7 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
             }
         }
 
-        // Always restore active settings if the tunnel is still alive, even if runBlocking timed out,
+        // Always restore active settings if the tunnel is still alive, even if withAsyncTimeout timed out,
         // so iOS is never stranded with nil tunnel network settings.
         guard let activeTunnel = self.tunnel, !activeTunnel.isServiceStopped else { return }
         let settingsToRestoreBox = state.withLock { $0.networkSettings }

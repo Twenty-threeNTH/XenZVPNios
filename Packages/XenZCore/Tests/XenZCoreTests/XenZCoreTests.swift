@@ -306,7 +306,7 @@ final class XenZCoreTests: XCTestCase {
             XCTAssertEqual(inbounds[0]["protocol"] as? String, "tun")
             let tunSettings = try XCTUnwrap(inbounds[0]["settings"] as? [String: Any])
             XCTAssertEqual(tunSettings["name"] as? String, "utun0")
-            XCTAssertEqual(tunSettings["mtu"] as? Int, 4064)
+            XCTAssertEqual(tunSettings["mtu"] as? Int, 1400)
             XCTAssertEqual(tunSettings["userLevel"] as? Int, 0)
             XCTAssertNil(tunSettings["autoOutboundsInterface"])
             XCTAssertNil(tunSettings["autoSystemRoutingTable"])
@@ -970,7 +970,7 @@ final class XenZCoreTests: XCTestCase {
         """
 
         var settings = VPNSettings()
-        settings.tunMTU = 0 // Auto -> 4064
+        settings.tunMTU = 0 // Auto -> 1400
         let normalizedStr = try XrayConfigGenerator.normalizeRawXrayConfig(legacyRawXray, settings: settings, geoAssets: .none)
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(normalizedStr.utf8)) as? [String: Any])
 
@@ -978,7 +978,7 @@ final class XenZCoreTests: XCTestCase {
         let tun = try XCTUnwrap((root["inbounds"] as? [[String: Any]])?.first)
         let tunSettings = try XCTUnwrap(tun["settings"] as? [String: Any])
         XCTAssertEqual(tunSettings["name"] as? String, "utun0")
-        XCTAssertEqual(tunSettings["mtu"] as? Int, 4064)
+        XCTAssertEqual(tunSettings["mtu"] as? Int, 1400)
         XCTAssertNil(tunSettings["autoOutboundsInterface"])
         XCTAssertNil(tunSettings["autoSystemRoutingTable"])
 
@@ -1163,7 +1163,7 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertTrue(custom.sendDeviceHWID)
 
         // Effective TUN MTU clamp
-        for (configured, expected) in [(0, 4064), (1280, 1280), (1360, 1360), (9000, 9000), (500, 1280), (12000, 9000)] {
+        for (configured, expected) in [(0, 1400), (1280, 1280), (1360, 1360), (9000, 9000), (500, 1280), (12000, 9000)] {
             var s = VPNSettings()
             s.tunMTU = configured
             XCTAssertEqual(XrayConfigGenerator.effectiveTUNMTU(for: s), expected)
