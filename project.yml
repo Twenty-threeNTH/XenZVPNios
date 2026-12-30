@@ -8,9 +8,15 @@ options:
   generateEmptyDirectories: true
   createIntermediateGroups: true
 
+configs:
+  Debug: debug
+  Release: release
+  AppStore: release
+
 configFiles:
   Debug: Config/Base.xcconfig
   Release: Config/Base.xcconfig
+  AppStore: Config/AppStore.xcconfig
 
 packages:
   XenZCore:

@@ -1,6 +1,14 @@
 import NetworkExtension
 import SwiftUI
+import UIKit
 import XenZCore
+
+private enum RootTab: Hashable {
+    case connect
+    case subscriptions
+    case logs
+    case settings
+}
 
 struct RootTabView: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -11,6 +19,7 @@ struct RootTabView: View {
     @EnvironmentObject private var authManager: BiometricAuthManager
     @EnvironmentObject private var liveActivityManager: LiveActivityManager
 
+    @State private var selectedTab: RootTab = .connect
     @State private var hasAutoPromptedLock = false
     @State private var showPendingBackupRestore = false
     @State private var showOnboarding = false
@@ -50,28 +59,40 @@ struct RootTabView: View {
 
     var body: some View {
         ZStack {
-            TabView {
+            TabView(selection: $selectedTab) {
                 DashboardView()
                     .tabItem {
                         Label("Connect", systemImage: "bolt.shield.fill")
                     }
+                    .tag(RootTab.connect)
 
                 SubscriptionsView()
                     .tabItem {
                         Label("Subscriptions", systemImage: "rectangle.stack.fill")
                     }
+                    .tag(RootTab.subscriptions)
 
                 LogsView()
                     .tabItem {
                         Label("Logs", systemImage: "terminal.fill")
                     }
+                    .tag(RootTab.logs)
 
                 SettingsView()
                     .tabItem {
                         Label("Settings", systemImage: "slider.horizontal.3")
                     }
+                    .tag(RootTab.settings)
             }
             .tint(currentAccent)
+            .onChange(of: selectedTab) { _ in
+                UIApplication.shared.sendAction(
+                    #selector(UIResponder.resignFirstResponder),
+                    to: nil,
+                    from: nil,
+                    for: nil
+                )
+            }
 
             if authManager.isLocked {
                 lockOverlay
@@ -190,6 +211,11 @@ struct RootTabView: View {
         .onChange(of: subscriptionService.pendingBackupImportData) { incoming in
             if incoming != nil && !authManager.isLocked {
                 showPendingBackupRestore = true
+            }
+        }
+        .onChange(of: vpnManager.shouldPresentPrivacyConsent) { shouldPresent in
+            if shouldPresent {
+                selectedTab = .connect
             }
         }
         .onChange(of: scenePhase) { newPhase in

@@ -1,10 +1,10 @@
-# XenZVPN (`XenZVPN.ipa`) — v2.1.1 (Build 18)
+# XenZVPN (`XenZVPN.ipa`) — v2.1.1 (Build 21)
 
 Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict concurrency) powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension — featuring kernel-level Apple APNs push reliability, Anti-DPI `finalmask`, Live DNS Query Inspector, Share Extension import, 30-day Traffic Analytics, Khmer & Chinese localization, adaptive Light/Dark themes, and hardened zero-trust local IPC & encryption.
 
 ---
 
-## What's New in v2.1.1 (Build 18)
+## What's New in v2.1.1 (Build 21)
 
 ### 1. Core Reliability & Push Notifications
 - **Unbreakable Apple Push (APNs) & OTA Bypass**: Kernel-level `NEIPv4Settings`/`NEIPv6Settings` `excludedRoutes` (`17.0.0.0/8` + Apple APNs IPv6 CIDRs), `NEVPNProtocol.excludeAPNs`, Xray routing bypass for ports `2197,5223`, `10-minute` (`connIdle: 600`) persistent socket keepalive, and Global-mode rule preservation so push notifications arrive reliably in both Rule and Global modes.
@@ -69,7 +69,8 @@ Every push, pull request, and manual dispatch runs `.github/workflows/build-ipa.
 > **Important:** iOS requires `com.apple.developer.networking.networkextension` (`packet-tunnel-provider`) and `com.apple.security.application-groups` entitlements for a working VPN tunnel.
 
 - **TrollStore** (supported iOS builds): Install `XenZVPN.ipa` directly. The CI script embeds clean TrollStore entitlements via `ldid` across the app, tunnel, widget, and share extensions (zero `platform-application`, zero `TEAMID.`).
-- **Paid Apple Developer / App Store Signing**: Re-sign `<bundle_id>`, `<bundle_id>.tunnel`, `<bundle_id>.widget`, and `<bundle_id>.share` with App Group `group.<bundle_id>` and shared Keychain Access Group `$(AppIdentifierPrefix)<bundle_id>.shared`. For App Store builds, pass `-xcconfig Config/AppStore.xcconfig` to enable `APP_STORE` (compiling out non-App-Store KVC and StoreKit unlock overrides) and `XenZVPN/XenZVPN-AppStore.entitlements` (enabling iCloud Key-Value Sync).
+- **Paid Apple Developer / App Store Signing**: Re-sign `<bundle_id>`, `<bundle_id>.tunnel`, `<bundle_id>.widget`, and `<bundle_id>.share` with App Group `group.<bundle_id>` and shared Keychain Access Group `$(AppIdentifierPrefix)<bundle_id>.shared`. For App Store builds, pass `-xcconfig Config/AppStore.xcconfig` (or use the `AppStore` build configuration in `project.yml`) to set `SWIFT_ACTIVE_COMPILATION_CONDITIONS = APP_STORE` (without inheriting `PRO_UNLOCKED_BY_DEFAULT`, compiling out non-App-Store KVC and StoreKit unlock overrides) and `XenZVPN/XenZVPN-AppStore.entitlements` (enabling iCloud Key-Value Sync).
+- **App Store Guideline 5.4 Requirement**: Submitting a VPN (`NEPacketTunnelProvider`) app to the App Store requires a **mandatory Organization (non-Individual, D-U-N-S verified) Apple Developer Account**, and the app must present the pre-install privacy/data consent screen before installing a VPN configuration profile.
 
 ---
 
@@ -99,7 +100,7 @@ swift test --package-path Packages/XenZCore
 ## Repository Layout
 
 ```text
-Config/Base.xcconfig                     # Bundle ID, App Group, v2.1.1 / Build 18, Swift 6.0 complete concurrency
+Config/Base.xcconfig                     # Bundle ID, App Group, v2.1.1 / Build 21, Swift 6.0 complete concurrency
 Config/AppStore.xcconfig                 # App Store override (APP_STORE flag + XenZVPN-AppStore.entitlements)
 project.yml                              # XcodeGen spec (XenZVPN, XenZVPNTunnel, XenZVPNWidget, XenZVPNShare + 4 PrivacyInfo.xcprivacy)
 GoXrayBridge/                            # Zero-fork Go Xray-core v26.12.22 bridge (IPC hardening, DNS inspector, TestNode, runtime/metrics)

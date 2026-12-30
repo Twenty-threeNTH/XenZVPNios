@@ -59,7 +59,21 @@ extension XrayConfigGenerator {
             dnsInboundTags.append("dns-speedtest")
         }
         let allowlistDomains = deduplicated(settings.adBlockAllowlist.compactMap { AdBlockRules.normalizeDomain($0) })
-        if !allowlistDomains.isEmpty {
+        var directAllowlist: [String] = []
+        var proxyAllowlist: [String] = []
+        for domain in allowlistDomains {
+            if settings.routingMode == .rule && shouldRouteDomainDirect(
+                domain,
+                settings: settings,
+                bypassDomains: bypassDomains,
+                enabledCustomRules: enabledCustomRules
+            ) {
+                directAllowlist.append("domain:\(domain)")
+            } else {
+                proxyAllowlist.append("domain:\(domain)")
+            }
+        }
+        if !proxyAllowlist.isEmpty {
             dnsInboundTags.append("dns-allowlist")
         }
         var dnsRemoteRule: [String: Any] = [
@@ -110,31 +124,20 @@ extension XrayConfigGenerator {
         }
 
         // (8) Unified user AdBlock allowlist bypass (routes allowlisted domains to intended outbound above AdBlock)
-        if !allowlistDomains.isEmpty {
-            var directAllowlist: [String] = []
-            var proxyAllowlist: [String] = []
-            for domain in allowlistDomains {
-                if settings.routingMode == .rule && shouldRouteDomainDirect(domain, settings: settings, bypassDomains: bypassDomains) {
-                    directAllowlist.append("domain:\(domain)")
-                } else {
-                    proxyAllowlist.append("domain:\(domain)")
-                }
-            }
-            if !directAllowlist.isEmpty {
-                rules.append([
-                    "ruleTag": "allowlist-bypass-direct",
-                    "domain": directAllowlist,
-                    "outboundTag": "direct",
-                ])
-            }
-            if !proxyAllowlist.isEmpty {
-                var proxyRule: [String: Any] = [
-                    "ruleTag": "allowlist-bypass",
-                    "domain": proxyAllowlist,
-                ]
-                applyProxyTarget(to: &proxyRule)
-                rules.append(proxyRule)
-            }
+        if !directAllowlist.isEmpty {
+            rules.append([
+                "ruleTag": "allowlist-bypass-direct",
+                "domain": directAllowlist,
+                "outboundTag": "direct",
+            ])
+        }
+        if !proxyAllowlist.isEmpty {
+            var proxyRule: [String: Any] = [
+                "ruleTag": "allowlist-bypass",
+                "domain": proxyAllowlist,
+            ]
+            applyProxyTarget(to: &proxyRule)
+            rules.append(proxyRule)
         }
 
         // (9) Speedtest / Apple Mensura / Exit-IP probes allowlist (above AdBlock, regional bypass, and block-ipv6-leak)
@@ -151,13 +154,12 @@ extension XrayConfigGenerator {
             rules.append(speedtestRule)
         }
 
-        // (10) Custom rules, service overrides, remote rule-sets, AdBlock (compact suffixes only — no geosite:category-ads-all), custom bypass
+        // (10) Custom direct rules, block rules, selective WARP, custom proxy rules, service overrides, remote rule-sets, custom bypass
         if settings.routingMode == .rule {
-            for (index, rule) in enabledCustomRules.enumerated() where rule.action != .block {
-                let prefix = rule.action == .direct ? "custom-direct" : "custom-proxy"
+            for (index, rule) in enabledCustomRules.enumerated() where rule.action == .direct {
                 if let built = buildCustomRoutingRule(
                     rule,
-                    ruleTag: "\(prefix)-\(index)",
+                    ruleTag: "custom-direct-\(index)",
                     activeNodeTag: activeNodeTag,
                     useBalancer: useBalancer
                 ) {
@@ -210,7 +212,28 @@ extension XrayConfigGenerator {
             }
         }
 
+        // (11) Selective WARP routing (AI + Cloudflare CAPTCHA domains -> WARP outbound when enabled).
+        // Positioned below custom-direct-* and block rules, and strictly above custom-proxy-* and service-ai-proxy.
+        if settings.warpSelectiveMode, let warpNodeTag, !warpNodeTag.isEmpty {
+            rules.append([
+                "ruleTag": "selective-warp",
+                "domain": selectiveWARPDomains.map { "domain:\($0)" },
+                "outboundTag": warpNodeTag,
+            ])
+        }
+
         if settings.routingMode == .rule {
+            for (index, rule) in enabledCustomRules.enumerated() where rule.action == .proxy {
+                if let built = buildCustomRoutingRule(
+                    rule,
+                    ruleTag: "custom-proxy-\(index)",
+                    activeNodeTag: activeNodeTag,
+                    useBalancer: useBalancer
+                ) {
+                    rules.append(built)
+                }
+            }
+
             for group in ServiceRoutingGroup.allCases {
                 guard let action = settings.serviceRoutingOverrides[group.rawValue],
                       action == .direct || action == .proxy
@@ -250,7 +273,7 @@ extension XrayConfigGenerator {
                 ])
             }
 
-            // (11) Regional domain & static CIDR / geoip bypass (above block-ipv6-leak so dual-stack .kh works)
+            // (12) Regional domain & static CIDR / geoip bypass (above block-ipv6-leak so dual-stack .kh works)
             if settings.regionalBypass != .none {
                 let code = settings.regionalBypass.rawValue
                 var regionalDomains: [String] = []
@@ -290,15 +313,6 @@ extension XrayConfigGenerator {
                     ])
                 }
             }
-        }
-
-        // (12) Selective WARP routing (AI + Cloudflare CAPTCHA domains -> WARP outbound when enabled)
-        if settings.warpSelectiveMode, let warpNodeTag, !warpNodeTag.isEmpty {
-            rules.append([
-                "ruleTag": "selective-warp",
-                "domain": selectiveWARPDomains.map { "domain:\($0)" },
-                "outboundTag": warpNodeTag,
-            ])
         }
 
         // (13) IPv6 leak block when IPv6 tunnel is disabled AND the active network has IPv4
@@ -351,9 +365,31 @@ extension XrayConfigGenerator {
     internal static func shouldRouteDomainDirect(
         _ domain: String,
         settings: VPNSettings,
-        bypassDomains: [String]
+        bypassDomains: [String],
+        enabledCustomRules: [CustomRoutingRule] = []
     ) -> Bool {
         if AdBlockRules.isDomainAllowlisted(domain, allowlist: bypassDomains) {
+            return true
+        }
+        let normalizedDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if enabledCustomRules.contains(where: { rule in
+            guard rule.action == .direct, rule.matchType != .ipCIDR else { return false }
+            let val = rule.value
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !val.isEmpty else { return false }
+            switch rule.matchType {
+            case .domain:
+                return normalizedDomain == val
+            case .domainSuffix:
+                return normalizedDomain == val || normalizedDomain.hasSuffix("." + val)
+            case .domainKeyword:
+                return normalizedDomain.contains(val)
+            case .ipCIDR:
+                return false
+            }
+        }) {
             return true
         }
         if settings.regionalBypass != .none {

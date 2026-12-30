@@ -1,13 +1,21 @@
 import SwiftUI
 import XenZCore
 
+private enum RoutingRulesSheet: String, Identifiable {
+    case addRule
+    case addRuleSet
+
+    var id: String { rawValue }
+}
+
 struct RoutingRulesView: View {
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
 
-    @State private var showAddRule = false
-    @State private var showAddRuleSet = false
+    @State private var activeSheet: RoutingRulesSheet?
+    @State private var searchText = ""
+    @State private var debouncedSearchText = ""
     @State private var bypassDomainsText = ""
     @State private var isApplying = false
     @State private var geoAssets = SharedContainerStore.shared.geoAssetAvailability
@@ -26,6 +34,50 @@ struct RoutingRulesView: View {
     @State private var rulePackStatus: String?
     @State private var rulePackIsError = false
     @FocusState private var isInputFocused: Bool
+
+    private var normalizedQuery: String {
+        debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var filteredServiceGroups: [ServiceRoutingGroup] {
+        let query = normalizedQuery
+        guard !query.isEmpty else { return ServiceRoutingGroup.allCases }
+        return ServiceRoutingGroup.allCases.filter { group in
+            group.displayName.localizedCaseInsensitiveContains(query) ||
+                group.domains.contains { $0.localizedCaseInsensitiveContains(query) }
+        }
+    }
+
+    private var filteredRemoteRuleSets: [RemoteRuleSet] {
+        let query = normalizedQuery
+        guard !query.isEmpty else { return subscriptionService.settings.remoteRuleSets }
+        return subscriptionService.settings.remoteRuleSets.filter { ruleSet in
+            ruleSet.name.localizedCaseInsensitiveContains(query) ||
+                ruleSet.url.localizedCaseInsensitiveContains(query) ||
+                ruleSet.action.displayName.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private var filteredCustomRules: [CustomRoutingRule] {
+        let query = normalizedQuery
+        guard !query.isEmpty else { return subscriptionService.settings.customRules }
+        return subscriptionService.settings.customRules.filter { rule in
+            rule.value.localizedCaseInsensitiveContains(query) ||
+                rule.matchType.displayName.localizedCaseInsensitiveContains(query) ||
+                rule.action.displayName.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private var filteredServicePresets: [ServicePreset] {
+        let query = normalizedQuery
+        guard !query.isEmpty else { return ServicePreset.allPresets }
+        return ServicePreset.allPresets.filter { preset in
+            preset.title.localizedCaseInsensitiveContains(query) ||
+                preset.summary.localizedCaseInsensitiveContains(query) ||
+                preset.action.displayName.localizedCaseInsensitiveContains(query) ||
+                preset.domains.contains { $0.localizedCaseInsensitiveContains(query) }
+        }
+    }
 
     var body: some View {
         Form {
@@ -49,33 +101,39 @@ struct RoutingRulesView: View {
             .listRowBackground(XenZTheme.card)
 
             Section {
-                ForEach(ServiceRoutingGroup.allCases) { group in
-                    let currentAction = subscriptionService.settings.serviceRoutingOverrides[group.rawValue] ?? .default
-                    HStack(spacing: 10) {
-                        Image(systemName: group.iconName)
-                            .font(.subheadline)
-                            .foregroundStyle(serviceActionColor(currentAction))
-                            .frame(width: 24)
+                if !normalizedQuery.isEmpty && filteredServiceGroups.isEmpty {
+                    Text("No matching service groups.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(filteredServiceGroups) { group in
+                        let currentAction = subscriptionService.settings.serviceRoutingOverrides[group.rawValue] ?? .default
+                        HStack(spacing: 10) {
+                            Image(systemName: group.iconName)
+                                .font(.subheadline)
+                                .foregroundStyle(serviceActionColor(currentAction))
+                                .frame(width: 24)
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(group.displayName)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(XenZTheme.textPrimary)
-                            Text("\(group.domains.count) curated domains")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Spacer()
-
-                        Picker(group.displayName, selection: serviceActionBinding(for: group)) {
-                            ForEach(ServiceRoutingAction.allCases) { action in
-                                Text(action.displayName).tag(action)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(group.displayName)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(XenZTheme.textPrimary)
+                                Text("\(group.domains.count) curated domains")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                             }
+
+                            Spacer()
+
+                            Picker(group.displayName, selection: serviceActionBinding(for: group)) {
+                                ForEach(ServiceRoutingAction.allCases) { action in
+                                    Text(action.displayName).tag(action)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                            .tint(serviceActionColor(currentAction))
                         }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                        .tint(serviceActionColor(currentAction))
                     }
                 }
             } header: {
@@ -90,8 +148,12 @@ struct RoutingRulesView: View {
                     Text("Subscribe to remote domain or CIDR rule lists (plain text, Clash rule-provider, Surge, or AdGuard formats).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                } else if filteredRemoteRuleSets.isEmpty {
+                    Text("No matching remote rule-sets.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 } else {
-                    ForEach(subscriptionService.settings.remoteRuleSets) { ruleSet in
+                    ForEach(filteredRemoteRuleSets) { ruleSet in
                         HStack(spacing: 10) {
                             Toggle("", isOn: Binding(
                                 get: { ruleSet.enabled },
@@ -156,7 +218,8 @@ struct RoutingRulesView: View {
 
                 HStack {
                     Button {
-                        showAddRuleSet = true
+                        isInputFocused = false
+                        activeSheet = .addRuleSet
                     } label: {
                         Label("Add Remote Rule-Set", systemImage: "plus.circle.fill")
                             .foregroundStyle(accent)
@@ -243,8 +306,12 @@ struct RoutingRulesView: View {
                     Text("No custom rules yet. Tap Add Rule or long-press any item in Live Connections.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                } else if filteredCustomRules.isEmpty {
+                    Text("No matching custom rules.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 } else {
-                    ForEach(subscriptionService.settings.customRules) { rule in
+                    ForEach(filteredCustomRules) { rule in
                         HStack(spacing: 10) {
                             Toggle("", isOn: Binding(
                                 get: { rule.enabled },
@@ -284,13 +351,18 @@ struct RoutingRulesView: View {
                 }
 
                 Button {
-                    showAddRule = true
+                    isInputFocused = false
+                    activeSheet = .addRule
                 } label: {
                     Label("Add Custom Rule", systemImage: "plus.circle.fill")
                         .foregroundStyle(accent)
                 }
             } header: {
-                Text("Custom Rules (\(subscriptionService.settings.customRules.count))")
+                Text(
+                    normalizedQuery.isEmpty
+                        ? "Custom Rules (\(subscriptionService.settings.customRules.count))"
+                        : "Custom Rules (\(filteredCustomRules.count)/\(subscriptionService.settings.customRules.count))"
+                )
             }
             .listRowBackground(XenZTheme.card)
 
@@ -370,6 +442,16 @@ struct RoutingRulesView: View {
         .background(XenZTheme.background)
         .navigationTitle("Smart Routing & Rules")
         .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, prompt: "Filter rules, rule-sets, or presets")
+        .task(id: searchText) {
+            if searchText.isEmpty {
+                debouncedSearchText = ""
+                return
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            debouncedSearchText = searchText
+        }
         .onAppear {
             bypassDomainsText = subscriptionService.settings.customBypassDomains.joined(separator: ", ")
             refreshGeoAssetInfo()
@@ -378,11 +460,13 @@ struct RoutingRulesView: View {
             isInputFocused = false
             subscriptionService.save()
         }
-        .sheet(isPresented: $showAddRule) {
-            AddRoutingRuleSheet()
-        }
-        .sheet(isPresented: $showAddRuleSet) {
-            AddRemoteRuleSetSheet()
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .addRule:
+                AddRoutingRuleSheet()
+            case .addRuleSet:
+                AddRemoteRuleSetSheet()
+            }
         }
         .fileExporter(
             isPresented: $showRulePackExporter,
@@ -543,33 +627,39 @@ struct RoutingRulesView: View {
 
     private var servicePresetsSection: some View {
         Section {
-            ForEach(ServicePreset.allPresets) { preset in
-                Button {
-                    applyServicePreset(preset)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: preset.iconName)
-                            .font(.subheadline)
-                            .foregroundStyle(actionColor(preset.action))
-                            .frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(preset.title)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(XenZTheme.textPrimary)
-                            Text(preset.summary)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+            if !normalizedQuery.isEmpty && filteredServicePresets.isEmpty {
+                Text("No matching service presets.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(filteredServicePresets) { preset in
+                    Button {
+                        applyServicePreset(preset)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: preset.iconName)
+                                .font(.subheadline)
+                                .foregroundStyle(actionColor(preset.action))
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(preset.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(XenZTheme.textPrimary)
+                                Text(preset.summary)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(preset.action.displayName.uppercased())
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(XenZTheme.onAccent)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(actionColor(preset.action), in: Capsule())
                         }
-                        Spacer()
-                        Text(preset.action.displayName.uppercased())
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(XenZTheme.onAccent)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(actionColor(preset.action), in: Capsule())
                     }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
         } header: {
             Text("One-Tap Service Presets")
@@ -610,15 +700,32 @@ struct RoutingRulesView: View {
 
     private func applyServicePreset(_ preset: ServicePreset) {
         var addedRules = 0
+        var replacedRules = 0
         var addedAllowlist = 0
         subscriptionService.updateSettings { s in
             for domain in preset.domains {
                 let normalized = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard !normalized.isEmpty else { continue }
-                let exists = s.customRules.contains {
-                    $0.matchType == .domainSuffix && $0.value.lowercased() == normalized && $0.action == preset.action
+                let beforeCount = s.customRules.count
+                s.customRules.removeAll {
+                    $0.matchType == .domainSuffix &&
+                        $0.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalized &&
+                        $0.action != preset.action
                 }
-                if !exists {
+                let removedConflicts = beforeCount - s.customRules.count
+                if removedConflicts > 0 {
+                    replacedRules += removedConflicts
+                }
+                if let existingIdx = s.customRules.firstIndex(where: {
+                    $0.matchType == .domainSuffix &&
+                        $0.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalized &&
+                        $0.action == preset.action
+                }) {
+                    if !s.customRules[existingIdx].enabled {
+                        s.customRules[existingIdx].enabled = true
+                        replacedRules += 1
+                    }
+                } else {
                     s.customRules.append(CustomRoutingRule(
                         matchType: .domainSuffix,
                         value: normalized,
@@ -638,8 +745,10 @@ struct RoutingRulesView: View {
             }
         }
         HapticsManager.selection()
-        if addedRules == 0 && addedAllowlist == 0 {
+        if addedRules == 0 && replacedRules == 0 && addedAllowlist == 0 {
             subscriptionService.showToast(String(localized: "Preset already applied"))
+        } else if replacedRules > 0 {
+            subscriptionService.showToast("Applied \(preset.title) (+\(addedRules), updated \(replacedRules))")
         } else {
             subscriptionService.showToast("Applied \(preset.title) (+\(addedRules) rules)")
         }
@@ -825,6 +934,7 @@ private struct AddRemoteRuleSetSheet: View {
     @State private var isSubmitting = false
     @State private var errorMessage: String?
     @State private var showInsecureHTTPConfirm = false
+    @FocusState private var isFieldFocused: Bool
 
     private var trimmedURL: String {
         url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -839,10 +949,16 @@ private struct AddRemoteRuleSetSheet: View {
             Form {
                 Section("Remote Rule-Set Subscriptions") {
                     TextField("Rule-Set Name", text: $name)
+                        .focused($isFieldFocused)
                     TextField("https://example.com/rules.txt", text: $url)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                        .focused($isFieldFocused)
+                        .submitLabel(.done)
+                        .onSubmit {
+                            submit(allowInsecureHTTP: false)
+                        }
                         .font(.subheadline.monospaced())
                 }
                 .listRowBackground(XenZTheme.card)
@@ -867,13 +983,20 @@ private struct AddRemoteRuleSetSheet: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(XenZTheme.background)
             .navigationTitle("Add Remote Rule-Set")
             .navigationBarTitleDisplayMode(.inline)
+            .onDisappear {
+                isFieldFocused = false
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                        .disabled(isSubmitting)
+                    Button("Cancel") {
+                        isFieldFocused = false
+                        dismiss()
+                    }
+                    .disabled(isSubmitting)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
@@ -900,6 +1023,7 @@ private struct AddRemoteRuleSetSheet: View {
     }
 
     private func submit(allowInsecureHTTP: Bool) {
+        isFieldFocused = false
         guard !trimmedURL.isEmpty, !isSubmitting else { return }
         if !allowInsecureHTTP && SubscriptionService.isCleartextHTTP(trimmedURL) {
             showInsecureHTTPConfirm = true
@@ -944,6 +1068,7 @@ private struct AddRoutingRuleSheet: View {
     @State private var matchType: CustomRuleMatchType = .domainSuffix
     @State private var value = ""
     @State private var action: CustomRuleAction = .direct
+    @FocusState private var isValueFocused: Bool
 
     private var normalizedValue: String? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -972,6 +1097,11 @@ private struct AddRoutingRuleSheet: View {
                     TextField(matchType.placeholder, text: $value)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .focused($isValueFocused)
+                        .submitLabel(.done)
+                        .onSubmit {
+                            saveRule()
+                        }
                         .font(.subheadline.monospaced())
                     if showsCIDRError {
                         Text("Enter a valid IPv4/IPv6 address or CIDR range (e.g. 1.2.3.0/24 or 8.8.8.8).")
@@ -992,27 +1122,39 @@ private struct AddRoutingRuleSheet: View {
                 .listRowBackground(XenZTheme.card)
             }
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(XenZTheme.background)
             .navigationTitle("Add Routing Rule")
             .navigationBarTitleDisplayMode(.inline)
+            .onDisappear {
+                isValueFocused = false
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        isValueFocused = false
+                        dismiss()
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Add") {
-                        guard let finalValue = normalizedValue else { return }
-                        subscriptionService.addCustomRule(CustomRoutingRule(
-                            matchType: matchType,
-                            value: finalValue,
-                            action: action,
-                            enabled: true
-                        ))
-                        dismiss()
+                        saveRule()
                     }
                     .disabled(normalizedValue == nil)
                 }
             }
         }
+    }
+
+    private func saveRule() {
+        isValueFocused = false
+        guard let finalValue = normalizedValue else { return }
+        subscriptionService.addCustomRule(CustomRoutingRule(
+            matchType: matchType,
+            value: finalValue,
+            action: action,
+            enabled: true
+        ))
+        dismiss()
     }
 }

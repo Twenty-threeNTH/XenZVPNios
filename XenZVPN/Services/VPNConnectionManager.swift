@@ -217,7 +217,9 @@ final class VPNConnectionManager: ObservableObject {
     @Published private(set) var quarantinedNodeIDs: Set<UUID> = []
     @Published private(set) var isPowerSavingActive = false
     @Published var captivePortalDetected = false
-    @Published var captivePauseRemainingSeconds = 0
+    @Published private(set) var captivePauseEndDate: Date?
+    @Published private(set) var isCrashLoopTripped = false
+    @Published var shouldPresentPrivacyConsent = false
 
     var verifiedExitIP: ExternalIPInfo? {
         guard case .verified = exitIPState, let info = ipInfo, !info.isError else { return nil }
@@ -229,8 +231,9 @@ final class VPNConnectionManager: ObservableObject {
     static let quarantineFailureThreshold = 3
     static let quarantineDurationSeconds: TimeInterval = 30 * 60
     static let failoverSwapCooldownSeconds: TimeInterval = 60.0
+    nonisolated static let quarantineFileName = "quarantine_map.json"
 
-    private struct NodeQuarantineEntry {
+    private struct NodeQuarantineEntry: Codable, Sendable {
         var consecutiveFailures: Int = 0
         var quarantinedUntil: Date?
     }
@@ -342,7 +345,6 @@ final class VPNConnectionManager: ObservableObject {
     nonisolated(unsafe) private var scheduledExitIPTask: Task<Void, Never>?
     nonisolated(unsafe) private var exitIPObservationCancellables: Set<AnyCancellable> = []
     nonisolated(unsafe) private var captivePauseTask: Task<Void, Never>?
-    private var captivePauseEndDate: Date?
     private var captiveReconnectContext: CaptiveReconnectContext?
     private var scheduledExitIPToken: UInt64 = 0
     private var consecutiveFailures = 0
@@ -360,6 +362,8 @@ final class VPNConnectionManager: ObservableObject {
     private var tunnelUpdateGeneration: UInt64 = 0
 
     init() {
+        loadQuarantineMap()
+        refreshCrashLoopState()
         refreshPowerSavingState(triggerTrimIfElevated: false)
         bindExitIPDiagnostics()
         let center = NotificationCenter.default
@@ -542,9 +546,38 @@ final class VPNConnectionManager: ObservableObject {
             if let savedTunnelErr = store.loadLastTunnelError(), lastDisconnectDetail == nil {
                 lastDisconnectDetail = savedTunnelErr
             }
+            refreshCrashLoopState()
         } catch {
             lastError = describeError(error, context: "Failed to load VPN profile")
+            refreshCrashLoopState()
         }
+    }
+
+    func refreshCrashLoopState() {
+        let tripped = store.isCrashLoopTripped
+        if isCrashLoopTripped != tripped {
+            isCrashLoopTripped = tripped
+        }
+    }
+
+    func clearCrashLoopAndDisableOnDemand() async {
+        if manager == nil {
+            await loadManager()
+        }
+        if let manager {
+            do {
+                try await manager.loadFromPreferences()
+                if manager.isOnDemandEnabled || manager.onDemandRules?.isEmpty == false {
+                    manager.isOnDemandEnabled = false
+                    manager.onDemandRules = nil
+                    try await manager.saveToPreferences()
+                }
+            } catch {
+                lastError = describeError(error, context: "Failed to disable On-Demand")
+            }
+        }
+        store.clearCrashLoopState()
+        isCrashLoopTripped = false
     }
 
     func generateConfig(
@@ -620,6 +653,10 @@ final class VPNConnectionManager: ObservableObject {
             self.lastDisconnectDetail = nil
             self.cancelIPCheck()
             self.store.clearLastTunnelError()
+            self.store.clearCrashLoopState()
+            if self.isCrashLoopTripped {
+                self.isCrashLoopTripped = false
+            }
             defer {
                 if self.connectGeneration == gen {
                     self.isBusy = false
@@ -654,13 +691,10 @@ final class VPNConnectionManager: ObservableObject {
                     preResolvedHosts: preResolvedHosts
                 )
 
-                // Only run pre-flight LibXrayCheckConfig for raw user-supplied Xray JSON;
-                // deterministic XrayConfigGenerator output is validated atomically inside PacketTunnelProvider.
-                if activeSubscription?.useRawConfig == true {
-                    self.stageText = "Validating config…"
-                    try await self.validateConfigAsync(configJSON)
-                    guard !Task.isCancelled, self.connectGeneration == gen else { return }
-                }
+                // Always validate generated and raw configs before persisting active_config.json or updating NE profile.
+                self.stageText = "Validating config…"
+                try await self.validateConfigAsync(configJSON)
+                guard !Task.isCancelled, self.connectGeneration == gen else { return }
 
                 try? self.store.saveActiveConfig(configJSON)
                 self.activeConfigJSON = configJSON
@@ -1035,10 +1069,8 @@ final class VPNConnectionManager: ObservableObject {
                 settings: settings,
                 preResolvedHosts: preResolvedHosts
             )
-            if activeSubscription?.useRawConfig == true {
-                try await validateConfigAsync(configJSON)
-                guard tunnelUpdateGeneration == generation, status == .connected else { return false }
-            }
+            try await validateConfigAsync(configJSON)
+            guard tunnelUpdateGeneration == generation, status == .connected else { return false }
 
             guard let data = configJSON.data(using: .utf8) else { return false }
             try await Self.sendProviderMessageWithTimeout(session: session, data: data, timeoutSeconds: 12)
@@ -1316,37 +1348,38 @@ final class VPNConnectionManager: ObservableObject {
             settings: settings
         )
         captivePortalDetected = true
-        captivePauseRemainingSeconds = clamped
         if isConnected || isTransitioning {
             disconnect()
         }
         HapticsManager.selection(enabled: settings.hapticFeedbackEnabled)
+        scheduleCaptivePauseTimer(until: endDate)
+    }
 
+    private func scheduleCaptivePauseTimer(until targetEnd: Date) {
         captivePauseTask?.cancel()
         captivePauseTask = Task { @MainActor [weak self] in
-            guard let self else { return }
             while !Task.isCancelled {
-                guard let targetEnd = self.captivePauseEndDate else { return }
-                let remaining = Int(ceil(targetEnd.timeIntervalSinceNow))
-                self.captivePauseRemainingSeconds = max(0, remaining)
+                let remaining = targetEnd.timeIntervalSinceNow
                 if remaining <= 0 {
                     break
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                let sleepNs = UInt64(min(remaining, 3600) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: max(1, sleepNs))
             }
-            guard !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled, self.captivePauseEndDate == targetEnd else { return }
             await self.resumeFromCaptivePause()
         }
     }
 
     private func refreshCaptiveCountdownOnForeground() {
         guard let targetEnd = captivePauseEndDate else { return }
-        let remaining = Int(ceil(targetEnd.timeIntervalSinceNow))
-        captivePauseRemainingSeconds = max(0, remaining)
-        if remaining <= 0 {
+        if targetEnd.timeIntervalSinceNow <= 0 {
             Task { @MainActor [weak self] in
                 await self?.resumeFromCaptivePause()
             }
+        } else {
+            // Re-arm the single one-shot sleep in case the device clock paused while suspended.
+            scheduleCaptivePauseTimer(until: targetEnd)
         }
     }
 
@@ -1373,7 +1406,6 @@ final class VPNConnectionManager: ObservableObject {
         captivePauseTask?.cancel()
         captivePauseTask = nil
         captivePauseEndDate = nil
-        captivePauseRemainingSeconds = 0
         captiveReconnectContext = nil
         if clearBanner {
             captivePortalDetected = false
@@ -1419,7 +1451,83 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
-    // MARK: - Dead-Node Quarantine (30 min after 3 consecutive failures)
+    // MARK: - Dead-Node Quarantine (30 min after 3 consecutive failures or failover trip)
+
+    private var quarantineFileURL: URL {
+        store.baseDirectory.appendingPathComponent(Self.quarantineFileName)
+    }
+
+    nonisolated static func activeQuarantinedNodeIDs(in baseDirectory: URL, now: Date = Date()) -> Set<UUID> {
+        let url = baseDirectory.appendingPathComponent(quarantineFileName)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([String: NodeQuarantineEntry].self, from: data)
+        else {
+            return []
+        }
+        var active = Set<UUID>()
+        for (rawID, entry) in decoded {
+            guard let id = UUID(uuidString: rawID),
+                  let until = entry.quarantinedUntil,
+                  now < until
+            else {
+                continue
+            }
+            active.insert(id)
+        }
+        return active
+    }
+
+    private func loadQuarantineMap(now: Date = Date()) {
+        guard let data = try? Data(contentsOf: quarantineFileURL),
+              let decoded = try? JSONDecoder().decode([String: NodeQuarantineEntry].self, from: data)
+        else {
+            quarantineMap = [:]
+            quarantinedNodeIDs = []
+            return
+        }
+        var loaded: [UUID: NodeQuarantineEntry] = [:]
+        var activeIDs = Set<UUID>()
+        var didPrune = false
+        for (rawID, entry) in decoded {
+            guard let id = UUID(uuidString: rawID) else {
+                didPrune = true
+                continue
+            }
+            if let until = entry.quarantinedUntil {
+                if now >= until {
+                    didPrune = true
+                    continue
+                }
+                loaded[id] = entry
+                activeIDs.insert(id)
+            } else if entry.consecutiveFailures > 0 {
+                loaded[id] = entry
+            } else {
+                didPrune = true
+            }
+        }
+        quarantineMap = loaded
+        quarantinedNodeIDs = activeIDs
+        if didPrune {
+            persistQuarantineMap()
+        }
+    }
+
+    private func persistQuarantineMap() {
+        var encodedMap: [String: NodeQuarantineEntry] = [:]
+        encodedMap.reserveCapacity(quarantineMap.count)
+        for (id, entry) in quarantineMap where entry.quarantinedUntil != nil || entry.consecutiveFailures > 0 {
+            encodedMap[id.uuidString] = entry
+        }
+        if encodedMap.isEmpty {
+            try? FileManager.default.removeItem(at: quarantineFileURL)
+            return
+        }
+        store.ensureDirectories()
+        if let data = try? JSONEncoder().encode(encodedMap) {
+            try? data.write(to: quarantineFileURL, options: .atomic)
+        }
+    }
 
     func isNodeQuarantined(_ nodeID: UUID, now: Date = Date()) -> Bool {
         guard let entry = quarantineMap[nodeID], let until = entry.quarantinedUntil else {
@@ -1428,9 +1536,19 @@ final class VPNConnectionManager: ObservableObject {
         if now >= until {
             quarantineMap.removeValue(forKey: nodeID)
             quarantinedNodeIDs.remove(nodeID)
+            persistQuarantineMap()
             return false
         }
         return true
+    }
+
+    func quarantineNode(_ nodeID: UUID, now: Date = Date()) {
+        var entry = quarantineMap[nodeID] ?? NodeQuarantineEntry()
+        entry.consecutiveFailures = max(entry.consecutiveFailures, Self.quarantineFailureThreshold)
+        entry.quarantinedUntil = now.addingTimeInterval(Self.quarantineDurationSeconds)
+        quarantineMap[nodeID] = entry
+        quarantinedNodeIDs.insert(nodeID)
+        persistQuarantineMap()
     }
 
     func recordNodeFailure(_ nodeID: UUID) {
@@ -1442,20 +1560,30 @@ final class VPNConnectionManager: ObservableObject {
             quarantinedNodeIDs.insert(nodeID)
         }
         quarantineMap[nodeID] = entry
+        persistQuarantineMap()
     }
 
     func recordNodeSuccess(_ nodeID: UUID) {
-        quarantineMap.removeValue(forKey: nodeID)
-        quarantinedNodeIDs.remove(nodeID)
+        let removedEntry = quarantineMap.removeValue(forKey: nodeID) != nil
+        let removedActive = quarantinedNodeIDs.remove(nodeID) != nil
+        if removedEntry || removedActive {
+            persistQuarantineMap()
+        }
     }
 
     func clearQuarantine(for nodeID: UUID? = nil) {
+        let changed: Bool
         if let nodeID {
-            quarantineMap.removeValue(forKey: nodeID)
-            quarantinedNodeIDs.remove(nodeID)
+            let removedEntry = quarantineMap.removeValue(forKey: nodeID) != nil
+            let removedActive = quarantinedNodeIDs.remove(nodeID) != nil
+            changed = removedEntry || removedActive
         } else {
+            changed = !quarantineMap.isEmpty || !quarantinedNodeIDs.isEmpty
             quarantineMap.removeAll()
             quarantinedNodeIDs.removeAll()
+        }
+        if changed {
+            persistQuarantineMap()
         }
     }
 
@@ -1464,10 +1592,12 @@ final class VPNConnectionManager: ObservableObject {
             guard let until = entry.quarantinedUntil, now >= until else { return nil }
             return id
         }
+        guard !expired.isEmpty else { return }
         for id in expired {
             quarantineMap.removeValue(forKey: id)
             quarantinedNodeIDs.remove(id)
         }
+        persistQuarantineMap()
     }
 
     // MARK: - Wi-Fi <-> Cellular Handoff Monitor
@@ -1720,6 +1850,7 @@ final class VPNConnectionManager: ObservableObject {
                     didAttemptSocketHealForCurrentStall = false
                     self.connectionGeneration &+= 1
                     self.loadedActiveNodeID = replacement.id
+                    self.quarantineNode(activeID)
                     self.updateWARPExitMetadata(nodes: nodesProvider(), activeNodeID: replacement.id, settings: latestSettings)
                     self.recordNodeSuccess(replacement.id)
                     self.exitIPDiagnostics.resetExitIPCooldown()
@@ -1866,6 +1997,7 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     func refreshStatus() async {
+        refreshCrashLoopState()
         guard let manager else {
             await loadManager()
             return
@@ -2636,6 +2768,7 @@ final class VPNConnectionManager: ObservableObject {
                     self.loadedActiveNodeID = nil
                     self.loadedNodeTagMap.removeAll()
                     self.loadedAutoSelectFastest = nil
+                    self.refreshCrashLoopState()
                     if !wasUserStop,
                        (oldStatus == .connecting || oldStatus == .reasserting || oldStatus == .connected),
                        let liveConnection = self.manager?.connection
@@ -2661,6 +2794,7 @@ final class VPNConnectionManager: ObservableObject {
         else {
             return
         }
+        refreshCrashLoopState()
         if let tunnelErr = store.loadLastTunnelError(), !tunnelErr.isEmpty {
             details.append(tunnelErr)
         }

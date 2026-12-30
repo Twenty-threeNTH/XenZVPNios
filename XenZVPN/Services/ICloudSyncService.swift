@@ -11,6 +11,7 @@ final class ICloudSyncService: ObservableObject {
         case compressionFailed
         case syncInProgress
         case synchronizeFailed
+        case pushThrottled(retryAfterSeconds: Int)
 
         var errorDescription: String? {
             switch self {
@@ -30,11 +31,14 @@ final class ICloudSyncService: ObservableObject {
                 return "An iCloud sync operation is already in progress. Please wait a moment and try again."
             case .synchronizeFailed:
                 return "Could not queue snapshot with iCloud Key-Value Store. Verify iCloud is signed in and has available quota."
+            case .pushThrottled(let retryAfterSeconds):
+                return "Please wait \(retryAfterSeconds) second(s) before pushing another iCloud snapshot."
             }
         }
     }
 
     nonisolated static let maxSnapshotBytes = 900 * 1024 // 900 KB cap under Apple's 1 MiB KVS hard limit
+    nonisolated static let minPushCooldownSeconds: TimeInterval = 10
 
     private static let snapshotKey = "xenzvpn.sync.snapshot.v1"
     private static let updatedAtKey = "xenzvpn.sync.updatedAt.v1"
@@ -50,10 +54,16 @@ final class ICloudSyncService: ObservableObject {
 
     var onExternalChange: (@MainActor () -> Void)?
 
+    private var lastPushAt: Date?
     nonisolated(unsafe) private var externalChangeObserver: NSObjectProtocol?
 
     init() {
+        #if APP_STORE
+        // Apple strips embedded.mobileprovision from App Store builds; rely on the signed entitlement directly.
+        let entitled = true
+        #else
         let entitled = SharedContainerStore.shared.provisioningProfile.hasICloudKVSEntitlement
+        #endif
         self.isAvailable = entitled
         guard entitled else { return }
 
@@ -120,8 +130,40 @@ final class ICloudSyncService: ObservableObject {
         }
     }
 
-    /// Compresses `PersistedAppState` JSON with LZFSE, encrypts with BackupCrypto v2 (PBKDF2 600k + AES-256-GCM AAD),
-    /// enforces the 900 KB KVS cap, and writes ONLY ciphertext to iCloud KVS (password is never stored).
+    /// Strips ephemeral caches, raw configs, volatile metrics, and device-local consent/onboarding flags
+    /// so iCloud KVS snapshots remain compact and never propagate device-local acknowledgments.
+    nonisolated private static func sanitizeForCloudSync(_ state: PersistedAppState) -> PersistedAppState {
+        var sanitized = state
+        sanitized.settings.hasAcceptedVPNPrivacyConsent = false
+        sanitized.settings.hasCompletedOnboarding = false
+        sanitized.settings.remoteRuleSets = sanitized.settings.remoteRuleSets.map { ruleSet in
+            var copy = ruleSet
+            copy.cachedDomains = []
+            copy.cachedCIDRs = []
+            copy.ruleCount = 0
+            copy.lastUpdated = nil
+            return copy
+        }
+        sanitized.subscriptions = sanitized.subscriptions.map { sub in
+            var copy = sub
+            copy.rawXrayConfig = nil
+            copy.useRawConfig = false
+            copy.lastError = nil
+            copy.userInfo = nil
+            copy.nodes = copy.nodes.map { node in
+                var nodeCopy = node
+                nodeCopy.latencyMs = nil
+                nodeCopy.quality = nil
+                nodeCopy.originalURI = nil
+                return nodeCopy
+            }
+            return copy
+        }
+        return sanitized
+    }
+
+    /// Compresses sanitized `PersistedAppState` JSON with LZFSE, encrypts with BackupCrypto v2 (PBKDF2 600k + AES-256-GCM AAD),
+    /// enforces the 900 KB KVS cap and a 10-second push cooldown, and writes ONLY ciphertext to iCloud KVS (password is never stored).
     func pushSnapshot(state: PersistedAppState, password: String) async throws {
         guard isAvailable else {
             lastError = SyncError.unavailable.localizedDescription
@@ -131,15 +173,26 @@ final class ICloudSyncService: ObservableObject {
             lastError = SyncError.syncInProgress.localizedDescription
             throw SyncError.syncInProgress
         }
+        let nowCheck = Date()
+        if let lastPushAt {
+            let elapsed = nowCheck.timeIntervalSince(lastPushAt)
+            if elapsed >= 0 && elapsed < Self.minPushCooldownSeconds {
+                let remaining = max(1, Int(ceil(Self.minPushCooldownSeconds - elapsed)))
+                let err = SyncError.pushThrottled(retryAfterSeconds: remaining)
+                lastError = err.localizedDescription
+                throw err
+            }
+        }
         isSyncing = true
         lastError = nil
         defer { isSyncing = false }
 
         do {
             let encrypted: Data = try await Task.detached(priority: .userInitiated) {
+                let sanitizedState = Self.sanitizeForCloudSync(state)
                 let encoder = JSONEncoder()
                 encoder.dateEncodingStrategy = .iso8601
-                let jsonData = try encoder.encode(state)
+                let jsonData = try encoder.encode(sanitizedState)
 
                 let compressedBody: Data
                 do {
@@ -167,6 +220,7 @@ final class ICloudSyncService: ObservableObject {
                 throw SyncError.synchronizeFailed
             }
 
+            lastPushAt = now
             lastSyncDate = now
             remoteSnapshotDate = now
             remoteSnapshotByteCount = encrypted.count
@@ -201,7 +255,7 @@ final class ICloudSyncService: ObservableObject {
         }
 
         do {
-            let state: PersistedAppState = try await Task.detached(priority: .userInitiated) {
+            var state: PersistedAppState = try await Task.detached(priority: .userInitiated) {
                 let decrypted = try BackupCrypto.decryptData(encrypted, password: password)
                 let jsonData: Data
                 if decrypted.starts(with: Self.lzfseMagic) {
@@ -222,6 +276,11 @@ final class ICloudSyncService: ObservableObject {
                     throw SyncError.corruptedSnapshot
                 }
             }.value
+
+            // Preserve device-local consent and onboarding flags instead of resetting them on restore.
+            let localSettings = SharedContainerStore.shared.loadSettings()
+            state.settings.hasAcceptedVPNPrivacyConsent = localSettings.hasAcceptedVPNPrivacyConsent
+            state.settings.hasCompletedOnboarding = localSettings.hasCompletedOnboarding
 
             let now = Date()
             lastSyncDate = now

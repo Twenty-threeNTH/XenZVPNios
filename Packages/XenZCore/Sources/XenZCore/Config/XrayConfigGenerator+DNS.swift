@@ -262,14 +262,36 @@ extension XrayConfigGenerator {
             ] as [String: Any])
         }
 
-        // 2. Unified AdBlock Allowlist routed to unfiltered DoH (unique tag `dns-allowlist`)
+        // 2. Unified AdBlock Allowlist split: proxy domains -> `dns-allowlist`, direct domains -> `dns-allowlist-direct` (+local, never proxied)
         let allowlistDomains = deduplicated(settings.adBlockAllowlist.compactMap { AdBlockRules.normalizeDomain($0) })
-        if !allowlistDomains.isEmpty {
+        var directAllowlistDomains: [String] = []
+        var proxyAllowlistDomains: [String] = []
+        for domain in allowlistDomains {
+            if settings.routingMode == .rule && shouldRouteDomainDirect(
+                domain,
+                settings: settings,
+                bypassDomains: bypassDomains,
+                enabledCustomRules: enabledCustomRules
+            ) {
+                directAllowlistDomains.append(domain)
+            } else {
+                proxyAllowlistDomains.append(domain)
+            }
+        }
+        if !proxyAllowlistDomains.isEmpty {
             let unfilteredRemote = "https://unfiltered.adguard-dns.com/dns-query"
             servers.append([
                 "address": unfilteredRemote,
                 "tag": "dns-allowlist",
-                "domains": allowlistDomains.map { "domain:\($0)" },
+                "domains": proxyAllowlistDomains.map { "domain:\($0)" },
+                "skipFallback": true,
+            ] as [String: Any])
+        }
+        if !directAllowlistDomains.isEmpty {
+            servers.append([
+                "address": defaultDirectDoHAddress,
+                "tag": "dns-allowlist-direct",
+                "domains": directAllowlistDomains.map { "domain:\($0)" },
                 "skipFallback": true,
             ] as [String: Any])
         }
@@ -281,6 +303,9 @@ extension XrayConfigGenerator {
         }
         if let directHost = directDNS.host {
             bootstrapDomains.append("full:\(directHost)")
+        }
+        if !directAllowlistDomains.isEmpty {
+            bootstrapDomains.append("full:\(defaultDirectDoHHost)")
         }
         if useGoogleForSpeedtest {
             bootstrapDomains.append("full:dns.google")

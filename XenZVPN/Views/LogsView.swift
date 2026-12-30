@@ -9,6 +9,7 @@ struct LogsView: View {
 
     @State private var selectedSection = 0
     @State private var searchText = ""
+    @State private var debouncedSearchText = ""
     @State private var minLevelFilter: Int32 = 6
     @State private var showConfigPreview = false
     @State private var autoScroll = true
@@ -17,7 +18,7 @@ struct LogsView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 LogsSectionPicker(
-                    commandClient: commandClient,
+                    connectionsStore: commandClient.connectionsStore,
                     telemetryStore: commandClient.telemetryStore,
                     selectedSection: $selectedSection
                 )
@@ -30,7 +31,7 @@ struct LogsView: View {
                         isConnected: commandClient.isConnected,
                         onBeginObserving: { commandClient.beginObservingLogs() },
                         onEndObserving: { commandClient.endObservingLogs() },
-                        searchText: searchText,
+                        searchText: debouncedSearchText,
                         minLevelFilter: $minLevelFilter,
                         autoScroll: $autoScroll
                     )
@@ -39,6 +40,15 @@ struct LogsView: View {
             .background(XenZTheme.background)
             .navigationTitle(selectedSection == 1 ? "Connections" : "Logs")
             .searchable(text: $searchText, prompt: selectedSection == 1 ? "Filter connections" : "Filter logs")
+            .task(id: searchText) {
+                if searchText.isEmpty {
+                    debouncedSearchText = ""
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled else { return }
+                debouncedSearchText = searchText
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {
@@ -49,19 +59,17 @@ struct LogsView: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     if selectedSection == 1 {
-                        Button(role: .destructive) {
-                            commandClient.closeAllConnections()
-                        } label: {
-                            Image(systemName: "xmark.circle")
-                        }
-                        .disabled(commandClient.displayedConnectionCount == 0)
-                        .accessibilityLabel(String(localized: "Close All Connections"))
+                        LogsCloseAllButton(
+                            commandClient: commandClient,
+                            connectionsStore: commandClient.connectionsStore,
+                            telemetryStore: commandClient.telemetryStore
+                        )
                     } else {
                         LogsToolbarActions(
                             logStore: commandClient.logStore,
                             commandClient: commandClient,
                             subscriptionService: subscriptionService,
-                            searchText: searchText,
+                            searchText: debouncedSearchText,
                             minLevelFilter: minLevelFilter,
                             autoScroll: $autoScroll,
                             accent: accent
@@ -268,8 +276,25 @@ private struct LogsStreamContentView: View {
     }
 }
 
+private struct LogsCloseAllButton: View {
+    let commandClient: TunnelCommandClient
+    @ObservedObject var connectionsStore: TunnelConnectionsStore
+    @ObservedObject var telemetryStore: TunnelTelemetryStore
+
+    var body: some View {
+        let _ = telemetryStore.connectionsOut
+        Button(role: .destructive) {
+            commandClient.closeAllConnections()
+        } label: {
+            Image(systemName: "xmark.circle")
+        }
+        .disabled(connectionsStore.displayedConnectionCount == 0)
+        .accessibilityLabel(String(localized: "Close All Connections"))
+    }
+}
+
 private struct LogsSectionPicker: View {
-    @ObservedObject var commandClient: TunnelCommandClient
+    @ObservedObject var connectionsStore: TunnelConnectionsStore
     @ObservedObject var telemetryStore: TunnelTelemetryStore
     @Binding var selectedSection: Int
 
@@ -277,7 +302,7 @@ private struct LogsSectionPicker: View {
         let _ = telemetryStore.connectionsOut
         Picker("View", selection: $selectedSection) {
             Text("Logs").tag(0)
-            Text("Connections (\(commandClient.displayedConnectionCount))").tag(1)
+            Text("Connections (\(connectionsStore.displayedConnectionCount))").tag(1)
         }
         .pickerStyle(.segmented)
         .padding(.horizontal, 16)

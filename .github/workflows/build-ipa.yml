@@ -126,6 +126,72 @@ jobs:
           chmod +x Scripts/build_libxray.sh
           ./Scripts/build_libxray.sh
 
+      - name: Build & audit App Store configuration
+        run: |
+          set -euo pipefail
+          grep -qE '^SWIFT_ACTIVE_COMPILATION_CONDITIONS[[:space:]]*=[[:space:]]*APP_STORE$' Config/AppStore.xcconfig
+          grep -qE '^APP_ENTITLEMENTS[[:space:]]*=[[:space:]]*XenZVPN/XenZVPN-AppStore\.entitlements$' Config/AppStore.xcconfig
+
+          APPSTORE_DERIVED_DATA="$(mktemp -d)"
+          trap 'rm -rf "${APPSTORE_DERIVED_DATA}"' EXIT
+
+          xcodegen generate
+          xcodebuild build \
+            -project XenZVPN.xcodeproj \
+            -scheme XenZVPN \
+            -configuration AppStore \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "${APPSTORE_DERIVED_DATA}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_STYLE=Manual
+
+          BUILD_SETTINGS="$(xcodebuild -showBuildSettings \
+            -project XenZVPN.xcodeproj \
+            -scheme XenZVPN \
+            -configuration AppStore \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "${APPSTORE_DERIVED_DATA}")"
+          CONDITIONS_LINES="$(echo "${BUILD_SETTINGS}" | grep -E '^[[:space:]]*SWIFT_ACTIVE_COMPILATION_CONDITIONS = ' || true)"
+          if [ -z "${CONDITIONS_LINES}" ]; then
+            echo "ERROR: No SWIFT_ACTIVE_COMPILATION_CONDITIONS found in AppStore build settings" >&2
+            exit 1
+          fi
+          echo "${CONDITIONS_LINES}"
+          while IFS= read -r line; do
+            if ! echo "${line}" | grep -qw "APP_STORE"; then
+              echo "ERROR: Missing APP_STORE flag in build setting line: ${line}" >&2
+              exit 1
+            fi
+            if echo "${line}" | grep -qw "PRO_UNLOCKED_BY_DEFAULT"; then
+              echo "ERROR: AppStore build setting unexpectedly inherited PRO_UNLOCKED_BY_DEFAULT: ${line}" >&2
+              exit 1
+            fi
+          done <<< "${CONDITIONS_LINES}"
+          echo "${BUILD_SETTINGS}" | grep -Eq '^[[:space:]]*CODE_SIGN_ENTITLEMENTS = XenZVPN/XenZVPN-AppStore\.entitlements$'
+
+          APPSTORE_TUNNEL_BIN="${APPSTORE_DERIVED_DATA}/Build/Products/AppStore-iphoneos/XenZVPN.app/PlugIns/XenZVPNTunnel.appex/XenZVPNTunnel"
+          if [ ! -f "${APPSTORE_TUNNEL_BIN}" ]; then
+            echo "ERROR: App Store tunnel binary not found at ${APPSTORE_TUNNEL_BIN}" >&2
+            exit 1
+          fi
+          TUNNEL_NM="$(nm "${APPSTORE_TUNNEL_BIN}")"
+          if grep -F "memorystatus_control" <<< "${TUNNEL_NM}" >/dev/null; then
+            echo "ERROR: App Store XenZVPNTunnel binary contains memorystatus_control symbol" >&2
+            exit 1
+          fi
+          TUNNEL_STRINGS="$(strings "${APPSTORE_TUNNEL_BIN}")"
+          if grep -F "memorystatus_control" <<< "${TUNNEL_STRINGS}" >/dev/null; then
+            echo "ERROR: App Store XenZVPNTunnel binary contains memorystatus_control string" >&2
+            exit 1
+          fi
+          if grep -F "socket.fileDescriptor" <<< "${TUNNEL_STRINGS}" >/dev/null; then
+            echo "ERROR: App Store XenZVPNTunnel binary contains socket.fileDescriptor string" >&2
+            exit 1
+          fi
+          echo "==> App Store compile & binary audit passed (APP_STORE set, zero PRO_UNLOCKED_BY_DEFAULT, zero memorystatus_control, zero socket.fileDescriptor)"
+
       - name: Package XenZVPN.ipa
         env:
           BUNDLE_ID: ${{ inputs.bundle_id || '' }}

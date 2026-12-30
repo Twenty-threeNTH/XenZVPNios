@@ -60,3 +60,5 @@ XenZVPN v2.1.0 is intentionally split into two platform-agnostic core layers —
    - Add `.tvOS(.v17)` alongside `.iOS(.v16)` and `.macOS(.v13)` in `platforms:`.
 3. **XcodeGen Specs (`project.yml` or `project-macos.yml` / `project-tvos.yml`)**:
    - Share `Packages/XenZCore`, `Frameworks/LibXray.xcframework`, and `PrivacyInfo.xcprivacy` manifests across all Apple platforms, keeping strict `SWIFT_VERSION = 6.0` and `SWIFT_STRICT_CONCURRENCY = complete`.
+4. **App Store Guideline 5.4 Compliance**:
+   - Distributing any VPN (`NEPacketTunnelProvider`) app on the App Store (iOS, macOS, or tvOS) requires an **Organization** (non-Individual, D-U-N-S verified) Apple Developer Account and must display the pre-install privacy/data consent screen before installing a VPN configuration profile.

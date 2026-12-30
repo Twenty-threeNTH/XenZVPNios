@@ -310,10 +310,54 @@ final class TunnelLogStore: ObservableObject {
     }
 }
 
+/// Isolated connections store so 1Hz active-connection polling only re-renders views actively
+/// observing connections (preventing unnecessary SwiftUI redraws across Dashboard, Subscriptions,
+/// Settings, and NodeList).
+@MainActor
+final class TunnelConnectionsStore: ObservableObject {
+    @Published private(set) var connections: [ActiveConnectionItem] = []
+    @Published private(set) var activeConnectionCount: Int = 0
+    @Published private(set) var displayedConnectionCount: Int = 0
+
+    fileprivate func update(connections items: [ActiveConnectionItem], activeCount: Int) {
+        if connections != items {
+            connections = items
+        }
+        let clampedActive = max(0, activeCount)
+        if activeConnectionCount != clampedActive {
+            activeConnectionCount = clampedActive
+        }
+        if displayedConnectionCount != clampedActive {
+            displayedConnectionCount = clampedActive
+        }
+    }
+
+    fileprivate func syncDisplayedCount(_ count: Int) {
+        let clamped = max(0, count)
+        if displayedConnectionCount != clamped {
+            displayedConnectionCount = clamped
+        }
+    }
+
+    fileprivate func clear(fallbackCount: Int = 0) {
+        if !connections.isEmpty {
+            connections.removeAll()
+        }
+        if activeConnectionCount != 0 {
+            activeConnectionCount = 0
+        }
+        let clamped = max(0, fallbackCount)
+        if displayedConnectionCount != clamped {
+            displayedConnectionCount = clamped
+        }
+    }
+}
+
 @MainActor
 final class TunnelCommandClient: ObservableObject {
     let telemetryStore = TunnelTelemetryStore()
     let logStore = TunnelLogStore()
+    let connectionsStore = TunnelConnectionsStore()
 
     @Published private(set) var isConnected = false
     @Published private(set) var availableModes: [String] = ["rule", "global", "direct"]
@@ -322,8 +366,6 @@ final class TunnelCommandClient: ObservableObject {
     @Published private(set) var autoSelectedNodeTag: String = ""
     @Published private(set) var groupItemDelays: [String: Int] = [:]
     @Published private(set) var isRunningURLTest = false
-    @Published private(set) var connections: [ActiveConnectionItem] = []
-    @Published private(set) var activeConnectionCount: Int = 0
     @Published private(set) var isPowerSavingActive = false
 
     /// Updated by the app lifecycle / RootTabView to reflect whether the VPN tunnel itself is connected.
@@ -350,13 +392,6 @@ final class TunnelCommandClient: ObservableObject {
     var connectionsOut: Int32 { telemetryStore.connectionsOut }
     var uplinkHistory: [Double] { telemetryStore.uplinkHistory }
     var downlinkHistory: [Double] { telemetryStore.downlinkHistory }
-
-    var displayedConnectionCount: Int {
-        if connectionObserversCount > 0 && hasConnectionsSnapshot {
-            return activeConnectionCount
-        }
-        return Int(max(0, telemetryStore.telemetry.connectionsOut))
-    }
 
     nonisolated static let maxValidDelayMs = 65_534
 
@@ -787,14 +822,14 @@ final class TunnelCommandClient: ObservableObject {
             lastTelemetryPublishAt = .distantPast
             urlTestActiveCount = 0
             isRunningURLTest = false
-            if !connections.isEmpty { connections.removeAll() }
-            if activeConnectionCount != 0 { activeConnectionCount = 0 }
+            connectionsStore.clear(fallbackCount: 0)
             hasTrafficBaseline = false
             lastPersistedUplinkTotal = 0
             lastPersistedDownlinkTotal = 0
             lastPersistedTrafficAt = nil
         } else {
             telemetryStore.zeroRates()
+            connectionsStore.syncDisplayedCount(Int(max(0, telemetryStore.telemetry.connectionsOut)))
         }
     }
 
@@ -1130,8 +1165,7 @@ final class TunnelCommandClient: ObservableObject {
         connectionObserversCount = max(0, connectionObserversCount - 1)
         if connectionObserversCount == 0 {
             hasConnectionsSnapshot = false
-            if !connections.isEmpty { connections.removeAll() }
-            if activeConnectionCount != 0 { activeConnectionCount = 0 }
+            connectionsStore.clear(fallbackCount: Int(max(0, telemetryStore.telemetry.connectionsOut)))
         }
     }
 
@@ -1247,6 +1281,7 @@ final class TunnelCommandClient: ObservableObject {
         pollTask = nil
         hasConnectionsSnapshot = false
         telemetryStore.zeroRates()
+        connectionsStore.syncDisplayedCount(Int(max(0, telemetryStore.telemetry.connectionsOut)))
         scheduleReconnectIfNeeded()
     }
 
@@ -1310,6 +1345,9 @@ final class TunnelCommandClient: ObservableObject {
         snapshot.downlinkHistory.removeFirst()
         snapshot.downlinkHistory.append(Double(downBps))
         telemetryStore.update(snapshot)
+        if !(connectionObserversCount > 0 && hasConnectionsSnapshot) {
+            connectionsStore.syncDisplayedCount(Int(max(0, snapshot.connectionsOut)))
+        }
     }
 
     private func applyLogs(
@@ -1351,12 +1389,6 @@ final class TunnelCommandClient: ObservableObject {
         guard isCurrent(token: token), connectionObserversCount > 0 else { return }
         hasConnectionsSnapshot = true
         let capped = items.count > maxConnections ? Array(items.prefix(maxConnections)) : items
-        if connections != capped {
-            connections = capped
-        }
-        let clampedActive = max(0, activeCount)
-        if activeConnectionCount != clampedActive {
-            activeConnectionCount = clampedActive
-        }
+        connectionsStore.update(connections: capped, activeCount: activeCount)
     }
 }

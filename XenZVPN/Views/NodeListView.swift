@@ -3,6 +3,20 @@ import SwiftUI
 import UIKit
 import XenZCore
 
+private enum NodeListSheet: Identifiable {
+    case inspect(VPNNode)
+    case edit(VPNNode)
+    case warpGenerator
+
+    var id: String {
+        switch self {
+        case .inspect(let node): return "inspect-\(node.id.uuidString)"
+        case .edit(let node): return "edit-\(node.id.uuidString)"
+        case .warpGenerator: return "warpGenerator"
+        }
+    }
+}
+
 struct NodeListView: View {
     let subscriptionID: UUID
 
@@ -11,10 +25,8 @@ struct NodeListView: View {
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var commandClient: TunnelCommandClient
 
-    @State private var inspectedNode: VPNNode?
-    @State private var editingNode: VPNNode?
+    @State private var activeSheet: NodeListSheet?
     @State private var pendingEditNodeID: UUID?
-    @State private var showWARPGenerator = false
     @State private var searchText = ""
     @State private var debouncedSearchText = ""
     @State private var selectedProtocol: VPNProtocol?
@@ -274,7 +286,7 @@ struct NodeListView: View {
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 12) {
                     Button {
-                        showWARPGenerator = true
+                        activeSheet = .warpGenerator
                     } label: {
                         Image(systemName: "bolt.shield")
                     }
@@ -328,21 +340,24 @@ struct NodeListView: View {
                 }
             }
         }
-        .sheet(item: $inspectedNode, onDismiss: {
+        .sheet(item: $activeSheet, onDismiss: {
             if let editID = pendingEditNodeID {
                 pendingEditNodeID = nil
-                editingNode = subscription?.nodes.first(where: { $0.id == editID })
+                if let target = subscription?.nodes.first(where: { $0.id == editID }) {
+                    activeSheet = .edit(target)
+                }
             }
-        }) { node in
-            NodeDetailSheet(node: node, subscriptionID: subscriptionID) { latestNode in
-                pendingEditNodeID = latestNode.id
+        }) { sheet in
+            switch sheet {
+            case .inspect(let node):
+                NodeDetailSheet(node: node, subscriptionID: subscriptionID) { latestNode in
+                    pendingEditNodeID = latestNode.id
+                }
+            case .edit(let node):
+                NodeEditorSheet(editingNode: node, subscriptionID: subscriptionID)
+            case .warpGenerator:
+                WARPGeneratorSheet(targetSubscriptionID: subscriptionID)
             }
-        }
-        .sheet(item: $editingNode) { node in
-            NodeEditorSheet(editingNode: node, subscriptionID: subscriptionID)
-        }
-        .sheet(isPresented: $showWARPGenerator) {
-            WARPGeneratorSheet(targetSubscriptionID: subscriptionID)
         }
     }
 
@@ -475,19 +490,38 @@ struct NodeListView: View {
                 Label("Delete", systemImage: "trash")
             }
             Button {
-                editingNode = node
+                activeSheet = .edit(node)
             } label: {
                 Label("Edit", systemImage: "pencil")
             }
             .tint(XenZTheme.amber)
             Button {
-                inspectedNode = node
+                activeSheet = .inspect(node)
             } label: {
                 Label("Details", systemImage: "info.circle")
             }
             .tint(accent)
+            if vpnManager.quarantinedNodeIDs.contains(node.id) {
+                Button {
+                    vpnManager.clearQuarantine(for: node.id)
+                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                    subscriptionService.showToast("Quarantine cleared for \(node.displayName)")
+                } label: {
+                    Label("Clear Quarantine", systemImage: "arrow.uturn.backward.circle")
+                }
+                .tint(XenZTheme.emerald)
+            }
         }
         .contextMenu {
+            if vpnManager.quarantinedNodeIDs.contains(node.id) {
+                Button {
+                    vpnManager.clearQuarantine(for: node.id)
+                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                    subscriptionService.showToast("Quarantine cleared for \(node.displayName)")
+                } label: {
+                    Label("Clear Quarantine", systemImage: "arrow.uturn.backward.circle")
+                }
+            }
             Button {
                 subscriptionService.toggleFavorite(nodeID: node.id)
                 HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
@@ -506,12 +540,12 @@ struct NodeListView: View {
                 Label("Test Latency", systemImage: "speedometer")
             }
             Button {
-                inspectedNode = node
+                activeSheet = .inspect(node)
             } label: {
                 Label("Details & Share QR", systemImage: "info.circle")
             }
             Button {
-                editingNode = node
+                activeSheet = .edit(node)
             } label: {
                 Label("Edit Server", systemImage: "pencil")
             }

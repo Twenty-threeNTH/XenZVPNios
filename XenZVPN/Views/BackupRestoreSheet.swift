@@ -45,6 +45,7 @@ struct BackupRestoreSheet: View {
     @State private var isError = false
 
     @State private var iCloudAvailable = false
+    @FocusState private var isPasswordFieldFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -54,7 +55,9 @@ struct BackupRestoreSheet: View {
                         String(localized: "Backup Password (min \(BackupCrypto.minimumPasswordLength) chars)"),
                         text: $exportPassword
                     )
+                    .focused($isPasswordFieldFocused)
                     SecureField("Confirm Password", text: $confirmPassword)
+                        .focused($isPasswordFieldFocused)
                     if !exportPassword.isEmpty && exportPassword.count < BackupCrypto.minimumPasswordLength {
                         Text("Password must be at least \(BackupCrypto.minimumPasswordLength) characters.")
                             .font(.caption)
@@ -65,6 +68,7 @@ struct BackupRestoreSheet: View {
                             .foregroundStyle(XenZTheme.rose)
                     }
                     Button {
+                        isPasswordFieldFocused = false
                         prepareExport()
                     } label: {
                         HStack(spacing: 8) {
@@ -81,6 +85,7 @@ struct BackupRestoreSheet: View {
 
                     if iCloudAvailable {
                         Button {
+                            isPasswordFieldFocused = false
                             saveDirectToiCloud()
                         } label: {
                             Label("Sync Backup to iCloud Container", systemImage: "icloud.and.arrow.up")
@@ -97,6 +102,7 @@ struct BackupRestoreSheet: View {
 
                 Section {
                     Button {
+                        isPasswordFieldFocused = false
                         showImporter = true
                     } label: {
                         Label("Restore from Files / iCloud Drive", systemImage: "square.and.arrow.down")
@@ -120,6 +126,7 @@ struct BackupRestoreSheet: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(XenZTheme.background)
             .navigationTitle("Backup & Sync")
             .navigationBarTitleDisplayMode(.inline)
@@ -137,7 +144,10 @@ struct BackupRestoreSheet: View {
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }
+                    Button("Close") {
+                        isPasswordFieldFocused = false
+                        dismiss()
+                    }
                 }
             }
             .fileExporter(

@@ -33,6 +33,7 @@ struct DNSInspectorView: View {
     @State private var clearGeneration: UInt64 = 0
     @State private var selectedFilter: DNSQueryFilter = .all
     @State private var searchText = ""
+    @State private var debouncedSearchText = ""
     @State private var isLive = true
     @State private var isClearing = false
 
@@ -60,7 +61,7 @@ struct DNSInspectorView: View {
     }
 
     private var filteredQueries: [DNSQueryRecord] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return queries.filter { item in
             guard selectedFilter.matches(item) else { return false }
             if query.isEmpty { return true }
@@ -139,6 +140,15 @@ struct DNSInspectorView: View {
         .navigationTitle("DNS Inspector")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "Search domain, answer, or resolver")
+        .task(id: searchText) {
+            if searchText.isEmpty {
+                debouncedSearchText = ""
+                return
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            debouncedSearchText = searchText
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 12) {

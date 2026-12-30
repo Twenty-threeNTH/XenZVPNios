@@ -409,6 +409,7 @@ final class SubscriptionService: ObservableObject {
     nonisolated private static let minGeoAssetBytes = 64 * 1024 // Reject tiny HTML/error pages
     private static let hwidKeychainService = "com.xenzvpn.ios.hwid"
     private static let hwidKeychainAccount = "device_hwid_v1"
+    private static let fallbackURLKeychainService = "com.xenzvpn.ios.sub.fallback"
     private static let fallbackURLDefaultsPrefix = "xenz.sub.fallback."
 
     nonisolated static func isCleartextHTTP(_ urlString: String) -> Bool {
@@ -447,7 +448,13 @@ final class SubscriptionService: ObservableObject {
         didSet { recomputeActiveTagMap() }
     }
     @Published var activeNodeID: UUID?
-    @Published var settings: VPNSettings = VPNSettings()
+    @Published var settings: VPNSettings = VPNSettings() {
+        didSet {
+            if oldValue.warpSelectiveMode != settings.warpSelectiveMode {
+                recomputeActiveTagMap()
+            }
+        }
+    }
     @Published var isRefreshing = false
     @Published var isTestingLatency = false
     @Published private(set) var isDownloadingGeoAssets = false
@@ -512,6 +519,13 @@ final class SubscriptionService: ObservableObject {
         var result = sub.nodes
         var includedIDs = Set(result.map(\.id))
         let allByID = Dictionary(allNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if settings.warpSelectiveMode,
+           !result.contains(where: { $0.isXraySupported && NodeCountryResolver.resolve(for: $0) == NodeCountryResolver.warpGroup }),
+           let warpNode = allNodes.first(where: { $0.isXraySupported && NodeCountryResolver.resolve(for: $0) == NodeCountryResolver.warpGroup }),
+           includedIDs.insert(warpNode.id).inserted
+        {
+            result.append(warpNode)
+        }
         var pendingDetours = result.compactMap(\.detourNodeID)
         while let targetID = pendingDetours.popLast() {
             guard !includedIDs.contains(targetID), let targetNode = allByID[targetID] else {
@@ -1146,6 +1160,7 @@ final class SubscriptionService: ObservableObject {
         )
         subscriptions.removeAll { $0.id == id }
         UserDefaults.standard.removeObject(forKey: Self.fallbackURLDefaultsPrefix + id.uuidString)
+        Self.deleteKeychainData(service: Self.fallbackURLKeychainService, account: id.uuidString)
         clearDanglingDetours(removedIDs: removedNodeIDs)
         normalizeSelection()
         save()
@@ -1393,7 +1408,10 @@ final class SubscriptionService: ObservableObject {
     }
 
     @discardableResult
-    func selectFastestNode(in subscriptionID: UUID? = nil) -> VPNNode? {
+    func selectFastestNode(
+        in subscriptionID: UUID? = nil,
+        excluding excludedNodeIDs: Set<UUID>? = nil
+    ) -> VPNNode? {
         let candidates: [VPNNode]
         if let subscriptionID, let sub = subscriptions.first(where: { $0.id == subscriptionID }) {
             candidates = sub.nodes
@@ -1401,7 +1419,10 @@ final class SubscriptionService: ObservableObject {
             candidates = allNodes
         }
         let reachable = candidates.filter { $0.isXraySupported && ($0.latencyMs ?? -1) > 0 }
-        guard let fastest = reachable.min(by: { lhs, rhs in
+        let quarantined = excludedNodeIDs ?? VPNConnectionManager.activeQuarantinedNodeIDs(in: store.baseDirectory)
+        let nonQuarantined = quarantined.isEmpty ? reachable : reachable.filter { !quarantined.contains($0.id) }
+        let pool = nonQuarantined.isEmpty ? reachable : nonQuarantined
+        guard let fastest = pool.min(by: { lhs, rhs in
             if let lq = lhs.quality?.qualityScore, let rq = rhs.quality?.qualityScore, abs(lq - rq) >= 5.0 {
                 return lq > rq
             }
@@ -2199,17 +2220,112 @@ final class SubscriptionService: ObservableObject {
         )
     }
 
-    private func loadOrCreateDeviceHWID() -> String {
-        let query: [String: Any] = [
+    private static var sharedKeychainAccessGroup: String? {
+        SharedContainerStore.shared.sharedKeychainAccessGroup
+    }
+
+    private static func isAccessGroupFallbackStatus(_ status: OSStatus) -> Bool {
+        status == errSecMissingEntitlement || status == errSecParam || status == errSecNotAvailable
+    }
+
+    private static func baseKeychainQuery(service: String, account: String, accessGroup: String?) -> [String: Any] {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.hwidKeychainService,
-            kSecAttrAccount as String: Self.hwidKeychainAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
         ]
-        var item: CFTypeRef?
-        if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-           let data = item as? Data,
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
+    }
+
+    private static func upsertKeychainData(
+        _ data: Data,
+        service: String,
+        account: String,
+        accessGroup: String?
+    ) -> OSStatus {
+        let query = baseKeychainQuery(service: service, account: account, accessGroup: accessGroup)
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, updateAttrs as CFDictionary)
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil)
+        }
+        return updateStatus
+    }
+
+    private static func readKeychainDataWithMigration(service: String, account: String) -> Data? {
+        let accessGroup = sharedKeychainAccessGroup
+        if let accessGroup {
+            var groupQuery = baseKeychainQuery(service: service, account: account, accessGroup: accessGroup)
+            groupQuery[kSecReturnData as String] = true
+            groupQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+            var item: CFTypeRef?
+            let groupStatus = SecItemCopyMatching(groupQuery as CFDictionary, &item)
+            if groupStatus == errSecSuccess, let found = item as? Data {
+                return found
+            }
+            if groupStatus != errSecItemNotFound && !isAccessGroupFallbackStatus(groupStatus) {
+                return nil
+            }
+        }
+
+        // Fallback lookup for ungrouped / legacy items (TrollStore, unsigned, or pre-migration installs).
+        var legacyQuery = baseKeychainQuery(service: service, account: account, accessGroup: nil)
+        legacyQuery[kSecReturnData as String] = true
+        legacyQuery[kSecReturnAttributes as String] = true
+        legacyQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+        var legacyItem: CFTypeRef?
+        let legacyStatus = SecItemCopyMatching(legacyQuery as CFDictionary, &legacyItem)
+        guard legacyStatus == errSecSuccess,
+              let dict = legacyItem as? [String: Any],
+              let found = dict[kSecValueData as String] as? Data
+        else {
+            return nil
+        }
+
+        if let accessGroup {
+            let legacyGroup = dict[kSecAttrAccessGroup as String] as? String
+            if legacyGroup != accessGroup,
+               upsertKeychainData(found, service: service, account: account, accessGroup: accessGroup) == errSecSuccess,
+               let legacyGroup,
+               !legacyGroup.isEmpty
+            {
+                SecItemDelete(baseKeychainQuery(service: service, account: account, accessGroup: legacyGroup) as CFDictionary)
+            }
+        }
+        return found
+    }
+
+    private static func writeKeychainData(_ data: Data, service: String, account: String) -> OSStatus {
+        if let accessGroup = sharedKeychainAccessGroup {
+            let groupStatus = upsertKeychainData(data, service: service, account: account, accessGroup: accessGroup)
+            if groupStatus == errSecSuccess || !isAccessGroupFallbackStatus(groupStatus) {
+                return groupStatus
+            }
+        }
+        return upsertKeychainData(data, service: service, account: account, accessGroup: nil)
+    }
+
+    private static func deleteKeychainData(service: String, account: String) {
+        if let accessGroup = sharedKeychainAccessGroup {
+            SecItemDelete(baseKeychainQuery(service: service, account: account, accessGroup: accessGroup) as CFDictionary)
+        }
+        SecItemDelete(baseKeychainQuery(service: service, account: account, accessGroup: nil) as CFDictionary)
+    }
+
+    private func loadOrCreateDeviceHWID() -> String {
+        if let data = Self.readKeychainDataWithMigration(
+            service: Self.hwidKeychainService,
+            account: Self.hwidKeychainAccount
+        ),
            let existing = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !existing.isEmpty
         {
@@ -2218,25 +2334,12 @@ final class SubscriptionService: ObservableObject {
 
         let generated = UUID().uuidString.lowercased()
         if let data = generated.data(using: .utf8) {
-            let base: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: Self.hwidKeychainService,
-                kSecAttrAccount as String: Self.hwidKeychainAccount,
-            ]
-            let updateAttrs: [String: Any] = [
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            ]
-            let updateStatus = SecItemUpdate(base as CFDictionary, updateAttrs as CFDictionary)
-            if updateStatus == errSecItemNotFound {
-                var addQuery = base
-                addQuery[kSecValueData as String] = data
-                addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-                let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-                if addStatus != errSecSuccess {
-                    return ""
-                }
-            } else if updateStatus != errSecSuccess {
+            let status = Self.writeKeychainData(
+                data,
+                service: Self.hwidKeychainService,
+                account: Self.hwidKeychainAccount
+            )
+            if status != errSecSuccess {
                 return ""
             }
         }
@@ -2252,14 +2355,51 @@ final class SubscriptionService: ObservableObject {
     }
 
     private func persistFallbackURL(_ urlString: String?, for subscriptionID: UUID) {
-        let key = Self.fallbackURLDefaultsPrefix + subscriptionID.uuidString
-        if let trimmed = urlString?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-            UserDefaults.standard.set(trimmed, forKey: key)
+        guard let trimmed = urlString?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let data = trimmed.data(using: .utf8)
+        else {
+            return
+        }
+        let legacyKey = Self.fallbackURLDefaultsPrefix + subscriptionID.uuidString
+        let status = Self.writeKeychainData(
+            data,
+            service: Self.fallbackURLKeychainService,
+            account: subscriptionID.uuidString
+        )
+        if status == errSecSuccess {
+            UserDefaults.standard.removeObject(forKey: legacyKey)
         }
     }
 
     private func loadFallbackURL(for subscriptionID: UUID) -> String? {
-        UserDefaults.standard.string(forKey: Self.fallbackURLDefaultsPrefix + subscriptionID.uuidString)
+        let legacyKey = Self.fallbackURLDefaultsPrefix + subscriptionID.uuidString
+        if let data = Self.readKeychainDataWithMigration(
+            service: Self.fallbackURLKeychainService,
+            account: subscriptionID.uuidString
+        ),
+           let stored = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !stored.isEmpty
+        {
+            UserDefaults.standard.removeObject(forKey: legacyKey)
+            return stored
+        }
+        guard let legacy = UserDefaults.standard.string(forKey: legacyKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !legacy.isEmpty
+        else {
+            return nil
+        }
+        if let data = legacy.data(using: .utf8),
+           Self.writeKeychainData(
+               data,
+               service: Self.fallbackURLKeychainService,
+               account: subscriptionID.uuidString
+           ) == errSecSuccess
+        {
+            UserDefaults.standard.removeObject(forKey: legacyKey)
+        }
+        return legacy
     }
 
     private func resolveDetourNodeID(forTag detourTag: String?) -> UUID? {

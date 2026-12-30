@@ -266,6 +266,10 @@ public final class SharedContainerStore: Sendable {
         baseDirectory.appendingPathComponent("tunnel_startup_history.json")
     }
 
+    public var lastKnownGoodConfigURL: URL {
+        baseDirectory.appendingPathComponent("last_good_config.json")
+    }
+
     public var widgetStatusURL: URL {
         baseDirectory.appendingPathComponent("widget_status.json")
     }
@@ -282,6 +286,10 @@ public final class SharedContainerStore: Sendable {
         baseDirectory.appendingPathComponent(".at_rest.key")
     }
 
+    private var lanPasswordFallbackURL: URL {
+        baseDirectory.appendingPathComponent(".lan_sharing.key")
+    }
+
     private var ipcKeychainService: String {
         "\(baseBundleIdentifier).ipc"
     }
@@ -289,6 +297,12 @@ public final class SharedContainerStore: Sendable {
     private var atRestKeychainService: String {
         "\(baseBundleIdentifier).at_rest_key"
     }
+
+    private var lanPasswordKeychainService: String {
+        "\(baseBundleIdentifier).lan_sharing"
+    }
+
+    private static let lanPasswordKeychainAccount = "lan_sharing_password_v1"
 
     // MARK: - Random & Coding Helpers
 
@@ -347,6 +361,8 @@ public final class SharedContainerStore: Sendable {
     private struct TunnelStartupHistory: Codable, Sendable {
         var uncleanStartTimestamps: [Date]
         var lastStartWasCleanlyStopped: Bool
+        var cooldownUntil: Date?
+        var crashLoopTrippedAt: Date?
     }
 
     public func loadOrCreateIPCSecret() -> String {
@@ -404,8 +420,9 @@ public final class SharedContainerStore: Sendable {
         }
     }
 
-    /// Lazily migrates fallback file secrets (`ipc_secret.key`, `.at_rest.key`) into shared App Group Keychain
-    /// without removing fallback files until Keychain writes are confirmed successful.
+    /// Lazily migrates fallback file secrets (`ipc_secret.key`, `.at_rest.key`, `.lan_sharing.key`, and legacy
+    /// `settings.json` `lanSharingPassword`) into shared App Group Keychain without removing fallback files
+    /// until Keychain writes are confirmed successful.
     @discardableResult
     public func migrateSecretsToKeychainIfNeeded() -> Bool {
         lock.withLock {
@@ -428,6 +445,54 @@ public final class SharedContainerStore: Sendable {
                 coordinatedRemove(at: atRestKeyURL)
                 migratedAny = true
             }
+            if case .notFound = readSharedKeychainItemLocked(service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount),
+               let rawFallback = coordinatedRead(from: lanPasswordFallbackURL),
+               let plaintext = decryptAtRestLocked(rawFallback),
+               let password = String(data: plaintext, encoding: .utf8),
+               !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let utf8 = password.data(using: .utf8),
+               writeSharedKeychainItemLocked(utf8, service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount)
+            {
+                coordinatedRemove(at: lanPasswordFallbackURL)
+                migratedAny = true
+            }
+            if let data = coordinatedRead(from: settingsURL),
+               var settings = try? Self.makeDecoder().decode(VPNSettings.self, from: data),
+               !settings.lanSharingPassword.isEmpty
+            {
+                let legacyPassword = settings.lanSharingPassword
+                let trimmedLegacy = legacyPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmedLegacy.isEmpty {
+                    settings.lanSharingPassword = ""
+                    if let stripped = try? Self.makeEncoder().encode(settings) {
+                        try? coordinatedWrite(stripped, to: settingsURL)
+                    }
+                } else {
+                    let kcResult = readSharedKeychainItemLocked(service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount)
+                    switch kcResult {
+                    case .found:
+                        settings.lanSharingPassword = ""
+                        if let stripped = try? Self.makeEncoder().encode(settings) {
+                            try? coordinatedWrite(stripped, to: settingsURL)
+                        }
+                    case .notFound:
+                        if let utf8 = legacyPassword.data(using: .utf8),
+                           writeSharedKeychainItemLocked(utf8, service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount)
+                        {
+                            coordinatedRemove(at: lanPasswordFallbackURL)
+                            migratedAny = true
+                        } else if let utf8 = legacyPassword.data(using: .utf8) {
+                            saveLANPasswordFallbackLocked(utf8)
+                        }
+                        settings.lanSharingPassword = ""
+                        if let stripped = try? Self.makeEncoder().encode(settings) {
+                            try? coordinatedWrite(stripped, to: settingsURL)
+                        }
+                    case .unavailable:
+                        break
+                    }
+                }
+            }
             return migratedAny
         }
     }
@@ -439,9 +504,18 @@ public final class SharedContainerStore: Sendable {
             let decoder = Self.makeDecoder()
             guard let rawData = coordinatedRead(from: subscriptionsURL),
                   let plaintext = decryptAtRestLocked(rawData),
-                  let state = try? decoder.decode(PersistedAppState.self, from: plaintext)
+                  var state = try? decoder.decode(PersistedAppState.self, from: plaintext)
             else {
                 return PersistedAppState(settings: loadSettingsLocked())
+            }
+            let legacySubPassword = state.settings.lanSharingPassword
+            let settingsFromFile = loadSettingsLocked()
+            if !settingsFromFile.lanSharingPassword.isEmpty {
+                state.settings.lanSharingPassword = settingsFromFile.lanSharingPassword
+            } else if !legacySubPassword.isEmpty {
+                hydrateLANSharingPasswordLocked(in: &state.settings, rewriteSettingsFile: false)
+            } else {
+                state.settings.lanSharingPassword = ""
             }
             return state
         }
@@ -450,11 +524,14 @@ public final class SharedContainerStore: Sendable {
     public func saveAppState(_ state: PersistedAppState) throws {
         try lock.withLock {
             try ensureDirectoryLocked(baseDirectory)
+            persistLANSharingPasswordLocked(state.settings.lanSharingPassword)
+            var diskState = state
+            diskState.settings.lanSharingPassword = ""
             let encoder = Self.makeEncoder()
-            let plaintext = try encoder.encode(state)
+            let plaintext = try encoder.encode(diskState)
             let encrypted = try encryptAtRestLocked(plaintext)
             try coordinatedWrite(encrypted, to: subscriptionsURL)
-            let settingsData = try encoder.encode(state.settings)
+            let settingsData = try encoder.encode(diskState.settings)
             try coordinatedWrite(settingsData, to: settingsURL)
         }
     }
@@ -468,18 +545,106 @@ public final class SharedContainerStore: Sendable {
     private func loadSettingsLocked() -> VPNSettings {
         let decoder = Self.makeDecoder()
         guard let data = coordinatedRead(from: settingsURL),
-              let settings = try? decoder.decode(VPNSettings.self, from: data)
+              var settings = try? decoder.decode(VPNSettings.self, from: data)
         else {
-            return VPNSettings()
+            var empty = VPNSettings()
+            hydrateLANSharingPasswordLocked(in: &empty, rewriteSettingsFile: false)
+            return empty
         }
+        hydrateLANSharingPasswordLocked(in: &settings, rewriteSettingsFile: true)
         return settings
     }
 
     public func saveSettings(_ settings: VPNSettings) throws {
         try lock.withLock {
             try ensureDirectoryLocked(baseDirectory)
-            let data = try Self.makeEncoder().encode(settings)
+            persistLANSharingPasswordLocked(settings.lanSharingPassword)
+            var diskSettings = settings
+            diskSettings.lanSharingPassword = ""
+            let data = try Self.makeEncoder().encode(diskSettings)
             try coordinatedWrite(data, to: settingsURL)
+        }
+    }
+
+    private func persistLANSharingPasswordLocked(_ password: String) {
+        if password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            _ = deleteSharedKeychainItemLocked(service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount)
+            coordinatedRemove(at: lanPasswordFallbackURL)
+            return
+        }
+        guard let data = password.data(using: .utf8) else { return }
+        if writeSharedKeychainItemLocked(data, service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount) {
+            coordinatedRemove(at: lanPasswordFallbackURL)
+        } else {
+            saveLANPasswordFallbackLocked(data)
+        }
+    }
+
+    private func saveLANPasswordFallbackLocked(_ data: Data) {
+        try? ensureDirectoryLocked(baseDirectory)
+        if let encrypted = try? encryptAtRestLocked(data) {
+            try? coordinatedWrite(encrypted, to: lanPasswordFallbackURL)
+        } else {
+            try? coordinatedWrite(data, to: lanPasswordFallbackURL)
+        }
+    }
+
+    private func readLANSharingPasswordLocked() -> KeychainReadResult {
+        let kcResult = readSharedKeychainItemLocked(service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount)
+        if case .found = kcResult {
+            return kcResult
+        }
+        if let rawFallback = coordinatedRead(from: lanPasswordFallbackURL),
+           let plaintext = decryptAtRestLocked(rawFallback),
+           !plaintext.isEmpty
+        {
+            if case .notFound = kcResult,
+               writeSharedKeychainItemLocked(plaintext, service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount)
+            {
+                coordinatedRemove(at: lanPasswordFallbackURL)
+            }
+            return .found(plaintext)
+        }
+        return kcResult
+    }
+
+    private func hydrateLANSharingPasswordLocked(in settings: inout VPNSettings, rewriteSettingsFile: Bool) {
+        let legacyPassword = settings.lanSharingPassword
+        let result = readLANSharingPasswordLocked()
+        switch result {
+        case .found(let data):
+            if let text = String(data: data, encoding: .utf8) {
+                settings.lanSharingPassword = text
+            }
+            if rewriteSettingsFile && !legacyPassword.isEmpty {
+                var stripped = settings
+                stripped.lanSharingPassword = ""
+                if let encoded = try? Self.makeEncoder().encode(stripped) {
+                    try? coordinatedWrite(encoded, to: settingsURL)
+                }
+            }
+        case .notFound:
+            guard !legacyPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let data = legacyPassword.data(using: .utf8)
+            else {
+                settings.lanSharingPassword = ""
+                return
+            }
+            if writeSharedKeychainItemLocked(data, service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount) {
+                coordinatedRemove(at: lanPasswordFallbackURL)
+            } else {
+                saveLANPasswordFallbackLocked(data)
+            }
+            if rewriteSettingsFile {
+                var stripped = settings
+                stripped.lanSharingPassword = ""
+                if let encoded = try? Self.makeEncoder().encode(stripped) {
+                    try? coordinatedWrite(encoded, to: settingsURL)
+                }
+            }
+        case .unavailable:
+            // Preserve legacy cleartext value in settings.json until Keychain unlocks.
+            break
         }
     }
 
@@ -512,6 +677,34 @@ public final class SharedContainerStore: Sendable {
     public func clearActiveConfig() {
         lock.withLock {
             coordinatedRemove(at: activeConfigURL)
+        }
+    }
+
+    /// Atomically persists the last validated working Xray config JSON encrypted at rest in `last_good_config.json`.
+    /// Blank payloads are ignored so an existing valid fallback snapshot is never overwritten.
+    public func saveLastKnownGoodConfig(_ json: String) {
+        guard !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        lock.withLock {
+            try? ensureDirectoryLocked(baseDirectory)
+            guard let plaintext = json.data(using: .utf8),
+                  let encrypted = try? encryptAtRestLocked(plaintext)
+            else {
+                return
+            }
+            try? coordinatedWrite(encrypted, to: lastKnownGoodConfigURL)
+        }
+    }
+
+    /// Loads and decrypts the last-known-good Xray config JSON if present and non-empty.
+    public func loadLastKnownGoodConfig() -> String? {
+        lock.withLock {
+            guard let rawData = coordinatedRead(from: lastKnownGoodConfigURL),
+                  let plaintext = decryptAtRestLocked(rawData),
+                  let text = String(data: plaintext, encoding: .utf8)
+            else {
+                return nil
+            }
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
         }
     }
 
@@ -575,8 +768,29 @@ public final class SharedContainerStore: Sendable {
         return try? handle.read(upToCount: Int(readCount))
     }
 
+    /// Timestamp when the active crash-loop cooldown tripped, or `nil` when not currently locked out.
+    public var crashLoopTrippedAt: Date? {
+        lock.withLock {
+            let history = loadTunnelStartupHistoryLocked()
+            guard let trippedAt = history.crashLoopTrippedAt,
+                  let cooldownUntil = history.cooldownUntil,
+                  Date() < cooldownUntil
+            else {
+                return nil
+            }
+            return trippedAt
+        }
+    }
+
+    /// Returns `true` while a crash-loop cooldown window is actively enforced.
+    public var isCrashLoopTripped: Bool {
+        crashLoopTrippedAt != nil
+    }
+
     /// Records a Packet Tunnel startup attempt and returns `true` when at least `maxCrashes`
     /// unclean starts occurred within `windowSeconds` (default: 3 crashes within 60 seconds).
+    /// While an active cooldown is in effect, returns `true` without appending `now` so
+    /// On-Demand retries cannot infinitely extend the lockout.
     @discardableResult
     public func recordTunnelStartupAndCheckCrashLoop(
         now: Date = Date(),
@@ -584,14 +798,38 @@ public final class SharedContainerStore: Sendable {
         maxCrashes: Int = 3
     ) -> Bool {
         lock.withLock {
-            let cutoff = now.addingTimeInterval(-max(1, windowSeconds))
+            let effectiveWindow = max(1, windowSeconds)
+            let effectiveMaxCrashes = max(1, maxCrashes)
             var history = loadTunnelStartupHistoryLocked()
+
+            if let cooldownUntil = history.cooldownUntil {
+                if now < cooldownUntil {
+                    return true
+                }
+                history.cooldownUntil = nil
+                history.crashLoopTrippedAt = nil
+            }
+
+            let cutoff = now.addingTimeInterval(-effectiveWindow)
             // Keep only timestamps inside the rolling window.
-            history.uncleanStartTimestamps = history.uncleanStartTimestamps.filter { $0 >= cutoff && $0 <= now.addingTimeInterval(5) }
+            history.uncleanStartTimestamps = history.uncleanStartTimestamps.filter {
+                $0 >= cutoff && $0 <= now.addingTimeInterval(5)
+            }
             history.uncleanStartTimestamps.append(now)
             history.lastStartWasCleanlyStopped = false
 
-            let tripped = history.uncleanStartTimestamps.count >= max(1, maxCrashes)
+            let tripped: Bool
+            if history.uncleanStartTimestamps.count >= effectiveMaxCrashes {
+                history.cooldownUntil = now.addingTimeInterval(effectiveWindow)
+                history.crashLoopTrippedAt = now
+                history.uncleanStartTimestamps = []
+                tripped = true
+            } else {
+                history.cooldownUntil = nil
+                history.crashLoopTrippedAt = nil
+                tripped = false
+            }
+
             try? ensureDirectoryLocked(baseDirectory)
             if let data = try? Self.makeEncoder(pretty: false).encode(history) {
                 try? coordinatedWrite(data, to: tunnelStartupHistoryURL)
@@ -603,12 +841,27 @@ public final class SharedContainerStore: Sendable {
     /// Marks the active tunnel session as cleanly stopped so it is not counted toward crash-loop trips.
     public func markTunnelCleanShutdown() {
         lock.withLock {
-            var history = TunnelStartupHistory(uncleanStartTimestamps: [], lastStartWasCleanlyStopped: true)
-            history.lastStartWasCleanlyStopped = true
-            try? ensureDirectoryLocked(baseDirectory)
-            if let data = try? Self.makeEncoder(pretty: false).encode(history) {
-                try? coordinatedWrite(data, to: tunnelStartupHistoryURL)
-            }
+            resetTunnelStartupHistoryLocked()
+        }
+    }
+
+    /// Immediately clears any active crash-loop cooldown and recorded unclean startup timestamps.
+    public func clearCrashLoopState() {
+        lock.withLock {
+            resetTunnelStartupHistoryLocked()
+        }
+    }
+
+    private func resetTunnelStartupHistoryLocked() {
+        let history = TunnelStartupHistory(
+            uncleanStartTimestamps: [],
+            lastStartWasCleanlyStopped: true,
+            cooldownUntil: nil,
+            crashLoopTrippedAt: nil
+        )
+        try? ensureDirectoryLocked(baseDirectory)
+        if let data = try? Self.makeEncoder(pretty: false).encode(history) {
+            try? coordinatedWrite(data, to: tunnelStartupHistoryURL)
         }
     }
 
@@ -616,7 +869,12 @@ public final class SharedContainerStore: Sendable {
         guard let data = coordinatedRead(from: tunnelStartupHistoryURL),
               let history = try? Self.makeDecoder().decode(TunnelStartupHistory.self, from: data)
         else {
-            return TunnelStartupHistory(uncleanStartTimestamps: [], lastStartWasCleanlyStopped: true)
+            return TunnelStartupHistory(
+                uncleanStartTimestamps: [],
+                lastStartWasCleanlyStopped: true,
+                cooldownUntil: nil,
+                crashLoopTrippedAt: nil
+            )
         }
         return history
     }
@@ -879,6 +1137,12 @@ public final class SharedContainerStore: Sendable {
 
     // MARK: - Shared Keychain Access Group Helpers (App Store + TrollStore Safe)
 
+    /// Resolved shared Keychain access group from the embedded provisioning profile, or `nil`
+    /// on App Store (stripped profile) / TrollStore / unsigned builds where callers fall back to default access group.
+    public var sharedKeychainAccessGroup: String? {
+        explicitSharedKeychainAccessGroup
+    }
+
     private var explicitSharedKeychainAccessGroup: String? {
         let candidates = provisioningProfile.keychainAccessGroups
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -990,6 +1254,24 @@ public final class SharedContainerStore: Sendable {
         return true
         #else
         return false
+        #endif
+    }
+
+    private func deleteSharedKeychainItemLocked(service: String, account: String) -> Bool {
+        #if os(iOS) && canImport(Security)
+        guard !usesOverrideDirectory else { return true }
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        if let accessGroup = explicitSharedKeychainAccessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+        #else
+        return true
         #endif
     }
 

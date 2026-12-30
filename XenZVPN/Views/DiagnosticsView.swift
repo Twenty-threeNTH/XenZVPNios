@@ -1,10 +1,16 @@
 @preconcurrency import LibXray
-import MetricKit
 @preconcurrency import Network
 import os
 import SwiftUI
 import UIKit
 import XenZCore
+
+private enum DiagnosticsSheet: String, Identifiable {
+    case networkTools
+    case vpnPrivacyConsent
+
+    var id: String { rawValue }
+}
 
 struct DiagnosticsView: View {
     @Environment(\.dismiss) private var dismiss
@@ -14,20 +20,19 @@ struct DiagnosticsView: View {
     @EnvironmentObject private var commandClient: TunnelCommandClient
 
     @StateObject private var diagnosticsService = NetworkDiagnosticsService()
+    @ObservedObject private var metricKitService = MetricKitDiagnosticsService.shared
 
     @State private var actionFeedback: String?
     @State private var crashLogTail: String?
     @State private var showRemoveConfirm = false
-    @State private var showVPNPrivacyConsent = false
+    @State private var activeSheet: DiagnosticsSheet?
     @State private var isTestingServer = false
     @State private var serverCheckResult: String?
     @State private var serverCheckOK: Bool?
-    @State private var showNetworkTools = false
     @State private var hardware = DeviceHardwareInfo.current()
     @State private var networkHardwareText = "Checking…"
     @State private var networkIsCellular = false
     @State private var diagnosticBundleURL: URL?
-    @State private var metricKitSummary = DiagnosticsView.resolveMetricKitSummary()
 
     private let store = SharedContainerStore.shared
     private var profile: ProvisioningProfileInfo { store.provisioningProfile }
@@ -67,22 +72,25 @@ struct DiagnosticsView: View {
             .onAppear {
                 crashLogTail = store.loadCrashReportTail()
                 hardware = DeviceHardwareInfo.current()
+                metricKitService.refreshCounts()
                 refreshNetworkHardware()
                 refreshDiagnosticBundle()
             }
-            .sheet(isPresented: $showNetworkTools) {
-                NetworkToolsView()
-            }
-            .sheet(isPresented: $showVPNPrivacyConsent) {
-                VPNPrivacyConsentSheet {
-                    subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
-                    Task {
-                        let result = await vpnManager.installOrRepairProfile(settings: subscriptionService.settings)
-                        switch result {
-                        case .success(let message):
-                            actionFeedback = message
-                        case .failure(let error):
-                            actionFeedback = error.localizedDescription
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .networkTools:
+                    NetworkToolsView()
+                case .vpnPrivacyConsent:
+                    VPNPrivacyConsentSheet {
+                        subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
+                        Task {
+                            let result = await vpnManager.installOrRepairProfile(settings: subscriptionService.settings)
+                            switch result {
+                            case .success(let message):
+                                actionFeedback = message
+                            case .failure(let error):
+                                actionFeedback = error.localizedDescription
+                            }
                         }
                     }
                 }
@@ -198,7 +206,7 @@ struct DiagnosticsView: View {
             }
 
             Button {
-                showNetworkTools = true
+                activeSheet = .networkTools
             } label: {
                 Label("Network Quality, Unlock & MTU Tools", systemImage: "gauge.with.dots.needle.67percent")
                     .foregroundStyle(XenZTheme.emerald)
@@ -431,7 +439,7 @@ struct DiagnosticsView: View {
 
             Button {
                 if !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
-                    showVPNPrivacyConsent = true
+                    activeSheet = .vpnPrivacyConsent
                     return
                 }
                 Task {
@@ -495,7 +503,18 @@ struct DiagnosticsView: View {
             diagRow("Low Power Mode", hardware.isLowPowerMode ? "On (Throttled UI)" : "Off")
             diagRow("Network Path", networkHardwareText)
             diagRow("iOS Version", UIDevice.current.systemVersion)
-            diagRow("MetricKit", metricKitSummary)
+            diagRow(
+                "MetricKit",
+                metricKitService.isSubscribed ? "Subscribed" : "Inactive"
+            )
+            diagRow("Diagnostic Payloads", "\(metricKitService.pastDiagnosticCount)")
+            diagRow("Memory Exceptions", "\(metricKitService.memoryExceptionCount)")
+            if let lastMemoryDate = metricKitService.lastMemoryExceptionDate {
+                diagRow(
+                    "Last Memory Exception",
+                    lastMemoryDate.formatted(date: .abbreviated, time: .shortened)
+                )
+            }
             diagRow("Core Engine", "Xray-core \(LibXrayVersion())")
             diagRow("Go Runtime", LibXrayGoVersion())
             diagRow("TUN Stack", "Xray Lightweight (kqueue)")
@@ -600,14 +619,6 @@ struct DiagnosticsView: View {
 
     private var buildNumber: String {
         Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "21"
-    }
-
-    private static func resolveMetricKitSummary() -> String {
-        let payloads = MXMetricManager.shared.pastDiagnosticPayloads
-        if !payloads.isEmpty {
-            return "\(payloads.count) diagnostic payload(s) (MXMetricManager)"
-        }
-        return "Active — no crash/memory reports delivered yet"
     }
 
     private final class NetworkHardwareProbeState: @unchecked Sendable {

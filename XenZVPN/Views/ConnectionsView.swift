@@ -35,30 +35,68 @@ struct ConnectionsView: View {
                         Button("Close") { dismiss() }
                     }
                     ToolbarItem(placement: .primaryAction) {
-                        Button(role: .destructive) {
-                            commandClient.closeAllConnections()
-                        } label: {
-                            Label("Close All", systemImage: "xmark.circle")
-                        }
-                        .disabled(commandClient.displayedConnectionCount == 0)
+                        ConnectionsCloseAllButton(
+                            commandClient: commandClient,
+                            connectionsStore: commandClient.connectionsStore,
+                            telemetryStore: commandClient.telemetryStore
+                        )
                     }
                 }
         }
     }
 }
 
+private struct ConnectionsCloseAllButton: View {
+    let commandClient: TunnelCommandClient
+    @ObservedObject var connectionsStore: TunnelConnectionsStore
+    @ObservedObject var telemetryStore: TunnelTelemetryStore
+
+    var body: some View {
+        let _ = telemetryStore.connectionsOut
+        Button(role: .destructive) {
+            commandClient.closeAllConnections()
+        } label: {
+            Label("Close All", systemImage: "xmark.circle")
+        }
+        .disabled(connectionsStore.displayedConnectionCount == 0)
+    }
+}
+
 struct ConnectionsContentView: View {
+    @EnvironmentObject private var commandClient: TunnelCommandClient
+    @Binding var searchText: String
+    @State private var debouncedSearchText = ""
+
+    var body: some View {
+        ConnectionsStoreContentView(
+            connectionsStore: commandClient.connectionsStore,
+            debouncedSearchText: debouncedSearchText
+        )
+        .task(id: searchText) {
+            if searchText.isEmpty {
+                debouncedSearchText = ""
+                return
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            debouncedSearchText = searchText
+        }
+    }
+}
+
+private struct ConnectionsStoreContentView: View {
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var commandClient: TunnelCommandClient
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
 
-    @Binding var searchText: String
+    @ObservedObject var connectionsStore: TunnelConnectionsStore
+    let debouncedSearchText: String
     @State private var filter: ConnectionStateFilter = .active
     @State private var sortMode: ConnectionSortMode = .newest
 
     private var displayedConnections: [ActiveConnectionItem] {
-        let filtered = commandClient.connections.filter { item in
+        let filtered = connectionsStore.connections.filter { item in
             let matchesState: Bool
             switch filter {
             case .active: matchesState = item.isActive
@@ -66,11 +104,11 @@ struct ConnectionsContentView: View {
             case .all: matchesState = true
             }
             guard matchesState else { return false }
-            if searchText.isEmpty { return true }
-            return item.displayHost.localizedCaseInsensitiveContains(searchText) ||
-                item.outbound.localizedCaseInsensitiveContains(searchText) ||
-                item.rule.localizedCaseInsensitiveContains(searchText) ||
-                item.protocolName.localizedCaseInsensitiveContains(searchText)
+            if debouncedSearchText.isEmpty { return true }
+            return item.displayHost.localizedCaseInsensitiveContains(debouncedSearchText) ||
+                item.outbound.localizedCaseInsensitiveContains(debouncedSearchText) ||
+                item.rule.localizedCaseInsensitiveContains(debouncedSearchText) ||
+                item.protocolName.localizedCaseInsensitiveContains(debouncedSearchText)
         }
         switch sortMode {
         case .newest:

@@ -170,29 +170,50 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         protoUseLoopback: Bool
     ) async throws {
         store.ensureDirectories()
-
-        if store.recordTunnelStartupAndCheckCrashLoop() {
-            let message = "XenZVPN paused automatic startup after repeated crashes (3 in 60s). Open XenZVPN to check diagnostics before reconnecting."
-            Self.logger.error("\(message, privacy: .public)")
-            postCrashLoopNotification(message: message)
-            throw makeError(message)
-        }
+        _ = store.migrateSecretsToKeychainIfNeeded()
 
         // Prefer explicit start options, then the latest persisted hot-reload config in App Group
         // (avoids stale NETunnelProviderProtocol configContent on On-Demand restarts).
-        let configContent: String
+        let primaryConfigContent: String
         let initialShouldPersistConfig: Bool
         if let provided = providedConfig, !provided.isEmpty {
-            configContent = provided
+            primaryConfigContent = provided
             initialShouldPersistConfig = true
         } else if let persisted = store.loadActiveConfig(), !persisted.isEmpty {
-            configContent = persisted
+            primaryConfigContent = persisted
             initialShouldPersistConfig = false
         } else if let fromProto = protoConfigContent, !fromProto.isEmpty {
-            configContent = fromProto
+            primaryConfigContent = fromProto
             initialShouldPersistConfig = true
         } else {
             throw makeError("Missing VPN configuration. Open XenZVPN and select a server node.")
+        }
+
+        let crashLoopMessage = "XenZVPN paused automatic startup after repeated crashes (3 in 60s). Open XenZVPN to check diagnostics before reconnecting."
+        var configContent = primaryConfigContent
+        var shouldPersistConfig = initialShouldPersistConfig
+        var isCrashLoopFallbackAttempt = false
+
+        if store.recordTunnelStartupAndCheckCrashLoop() {
+            let tripStamp = store.crashLoopTrippedAt?.timeIntervalSince1970
+            let alreadyAttempted = tripStamp != nil && loadLastCrashLoopFallbackTripStamp() == tripStamp
+            if !alreadyAttempted,
+               let lastGood = store.loadLastKnownGoodConfig(),
+               !lastGood.isEmpty,
+               lastGood != primaryConfigContent
+            {
+                if let tripStamp {
+                    saveLastCrashLoopFallbackTripStamp(tripStamp)
+                }
+                Self.logger.warning("Crash-loop breaker tripped; attempting one fallback start with last-known-good config.")
+                configContent = lastGood
+                shouldPersistConfig = false
+                isCrashLoopFallbackAttempt = true
+            } else {
+                Self.logger.error("\(crashLoopMessage, privacy: .public)")
+                postCrashLoopNotification(message: crashLoopMessage)
+                throw makeError(crashLoopMessage)
+            }
         }
 
         let useLoopback = store.usesLoopbackIPC || protoUseLoopback
@@ -248,6 +269,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 try engine.setup(setupOptions)
             } catch {
                 isServiceStopped = true
+                if isCrashLoopFallbackAttempt {
+                    Self.logger.error("\(crashLoopMessage, privacy: .public)")
+                    postCrashLoopNotification(message: crashLoopMessage)
+                    throw makeError(crashLoopMessage)
+                }
                 throw makeError("LibXray setup failed: \(error.localizedDescription)")
             }
             return generation
@@ -264,7 +290,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             }
 
             let settings = store.loadSettings()
-            let isFromPersistedOrProto = providedConfig == nil || providedConfig?.isEmpty == true
+            let isFromPersistedOrProto = isCrashLoopFallbackAttempt || providedConfig == nil || providedConfig?.isEmpty == true
             let primaryAdaptation = adaptConfigForIPv4Availability(
                 configContent,
                 settings: settings,
@@ -280,14 +306,23 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 try engine.checkConfig(primaryAdaptation.config)
                 selectedConfig = primaryAdaptation.config
                 baseSelectedConfig = primaryAdaptation.wasTransientAdaptation ? configContent : primaryAdaptation.config
-                if primaryAdaptation.wasTransientAdaptation {
-                    configToPersist = initialShouldPersistConfig ? configContent : nil
+                if isCrashLoopFallbackAttempt {
+                    configToPersist = nil
+                } else if primaryAdaptation.wasTransientAdaptation {
+                    configToPersist = shouldPersistConfig ? configContent : nil
                 } else {
-                    configToPersist = (initialShouldPersistConfig || primaryAdaptation.wasRegenerated)
+                    configToPersist = (shouldPersistConfig || primaryAdaptation.wasRegenerated)
                         ? primaryAdaptation.config
                         : nil
                 }
             } catch {
+                if isCrashLoopFallbackAttempt {
+                    isServiceStopped = true
+                    iface.reset()
+                    Self.logger.error("\(crashLoopMessage, privacy: .public)")
+                    postCrashLoopNotification(message: crashLoopMessage)
+                    throw makeError(crashLoopMessage)
+                }
                 if let fallbackProto = protoConfigContent,
                    !fallbackProto.isEmpty,
                    fallbackProto != configContent
@@ -322,6 +357,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             } catch {
                 isServiceStopped = true
                 iface.reset()
+                if isCrashLoopFallbackAttempt {
+                    Self.logger.error("\(crashLoopMessage, privacy: .public)")
+                    postCrashLoopNotification(message: crashLoopMessage)
+                    throw makeError(crashLoopMessage)
+                }
                 throw makeError("Failed to start Xray IPC server: \(error.localizedDescription)")
             }
             state.withLock { $0.ipcStarted = true }
@@ -345,6 +385,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     state.activeTunFD = -1
                 }
                 iface.reset()
+                if isCrashLoopFallbackAttempt {
+                    Self.logger.error("\(crashLoopMessage, privacy: .public)")
+                    postCrashLoopNotification(message: crashLoopMessage)
+                    throw makeError(crashLoopMessage)
+                }
                 throw makeError("Failed to configure tunnel network settings: \(error.localizedDescription)")
             }
 
@@ -370,12 +415,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     state.activeNetworkHasIPv4 = true
                 }
                 iface.reset()
+                if isCrashLoopFallbackAttempt {
+                    Self.logger.error("\(crashLoopMessage, privacy: .public)")
+                    postCrashLoopNotification(message: crashLoopMessage)
+                    throw makeError(crashLoopMessage)
+                }
                 throw makeError("Failed to start Xray-core service: \(error.localizedDescription)")
             }
 
             if let configToPersist {
                 try? store.saveActiveConfig(configToPersist)
             }
+            // Record last-known-good config ONLY after engine.start(...) succeeds.
+            store.saveLastKnownGoodConfig(baseSelectedConfig)
 
             state.withLock { state in
                 state.activeConfigContent = baseSelectedConfig
@@ -392,6 +444,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             iface.startNetworkPathMonitor()
             installMemoryMonitors(generation: sessionGeneration)
             let ipv6Summary = desired.enableIPv6 ? "on" : ((desired.blockIPv6Leaks && desired.networkHasIPv4) ? "sinkhole" : "off")
+            if isCrashLoopFallbackAttempt {
+                writeMessage("(XenZVPN) Recovered from crash loop using last-known-good configuration", level: 3)
+            }
             writeMessage(
                 "(XenZVPN) Tunnel started with Xray-core \(engine.version()) (\(engine.goVersion())) [Profile: \(memoryProfile.name)/\(memoryProfile.xrayMemoryLimitMB)MB, MTU: \(desired.mtu), IPv6: \(ipv6Summary), IPv4: \(desired.networkHasIPv4 ? "yes" : "no"), APNs bypass: \(desired.bypassAPNs ? "on" : "off"), IPC: \(useLoopback ? "TCP" : "Unix")]"
             )
@@ -1169,6 +1224,26 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 Self.logger.debug("Crash-loop notification skipped: \(error.localizedDescription, privacy: .public)")
             }
         }
+    }
+
+    private var crashLoopFallbackTripURL: URL {
+        store.baseDirectory.appendingPathComponent("crash_loop_fallback_trip.txt")
+    }
+
+    private func loadLastCrashLoopFallbackTripStamp() -> TimeInterval? {
+        guard let data = try? Data(contentsOf: crashLoopFallbackTripURL),
+              let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let value = TimeInterval(text)
+        else {
+            return nil
+        }
+        return value
+    }
+
+    private func saveLastCrashLoopFallbackTripStamp(_ stamp: TimeInterval) {
+        let text = String(stamp)
+        guard let data = text.data(using: .utf8) else { return }
+        try? data.write(to: crashLoopFallbackTripURL, options: .atomic)
     }
 
     // MARK: - Config Parsing & Helpers

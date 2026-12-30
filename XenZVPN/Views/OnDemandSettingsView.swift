@@ -2,6 +2,11 @@ import NetworkExtension
 import SwiftUI
 import XenZCore
 
+private enum PendingOnDemandConsentAction {
+    case enableKillSwitch
+    case enableOnDemand
+}
+
 struct OnDemandSettingsView: View {
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
@@ -10,6 +15,12 @@ struct OnDemandSettingsView: View {
     @State private var newSSID = ""
     @State private var isReadingSSID = false
     @State private var showVPNPrivacyConsent = false
+    @State private var pendingConsentAction: PendingOnDemandConsentAction?
+    @FocusState private var isSSIDFieldFocused: Bool
+
+    private var needsPrivacyConsent: Bool {
+        !vpnManager.hasInstalledProfile && !subscriptionService.settings.hasAcceptedVPNPrivacyConsent
+    }
 
     var body: some View {
         Form {
@@ -17,6 +28,11 @@ struct OnDemandSettingsView: View {
                 Toggle("Kill Switch (includeAllNetworks)", isOn: Binding(
                     get: { subscriptionService.settings.killSwitchEnabled },
                     set: { value in
+                        if value && needsPrivacyConsent {
+                            pendingConsentAction = .enableKillSwitch
+                            showVPNPrivacyConsent = true
+                            return
+                        }
                         subscriptionService.updateSettings { $0.killSwitchEnabled = value }
                         applyOnDemand()
                     }
@@ -39,6 +55,11 @@ struct OnDemandSettingsView: View {
                 Toggle("Connect On Demand", isOn: Binding(
                     get: { subscriptionService.settings.onDemandEnabled },
                     set: { value in
+                        if value && needsPrivacyConsent {
+                            pendingConsentAction = .enableOnDemand
+                            showVPNPrivacyConsent = true
+                            return
+                        }
                         subscriptionService.updateSettings { $0.onDemandEnabled = value }
                         applyOnDemand()
                     }
@@ -80,6 +101,11 @@ struct OnDemandSettingsView: View {
                         TextField("Wi-Fi Network Name (SSID)", text: $newSSID)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .focused($isSSIDFieldFocused)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                addSSID(newSSID)
+                            }
                         Button("Add") {
                             addSSID(newSSID)
                         }
@@ -88,6 +114,7 @@ struct OnDemandSettingsView: View {
                     }
 
                     Button {
+                        isSSIDFieldFocused = false
                         addCurrentWiFi()
                     } label: {
                         HStack {
@@ -127,9 +154,26 @@ struct OnDemandSettingsView: View {
         .background(XenZTheme.background)
         .navigationTitle("Kill Switch & On-Demand")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showVPNPrivacyConsent) {
+        .onDisappear {
+            isSSIDFieldFocused = false
+        }
+        .sheet(isPresented: $showVPNPrivacyConsent, onDismiss: {
+            pendingConsentAction = nil
+        }) {
             VPNPrivacyConsentSheet {
-                subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
+                let pending = pendingConsentAction
+                pendingConsentAction = nil
+                subscriptionService.updateSettings { s in
+                    s.hasAcceptedVPNPrivacyConsent = true
+                    switch pending {
+                    case .enableKillSwitch:
+                        s.killSwitchEnabled = true
+                    case .enableOnDemand:
+                        s.onDemandEnabled = true
+                    case nil:
+                        break
+                    }
+                }
                 Task {
                     _ = await vpnManager.updateOnDemand(settings: subscriptionService.settings)
                 }
@@ -138,7 +182,7 @@ struct OnDemandSettingsView: View {
     }
 
     private func applyOnDemand() {
-        if !vpnManager.hasInstalledProfile && !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
+        if needsPrivacyConsent {
             showVPNPrivacyConsent = true
             return
         }
@@ -148,6 +192,7 @@ struct OnDemandSettingsView: View {
     }
 
     private func addSSID(_ raw: String) {
+        isSSIDFieldFocused = false
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if !subscriptionService.settings.trustedWiFiSSIDs.contains(trimmed) {

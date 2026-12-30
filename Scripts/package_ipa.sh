@@ -143,7 +143,7 @@ echo "${APP_ENT_DUMP}" | grep -q "packet-tunnel-provider"
 echo "${APP_ENT_DUMP}" | grep -q "com.apple.developer.networking.wifi-info"
 echo "${APP_ENT_DUMP}" | grep -q "group.${RESOLVED_BUNDLE_ID}"
 echo "${EXT_ENT_DUMP}" | grep -q "packet-tunnel-provider"
-echo "${EXT_ENT_DUMP}" | grep -q "com.apple.developer.networking.wifi-info"
+! echo "${EXT_ENT_DUMP}" | grep -q "com.apple.developer.networking.wifi-info"
 echo "${EXT_ENT_DUMP}" | grep -q "group.${RESOLVED_BUNDLE_ID}"
 echo "${WIDGET_ENT_DUMP}" | grep -q "packet-tunnel-provider"
 echo "${WIDGET_ENT_DUMP}" | grep -q "group.${RESOLVED_BUNDLE_ID}"
@@ -170,13 +170,26 @@ for std_ent in \
   "XenZVPNTunnel/XenZVPNTunnel.entitlements" \
   "XenZVPNWidget/XenZVPNWidget.entitlements" \
   "XenZVPNShare/XenZVPNShare.entitlements"; do
-  if [[ -f "${std_ent}" ]]; then
-    ! grep -q "com.apple.private\." "${std_ent}"
-    ! grep -q "platform-application" "${std_ent}"
-    ! grep -q "TEAMID\." "${std_ent}"
+  if [[ ! -f "${std_ent}" ]]; then
+    echo "ERROR: Missing entitlement plist ${std_ent}" >&2
+    exit 1
   fi
+  ! grep -q "com.apple.private\." "${std_ent}"
+  ! grep -q "platform-application" "${std_ent}"
+  ! grep -q "TEAMID\." "${std_ent}"
 done
-echo "==> Verified App Store & standard entitlements contain zero private/platform/TEAMID keys"
+
+# Positive assertions for App Store main app entitlements
+APPSTORE_ENT="XenZVPN/XenZVPN-AppStore.entitlements"
+grep -q "com.apple.developer.ubiquity-kvstore-identifier" "${APPSTORE_ENT}"
+grep -q "packet-tunnel-provider" "${APPSTORE_ENT}"
+grep -q "keychain-access-groups" "${APPSTORE_ENT}"
+grep -q "com.apple.security.application-groups" "${APPSTORE_ENT}"
+
+# Negative assertions ensuring unused wifi-info is absent from tunnel entitlements
+! grep -q "com.apple.developer.networking.wifi-info" "XenZVPNTunnel/XenZVPNTunnel.entitlements"
+! grep -q "com.apple.developer.networking.wifi-info" "Scripts/entitlements-trollstore-tunnel.plist"
+echo "==> Verified App Store & standard entitlements (positive keys, zero private/platform/TEAMID keys, no tunnel wifi-info)"
 
 echo "==> SUCCESS: Created ${IPA_PATH}"
 cat "${IPA_PATH}.sha256"

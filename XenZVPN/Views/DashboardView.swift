@@ -5,6 +5,21 @@ import SwiftUI
 import UIKit
 import XenZCore
 
+private enum DashboardSheet: String, Identifiable {
+    case nodePicker
+    case proSheet
+    case diagnostics
+    case quickSetup
+    case connections
+    case networkTools
+    case routingRules
+    case trafficAnalytics
+    case dnsInspector
+    case vpnPrivacyConsent
+
+    var id: String { rawValue }
+}
+
 struct DashboardView: View {
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
@@ -12,16 +27,8 @@ struct DashboardView: View {
     @EnvironmentObject private var commandClient: TunnelCommandClient
     @EnvironmentObject private var storeKitManager: StoreKitManager
 
-    @State private var showNodePicker = false
-    @State private var showProSheet = false
-    @State private var showDiagnostics = false
-    @State private var showQuickSetup = false
-    @State private var showConnections = false
-    @State private var showNetworkTools = false
-    @State private var showRoutingRules = false
-    @State private var showTrafficAnalytics = false
-    @State private var showDNSInspector = false
-    @State private var showVPNPrivacyConsent = false
+    @State private var activeSheet: DashboardSheet?
+    @State private var isClearingCrashLoop = false
     @State private var pulseExpanded = false
     @State private var spinDegrees: Double = 0
 
@@ -48,7 +55,11 @@ struct DashboardView: View {
                     powerButton
                     uptimeAndStatusText
 
-                    if vpnManager.captivePortalDetected || vpnManager.captivePauseRemainingSeconds > 0 {
+                    if vpnManager.isCrashLoopTripped {
+                        crashLoopBanner
+                    }
+
+                    if vpnManager.captivePortalDetected || vpnManager.captivePauseEndDate != nil {
                         captivePortalBanner
                     }
 
@@ -100,7 +111,7 @@ struct DashboardView: View {
                         telemetryStore: commandClient.telemetryStore,
                         isPowerSaving: vpnManager.isPowerSavingActive
                     ) {
-                        showConnections = true
+                        activeSheet = .connections
                     }
 
                     if let sub = subscriptionService.activeSubscription, let userInfo = sub.userInfo {
@@ -144,7 +155,7 @@ struct DashboardView: View {
                 }
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {
-                        showDiagnostics = true
+                        activeSheet = .diagnostics
                     } label: {
                         Image(systemName: "stethoscope")
                             .foregroundStyle(accent)
@@ -155,7 +166,7 @@ struct DashboardView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     if storeKitManager.isPro {
                         Button {
-                            showProSheet = true
+                            activeSheet = .proSheet
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "crown.fill")
@@ -172,72 +183,67 @@ struct DashboardView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showNodePicker) {
-                QuickNodePickerSheet()
-            }
-            .sheet(isPresented: $showProSheet) {
-                PaywallView()
-            }
-            .sheet(isPresented: $showDiagnostics) {
-                DiagnosticsView()
-            }
-            .sheet(isPresented: $showQuickSetup) {
-                QuickSetupSheet()
-            }
-            .sheet(isPresented: $showConnections) {
-                ConnectionsView()
-            }
-            .sheet(isPresented: $showNetworkTools) {
-                NetworkToolsView()
-            }
-            .sheet(isPresented: $showRoutingRules) {
-                NavigationStack {
-                    RoutingRulesView()
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("Close") { showRoutingRules = false }
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .nodePicker:
+                    QuickNodePickerSheet()
+                case .proSheet:
+                    PaywallView()
+                case .diagnostics:
+                    DiagnosticsView()
+                case .quickSetup:
+                    QuickSetupSheet()
+                case .connections:
+                    ConnectionsView()
+                case .networkTools:
+                    NetworkToolsView()
+                case .routingRules:
+                    NavigationStack {
+                        RoutingRulesView()
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Close") { activeSheet = nil }
+                                }
                             }
-                        }
-                }
-            }
-            .sheet(isPresented: $showTrafficAnalytics) {
-                NavigationStack {
-                    TrafficAnalyticsView()
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("Close") { showTrafficAnalytics = false }
+                    }
+                case .trafficAnalytics:
+                    NavigationStack {
+                        TrafficAnalyticsView()
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Close") { activeSheet = nil }
+                                }
                             }
-                        }
-                }
-            }
-            .sheet(isPresented: $showDNSInspector) {
-                NavigationStack {
-                    DNSInspectorView()
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("Close") { showDNSInspector = false }
+                    }
+                case .dnsInspector:
+                    NavigationStack {
+                        DNSInspectorView()
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Close") { activeSheet = nil }
+                                }
                             }
-                        }
-                }
-            }
-            .sheet(isPresented: $showVPNPrivacyConsent) {
-                VPNPrivacyConsentSheet {
-                    subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
-                    Task {
-                        await vpnManager.connect(
-                            nodes: subscriptionService.activeNodesForConfig,
-                            activeNodeID: subscriptionService.activeNodeID,
-                            activeSubscription: subscriptionService.activeSubscription,
-                            settings: subscriptionService.settings
-                        )
-                        if vpnManager.lastError != nil {
-                            HapticsManager.error()
+                    }
+                case .vpnPrivacyConsent:
+                    VPNPrivacyConsentSheet {
+                        subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
+                        Task {
+                            await vpnManager.connect(
+                                nodes: subscriptionService.activeNodesForConfig,
+                                activeNodeID: subscriptionService.activeNodeID,
+                                activeSubscription: subscriptionService.activeSubscription,
+                                settings: subscriptionService.settings
+                            )
+                            if vpnManager.lastError != nil {
+                                HapticsManager.error()
+                            }
                         }
                     }
                 }
             }
             .onAppear {
                 updateAnimations(for: vpnManager.status)
+                consumePrivacyConsentRequestIfNeeded()
             }
             .onChange(of: vpnManager.status) { newStatus in
                 updateAnimations(for: newStatus)
@@ -245,7 +251,16 @@ struct DashboardView: View {
             .onChange(of: vpnManager.isPowerSavingActive) { _ in
                 updateAnimations(for: vpnManager.status)
             }
+            .onChange(of: vpnManager.shouldPresentPrivacyConsent) { _ in
+                consumePrivacyConsentRequestIfNeeded()
+            }
         }
+    }
+
+    private func consumePrivacyConsentRequestIfNeeded() {
+        guard vpnManager.shouldPresentPrivacyConsent else { return }
+        vpnManager.shouldPresentPrivacyConsent = false
+        activeSheet = .vpnPrivacyConsent
     }
 
     private func updateAnimations(for status: NEVPNStatus) {
@@ -428,21 +443,71 @@ struct DashboardView: View {
         }
     }
 
+    private var crashLoopBanner: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.title3)
+                    .foregroundStyle(XenZTheme.rose)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Automatic Reconnect Paused")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Text("The VPN tunnel exited repeatedly and crash-loop protection tripped. Reset protection and disable On-Demand to recover safely.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            HStack {
+                Button {
+                    guard !isClearingCrashLoop else { return }
+                    isClearingCrashLoop = true
+                    HapticsManager.selection()
+                    Task {
+                        defer { isClearingCrashLoop = false }
+                        await vpnManager.clearCrashLoopAndDisableOnDemand()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isClearingCrashLoop {
+                            ProgressView()
+                                .tint(XenZTheme.onAccent)
+                        } else {
+                            Image(systemName: "arrow.counterclockwise.circle.fill")
+                        }
+                        Text("Reset & Disable On-Demand")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(XenZTheme.onAccent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(XenZTheme.rose, in: Capsule())
+                }
+                .disabled(isClearingCrashLoop)
+                Spacer()
+            }
+        }
+        .padding(12)
+        .background(XenZTheme.rose.opacity(0.14), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(XenZTheme.rose.opacity(0.45), lineWidth: 1))
+        .accessibilityElement(children: .contain)
+    }
+
     private var captivePortalBanner: some View {
-        let isPaused = vpnManager.captivePauseRemainingSeconds > 0
+        let pauseEndDate = vpnManager.captivePauseEndDate
+        let isPaused = pauseEndDate != nil
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "wifi.exclamationmark")
                     .font(.title3)
                     .foregroundStyle(XenZTheme.amber)
                 VStack(alignment: .leading, spacing: 3) {
-                    if isPaused {
+                    if let pauseEndDate {
                         Text("VPN Paused for Wi-Fi Login")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(XenZTheme.textPrimary)
-                        Text("Auto-reconnecting in \(formatCountdown(vpnManager.captivePauseRemainingSeconds))")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        CaptivePauseCountdownView(endDate: pauseEndDate)
                     } else {
                         Text("Wi-Fi login required — Pause VPN for 2 min")
                             .font(.subheadline.weight(.semibold))
@@ -526,7 +591,7 @@ struct DashboardView: View {
             }
             HStack {
                 Button {
-                    showDiagnostics = true
+                    activeSheet = .diagnostics
                 } label: {
                     Label("Open Diagnostics", systemImage: "stethoscope")
                         .font(.caption.weight(.semibold))
@@ -553,7 +618,7 @@ struct DashboardView: View {
                     color: accent,
                     accessibilityHint: String(localized: "Run DNS leak, streaming unlock, MTU, and speed tests.")
                 ) {
-                    showNetworkTools = true
+                    activeSheet = .networkTools
                 }
                 quickToolButton(
                     title: String(localized: "Rules"),
@@ -561,7 +626,7 @@ struct DashboardView: View {
                     color: XenZTheme.emerald,
                     accessibilityHint: String(localized: "Manage smart routing, service groups, and custom rules.")
                 ) {
-                    showRoutingRules = true
+                    activeSheet = .routingRules
                 }
                 quickToolButton(
                     title: isGaming ? String(localized: "Gaming ON") : String(localized: "Gaming"),
@@ -578,7 +643,7 @@ struct DashboardView: View {
                     color: accent,
                     accessibilityHint: String(localized: "View 7-day and 30-day VPN traffic analytics.")
                 ) {
-                    showTrafficAnalytics = true
+                    activeSheet = .trafficAnalytics
                 }
                 quickToolButton(
                     title: String(localized: "DNS"),
@@ -586,7 +651,7 @@ struct DashboardView: View {
                     color: XenZTheme.amber,
                     accessibilityHint: String(localized: "Inspect live DNS queries and FakeDNS mappings.")
                 ) {
-                    showDNSInspector = true
+                    activeSheet = .dnsInspector
                 }
                 quickToolButton(
                     title: subscriptionService.settings.routingMode.displayName,
@@ -596,8 +661,11 @@ struct DashboardView: View {
                 ) {
                     cycleRoutingMode()
                 }
-                QuickConnsToolButton(commandClient: commandClient, telemetryStore: commandClient.telemetryStore) {
-                    showConnections = true
+                QuickConnsToolButton(
+                    connectionsStore: commandClient.connectionsStore,
+                    telemetryStore: commandClient.telemetryStore
+                ) {
+                    activeSheet = .connections
                 }
                 quickToolButton(
                     title: vpnManager.isBusy ? String(localized: "Restarting…") : String(localized: "Restart"),
@@ -850,7 +918,7 @@ struct DashboardView: View {
             Spacer()
 
             Button {
-                showNetworkTools = true
+                activeSheet = .networkTools
             } label: {
                 Image(systemName: qualityGaugeSymbolName)
                     .font(.subheadline.weight(.semibold))
@@ -905,9 +973,9 @@ struct DashboardView: View {
     private var activeServerCard: some View {
         Button {
             if subscriptionService.activeNodesForConfig.isEmpty {
-                showQuickSetup = true
+                activeSheet = .quickSetup
             } else {
-                showNodePicker = true
+                activeSheet = .nodePicker
             }
         } label: {
             HStack(spacing: 14) {
@@ -1086,12 +1154,12 @@ struct DashboardView: View {
 
         if subscriptionService.activeNodesForConfig.isEmpty {
             HapticsManager.warning()
-            showQuickSetup = true
+            activeSheet = .quickSetup
             return
         }
 
         if !vpnManager.hasInstalledProfile && !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
-            showVPNPrivacyConsent = true
+            activeSheet = .vpnPrivacyConsent
             return
         }
 
@@ -1115,13 +1183,6 @@ struct DashboardView: View {
         let m = (elapsed % 3600) / 60
         let s = elapsed % 60
         return String(format: "%02d:%02d:%02d", h, m, s)
-    }
-
-    private func formatCountdown(_ seconds: Int) -> String {
-        let clamped = max(0, seconds)
-        let m = clamped / 60
-        let s = clamped % 60
-        return String(format: "%d:%02d", m, s)
     }
 
     private func latencyColor(_ ms: Int) -> Color {
@@ -1495,8 +1556,23 @@ struct LiveTelemetryCardView: View {
     }
 }
 
+private struct CaptivePauseCountdownView: View {
+    let endDate: Date
+
+    var body: some View {
+        let now = Date()
+        HStack(spacing: 3) {
+            Text("Auto-reconnecting in")
+            Text(timerInterval: now...max(now, endDate), countsDown: true, showsHours: false)
+                .monospacedDigit()
+        }
+        .font(.caption.monospacedDigit())
+        .foregroundStyle(.secondary)
+    }
+}
+
 private struct QuickConnsToolButton: View {
-    @ObservedObject var commandClient: TunnelCommandClient
+    @ObservedObject var connectionsStore: TunnelConnectionsStore
     @ObservedObject var telemetryStore: TunnelTelemetryStore
     let action: () -> Void
 
@@ -1507,8 +1583,8 @@ private struct QuickConnsToolButton: View {
                 Image(systemName: "network")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(XenZTheme.violet)
-                Text("Conns (\(commandClient.displayedConnectionCount))")
-                    .font(.caption.weight(.semibold))
+                Text("Conns (\(connectionsStore.displayedConnectionCount))")
+                    .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(XenZTheme.textPrimary)
             }
             .padding(.horizontal, 12)
@@ -1518,7 +1594,7 @@ private struct QuickConnsToolButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(String(localized: "Connections"))
-        .accessibilityValue("\(commandClient.displayedConnectionCount)")
+        .accessibilityValue("\(connectionsStore.displayedConnectionCount)")
         .accessibilityHint(String(localized: "Double tap to inspect and manage live connections."))
     }
 }
@@ -1567,12 +1643,14 @@ private struct QuickSetupSheet: View {
                 .listRowBackground(XenZTheme.card)
 
                 Section("Other Options") {
-                    Button {
-                        pasteClipboard()
-                    } label: {
-                        Label("Import from Clipboard", systemImage: "doc.on.clipboard")
-                            .foregroundStyle(XenZTheme.textPrimary)
+                    PasteButton(payloadType: String.self) { strings in
+                        let text = strings.first ?? ""
+                        Task { @MainActor in
+                            importPastedText(text)
+                        }
                     }
+                    .labelStyle(.titleAndIcon)
+                    .tint(accent)
                     .disabled(isLoading)
                     Text("Supports subscription URLs, Xray JSON, Happ, V2Box, AJK, Shadowrocket, Hiddify, WARP, and direct node URIs. Open Subscriptions to scan a QR code, pick a QR photo, or generate Cloudflare WARP.")
                         .font(.caption)
@@ -1631,9 +1709,10 @@ private struct QuickSetupSheet: View {
     }
 
     @MainActor
-    private func pasteClipboard() {
-        guard let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
-            errorMessage = "Clipboard is empty."
+    private func importPastedText(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            errorMessage = String(localized: "Clipboard is empty.")
             return
         }
         isURLFieldFocused = false
@@ -1900,7 +1979,8 @@ private struct QuickNodePickerSheet: View {
     }
 
     private func quickNodeRow(node: VPNNode, liveMs: Int?, subtitlePrefix: String?) -> some View {
-        Button {
+        let isQuarantined = vpnManager.quarantinedNodeIDs.contains(node.id)
+        return Button {
             HapticsManager.nodeSwitched()
             subscriptionService.selectNode(node)
             switchIfConnected(targetNode: node)
@@ -1918,6 +1998,14 @@ private struct QuickNodePickerSheet: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(node.isXraySupported ? XenZTheme.textPrimary : .secondary)
                             .lineLimit(1)
+                        if isQuarantined {
+                            Text("Quarantined")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(XenZTheme.onAccent)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(XenZTheme.rose, in: Capsule())
+                        }
                         if !node.isXraySupported {
                             Text("UNSUPPORTED")
                                 .font(.system(size: 8, weight: .bold))
@@ -1971,6 +2059,35 @@ private struct QuickNodePickerSheet: View {
                 Label(node.isFavorite ? "Unfavorite" : "Favorite", systemImage: node.isFavorite ? "star.slash" : "star.fill")
             }
             .tint(XenZTheme.amber)
+        }
+        .swipeActions(edge: .trailing) {
+            if isQuarantined {
+                Button {
+                    vpnManager.clearQuarantine(for: node.id)
+                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                    subscriptionService.showToast("Quarantine cleared for \(node.displayName)")
+                } label: {
+                    Label("Clear Quarantine", systemImage: "arrow.uturn.backward.circle")
+                }
+                .tint(XenZTheme.emerald)
+            }
+        }
+        .contextMenu {
+            if isQuarantined {
+                Button {
+                    vpnManager.clearQuarantine(for: node.id)
+                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                    subscriptionService.showToast("Quarantine cleared for \(node.displayName)")
+                } label: {
+                    Label("Clear Quarantine", systemImage: "arrow.uturn.backward.circle")
+                }
+            }
+            Button {
+                HapticsManager.selection()
+                subscriptionService.toggleFavorite(nodeID: node.id)
+            } label: {
+                Label(node.isFavorite ? "Unfavorite" : "Favorite", systemImage: node.isFavorite ? "star.slash" : "star.fill")
+            }
         }
     }
 

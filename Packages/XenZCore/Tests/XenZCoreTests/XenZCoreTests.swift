@@ -3029,4 +3029,182 @@ final class XenZCoreTests: XCTestCase {
         let nonWARP = VPNNode(name: "Edge", protocol: .wireguard, server: "162.159.199.1", port: 2408, privateKey: "priv", publicKey: "pub")
         XCTAssertNotEqual(NodeCountryResolver.resolve(for: nonWARP), NodeCountryResolver.warpGroup)
     }
+
+    func testLayer5SafetyBreakersAllowlistDNSSplitAndSelectiveWARPPrecedence() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("xenz-l5-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = SharedContainerStore(overrideBaseDirectory: tempDir)
+
+        // (a) Non-poisoning crash-loop circuit breaker
+        let t0 = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        XCTAssertNil(store.crashLoopTrippedAt)
+        XCTAssertFalse(store.isCrashLoopTripped)
+        XCTAssertFalse(store.recordTunnelStartupAndCheckCrashLoop(now: t0, windowSeconds: 60, maxCrashes: 3))
+        XCTAssertFalse(store.recordTunnelStartupAndCheckCrashLoop(now: t0.addingTimeInterval(1), windowSeconds: 60, maxCrashes: 3))
+        let tripTime = t0.addingTimeInterval(2)
+        XCTAssertTrue(store.recordTunnelStartupAndCheckCrashLoop(now: tripTime, windowSeconds: 60, maxCrashes: 3))
+        XCTAssertTrue(store.isCrashLoopTripped)
+        XCTAssertEqual(store.crashLoopTrippedAt, tripTime)
+
+        struct StartupHistoryDTO: Decodable {
+            let uncleanStartTimestamps: [Date]
+            let cooldownUntil: Date?
+            let crashLoopTrippedAt: Date?
+        }
+        let historyDecoder = JSONDecoder()
+        historyDecoder.dateDecodingStrategy = .iso8601
+        let trippedDTO = try historyDecoder.decode(StartupHistoryDTO.self, from: Data(contentsOf: store.tunnelStartupHistoryURL))
+        let expectedCooldown = tripTime.addingTimeInterval(60)
+        XCTAssertEqual(trippedDTO.cooldownUntil, expectedCooldown)
+        XCTAssertEqual(trippedDTO.crashLoopTrippedAt, tripTime)
+        XCTAssertTrue(trippedDTO.uncleanStartTimestamps.isEmpty)
+
+        // Blocked retry at tripTime + 20s must NOT extend cooldownUntil or append timestamps.
+        XCTAssertTrue(store.recordTunnelStartupAndCheckCrashLoop(now: tripTime.addingTimeInterval(20), windowSeconds: 60, maxCrashes: 3))
+        let afterRetryDTO = try historyDecoder.decode(StartupHistoryDTO.self, from: Data(contentsOf: store.tunnelStartupHistoryURL))
+        XCTAssertEqual(afterRetryDTO.cooldownUntil, expectedCooldown)
+        XCTAssertEqual(afterRetryDTO.crashLoopTrippedAt, tripTime)
+        XCTAssertTrue(afterRetryDTO.uncleanStartTimestamps.isEmpty)
+        // Retry at tripTime + 59s is still locked out; after tripTime + 61s the cooldown clears.
+        XCTAssertTrue(store.recordTunnelStartupAndCheckCrashLoop(now: tripTime.addingTimeInterval(59), windowSeconds: 60, maxCrashes: 3))
+        XCTAssertFalse(store.recordTunnelStartupAndCheckCrashLoop(now: tripTime.addingTimeInterval(61), windowSeconds: 60, maxCrashes: 3))
+        XCTAssertNil(store.crashLoopTrippedAt)
+        XCTAssertFalse(store.isCrashLoopTripped)
+
+        // clearCrashLoopState() clears an active trip immediately.
+        let t2 = tripTime.addingTimeInterval(100)
+        XCTAssertFalse(store.recordTunnelStartupAndCheckCrashLoop(now: t2, windowSeconds: 60, maxCrashes: 3))
+        XCTAssertFalse(store.recordTunnelStartupAndCheckCrashLoop(now: t2.addingTimeInterval(1), windowSeconds: 60, maxCrashes: 3))
+        XCTAssertTrue(store.recordTunnelStartupAndCheckCrashLoop(now: t2.addingTimeInterval(2), windowSeconds: 60, maxCrashes: 3))
+        XCTAssertTrue(store.isCrashLoopTripped)
+        store.clearCrashLoopState()
+        XCTAssertNil(store.crashLoopTrippedAt)
+        XCTAssertFalse(store.isCrashLoopTripped)
+        XCTAssertFalse(store.recordTunnelStartupAndCheckCrashLoop(now: t2.addingTimeInterval(5), windowSeconds: 60, maxCrashes: 3))
+
+        // (b) saveLastKnownGoodConfig / loadLastKnownGoodConfig (atomic, encrypted at rest, ignores blank writes)
+        XCTAssertNil(store.loadLastKnownGoodConfig())
+        let goodConfig = #"{"log":{"loglevel":"warning"},"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
+        store.saveLastKnownGoodConfig(goodConfig)
+        XCTAssertEqual(store.loadLastKnownGoodConfig(), goodConfig)
+        let rawGoodOnDisk = try String(contentsOf: store.lastKnownGoodConfigURL, encoding: .utf8)
+        XCTAssertTrue(rawGoodOnDisk.contains("xenz_enc_v1"))
+        store.saveLastKnownGoodConfig("   \n  ")
+        XCTAssertEqual(store.loadLastKnownGoodConfig(), goodConfig)
+
+        // LAN sharing password is stripped from settings.json and lazily migrated on loadSettings().
+        var lanSettings = VPNSettings()
+        lanSettings.lanSharingPassword = "super-secret-lan-pass"
+        try store.saveSettings(lanSettings)
+        let rawSettingsAfterSave = try String(contentsOf: store.settingsURL, encoding: .utf8)
+        XCTAssertFalse(rawSettingsAfterSave.contains("super-secret-lan-pass"))
+        XCTAssertEqual(store.loadSettings().lanSharingPassword, "super-secret-lan-pass")
+
+        lanSettings.lanSharingPassword = ""
+        try store.saveSettings(lanSettings)
+        XCTAssertEqual(store.loadSettings().lanSharingPassword, "")
+
+        let legacySettingsData = Data(#"{"lanSharingPassword":"legacy-lan-password"}"#.utf8)
+        try legacySettingsData.write(to: store.settingsURL)
+        XCTAssertEqual(store.loadSettings().lanSharingPassword, "legacy-lan-password")
+        let strippedLegacySettings = try String(contentsOf: store.settingsURL, encoding: .utf8)
+        XCTAssertFalse(strippedLegacySettings.contains("legacy-lan-password"))
+        XCTAssertEqual(store.loadSettings().lanSharingPassword, "legacy-lan-password")
+
+        lanSettings.lanSharingPassword = ""
+        try store.saveSettings(lanSettings)
+        XCTAssertEqual(store.loadSettings().lanSharingPassword, "")
+
+        // (c) Direct-routed allowlist domain DNS split (never proxied through dns-allowlist)
+        let primary = VPNNode(
+            name: "SG-Primary",
+            protocol: .vless,
+            server: "sg.example.com",
+            port: 443,
+            uuid: "11111111-1111-4111-8111-111111111111",
+            tls: VPNTLSConfig(enabled: true, serverName: "sg.example.com")
+        )
+        let warp = VPNNode(
+            name: "Cloudflare WARP",
+            protocol: .wireguard,
+            server: "162.159.192.1",
+            port: 2408,
+            privateKey: "privkey",
+            publicKey: "pubkey",
+            localAddresses: ["172.16.0.2/32"]
+        )
+
+        var splitSettings = VPNSettings()
+        splitSettings.routingMode = .rule
+        splitSettings.adBlockEnabled = true
+        splitSettings.regionalBypass = .kh
+        splitSettings.directDNS = "https://dns.alidns.com/dns-query"
+        splitSettings.adBlockAllowlist = ["doubleclick.net", "ababank.com", "mybank.local"]
+        splitSettings.customRules = [
+            CustomRoutingRule(matchType: .domainSuffix, value: "mybank.local", action: .direct),
+        ]
+
+        let splitJSON = try XrayConfigGenerator.generate(nodes: [primary, warp], activeNodeID: primary.id, settings: splitSettings)
+        let splitRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(splitJSON.utf8)) as? [String: Any])
+        let splitDNSServers = try XCTUnwrap((splitRoot["dns"] as? [String: Any])?["servers"] as? [[String: Any]])
+        let proxyAllowDNS = try XCTUnwrap(splitDNSServers.first(where: { $0["tag"] as? String == "dns-allowlist" }))
+        let directAllowDNS = try XCTUnwrap(splitDNSServers.first(where: { $0["tag"] as? String == "dns-allowlist-direct" }))
+        XCTAssertEqual(proxyAllowDNS["domains"] as? [String], ["domain:doubleclick.net"])
+        XCTAssertEqual(directAllowDNS["address"] as? String, XrayConfigGenerator.defaultDirectDoHAddress)
+        XCTAssertEqual(directAllowDNS["skipFallback"] as? Bool, true)
+        XCTAssertEqual(directAllowDNS["domains"] as? [String], ["domain:ababank.com", "domain:mybank.local"])
+        let bootstrapDNS = try XCTUnwrap(splitDNSServers.first(where: { $0["tag"] as? String == "dns-bootstrap" }))
+        let bootstrapDomains = try XCTUnwrap(bootstrapDNS["domains"] as? [String])
+        XCTAssertTrue(bootstrapDomains.contains("full:\(XrayConfigGenerator.defaultDirectDoHHost)"))
+
+        let splitRules = try XCTUnwrap((splitRoot["routing"] as? [String: Any])?["rules"] as? [[String: Any]])
+        let splitRemoteRule = try XCTUnwrap(splitRules.first(where: { $0["ruleTag"] as? String == "dns-remote-proxy" }))
+        let remoteInbounds = try XCTUnwrap(splitRemoteRule["inboundTag"] as? [String])
+        XCTAssertTrue(remoteInbounds.contains("dns-allowlist"))
+        XCTAssertFalse(remoteInbounds.contains("dns-allowlist-direct"))
+
+        // When all allowlisted domains are direct, dns-allowlist must be omitted from both DNS and dns-remote-proxy.
+        splitSettings.adBlockAllowlist = ["ababank.com"]
+        let directOnlyJSON = try XrayConfigGenerator.generate(nodes: [primary, warp], activeNodeID: primary.id, settings: splitSettings)
+        let directOnlyRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(directOnlyJSON.utf8)) as? [String: Any])
+        let directOnlyServers = try XCTUnwrap((directOnlyRoot["dns"] as? [String: Any])?["servers"] as? [[String: Any]])
+        XCTAssertNil(directOnlyServers.first(where: { $0["tag"] as? String == "dns-allowlist" }))
+        XCTAssertNotNil(directOnlyServers.first(where: { $0["tag"] as? String == "dns-allowlist-direct" }))
+        let directOnlyRules = try XCTUnwrap((directOnlyRoot["routing"] as? [String: Any])?["rules"] as? [[String: Any]])
+        let directOnlyRemote = try XCTUnwrap(directOnlyRules.first(where: { $0["ruleTag"] as? String == "dns-remote-proxy" }))
+        let directOnlyInbounds = try XCTUnwrap(directOnlyRemote["inboundTag"] as? [String])
+        XCTAssertFalse(directOnlyInbounds.contains("dns-allowlist"))
+        XCTAssertFalse(directOnlyInbounds.contains("dns-allowlist-direct"))
+
+        // (d) selective-warp appears strictly after custom-direct-* and block rules, and strictly before custom-proxy-* and service-ai-proxy.
+        var warpSettings = VPNSettings()
+        warpSettings.routingMode = .rule
+        warpSettings.adBlockEnabled = true
+        warpSettings.warpSelectiveMode = true
+        warpSettings.serviceRoutingOverrides = [ServiceRoutingGroup.ai.rawValue: .proxy]
+        warpSettings.customRules = [
+            CustomRoutingRule(matchType: .domainSuffix, value: "openai.com", action: .proxy),
+            CustomRoutingRule(matchType: .domainSuffix, value: "direct.example.com", action: .direct),
+            CustomRoutingRule(matchType: .domainSuffix, value: "blocked.example.com", action: .block),
+        ]
+
+        let warpJSON = try XrayConfigGenerator.generate(nodes: [primary, warp], activeNodeID: primary.id, settings: warpSettings)
+        let warpRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(warpJSON.utf8)) as? [String: Any])
+        let warpRules = try XCTUnwrap((warpRoot["routing"] as? [String: Any])?["rules"] as? [[String: Any]])
+        let warpIdxByTag = Dictionary(uniqueKeysWithValues: warpRules.enumerated().compactMap { i, r in
+            (r["ruleTag"] as? String).map { ($0, i) }
+        })
+        let selectiveIdx = try XCTUnwrap(warpIdxByTag["selective-warp"])
+        XCTAssertLessThan(try XCTUnwrap(warpIdxByTag["dns-hijack"]), selectiveIdx)
+        XCTAssertLessThan(try XCTUnwrap(warpIdxByTag["lan-bypass"]), selectiveIdx)
+        XCTAssertLessThan(try XCTUnwrap(warpIdxByTag["ntp-direct"]), selectiveIdx)
+        XCTAssertLessThan(try XCTUnwrap(warpIdxByTag["apple-ota-apns"]), selectiveIdx)
+        XCTAssertLessThan(try XCTUnwrap(warpIdxByTag["speedtest-allow"]), selectiveIdx)
+        XCTAssertLessThan(try XCTUnwrap(warpIdxByTag["custom-direct-1"]), selectiveIdx)
+        XCTAssertLessThan(try XCTUnwrap(warpIdxByTag["custom-block-2"]), selectiveIdx)
+        XCTAssertLessThan(try XCTUnwrap(warpIdxByTag["adblock"]), selectiveIdx)
+        XCTAssertLessThan(selectiveIdx, try XCTUnwrap(warpIdxByTag["custom-proxy-0"]))
+        XCTAssertLessThan(selectiveIdx, try XCTUnwrap(warpIdxByTag["service-ai-proxy"]))
+        XCTAssertLessThan(selectiveIdx, try XCTUnwrap(warpIdxByTag["block-ipv6-leak"]))
+    }
 }

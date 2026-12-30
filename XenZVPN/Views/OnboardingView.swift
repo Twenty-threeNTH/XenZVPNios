@@ -3,6 +3,14 @@ import SwiftUI
 import UIKit
 import XenZCore
 
+private enum OnboardingSheet: String, Identifiable {
+    case qrScanner
+    case vpnPrivacyConsentForInstall
+    case vpnPrivacyConsentForConnect
+
+    var id: String { rawValue }
+}
+
 struct OnboardingView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.xenZAccent) private var accent
@@ -13,12 +21,11 @@ struct OnboardingView: View {
     @State private var importLink = ""
     @State private var isWorkingStep1 = false
     @State private var step1Error: String?
-    @State private var showQRScanner = false
+    @State private var activeSheet: OnboardingSheet?
 
     @State private var isInstallingProfile = false
     @State private var profileStatusMessage: String?
     @State private var profileError: String?
-    @State private var showVPNPrivacyConsent = false
     @State private var pendingInsecureImport: (raw: String, source: ImportSource, url: String)?
     @FocusState private var isImportFieldFocused: Bool
 
@@ -84,15 +91,22 @@ struct OnboardingView: View {
                     .accessibilityLabel(String(localized: "Skip"))
                 }
             }
-            .sheet(isPresented: $showQRScanner) {
-                QRScannerSheet { code in
-                    importScannedCode(code)
-                }
-            }
-            .sheet(isPresented: $showVPNPrivacyConsent) {
-                VPNPrivacyConsentSheet {
-                    subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
-                    performInstallVPNProfile()
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .qrScanner:
+                    QRScannerSheet { code in
+                        importScannedCode(code)
+                    }
+                case .vpnPrivacyConsentForInstall:
+                    VPNPrivacyConsentSheet {
+                        subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
+                        performInstallVPNProfile()
+                    }
+                case .vpnPrivacyConsentForConnect:
+                    VPNPrivacyConsentSheet {
+                        subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
+                        performConnect()
+                    }
                 }
             }
             .alert(
@@ -240,17 +254,15 @@ struct OnboardingView: View {
                     }
                     .disabled(isWorkingStep1 || importLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                    Button {
-                        importFromClipboard()
-                    } label: {
-                        Label("Paste", systemImage: "doc.on.clipboard")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(XenZTheme.textPrimary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 11)
-                            .background(XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 12))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.cardBorder, lineWidth: 1))
+                    PasteButton(payloadType: String.self) { strings in
+                        let text = strings.first ?? ""
+                        Task { @MainActor in
+                            importPastedText(text)
+                        }
                     }
+                    .labelStyle(.titleAndIcon)
+                    .buttonBorderShape(.roundedRectangle)
+                    .tint(accent)
                     .disabled(isWorkingStep1)
                 }
             }
@@ -260,7 +272,8 @@ struct OnboardingView: View {
 
             HStack(spacing: 12) {
                 Button {
-                    showQRScanner = true
+                    isImportFieldFocused = false
+                    activeSheet = .qrScanner
                 } label: {
                     VStack(spacing: 8) {
                         Image(systemName: "qrcode.viewfinder")
@@ -280,6 +293,7 @@ struct OnboardingView: View {
                 .disabled(isWorkingStep1)
 
                 Button {
+                    isImportFieldFocused = false
                     setupFreeCloudflareWARP()
                 } label: {
                     VStack(spacing: 8) {
@@ -552,6 +566,7 @@ struct OnboardingView: View {
         HStack(spacing: 12) {
             if currentStep > 0 {
                 Button {
+                    isImportFieldFocused = false
                     withAnimation { currentStep -= 1 }
                 } label: {
                     Text("Back")
@@ -565,6 +580,7 @@ struct OnboardingView: View {
             }
 
             Button {
+                isImportFieldFocused = false
                 if currentStep < 2 {
                     withAnimation { currentStep += 1 }
                 } else {
@@ -595,8 +611,9 @@ struct OnboardingView: View {
         performOnboardingImport(trimmed, source: .manualURL, allowInsecureHTTP: false)
     }
 
-    private func importFromClipboard() {
-        guard let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+    private func importPastedText(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
             step1Error = String(localized: "Clipboard is empty.")
             return
         }
@@ -661,7 +678,7 @@ struct OnboardingView: View {
     private func installVPNProfile() {
         guard !isInstallingProfile else { return }
         if !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
-            showVPNPrivacyConsent = true
+            activeSheet = .vpnPrivacyConsentForInstall
             return
         }
         performInstallVPNProfile()
@@ -689,6 +706,14 @@ struct OnboardingView: View {
             vpnManager.disconnect()
             return
         }
+        if !subscriptionService.settings.hasAcceptedVPNPrivacyConsent && !vpnManager.hasInstalledProfile {
+            activeSheet = .vpnPrivacyConsentForConnect
+            return
+        }
+        performConnect()
+    }
+
+    private func performConnect() {
         Task {
             await vpnManager.connect(
                 nodes: subscriptionService.activeNodesForConfig,

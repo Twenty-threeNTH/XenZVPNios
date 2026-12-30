@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import StoreKit
+import XenZCore
 
 @MainActor
 final class StoreKitManager: ObservableObject {
@@ -193,20 +194,84 @@ final class StoreKitManager: ObservableObject {
 
     // MARK: - Keychain Offline Entitlement Cache
 
-    private static func loadCachedEntitlement() -> CachedEntitlement? {
-        let query: [String: Any] = [
+    private static var sharedAccessGroup: String? {
+        SharedContainerStore.shared.sharedKeychainAccessGroup
+    }
+
+    private static func baseCacheQuery(accessGroup: String?) -> [String: Any] {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: cacheService,
             kSecAttrAccount as String: cacheAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
         ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data
-        else {
-            return nil
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
         }
+        return query
+    }
+
+    private static func isAccessGroupFallbackStatus(_ status: OSStatus) -> Bool {
+        status == errSecMissingEntitlement || status == errSecParam || status == errSecNotAvailable
+    }
+
+    private static func upsertCachedEntitlementData(_ data: Data, accessGroup: String?) -> OSStatus {
+        let query = baseCacheQuery(accessGroup: accessGroup)
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil)
+        }
+        return updateStatus
+    }
+
+    private static func loadCachedEntitlement() -> CachedEntitlement? {
+        let accessGroup = sharedAccessGroup
+        var rawData: Data?
+
+        if let accessGroup {
+            var groupQuery = baseCacheQuery(accessGroup: accessGroup)
+            groupQuery[kSecReturnData as String] = true
+            groupQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+            var item: CFTypeRef?
+            let groupStatus = SecItemCopyMatching(groupQuery as CFDictionary, &item)
+            if groupStatus == errSecSuccess, let found = item as? Data {
+                rawData = found
+            } else if groupStatus != errSecItemNotFound && !isAccessGroupFallbackStatus(groupStatus) {
+                return nil
+            }
+        }
+
+        if rawData == nil {
+            // Fallback lookup for ungrouped / legacy items (TrollStore, unsigned, or pre-migration installs).
+            var legacyQuery = baseCacheQuery(accessGroup: nil)
+            legacyQuery[kSecReturnData as String] = true
+            legacyQuery[kSecReturnAttributes as String] = true
+            legacyQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+            var legacyItem: CFTypeRef?
+            guard SecItemCopyMatching(legacyQuery as CFDictionary, &legacyItem) == errSecSuccess,
+                  let dict = legacyItem as? [String: Any],
+                  let found = dict[kSecValueData as String] as? Data
+            else {
+                return nil
+            }
+            if let accessGroup {
+                let legacyGroup = dict[kSecAttrAccessGroup as String] as? String
+                if legacyGroup != accessGroup, upsertCachedEntitlementData(found, accessGroup: accessGroup) == errSecSuccess {
+                    if let legacyGroup, !legacyGroup.isEmpty {
+                        SecItemDelete(baseCacheQuery(accessGroup: legacyGroup) as CFDictionary)
+                    }
+                }
+            }
+            rawData = found
+        }
+
+        guard let data = rawData else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let cached = try? decoder.decode(CachedEntitlement.self, from: data),
@@ -221,30 +286,19 @@ final class StoreKitManager: ObservableObject {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(entry) else { return }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: cacheService,
-            kSecAttrAccount as String: cacheAccount,
-        ]
-        let attributes: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updateStatus == errSecItemNotFound {
-            var addQuery = query
-            addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            SecItemAdd(addQuery as CFDictionary, nil)
+        if let accessGroup = sharedAccessGroup {
+            let groupStatus = upsertCachedEntitlementData(data, accessGroup: accessGroup)
+            if groupStatus == errSecSuccess || !isAccessGroupFallbackStatus(groupStatus) {
+                return
+            }
         }
+        _ = upsertCachedEntitlementData(data, accessGroup: nil)
     }
 
     private static func clearCachedEntitlement() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: cacheService,
-            kSecAttrAccount as String: cacheAccount,
-        ]
-        SecItemDelete(query as CFDictionary)
+        if let accessGroup = sharedAccessGroup {
+            SecItemDelete(baseCacheQuery(accessGroup: accessGroup) as CFDictionary)
+        }
+        SecItemDelete(baseCacheQuery(accessGroup: nil) as CFDictionary)
     }
 }

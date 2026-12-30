@@ -48,11 +48,25 @@ struct SettingsView: View {
     @EnvironmentObject private var authManager: BiometricAuthManager
     @EnvironmentObject private var iCloudSyncService: ICloudSyncService
 
-    @State private var showPaywall = false
-    @State private var showDiagnostics = false
-    @State private var showBackupSheet = false
+    private enum SettingsSheet: String, Identifiable {
+        case paywall
+        case diagnostics
+        case backup
+        case vpnPrivacyConsent
+
+        var id: String { rawValue }
+    }
+
+    private enum SettingsDialog: String, Identifiable {
+        case resetDefaults
+        case clearICloud
+
+        var id: String { rawValue }
+    }
+
+    @State private var activeSheet: SettingsSheet?
+    @State private var activeDialog: SettingsDialog?
     @State private var showOnboarding = false
-    @State private var showResetDefaultsConfirm = false
     @State private var isApplyingChanges = false
     @State private var isOptimizingHardware = false
     @State private var lastCustomMTU: Int = 1360
@@ -67,10 +81,8 @@ struct SettingsView: View {
     @State private var iCloudSyncPassword = ""
     @State private var iCloudStatusMessage: String?
     @State private var iCloudStatusIsError = false
-    @State private var showClearICloudConfirm = false
     @State private var isAuthenticatingSetting = false
     @State private var newAllowlistDomain = ""
-    @State private var showVPNPrivacyConsent = false
     @FocusState private var isTextFieldFocused: Bool
 
     private var activeSpeedPreset: SpeedPreset? {
@@ -174,54 +186,61 @@ struct SettingsView: View {
                     snapshotAppliedDNSSettings()
                 }
             }
-            .sheet(isPresented: $showPaywall) {
-                PaywallView()
-            }
-            .sheet(isPresented: $showDiagnostics) {
-                DiagnosticsView()
-            }
-            .sheet(isPresented: $showBackupSheet) {
-                BackupRestoreSheet()
-            }
-            .sheet(isPresented: $showVPNPrivacyConsent) {
-                VPNPrivacyConsentSheet {
-                    subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .paywall:
+                    PaywallView()
+                case .diagnostics:
+                    DiagnosticsView()
+                case .backup:
+                    BackupRestoreSheet()
+                case .vpnPrivacyConsent:
+                    VPNPrivacyConsentSheet {
+                        subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
+                    }
                 }
             }
             .fullScreenCover(isPresented: $showOnboarding) {
                 OnboardingView()
             }
             .confirmationDialog(
-                "Reset Network Settings?",
-                isPresented: $showResetDefaultsConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("Reset to Defaults", role: .destructive) {
-                    subscriptionService.updateSettings { $0.resetNetworkDefaults() }
-                    useCustomMTU = false
-                    if !vpnManager.isConnected {
-                        _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+                activeDialog == .resetDefaults
+                    ? Text("Reset Network Settings?")
+                    : Text("Clear iCloud Snapshot?"),
+                isPresented: Binding(
+                    get: { activeDialog != nil },
+                    set: { if !$0 { activeDialog = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: activeDialog
+            ) { dialog in
+                switch dialog {
+                case .resetDefaults:
+                    Button("Reset to Defaults", role: .destructive) {
+                        subscriptionService.updateSettings { $0.resetNetworkDefaults() }
+                        useCustomMTU = false
+                        if !vpnManager.isConnected {
+                            _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+                        }
+                        HapticsManager.selection()
+                        subscriptionService.showToast(String(localized: "Network settings reset to defaults"))
                     }
-                    HapticsManager.selection()
-                    subscriptionService.showToast(String(localized: "Network settings reset to defaults"))
+                    Button("Cancel", role: .cancel) {}
+                case .clearICloud:
+                    Button("Clear iCloud Snapshot", role: .destructive) {
+                        iCloudSyncService.clearRemoteSnapshot()
+                        iCloudStatusIsError = false
+                        iCloudStatusMessage = String(localized: "Encrypted iCloud snapshot removed.")
+                    }
+                    Button("Cancel", role: .cancel) {}
                 }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Resets Auto MTU (1400/1380/1280), DNS, Anti-DPI, Speed Tuning, and URLTest defaults. Keeps subscriptions, Kill Switch, On-Demand, custom rules, App Lock, and HWID preference intact.")
-            }
-            .confirmationDialog(
-                "Clear iCloud Snapshot?",
-                isPresented: $showClearICloudConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("Clear iCloud Snapshot", role: .destructive) {
-                    iCloudSyncService.clearRemoteSnapshot()
-                    iCloudStatusIsError = false
-                    iCloudStatusMessage = String(localized: "Encrypted iCloud snapshot removed.")
+            } message: { dialog in
+                switch dialog {
+                case .resetDefaults:
+                    Text("Resets Auto MTU (1400/1380/1280), DNS, Anti-DPI, Speed Tuning, and URLTest defaults. Keeps subscriptions, Kill Switch, On-Demand, custom rules, App Lock, and HWID preference intact.")
+                case .clearICloud:
+                    Text("Removes the encrypted snapshot stored in iCloud Key-Value Store. Local profiles on this device are not affected.")
                 }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Removes the encrypted snapshot stored in iCloud Key-Value Store. Local profiles on this device are not affected.")
             }
         }
     }
@@ -231,7 +250,7 @@ struct SettingsView: View {
     private var proSection: some View {
         Section {
             Button {
-                showPaywall = true
+                activeSheet = .paywall
             } label: {
                 HStack(spacing: 12) {
                     Image(systemName: storeKitManager.isPro ? "crown.fill" : "sparkles")
@@ -841,6 +860,7 @@ struct SettingsView: View {
             .multilineTextAlignment(.trailing)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
+            .focused($isTextFieldFocused)
             .font(.subheadline.monospaced())
         }
     }
@@ -895,6 +915,7 @@ struct SettingsView: View {
                         .multilineTextAlignment(.trailing)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .focused($isTextFieldFocused)
                         .font(.subheadline.monospaced())
                 }
 
@@ -905,6 +926,7 @@ struct SettingsView: View {
                         .multilineTextAlignment(.trailing)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .focused($isTextFieldFocused)
                         .font(.subheadline.monospaced())
                 }
             }
@@ -936,6 +958,7 @@ struct SettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
+                    .focused($isTextFieldFocused)
                     .font(.caption.monospaced())
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -956,6 +979,7 @@ struct SettingsView: View {
                     String(localized: "Sync Password (min \(BackupCrypto.minimumPasswordLength) chars)"),
                     text: $iCloudSyncPassword
                 )
+                .focused($isTextFieldFocused)
 
                 Button {
                     pushICloudSnapshot()
@@ -998,7 +1022,8 @@ struct SettingsView: View {
                     }
 
                     Button(role: .destructive) {
-                        showClearICloudConfirm = true
+                        isTextFieldFocused = false
+                        activeDialog = .clearICloud
                     } label: {
                         Label("Clear iCloud Snapshot", systemImage: "trash")
                     }
@@ -1032,7 +1057,8 @@ struct SettingsView: View {
                 .padding(.vertical, 2)
 
                 Button {
-                    showBackupSheet = true
+                    isTextFieldFocused = false
+                    activeSheet = .backup
                 } label: {
                     Label("Open Encrypted Backup (.xenzbackup)", systemImage: "externaldrive.badge.icloud")
                         .foregroundStyle(accent)
@@ -1125,7 +1151,7 @@ struct SettingsView: View {
             ))
             Toggle("Send Device HWID to Subscription Panels", isOn: binding(\.sendDeviceHWID))
             Button {
-                showVPNPrivacyConsent = true
+                activeSheet = .vpnPrivacyConsent
             } label: {
                 HStack {
                     Label("VPN Privacy & Data Consent", systemImage: "hand.raised.shield.fill")
@@ -1137,7 +1163,8 @@ struct SettingsView: View {
                 }
             }
             Button {
-                showBackupSheet = true
+                isTextFieldFocused = false
+                activeSheet = .backup
             } label: {
                 HStack {
                     Label("Encrypted Backup & iCloud Sync", systemImage: "externaldrive.badge.icloud")
@@ -1172,7 +1199,7 @@ struct SettingsView: View {
     private var diagnosticsAndResetSection: some View {
         Section("Diagnostics & Reset") {
             Button {
-                showDiagnostics = true
+                activeSheet = .diagnostics
             } label: {
                 HStack {
                     Label("Connection Diagnostics & Health", systemImage: "stethoscope")
@@ -1184,7 +1211,8 @@ struct SettingsView: View {
                 }
             }
             Button(role: .destructive) {
-                showResetDefaultsConfirm = true
+                isTextFieldFocused = false
+                activeDialog = .resetDefaults
             } label: {
                 Label("Reset Network Settings to Defaults", systemImage: "arrow.counterclockwise")
             }
@@ -1202,6 +1230,7 @@ struct SettingsView: View {
     // MARK: - Helpers
 
     private func pushICloudSnapshot() {
+        isTextFieldFocused = false
         let password = iCloudSyncPassword
         let snapshot = subscriptionService.currentAppStateSnapshot()
         iCloudStatusMessage = nil
@@ -1221,6 +1250,7 @@ struct SettingsView: View {
     }
 
     private func pullICloudSnapshot() {
+        isTextFieldFocused = false
         let password = iCloudSyncPassword
         iCloudStatusMessage = nil
         iCloudStatusIsError = false
@@ -1253,6 +1283,7 @@ struct SettingsView: View {
     }
 
     private func addAllowlistDomain() {
+        isTextFieldFocused = false
         let cleaned = newAllowlistDomain
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -1652,6 +1683,8 @@ struct SettingsView: View {
 }
 
 struct VPNPrivacyConsentSheet: View {
+    private static let privacyPolicyURL = URL(string: "https://github.com/Twenty-threeNTH/XenZVPNios#privacy-policy")!
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.xenZAccent) private var accent
     let onAccept: () -> Void
@@ -1721,6 +1754,11 @@ struct VPNPrivacyConsentSheet: View {
                             .background(accent, in: RoundedRectangle(cornerRadius: 14))
                     }
                     .padding(.top, 4)
+
+                    Link("Privacy Policy", destination: Self.privacyPolicyURL)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(accent)
+                        .frame(maxWidth: .infinity)
 
                     Button("Not Now", role: .cancel) {
                         dismiss()

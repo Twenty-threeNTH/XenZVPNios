@@ -346,20 +346,24 @@ struct NodeEditorSheet: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.subheadline.monospaced())
+                    .focused($focusedField)
             }
             if selectedProtocol == .socks || selectedProtocol == .http || selectedProtocol == .ssh {
                 TextField(selectedProtocol == .ssh ? "Username" : "Username (optional)", text: $username)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .focused($focusedField)
             }
             if selectedProtocol == .vless {
                 TextField("Flow (optional, e.g. xtls-rprx-vision)", text: $flow)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .focused($focusedField)
                 TextField("VLESS Encryption (optional, default none)", text: $vlessEncryption)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.caption.monospaced())
+                    .focused($focusedField)
                 Text("Leave VLESS Encryption blank for \"none\", or paste Xray PQ encryption string (e.g. mlkem768x25519plus.*).")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -372,6 +376,7 @@ struct NodeEditorSheet: View {
                 }
                 TextField("Alter ID (0)", text: $vmessAlterId)
                     .keyboardType(.numberPad)
+                    .focused($focusedField)
             }
             if selectedProtocol == .trojan || selectedProtocol == .shadowsocks ||
                 selectedProtocol == .hysteria2 || selectedProtocol == .tuic ||
@@ -386,26 +391,32 @@ struct NodeEditorSheet: View {
                 )
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .focused($focusedField)
             }
             if selectedProtocol == .ssh {
                 TextField("Private Key (optional, PEM)", text: $sshPrivateKey)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.caption.monospaced())
+                    .focused($focusedField)
             }
             if selectedProtocol == .shadowsocks {
                 TextField("Cipher Method (aes-256-gcm or 2022-blake3-*)", text: $method)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .focused($focusedField)
             }
             if selectedProtocol == .hysteria2 {
                 TextField("Salamander Obfs Password (optional)", text: $obfsPassword)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .focused($focusedField)
                 TextField("Upload Bandwidth Mbps (optional)", text: $upMbps)
                     .keyboardType(.numberPad)
+                    .focused($focusedField)
                 TextField("Download Bandwidth Mbps (optional)", text: $downMbps)
                     .keyboardType(.numberPad)
+                    .focused($focusedField)
             }
             if selectedProtocol == .tuic {
                 Picker("Congestion Control", selection: $congestionControl) {
@@ -421,16 +432,20 @@ struct NodeEditorSheet: View {
                 TextField("Heartbeat (optional, e.g. 10s)", text: $heartbeat)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .focused($focusedField)
             }
             if selectedProtocol == .anytls {
                 TextField("Idle Check Interval (optional, e.g. 30s)", text: $idleCheckInterval)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .focused($focusedField)
                 TextField("Idle Session Timeout (optional, e.g. 30s)", text: $idleTimeout)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .focused($focusedField)
                 TextField("Min Idle Sessions (optional)", text: $minIdleSession)
                     .keyboardType(.numberPad)
+                    .focused($focusedField)
             }
             if selectedProtocol == .shadowtls {
                 Picker("ShadowTLS Version", selection: $shadowTLSVersion) {

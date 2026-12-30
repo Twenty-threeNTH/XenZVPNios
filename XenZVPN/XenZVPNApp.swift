@@ -24,6 +24,8 @@ struct XenZVPNApp: App {
     init() {
         let store = SharedContainerStore.shared
         store.ensureDirectories()
+        _ = store.migrateSecretsToKeychainIfNeeded()
+        MetricKitDiagnosticsService.shared.start()
         let setupOptions = LibXraySetupOptions()
         setupOptions.basePath = store.baseDirectory.path
         setupOptions.workingPath = store.workingDirectory.path
@@ -100,6 +102,8 @@ struct XenZVPNApp: App {
                 case .inactive:
                     authManager.noteInactive()
                 case .active:
+                    vpnManager.refreshCrashLoopState()
+                    MetricKitDiagnosticsService.shared.refreshCounts()
                     authManager.lockIfInactiveTooLong(appLockEnabled: subscriptionService.settings.appLockEnabled)
                     if !authManager.isLocked {
                         Task {
@@ -242,6 +246,9 @@ struct XenZVPNApp: App {
             case "toggle":
                 if vpnManager.isConnected || vpnManager.isTransitioning {
                     vpnManager.disconnect()
+                } else if !vpnManager.hasInstalledProfile && !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
+                    vpnManager.shouldPresentPrivacyConsent = true
+                    subscriptionService.showToast("Review and accept the VPN privacy notice to connect.")
                 } else {
                     await vpnManager.connect(
                         nodes: subscriptionService.activeNodesForConfig,
@@ -252,6 +259,11 @@ struct XenZVPNApp: App {
                 }
                 return
             case "connect":
+                if !vpnManager.hasInstalledProfile && !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
+                    vpnManager.shouldPresentPrivacyConsent = true
+                    subscriptionService.showToast("Review and accept the VPN privacy notice to connect.")
+                    return
+                }
                 await vpnManager.connect(
                     nodes: subscriptionService.activeNodesForConfig,
                     activeNodeID: subscriptionService.activeNodeID,
@@ -263,6 +275,11 @@ struct XenZVPNApp: App {
                 vpnManager.disconnect()
                 return
             case "restart":
+                if !vpnManager.hasInstalledProfile && !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
+                    vpnManager.shouldPresentPrivacyConsent = true
+                    subscriptionService.showToast("Review and accept the VPN privacy notice to connect.")
+                    return
+                }
                 await vpnManager.restartTunnel(
                     nodes: subscriptionService.activeNodesForConfig,
                     activeNodeID: subscriptionService.activeNodeID,
