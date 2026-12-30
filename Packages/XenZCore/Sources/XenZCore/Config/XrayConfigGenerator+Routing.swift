@@ -48,8 +48,11 @@ extension XrayConfigGenerator {
 
         // (2) Route remote DNS queries (including speedtest & allowlist unfiltered DoH) through the active proxy / balancer
         var dnsInboundTags = ["dns-remote"]
+        let includeSpeedtest = settings.adBlockEnabled
+            || (!settings.enableIPv6 && settings.blockIPv6Leaks)
+            || useFakeIP
         let protectedRemoteDomains = deduplicated(
-            ((settings.adBlockEnabled || useFakeIP) ? speedtestDomains : [])
+            (includeSpeedtest ? speedtestDomains : [])
                 + AdBlockRules.exitIPProbeDomains
         )
         if !protectedRemoteDomains.isEmpty {
@@ -96,7 +99,7 @@ extension XrayConfigGenerator {
                 "outboundTag": "direct",
             ])
             var apnsIPs = appleAPNsIPv4CIDRs
-            if settings.enableIPv6 {
+            if settings.enableIPv6 || !networkHasIPv4 {
                 apnsIPs.append(contentsOf: appleAPNsIPv6CIDRs)
             }
             rules.append([
@@ -134,9 +137,9 @@ extension XrayConfigGenerator {
             }
         }
 
-        // (9) Speedtest / Apple Mensura / Exit-IP probes allowlist (above AdBlock and regional bypass)
+        // (9) Speedtest / Apple Mensura / Exit-IP probes allowlist (above AdBlock, regional bypass, and block-ipv6-leak)
         var protectedProxyDomains = AdBlockRules.exitIPProbeDomains
-        if settings.adBlockEnabled && !speedtestDomains.isEmpty {
+        if includeSpeedtest && !speedtestDomains.isEmpty {
             protectedProxyDomains = deduplicated(speedtestDomains + protectedProxyDomains)
         }
         if !protectedProxyDomains.isEmpty {

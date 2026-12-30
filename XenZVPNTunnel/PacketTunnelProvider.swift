@@ -199,7 +199,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         )
         let memoryProfile = Self.detectAndConfigureMemoryProfile()
 
-        try await runOnServiceQueue { [self] () -> Void in
+        let sessionGeneration: UInt64 = try await runOnServiceQueue { [self] () -> UInt64 in
             store.clearLastTunnelError()
             cancelMemoryMonitors()
 
@@ -213,7 +213,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 engine.stopIPCServer()
             }
 
-            let sessionGeneration = state.withLock { state -> UInt64 in
+            let generation = state.withLock { state -> UInt64 in
                 state.sessionGeneration &+= 1
                 state.isServiceStopped = false
                 state.activeMemoryProfile = memoryProfile
@@ -245,40 +245,79 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 isServiceStopped = true
                 throw makeError("LibXray setup failed: \(error.localizedDescription)")
             }
+            return generation
+        }
+
+        // Resolve initial network path capability (bounded 400ms wait, fallback to getifaddrs probe)
+        // before extracting tunnel parameters, applying TUN settings, or starting Xray-core.
+        let iface = platformInterface
+        let detectedIPv4 = await iface.awaitInitialPathSnapshot(timeoutSeconds: 0.4)
+
+        try await runOnServiceQueue { [self] () -> Void in
+            guard isSessionActive(sessionGeneration) else {
+                throw makeError("Tunnel startup was cancelled.")
+            }
+
+            let settings = store.loadSettings()
+            let isFromPersistedOrProto = providedConfig == nil || providedConfig?.isEmpty == true
+            let primaryAdaptation = adaptConfigForIPv4Availability(
+                configContent,
+                settings: settings,
+                networkHasIPv4: detectedIPv4,
+                isFromPersistedOrProto: isFromPersistedOrProto
+            )
 
             // Pre-flight validation before starting IPC or applying system network settings.
             let selectedConfig: String
-            let shouldPersistConfig: Bool
+            let configToPersist: String?
             do {
-                try engine.checkConfig(configContent)
-                selectedConfig = configContent
-                shouldPersistConfig = initialShouldPersistConfig
+                try engine.checkConfig(primaryAdaptation.config)
+                selectedConfig = primaryAdaptation.config
+                if primaryAdaptation.wasTransientAdaptation {
+                    configToPersist = initialShouldPersistConfig ? configContent : nil
+                } else {
+                    configToPersist = (initialShouldPersistConfig || primaryAdaptation.wasRegenerated)
+                        ? primaryAdaptation.config
+                        : nil
+                }
             } catch {
                 if let fallbackProto = protoConfigContent,
                    !fallbackProto.isEmpty,
-                   fallbackProto != configContent,
-                   (try? engine.checkConfig(fallbackProto)) != nil
+                   fallbackProto != configContent
                 {
-                    Self.logger.warning("Primary tunnel config failed pre-flight check; falling back to profile config.")
-                    selectedConfig = fallbackProto
-                    shouldPersistConfig = true
+                    let protoAdaptation = adaptConfigForIPv4Availability(
+                        fallbackProto,
+                        settings: settings,
+                        networkHasIPv4: detectedIPv4,
+                        isFromPersistedOrProto: true
+                    )
+                    if (try? engine.checkConfig(protoAdaptation.config)) != nil {
+                        Self.logger.warning("Primary tunnel config failed pre-flight check; falling back to profile config.")
+                        selectedConfig = protoAdaptation.config
+                        configToPersist = protoAdaptation.wasTransientAdaptation ? fallbackProto : protoAdaptation.config
+                    } else {
+                        isServiceStopped = true
+                        iface.reset()
+                        throw makeError("Invalid Xray configuration: \(error.localizedDescription)")
+                    }
                 } else {
                     isServiceStopped = true
+                    iface.reset()
                     throw makeError("Invalid Xray configuration: \(error.localizedDescription)")
                 }
             }
 
-            let desired = extractTunnelParameters(from: selectedConfig)
+            let desired = extractTunnelParameters(from: selectedConfig, networkHasIPv4: detectedIPv4)
 
             do {
                 try engine.startIPCServer()
             } catch {
                 isServiceStopped = true
+                iface.reset()
                 throw makeError("Failed to start Xray IPC server: \(error.localizedDescription)")
             }
             state.withLock { $0.ipcStarted = true }
 
-            let iface = platformInterface
             let tunFD: Int32
             do {
                 tunFD = try runBlocking(timeout: 8.0) {
@@ -318,8 +357,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 throw makeError("Failed to start Xray-core service: \(error.localizedDescription)")
             }
 
-            if shouldPersistConfig {
-                try? store.saveActiveConfig(selectedConfig)
+            if let configToPersist {
+                try? store.saveActiveConfig(configToPersist)
             }
 
             state.withLock { state in
@@ -943,9 +982,161 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         return store.loadOrCreateIPCSecret()
     }
 
-    private func extractTunnelParameters(from configContent: String) -> TunnelParameters {
+    private struct ConfigAdaptation: Sendable {
+        let config: String
+        let wasTransientAdaptation: Bool
+        let wasRegenerated: Bool
+    }
+
+    private func adaptConfigForIPv4Availability(
+        _ configJSON: String,
+        settings: VPNSettings,
+        networkHasIPv4: Bool,
+        isFromPersistedOrProto: Bool
+    ) -> ConfigAdaptation {
+        guard let data = configJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return ConfigAdaptation(config: configJSON, wasTransientAdaptation: false, wasRegenerated: false)
+        }
+
+        if !networkHasIPv4 {
+            guard configNeedsIPv6OnlyRelaxation(root) else {
+                return ConfigAdaptation(config: configJSON, wasTransientAdaptation: false, wasRegenerated: false)
+            }
+            do {
+                let adapted = try XrayConfigGenerator.normalizeRawXrayConfig(
+                    configJSON,
+                    settings: settings,
+                    geoAssets: store.geoAssetAvailability,
+                    networkHasIPv4: false
+                )
+                Self.logger.info("Adapted tunnel config for IPv6-only network (relaxed IPv4-only DNS/routing gates).")
+                return ConfigAdaptation(config: adapted, wasTransientAdaptation: true, wasRegenerated: false)
+            } catch {
+                Self.logger.warning("Failed to adapt config for IPv6-only network: \(error.localizedDescription, privacy: .public)")
+                return ConfigAdaptation(config: configJSON, wasTransientAdaptation: false, wasRegenerated: false)
+            }
+        }
+
+        // When IPv4 is available again on cold start from a persisted/profile non-raw config
+        // that was previously relaxed for IPv6-only (`UseIP` while IPv6 is disabled), regenerate
+        // so `UseIPv4`, `block-ipv6-leak`, and `qType: "28"` return rules are restored.
+        guard isFromPersistedOrProto,
+              !settings.enableIPv6,
+              configLooksRelaxedForIPv6Only(root)
+        else {
+            return ConfigAdaptation(config: configJSON, wasTransientAdaptation: false, wasRegenerated: false)
+        }
+
+        let appState = store.loadAppState()
+        let activeSub = appState.activeSubscriptionID.flatMap { id in
+            appState.subscriptions.first(where: { $0.id == id })
+        } ?? appState.subscriptions.first
+        if let activeSub, activeSub.useRawConfig {
+            return ConfigAdaptation(config: configJSON, wasTransientAdaptation: false, wasRegenerated: false)
+        }
+
+        let allNodes = appState.subscriptions.flatMap(\.nodes)
+        var nodes = (activeSub?.nodes.isEmpty == false) ? activeSub!.nodes : allNodes
+        if activeSub?.nodes.isEmpty == false {
+            var includedIDs = Set(nodes.map(\.id))
+            let allByID = Dictionary(allNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var pendingDetours = nodes.compactMap(\.detourNodeID)
+            while let targetID = pendingDetours.popLast() {
+                guard !includedIDs.contains(targetID), let targetNode = allByID[targetID] else {
+                    continue
+                }
+                includedIDs.insert(targetID)
+                nodes.append(targetNode)
+                if let chainedID = targetNode.detourNodeID {
+                    pendingDetours.append(chainedID)
+                }
+            }
+        }
+        guard !nodes.isEmpty else {
+            return ConfigAdaptation(config: configJSON, wasTransientAdaptation: false, wasRegenerated: false)
+        }
+        do {
+            let regenerated = try XrayConfigGenerator.generate(
+                nodes: nodes,
+                activeNodeID: appState.activeNodeID,
+                settings: appState.settings,
+                geoAssets: store.geoAssetAvailability,
+                networkHasIPv4: true
+            )
+            Self.logger.info("Regenerated tunnel config with IPv4 gating restored after cold-start path probe.")
+            return ConfigAdaptation(config: regenerated, wasTransientAdaptation: false, wasRegenerated: true)
+        } catch {
+            Self.logger.warning("Failed to regenerate config for IPv4 network: \(error.localizedDescription, privacy: .public)")
+            return ConfigAdaptation(config: configJSON, wasTransientAdaptation: false, wasRegenerated: false)
+        }
+    }
+
+    private func configNeedsIPv6OnlyRelaxation(_ root: [String: Any]) -> Bool {
+        if let dns = root["dns"] as? [String: Any],
+           let strategy = (dns["queryStrategy"] as? String)?
+               .trimmingCharacters(in: .whitespacesAndNewlines)
+               .lowercased(),
+           strategy == "useipv4" || strategy == "useip4"
+        {
+            return true
+        }
+        if let routing = root["routing"] as? [String: Any],
+           let rules = routing["rules"] as? [[String: Any]],
+           rules.contains(where: { rule in
+               if (rule["ruleTag"] as? String)?.lowercased() == "block-ipv6-leak" {
+                   return true
+               }
+               guard (rule["outboundTag"] as? String)?.lowercased() == "block",
+                     let ips = rule["ip"] as? [String]
+               else {
+                   return false
+               }
+               return ips.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "::/0" }
+           })
+        {
+            return true
+        }
+        if let outbounds = root["outbounds"] as? [[String: Any]],
+           outbounds.contains(where: { outbound in
+               guard (outbound["protocol"] as? String)?.lowercased() == "dns",
+                     let dnsSettings = outbound["settings"] as? [String: Any],
+                     let rules = dnsSettings["rules"] as? [[String: Any]]
+               else {
+                   return false
+               }
+               return rules.contains { rule in
+                   guard (rule["action"] as? String)?.lowercased() == "return" else { return false }
+                   if let qType = rule["qType"] as? String {
+                       return qType.split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces) == "28" }
+                   }
+                   if let qTypeNum = (rule["qType"] as? NSNumber)?.intValue {
+                       return qTypeNum == 28
+                   }
+                   return false
+               }
+           })
+        {
+            return true
+        }
+        return false
+    }
+
+    private func configLooksRelaxedForIPv6Only(_ root: [String: Any]) -> Bool {
+        guard let dns = root["dns"] as? [String: Any],
+              let strategy = (dns["queryStrategy"] as? String)?
+                  .trimmingCharacters(in: .whitespacesAndNewlines)
+                  .lowercased()
+        else {
+            return false
+        }
+        return strategy == "useip"
+    }
+
+    private func extractTunnelParameters(from configContent: String, networkHasIPv4: Bool? = nil) -> TunnelParameters {
         let settings = store.loadSettings()
-        let networkHasIPv4 = platformInterface.currentNetworkHasIPv4
+        let resolvedNetworkHasIPv4 = networkHasIPv4 ?? platformInterface.currentNetworkHasIPv4
         var resolvedMTU = settings.tunMTU == 0
             ? platformInterface.recommendedAutoMTU(isWARPMultiHop: false)
             : max(1280, min(9000, settings.tunMTU))
@@ -961,7 +1152,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 enableIPv6: resolvedIPv6,
                 bypassAPNs: resolvedBypassAPNs,
                 blockIPv6Leaks: resolvedBlockIPv6Leaks,
-                networkHasIPv4: networkHasIPv4
+                networkHasIPv4: resolvedNetworkHasIPv4
             )
         }
 
@@ -1011,8 +1202,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             switch queryStrategy {
             case "useipv4", "useip4":
                 resolvedIPv6 = false
-            case "useip", "useipv6", "useip6":
+            case "useipv6", "useip6":
                 resolvedIPv6 = true
+            case "useip":
+                // `UseIP` can come from IPv6-only fallback (`!networkHasIPv4`); never force IPv6 on when disabled in settings.
+                resolvedIPv6 = settings.enableIPv6
             default:
                 break
             }
@@ -1061,7 +1255,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             enableIPv6: resolvedIPv6,
             bypassAPNs: resolvedBypassAPNs,
             blockIPv6Leaks: resolvedBlockIPv6Leaks,
-            networkHasIPv4: networkHasIPv4
+            networkHasIPv4: resolvedNetworkHasIPv4
         )
     }
 

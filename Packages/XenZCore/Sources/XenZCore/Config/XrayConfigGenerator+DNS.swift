@@ -194,7 +194,13 @@ extension XrayConfigGenerator {
             useGoogleForSpeedtest ? "dns.google" : nil,
         ].compactMap { $0 }
         for dnsHost in pinnedDNSNames {
-            if hosts[dnsHost] == nil, let knownIPs = wellKnownDNSBootstrapHostsForNetwork(dnsHost, includeIPv6: settings.enableIPv6 || !networkHasIPv4) {
+            if hosts[dnsHost] == nil,
+               let knownIPs = wellKnownDNSBootstrapHostsForNetwork(
+                   dnsHost,
+                   includeIPv6: settings.enableIPv6 || !networkHasIPv4,
+                   networkHasIPv4: networkHasIPv4
+               )
+            {
                 hosts[dnsHost] = knownIPs
             }
         }
@@ -225,7 +231,7 @@ extension XrayConfigGenerator {
                 "servers": servers,
                 "queryStrategy": queryStrategy,
                 "serveStale": true,
-                "serveExpiredTTL": 86400,
+                "serveExpiredTTL": 300,
                 "disableFallbackIfMatch": true,
             ]
             if !hosts.isEmpty {
@@ -236,9 +242,12 @@ extension XrayConfigGenerator {
 
         var servers: [Any] = []
 
-        // 1. Protect Speedtest, Apple Mensura, and Exit-IP probes from FakeDNS bogons & filtering DoH
+        // 1. Protect Speedtest, Apple Mensura, and Exit-IP probes from FakeDNS bogons, IPv6 leak blocks & filtering DoH
+        let includeSpeedtest = settings.adBlockEnabled
+            || (!settings.enableIPv6 && settings.blockIPv6Leaks)
+            || useFakeIP
         let protectedRemoteDomains = deduplicated(
-            ((settings.adBlockEnabled || useFakeIP) ? speedtestDomains : [])
+            (includeSpeedtest ? speedtestDomains : [])
                 + AdBlockRules.exitIPProbeDomains
         )
         if !protectedRemoteDomains.isEmpty {
@@ -358,7 +367,7 @@ extension XrayConfigGenerator {
             "servers": servers,
             "queryStrategy": queryStrategy,
             "serveStale": true,
-            "serveExpiredTTL": 86400,
+            "serveExpiredTTL": 300,
             "disableFallbackIfMatch": true,
         ]
         if !hosts.isEmpty {
@@ -406,10 +415,13 @@ extension XrayConfigGenerator {
             }
 
             // Unified allowlist + exit-IP probes + speedtest domains bypass blocking rules in dns-out.
+            let includeSpeedtest = settings.adBlockEnabled
+                || (!settings.enableIPv6 && settings.blockIPv6Leaks)
+                || useFakeIP
             let allowlistDomains = deduplicated(
                 settings.adBlockAllowlist.compactMap { AdBlockRules.normalizeDomain($0) }
                     + AdBlockRules.exitIPProbeDomains
-                    + ((settings.adBlockEnabled || useFakeIP) ? speedtestDomains : [])
+                    + (includeSpeedtest ? speedtestDomains : [])
             )
             if !allowlistDomains.isEmpty {
                 rules.append([

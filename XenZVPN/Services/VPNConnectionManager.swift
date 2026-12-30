@@ -554,15 +554,22 @@ final class VPNConnectionManager: ObservableObject {
         settings: VPNSettings,
         preResolvedHosts: [String: [String]] = [:]
     ) throws -> String {
+        let networkHasIPv4 = NetworkInterfaceProbe.hasActiveIPv4()
         if let activeSubscription, activeSubscription.useRawConfig, let raw = activeSubscription.rawXrayConfig, !raw.isEmpty {
-            return try XrayConfigGenerator.normalizeRawXrayConfig(raw, settings: settings, geoAssets: store.geoAssetAvailability)
+            return try XrayConfigGenerator.normalizeRawXrayConfig(
+                raw,
+                settings: settings,
+                geoAssets: store.geoAssetAvailability,
+                networkHasIPv4: networkHasIPv4
+            )
         }
         return try XrayConfigGenerator.generate(
             nodes: nodes,
             activeNodeID: activeNodeID,
             settings: settings,
             preResolvedHosts: preResolvedHosts,
-            geoAssets: store.geoAssetAvailability
+            geoAssets: store.geoAssetAvailability,
+            networkHasIPv4: networkHasIPv4
         )
     }
 
@@ -2049,8 +2056,8 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     /// Sole Exit IP verification entrypoint. Delegates to `exitIPDiagnostics`'s single-flight
-    /// state machine (`ipinfo.io` -> `api.ipapi.is` -> `ipwho.is` -> `api.ip.sb` ->
-    /// `checkip.amazonaws.com` -> `ifconfig.me` -> `api4.ipify.org`), enforcing a 15s same-node
+    /// state machine (`ipwho.is` -> `api.ip.sb/geoip` -> `api4.ipify.org` -> safety-net `ipinfo.io`
+    /// -> `checkip.amazonaws.com`), enforcing a 15s same-node
     /// session cooldown on non-forced calls and an optional 1.5s tunnel settle delay on automatic triggers.
     func verifyExitIP(force: Bool = false, waitForTunnelSettle: Bool = false) async {
         guard status == .connected else {
@@ -2263,7 +2270,7 @@ final class VPNConnectionManager: ObservableObject {
 
         guard !uncachedHosts.isEmpty else { return result }
 
-        let ipv4Only = !settings.enableIPv6
+        let ipv4Only = !settings.enableIPv6 && NetworkInterfaceProbe.hasActiveIPv4()
         let cacheBox = dnsCache
         let resolvedFresh: [String: [String]] = await withTaskGroup(of: (String, [String])?.self) { group in
             for host in uncachedHosts {

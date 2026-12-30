@@ -572,7 +572,8 @@ enum LatencyTester {
         }
 
         let clampedTimeout = max(500, min(15_000, timeoutMs))
-        let ipv4Only = !settings.enableIPv6
+        let networkHasIPv4 = NetworkInterfaceProbe.hasActiveIPv4()
+        let ipv4Only = !settings.enableIPv6 && networkHasIPv4
 
         // Pre-resolve the node and any detour chain hops so Xray doesn't stall on DNS inside the test.
         var preResolved: [String: [String]] = [:]
@@ -611,7 +612,8 @@ enum LatencyTester {
                 allNodes: allNodes,
                 settings: settings,
                 preResolvedHosts: preResolved,
-                timeoutSeconds: max(2, min(15, Int(ceil(Double(clampedTimeout) / 1000.0))))
+                timeoutSeconds: max(2, min(15, Int(ceil(Double(clampedTimeout) / 1000.0)))),
+                networkHasIPv4: networkHasIPv4
             )
         } catch {
             return (nil, nil, error.localizedDescription)

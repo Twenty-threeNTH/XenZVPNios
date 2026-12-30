@@ -203,11 +203,23 @@ public enum XrayConfigGenerator {
         "unfiltered.adguard-dns.com": ["2a10:50c0::1:ff", "2a10:50c0::2:ff"],
         "d.adguard-dns.com": ["2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"],
         "dns.nextdns.io": ["2a07:a8c0::", "2a07:a8c1::"],
+        "freedns.controld.com": ["2606:1a40::", "2606:1a40:1::"],
     ]
 
-    internal static func wellKnownDNSBootstrapHostsForNetwork(_ host: String, includeIPv6: Bool) -> [String]? {
+    internal static func wellKnownDNSBootstrapHostsForNetwork(
+        _ host: String,
+        includeIPv6: Bool,
+        networkHasIPv4: Bool = true
+    ) -> [String]? {
         let lower = host.lowercased()
         let v4 = wellKnownDNSBootstrapHosts[lower] ?? []
+        if !networkHasIPv4 {
+            let v6 = wellKnownDNSBootstrapIPv6Hosts[lower] ?? []
+            if !v6.isEmpty {
+                return v6
+            }
+            return v4.isEmpty ? nil : v4
+        }
         let v6 = includeIPv6 ? (wellKnownDNSBootstrapIPv6Hosts[lower] ?? []) : []
         let combined = v4 + v6
         return combined.isEmpty ? nil : combined
@@ -272,7 +284,9 @@ public enum XrayConfigGenerator {
                 return RouteMatchResult(input: candidate, ruleTag: "lan-bypass", outboundTarget: "direct", dnsLayer: "direct-ip", isAllowlisted: false, reason: "Matches RFC1918 / link-local / LAN CIDR bypass.")
             }
             if settings.bypassAPNs {
-                let apnsCIDRs = settings.enableIPv6 ? (appleAPNsIPv4CIDRs + appleAPNsIPv6CIDRs) : appleAPNsIPv4CIDRs
+                let apnsCIDRs = (settings.enableIPv6 || !networkHasIPv4)
+                    ? (appleAPNsIPv4CIDRs + appleAPNsIPv6CIDRs)
+                    : appleAPNsIPv4CIDRs
                 if isIPInCIDRs(candidate, cidrs: apnsCIDRs) {
                     return RouteMatchResult(input: candidate, ruleTag: "apns-ip", outboundTarget: "direct", dnsLayer: "direct-ip", isAllowlisted: false, reason: "Matches Apple APNs Push Fast-Lane CIDR.")
                 }
@@ -314,7 +328,12 @@ public enum XrayConfigGenerator {
 
         let enabledCustomRules = settings.customRules.filter { $0.enabled && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let speedtestDomains = effectiveSpeedtestAllowDomains(bypassDomains: bypassDomains, enabledCustomRules: enabledCustomRules, serviceOverrides: settings.serviceRoutingOverrides)
-        let protectedDomains = settings.adBlockEnabled ? deduplicated(speedtestDomains + AdBlockRules.exitIPProbeDomains) : AdBlockRules.exitIPProbeDomains
+        let includeSpeedtest = settings.adBlockEnabled
+            || (!settings.enableIPv6 && settings.blockIPv6Leaks)
+            || settings.enableFakeIP
+        let protectedDomains = includeSpeedtest
+            ? deduplicated(speedtestDomains + AdBlockRules.exitIPProbeDomains)
+            : AdBlockRules.exitIPProbeDomains
         if AdBlockRules.isDomainAllowlisted(candidate, allowlist: protectedDomains) {
             return RouteMatchResult(input: candidate, ruleTag: "speedtest-allow", outboundTarget: "proxy", dnsLayer: "dns-speedtest", isAllowlisted: false, reason: "Protected speedtest or exit-IP verification endpoint.")
         }
@@ -892,81 +911,143 @@ public enum XrayConfigGenerator {
         }
         root["inbounds"] = inbounds
 
-        // 3. Upgrade legacy Xray outbounds to v26.12.22 schema
-        if let rawOutbounds = root["outbounds"] as? [[String: Any]] {
-            root["outbounds"] = rawOutbounds.map { normalizeRawOutbound($0) }
+        // 3. Clamp fakeDns / fakedns poolSize to <= 4096 to protect iOS NEPacketTunnelProvider memory budget
+        for fakeKey in ["fakeDns", "fakedns"] {
+            if var pools = root[fakeKey] as? [[String: Any]] {
+                for idx in pools.indices {
+                    clampFakeDNSPoolSize(&pools[idx])
+                }
+                root[fakeKey] = pools
+            } else if var singlePool = root[fakeKey] as? [String: Any] {
+                clampFakeDNSPoolSize(&singlePool)
+                root[fakeKey] = singlePool
+            }
         }
 
-        // 4. Normalize DNS servers (strip localhost, normalize unsupported schemes, deduplicate tags, pin DoH hosts)
-        if var dns = root["dns"] as? [String: Any],
-           var rawServers = dns["servers"] as? [Any]
-        {
-            var seenTags: Set<String> = []
-            var pinnedDNSNames: [String] = []
-            for idx in rawServers.indices {
-                if let str = rawServers[idx] as? String {
-                    let lower = str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if lower == "fakedns" { continue }
-                    let normalized = normalizeDNSAddress(str, isDirect: lower == "local" || lower == "localhost", fallback: VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
-                    rawServers[idx] = normalized.address
-                    if let host = normalized.host {
-                        pinnedDNSNames.append(host)
-                    }
-                } else if var serverDict = rawServers[idx] as? [String: Any] {
-                    if let addr = serverDict["address"] as? String {
-                        let lower = addr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        if lower != "fakedns" {
-                            let isDirect = (serverDict["tag"] as? String)?.lowercased().contains("direct") == true
-                                || (serverDict["tag"] as? String)?.lowercased().contains("bootstrap") == true
-                                || lower == "local" || lower == "localhost"
-                            let normalized = normalizeDNSAddress(addr, isDirect: isDirect, fallback: isDirect ? "local" : VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
-                            serverDict["address"] = normalized.address
-                            if let host = normalized.host {
-                                pinnedDNSNames.append(host)
+        // 4. Upgrade legacy Xray outbounds to v26.12.22 schema
+        if let rawOutbounds = root["outbounds"] as? [[String: Any]] {
+            root["outbounds"] = rawOutbounds.map { normalizeRawOutbound($0, networkHasIPv4: networkHasIPv4) }
+        }
+
+        // 5. Normalize DNS config (relax UseIPv4 when !networkHasIPv4, strip localhost & geosite:category-ads-all, deduplicate tags, pin DoH hosts)
+        if var dns = root["dns"] as? [String: Any] {
+            if !networkHasIPv4,
+               let qs = dns["queryStrategy"] as? String,
+               qs.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("UseIPv4") == .orderedSame
+            {
+                dns["queryStrategy"] = "UseIP"
+            }
+            if let rawServers = dns["servers"] as? [Any] {
+                var cleanedServers: [Any] = []
+                var seenTags: Set<String> = []
+                var pinnedDNSNames: [String] = []
+                for entry in rawServers {
+                    if let str = entry as? String {
+                        let lower = str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if lower == "fakedns" {
+                            cleanedServers.append(str)
+                            continue
+                        }
+                        let normalized = normalizeDNSAddress(str, isDirect: lower == "local" || lower == "localhost", fallback: VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
+                        cleanedServers.append(normalized.address)
+                        if let host = normalized.host {
+                            pinnedDNSNames.append(host)
+                        }
+                    } else if var serverDict = entry as? [String: Any] {
+                        if let domains = serverDict["domains"] as? [String] {
+                            let filteredDomains = domains.filter {
+                                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "geosite:category-ads-all"
+                            }
+                            if filteredDomains.isEmpty {
+                                continue
+                            }
+                            serverDict["domains"] = filteredDomains
+                        }
+                        if let addr = serverDict["address"] as? String {
+                            let lower = addr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if lower != "fakedns" {
+                                let isDirect = (serverDict["tag"] as? String)?.lowercased().contains("direct") == true
+                                    || (serverDict["tag"] as? String)?.lowercased().contains("bootstrap") == true
+                                    || lower == "local" || lower == "localhost"
+                                let normalized = normalizeDNSAddress(addr, isDirect: isDirect, fallback: isDirect ? "local" : VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
+                                serverDict["address"] = normalized.address
+                                if let host = normalized.host {
+                                    pinnedDNSNames.append(host)
+                                }
                             }
                         }
-                    }
-                    if let tag = serverDict["tag"] as? String, !tag.isEmpty {
-                        var uniqueTag = tag
-                        var n = 2
-                        while seenTags.contains(uniqueTag) {
-                            uniqueTag = "\(tag)-\(n)"
-                            n += 1
+                        if let tag = serverDict["tag"] as? String, !tag.isEmpty {
+                            var uniqueTag = tag
+                            var n = 2
+                            while seenTags.contains(uniqueTag) {
+                                uniqueTag = "\(tag)-\(n)"
+                                n += 1
+                            }
+                            seenTags.insert(uniqueTag)
+                            serverDict["tag"] = uniqueTag
                         }
-                        seenTags.insert(uniqueTag)
-                        serverDict["tag"] = uniqueTag
-                    }
-                    rawServers[idx] = serverDict
-                }
-            }
-            if !pinnedDNSNames.isEmpty {
-                var hosts = (dns["hosts"] as? [String: Any]) ?? [:]
-                let includeIPv6 = settings.enableIPv6 || !networkHasIPv4
-                for dnsHost in deduplicated(pinnedDNSNames) {
-                    if hosts[dnsHost] == nil,
-                       let knownIPs = wellKnownDNSBootstrapHostsForNetwork(dnsHost, includeIPv6: includeIPv6)
-                    {
-                        hosts[dnsHost] = knownIPs
+                        cleanedServers.append(serverDict)
+                    } else {
+                        cleanedServers.append(entry)
                     }
                 }
-                if !hosts.isEmpty {
-                    dns["hosts"] = hosts
+                if !pinnedDNSNames.isEmpty {
+                    var hosts = (dns["hosts"] as? [String: Any]) ?? [:]
+                    let includeIPv6 = settings.enableIPv6 || !networkHasIPv4
+                    for dnsHost in deduplicated(pinnedDNSNames) {
+                        if hosts[dnsHost] == nil,
+                           let knownIPs = wellKnownDNSBootstrapHostsForNetwork(
+                               dnsHost,
+                               includeIPv6: includeIPv6,
+                               networkHasIPv4: networkHasIPv4
+                           )
+                        {
+                            hosts[dnsHost] = knownIPs
+                        }
+                    }
+                    if !hosts.isEmpty {
+                        dns["hosts"] = hosts
+                    }
                 }
+                dns["servers"] = cleanedServers
             }
-            dns["servers"] = rawServers
             root["dns"] = dns
         }
 
-        // 5. Replace geoip:private/geoip:kh and drop geosite:category-ads-all in routing rules
+        // 6. Enforce UDP-only dns-hijack, relax block-ipv6-leak when !networkHasIPv4, replace geoip:private/geoip:kh, drop geosite:category-ads-all
         if var routing = root["routing"] as? [String: Any],
            let rules = routing["rules"] as? [[String: Any]]
         {
             var cleanedRules: [[String: Any]] = []
             for var rule in rules {
+                let ruleTag = (rule["ruleTag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                let outboundTag = (rule["outboundTag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                let portStr: String? = {
+                    if let p = rule["port"] as? String {
+                        return p.trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else if !(rule["port"] is Bool), let pInt = rule["port"] as? Int {
+                        return String(pInt)
+                    }
+                    return nil
+                }()
+
+                if !networkHasIPv4 {
+                    let trimmedIPs = (rule["ip"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? []
+                    if (ruleTag == "block-ipv6-leak" && outboundTag == "block")
+                        || (outboundTag == "block" && trimmedIPs == ["::/0"])
+                    {
+                        continue
+                    }
+                }
+
+                if outboundTag == "dns-out" && (ruleTag == "dns-hijack" || portStr == "53") {
+                    rule["network"] = "udp"
+                }
+
                 if let ipList = rule["ip"] as? [String] {
                     var expanded: [String] = []
                     for entry in ipList {
-                        let lower = entry.lowercased()
+                        let lower = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                         if lower == "geoip:private" && !geoAssets.hasGeoIP {
                             expanded.append(contentsOf: privateNetworkCIDRs)
                         } else if lower == "geoip:kh" {
@@ -982,7 +1063,7 @@ public enum XrayConfigGenerator {
                 }
                 if let domainList = rule["domain"] as? [String] {
                     let filtered = domainList.filter { entry in
-                        let lower = entry.lowercased()
+                        let lower = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                         if lower == "geosite:category-ads-all" { return false }
                         if lower.hasPrefix("geosite:") && !geoAssets.hasGeoSite { return false }
                         return true
@@ -999,7 +1080,62 @@ public enum XrayConfigGenerator {
         return try serialize(root)
     }
 
-    private static func normalizeRawOutbound(_ outbound: [String: Any]) -> [String: Any] {
+    private static func clampFakeDNSPoolSize(_ pool: inout [String: Any]) {
+        guard let raw = pool["poolSize"], !(raw is Bool) else { return }
+        if let size = raw as? Int {
+            if size > 4096 {
+                pool["poolSize"] = 4096
+            }
+        } else if let size = raw as? Double, size > 4096 {
+            pool["poolSize"] = 4096
+        }
+    }
+
+    private static func coerceFirewallDelayRange(_ raw: Any?) -> String {
+        guard let raw, !(raw is Bool) else { return "0" }
+        if let intVal = raw as? Int {
+            return (0...Int(Int32.max)).contains(intVal) ? String(intVal) : "0"
+        }
+        guard let str = raw as? String else { return "0" }
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "0" }
+        let parts = trimmed.split(separator: "-", omittingEmptySubsequences: false)
+        if parts.count == 1 {
+            guard parts[0].allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let val = Int32(parts[0]),
+                  val >= 0
+            else {
+                return "0"
+            }
+            return String(val)
+        }
+        if parts.count == 2 {
+            guard parts[0].allSatisfy({ $0.isASCII && $0.isNumber }),
+                  parts[1].allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let lo = Int32(parts[0]),
+                  let hi = Int32(parts[1]),
+                  lo >= 0,
+                  hi >= lo
+            else {
+                return "0"
+            }
+            return "\(lo)-\(hi)"
+        }
+        return "0"
+    }
+
+    private static func isQType28Only(_ raw: Any?) -> Bool {
+        guard let raw, !(raw is Bool) else { return false }
+        if let str = raw as? String {
+            return str.trimmingCharacters(in: .whitespacesAndNewlines) == "28"
+        }
+        if let num = raw as? Int {
+            return num == 28
+        }
+        return false
+    }
+
+    private static func normalizeRawOutbound(_ outbound: [String: Any], networkHasIPv4: Bool = true) -> [String: Any] {
         var copy = outbound
         let proto = (copy["protocol"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 
@@ -1104,7 +1240,28 @@ public enum XrayConfigGenerator {
                 }
                 settings["rules"] = migratedRules
             }
+            if let dnsRules = settings["rules"] as? [[String: Any]] {
+                var cleanedDNSRules: [[String: Any]] = []
+                for var dnsRule in dnsRules {
+                    let action = (dnsRule["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                    if !networkHasIPv4 && action == "return" && isQType28Only(dnsRule["qType"]) {
+                        continue
+                    }
+                    if let domains = dnsRule["domain"] as? [String] {
+                        let filtered = domains.filter {
+                            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "geosite:category-ads-all"
+                        }
+                        if filtered.isEmpty {
+                            continue
+                        }
+                        dnsRule["domain"] = filtered
+                    }
+                    cleanedDNSRules.append(dnsRule)
+                }
+                settings["rules"] = cleanedDNSRules
+            }
         case "freedom":
+            settings.removeValue(forKey: "blockDelay")
             if let ds = settings["domainStrategy"] as? String, !ds.isEmpty {
                 settings.removeValue(forKey: "domainStrategy")
                 if sockopt["domainStrategy"] == nil {
@@ -1119,7 +1276,7 @@ public enum XrayConfigGenerator {
                     }
                     let action = (rule["action"] as? String)?.lowercased() ?? ""
                     if action == "block" {
-                        if rule["delay"] == nil { rule["delay"] = "0" }
+                        rule["delay"] = coerceFirewallDelayRange(rule["delay"])
                         if rule["logLevel"] == nil { rule["logLevel"] = "none" }
                     } else {
                         rule.removeValue(forKey: "delay")
@@ -1133,6 +1290,9 @@ public enum XrayConfigGenerator {
         default:
             break
         }
+        settings.removeValue(forKey: "blockDelay")
+        settings.removeValue(forKey: "nonIPQuery")
+        settings.removeValue(forKey: "blockTypes")
         copy["settings"] = settings
 
         // Strip removed allowInsecure from tlsSettings
@@ -1163,11 +1323,24 @@ public enum XrayConfigGenerator {
             }
         }
 
+        // Strip unsupported iOS tcpMptcp and relax UseIPv4 on IPv6-only networks
+        sockopt.removeValue(forKey: "tcpMptcp")
+        if !networkHasIPv4,
+           let ds = sockopt["domainStrategy"] as? String,
+           ds.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("UseIPv4") == .orderedSame
+        {
+            sockopt["domainStrategy"] = "UseIP"
+        }
+
         if !sockopt.isEmpty {
             stream["sockopt"] = sockopt
+        } else {
+            stream.removeValue(forKey: "sockopt")
         }
         if !stream.isEmpty {
             copy["streamSettings"] = stream
+        } else {
+            copy.removeValue(forKey: "streamSettings")
         }
 
         // Remove legacy ignored top-level mux block

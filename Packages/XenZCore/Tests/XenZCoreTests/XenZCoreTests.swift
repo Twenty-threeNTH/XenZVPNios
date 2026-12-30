@@ -2443,4 +2443,411 @@ final class XenZCoreTests: XCTestCase {
         let manyLines = (0..<2050).map { "vless://11111111-1111-4111-8111-111111111111@s\($0).example.com:443#N\($0)" }.joined(separator: "\n")
         XCTAssertEqual(URIProtocolParsers.extractCandidateURIs(from: manyLines).count, 2000)
     }
+
+    func testLayer2HardeningRegressions() throws {
+        let vlessPinned = VPNNode(
+            name: "SG-Pinned",
+            protocol: .vless,
+            server: "sg.example.com",
+            port: 443,
+            uuid: "11111111-1111-4111-8111-111111111111",
+            tls: VPNTLSConfig(
+                enabled: true,
+                serverName: "sg.example.com",
+                insecure: true,
+                pinnedPeerCertSha256: "deadbeef01234567"
+            )
+        )
+        let trojanNode = VPNNode(
+            name: "TR-Flat",
+            protocol: .trojan,
+            server: "tr.example.com",
+            port: 443,
+            password: "tr-password",
+            tls: VPNTLSConfig(enabled: true, serverName: "tr.example.com", insecure: true, pinnedPeerCertSha256: "cafebabe")
+        )
+        let ssNode = VPNNode(
+            name: "SS-Flat",
+            protocol: .shadowsocks,
+            server: "203.0.113.20",
+            port: 8388,
+            password: "ss-password",
+            method: "aes-256-gcm"
+        )
+        let wgNode = VPNNode(
+            name: "WG-V6",
+            protocol: .wireguard,
+            server: "162.159.192.1",
+            port: 2408,
+            privateKey: "privkey",
+            publicKey: "pubkey",
+            localAddresses: ["172.16.0.2/32"]
+        )
+
+        // (a), (b), (c), (e), (f), (g) across BOTH adBlockEnabled = false and adBlockEnabled = true
+        for adBlock in [false, true] {
+            var settings = VPNSettings()
+            settings.routingMode = .rule
+            settings.adBlockEnabled = adBlock
+            settings.enableIPv6 = false
+            settings.blockIPv6Leaks = true
+            settings.regionalBypass = .kh
+            settings.bypassAPNs = true
+            settings.enableFakeIP = false
+
+            let cfgStr = try XrayConfigGenerator.generate(
+                nodes: [vlessPinned, trojanNode, ssNode],
+                activeNodeID: vlessPinned.id,
+                settings: settings,
+                geoAssets: .none,
+                networkHasIPv4: true
+            )
+            XCTAssertFalse(cfgStr.contains("\"allowInsecure\""))
+            let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(cfgStr.utf8)) as? [String: Any])
+
+            // (g) loglevel == "warning"
+            XCTAssertEqual((root["log"] as? [String: Any])?["loglevel"] as? String, "warning")
+
+            // serveExpiredTTL == 300
+            let dns = try XCTUnwrap(root["dns"] as? [String: Any])
+            XCTAssertEqual(dns["serveExpiredTTL"] as? Int, 300)
+            let dnsServerEntries = try XCTUnwrap(dns["servers"] as? [Any])
+            let dnsTags = dnsServerEntries.compactMap { ($0 as? [String: Any])?["tag"] as? String }
+            XCTAssertEqual(dnsTags.count, Set(dnsTags).count)
+            let speedtestServer = try XCTUnwrap(
+                dnsServerEntries.compactMap { $0 as? [String: Any] }.first(where: { $0["tag"] as? String == "dns-speedtest" })
+            )
+            let speedtestServerDomains = try XCTUnwrap(speedtestServer["domains"] as? [String])
+            XCTAssertTrue(speedtestServerDomains.contains("domain:speedtest.net"))
+
+            // (a) Rule order: speedtest-allow (with speedtest.net), regional-kh-domain, regional-kh-geoip strictly before block-ipv6-leak
+            let rules = try XCTUnwrap((root["routing"] as? [String: Any])?["rules"] as? [[String: Any]])
+            let idxByTag = Dictionary(uniqueKeysWithValues: rules.enumerated().compactMap { i, r in
+                (r["ruleTag"] as? String).map { ($0, i) }
+            })
+            let ipv6Idx = try XCTUnwrap(idxByTag["block-ipv6-leak"])
+            let speedIdx = try XCTUnwrap(idxByTag["speedtest-allow"])
+            let khDomainIdx = try XCTUnwrap(idxByTag["regional-kh-domain"])
+            let khGeoIPIdx = try XCTUnwrap(idxByTag["regional-kh-geoip"])
+            XCTAssertLessThan(speedIdx, ipv6Idx)
+            XCTAssertLessThan(khDomainIdx, ipv6Idx)
+            XCTAssertLessThan(khGeoIPIdx, ipv6Idx)
+            let speedDomains = try XCTUnwrap(rules[speedIdx]["domain"] as? [String])
+            XCTAssertTrue(speedDomains.contains("domain:speedtest.net"))
+
+            // simulateRouteMatch mirrors speedtestDomains under default IPv6 leak guard even with adBlockEnabled == false
+            XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "speedtest.net", settings: settings).ruleTag, "speedtest-allow")
+
+            // (b) UDP-only dns-hijack
+            let hijack = try XCTUnwrap(rules.first(where: { $0["ruleTag"] as? String == "dns-hijack" }))
+            XCTAssertEqual(hijack["network"] as? String, "udp")
+            XCTAssertEqual(hijack["port"] as? String, "53")
+            XCTAssertEqual(hijack["inboundTag"] as? [String], ["tun-in"])
+            XCTAssertEqual(hijack["outboundTag"] as? String, "dns-out")
+
+            // (c) block outbound uses freedom + firewall with explicit delay "0" and logLevel "none"
+            let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
+            let blockOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "block" }))
+            XCTAssertEqual(blockOB["protocol"] as? String, "freedom")
+            let firewall = try XCTUnwrap((blockOB["settings"] as? [String: Any])?["firewall"] as? [[String: Any]])
+            XCTAssertEqual(firewall.first?["action"] as? String, "block")
+            XCTAssertEqual(firewall.first?["delay"] as? String, "0")
+            XCTAssertEqual(firewall.first?["logLevel"] as? String, "none")
+
+            // (e) Flat Trojan & Shadowsocks JSON
+            let trOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "TR-Flat" }))
+            let trSet = try XCTUnwrap(trOB["settings"] as? [String: Any])
+            XCTAssertNil(trSet["servers"])
+            XCTAssertEqual(trSet["address"] as? String, "tr.example.com")
+            XCTAssertEqual(trSet["port"] as? Int, 443)
+            XCTAssertEqual(trSet["password"] as? String, "tr-password")
+            // (f) allowInsecure omitted when pinnedPeerCertSha256 is set
+            let trTLS = try XCTUnwrap((trOB["streamSettings"] as? [String: Any])?["tlsSettings"] as? [String: Any])
+            XCTAssertEqual(trTLS["pinnedPeerCertSha256"] as? String, "cafebabe")
+            XCTAssertNil(trTLS["allowInsecure"])
+
+            let ssOB = try XCTUnwrap(outbounds.first(where: { $0["tag"] as? String == "SS-Flat" }))
+            let ssSet = try XCTUnwrap(ssOB["settings"] as? [String: Any])
+            XCTAssertNil(ssSet["servers"])
+            XCTAssertEqual(ssSet["address"] as? String, "203.0.113.20")
+            XCTAssertEqual(ssSet["port"] as? Int, 8388)
+            XCTAssertEqual(ssSet["method"] as? String, "aes-256-gcm")
+            XCTAssertEqual(ssSet["password"] as? String, "ss-password")
+        }
+
+        // Direct mode serveExpiredTTL == 300
+        var directSettings = VPNSettings()
+        directSettings.routingMode = .direct
+        let directStr = try XrayConfigGenerator.generate(nodes: [vlessPinned], activeNodeID: vlessPinned.id, settings: directSettings)
+        let directRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(directStr.utf8)) as? [String: Any])
+        XCTAssertEqual((directRoot["dns"] as? [String: Any])?["serveExpiredTTL"] as? Int, 300)
+
+        // (d) DoH bootstrap host pins (IPv4 + IPv6) for all presets, including all 4 AdGuard hosts & Control D
+        let expectedIPv6Pins: [String: [String]] = [
+            "dns.adguard-dns.com": ["2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"],
+            "family.adguard-dns.com": ["2a10:50c0::bad1:ff", "2a10:50c0::bad2:ff"],
+            "unfiltered.adguard-dns.com": ["2a10:50c0::1:ff", "2a10:50c0::2:ff"],
+            "d.adguard-dns.com": ["2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"],
+            "cloudflare-dns.com": ["2606:4700:4700::1111", "2606:4700:4700::1001"],
+            "dns.quad9.net": ["2620:fe::fe", "2620:fe::9"],
+            "freedns.controld.com": ["2606:1a40::", "2606:1a40:1::"],
+        ]
+        for (host, expectedV6) in expectedIPv6Pins {
+            let v6Only = try XCTUnwrap(
+                XrayConfigGenerator.wellKnownDNSBootstrapHostsForNetwork(host, includeIPv6: true, networkHasIPv4: false),
+                "Missing IPv6 bootstrap pins for \(host)"
+            )
+            XCTAssertEqual(v6Only, expectedV6)
+            let dualStack = try XCTUnwrap(
+                XrayConfigGenerator.wellKnownDNSBootstrapHostsForNetwork(host, includeIPv6: true, networkHasIPv4: true)
+            )
+            XCTAssertTrue(dualStack.contains(expectedV6[0]))
+            XCTAssertTrue(dualStack.contains(where: { !$0.contains(":") }))
+        }
+
+        // Verify generated dns.hosts pins across presets
+        for (preset, expectedHost) in [
+            (DNSPreset.cloudflare, "cloudflare-dns.com"),
+            (DNSPreset.quad9, "dns.quad9.net"),
+            (DNSPreset.adguard, "dns.adguard-dns.com"),
+            (DNSPreset.adguardFamily, "family.adguard-dns.com"),
+            (DNSPreset.adguardUnfiltered, "unfiltered.adguard-dns.com"),
+            (DNSPreset.adguardPrivate, "d.adguard-dns.com"),
+            (DNSPreset.controld, "freedns.controld.com"),
+        ] {
+            var presetSettings = VPNSettings()
+            presetSettings.adBlockEnabled = false
+            presetSettings.enableIPv6 = false
+            if preset == .adguardPrivate {
+                presetSettings.adGuardProfileID = "prof-1"
+            }
+            presetSettings.applyDNSPreset(preset)
+            let pStr = try XrayConfigGenerator.generate(nodes: [vlessPinned], activeNodeID: vlessPinned.id, settings: presetSettings, networkHasIPv4: true)
+            let pRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(pStr.utf8)) as? [String: Any])
+            let pHosts = try XCTUnwrap((pRoot["dns"] as? [String: Any])?["hosts"] as? [String: [String]])
+            XCTAssertNotNil(pHosts[expectedHost], "Missing host pin for preset \(preset.rawValue)")
+            XCTAssertNotNil(pHosts["unfiltered.adguard-dns.com"])
+        }
+
+        // (d) networkHasIPv4 == false gating: Control D IPv6 pins, WireGuard, APNs IPv6 CIDRs, generateSingleNodeTestConfig
+        var v6Settings = VPNSettings()
+        v6Settings.adBlockEnabled = false
+        v6Settings.enableIPv6 = false
+        v6Settings.blockIPv6Leaks = true
+        v6Settings.bypassAPNs = true
+        v6Settings.applyDNSPreset(.controld)
+        let v6Str = try XrayConfigGenerator.generate(
+            nodes: [vlessPinned, wgNode],
+            activeNodeID: vlessPinned.id,
+            settings: v6Settings,
+            networkHasIPv4: false
+        )
+        let v6Root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(v6Str.utf8)) as? [String: Any])
+        let v6DNS = try XCTUnwrap(v6Root["dns"] as? [String: Any])
+        XCTAssertEqual(v6DNS["queryStrategy"] as? String, "UseIP")
+        let v6Hosts = try XCTUnwrap(v6DNS["hosts"] as? [String: [String]])
+        XCTAssertEqual(v6Hosts["freedns.controld.com"], ["2606:1a40::", "2606:1a40:1::"])
+        let v6Outbounds = try XCTUnwrap(v6Root["outbounds"] as? [[String: Any]])
+        let v6WG = try XCTUnwrap(v6Outbounds.first(where: { $0["tag"] as? String == "WG-V6" }))
+        XCTAssertEqual(((v6WG["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])?["domainStrategy"] as? String, "UseIP")
+        XCTAssertEqual((v6WG["settings"] as? [String: Any])?["remoteDNS"] as? [String], ["2606:4700:4700::1111", "2001:4860:4860::8888"])
+        let v6Rules = try XCTUnwrap((v6Root["routing"] as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertNil(v6Rules.first(where: { $0["ruleTag"] as? String == "block-ipv6-leak" }))
+        let v6APNsRule = try XCTUnwrap(v6Rules.first(where: { $0["ruleTag"] as? String == "apns-ip" }))
+        let v6APNsIPs = try XCTUnwrap(v6APNsRule["ip"] as? [String])
+        XCTAssertTrue(v6APNsIPs.contains("2620:149:a44::/48"))
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "2620:149:a44::1", settings: v6Settings, networkHasIPv4: false).ruleTag, "apns-ip")
+        let v6DNSOut = try XCTUnwrap(v6Outbounds.first(where: { $0["tag"] as? String == "dns-out" }))
+        let v6DNSOutRules = try XCTUnwrap((v6DNSOut["settings"] as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertFalse(v6DNSOutRules.contains(where: { ($0["action"] as? String) == "return" && ($0["qType"] as? String) == "28" }))
+
+        let v6TestStr = try XrayConfigGenerator.generateSingleNodeTestConfig(
+            node: wgNode,
+            settings: v6Settings,
+            networkHasIPv4: false
+        )
+        let v6TestRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(v6TestStr.utf8)) as? [String: Any])
+        let v6TestDNS = try XCTUnwrap(v6TestRoot["dns"] as? [String: Any])
+        XCTAssertEqual(v6TestDNS["queryStrategy"] as? String, "UseIP")
+        let v6TestDNSServers = try XCTUnwrap(v6TestDNS["servers"] as? [[String: Any]])
+        XCTAssertEqual(v6TestDNSServers.first?["address"] as? String, XrayConfigGenerator.defaultDirectIPv6UDPAddress)
+        let v6TestOutbounds = try XCTUnwrap(v6TestRoot["outbounds"] as? [[String: Any]])
+        XCTAssertEqual(((v6TestOutbounds[0]["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])?["domainStrategy"] as? String, "UseIP")
+        XCTAssertEqual(((v6TestOutbounds[1]["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])?["domainStrategy"] as? String, "UseIP")
+
+        // normalizeRawXrayConfig comprehensive regressions (both dual-stack and IPv6-only)
+        let rawLegacy = """
+        {
+          "fakeDns": [
+            { "ipPool": "198.18.0.0/15", "poolSize": 65536 },
+            { "ipPool": "fc00::/18", "poolSize": 2048 }
+          ],
+          "fakedns": { "ipPool": "198.18.0.0/15", "poolSize": 99999 },
+          "dns": {
+            "queryStrategy": "UseIPv4",
+            "servers": [
+              { "tag": "dns-dup", "address": "https://freedns.controld.com/p2", "domains": ["geosite:category-ads-all", "domain:keep.example.com"] },
+              { "tag": "dns-dup", "address": "https://dns.quad9.net/dns-query", "domains": ["domain:two.example.com"] },
+              { "tag": "dns-ads-only", "address": "https://dns.google/dns-query", "domains": ["geosite:category-ads-all"] }
+            ]
+          },
+          "outbounds": [
+            {
+              "tag": "legacy-tr",
+              "protocol": "trojan",
+              "settings": { "servers": [{ "address": "tr-raw.example.com", "port": 443, "password": "raw-tr-password" }] },
+              "streamSettings": {
+                "security": "tls",
+                "tlsSettings": { "serverName": "tr-raw.example.com", "allowInsecure": true, "pinnedPeerCertSha256": "abc123" },
+                "sockopt": { "tcpMptcp": true, "tcpNoDelay": true }
+              }
+            },
+            {
+              "tag": "legacy-ss",
+              "protocol": "shadowsocks",
+              "settings": { "servers": [{ "address": "ss-raw.example.com", "port": 8388, "method": "chacha20-ietf-poly1305", "password": "raw-ss-password" }] },
+              "streamSettings": { "sockopt": { "tcpMptcp": true } }
+            },
+            {
+              "tag": "direct",
+              "protocol": "freedom",
+              "settings": { "domainStrategy": "UseIPv4" }
+            },
+            {
+              "tag": "wg-raw",
+              "protocol": "wireguard",
+              "settings": {},
+              "streamSettings": { "sockopt": { "domainStrategy": "UseIPv4", "tcpMptcp": true } }
+            },
+            {
+              "tag": "blk-ms",
+              "protocol": "freedom",
+              "settings": {
+                "firewall": [
+                  { "action": "block", "blockDelay": "200ms" },
+                  { "action": "block", "blockDelay": "1-3" },
+                  { "action": "block", "blockDelay": "5-1" },
+                  { "action": "block", "blockDelay": 2 }
+                ]
+              }
+            },
+            {
+              "tag": "blk-legacy",
+              "protocol": "blackhole"
+            },
+            {
+              "tag": "dns-out",
+              "protocol": "dns",
+              "settings": {
+                "nonIPQuery": "reject",
+                "blockTypes": [64, 65],
+                "rules": [
+                  { "action": "return", "qType": "28", "rCode": 0 },
+                  { "action": "return", "domain": ["geosite:category-ads-all", "domain:ads.example.com"], "rCode": 3 },
+                  { "action": "return", "domain": ["geosite:category-ads-all"], "rCode": 3 },
+                  { "action": "hijack", "qType": "1,28" }
+                ]
+              }
+            }
+          ],
+          "routing": {
+            "rules": [
+              { "ruleTag": "dns-hijack", "inboundTag": ["tun-in"], "network": "tcp,udp", "port": "53", "outboundTag": "dns-out" },
+              { "inboundTag": ["tun-in"], "port": 53, "outboundTag": "dns-out" },
+              { "ruleTag": "block-ipv6-leak", "ip": ["::/0"], "outboundTag": "block" },
+              { "ip": ["::/0"], "outboundTag": "block" }
+            ]
+          }
+        }
+        """
+
+        let normV6Str = try XrayConfigGenerator.normalizeRawXrayConfig(
+            rawLegacy,
+            settings: VPNSettings(),
+            geoAssets: .both,
+            networkHasIPv4: false
+        )
+        XCTAssertFalse(normV6Str.contains("geosite:category-ads-all"))
+        XCTAssertFalse(normV6Str.contains("tcpMptcp"))
+        XCTAssertFalse(normV6Str.contains("\"allowInsecure\""))
+        XCTAssertFalse(normV6Str.contains("\"blockDelay\""))
+        XCTAssertFalse(normV6Str.contains("\"nonIPQuery\""))
+        XCTAssertFalse(normV6Str.contains("\"blockTypes\""))
+        XCTAssertFalse(normV6Str.contains("\"blackhole\""))
+        XCTAssertFalse(normV6Str.contains("\"200ms\""))
+
+        let normRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(normV6Str.utf8)) as? [String: Any])
+        XCTAssertEqual((normRoot["log"] as? [String: Any])?["loglevel"] as? String, "warning")
+
+        // FakeDNS poolSize clamped <= 4096 (both casings & array/object forms)
+        let normFakePools = try XCTUnwrap(normRoot["fakeDns"] as? [[String: Any]])
+        XCTAssertEqual(normFakePools[0]["poolSize"] as? Int, 4096)
+        XCTAssertEqual(normFakePools[1]["poolSize"] as? Int, 2048)
+        let normFakeLower = try XCTUnwrap(normRoot["fakedns"] as? [String: Any])
+        XCTAssertEqual(normFakeLower["poolSize"] as? Int, 4096)
+
+        // DNS tag deduplication, queryStrategy relaxation, geosite removal, IPv6 host pins
+        let normDNS = try XCTUnwrap(normRoot["dns"] as? [String: Any])
+        XCTAssertEqual(normDNS["queryStrategy"] as? String, "UseIP")
+        let normDNSServers = try XCTUnwrap(normDNS["servers"] as? [[String: Any]])
+        let normDNSTags = normDNSServers.compactMap { $0["tag"] as? String }
+        XCTAssertEqual(normDNSTags, ["dns-dup", "dns-dup-2"])
+        XCTAssertEqual(normDNSServers[0]["domains"] as? [String], ["domain:keep.example.com"])
+        let normHosts = try XCTUnwrap(normDNS["hosts"] as? [String: [String]])
+        XCTAssertEqual(normHosts["freedns.controld.com"], ["2606:1a40::", "2606:1a40:1::"])
+        XCTAssertEqual(normHosts["dns.quad9.net"], ["2620:fe::fe", "2620:fe::9"])
+
+        // Routing: UDP-only dns-hijack + block-ipv6-leak stripped on IPv6-only
+        let normRules = try XCTUnwrap((normRoot["routing"] as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertEqual(normRules.count, 2)
+        for dnsRule in normRules {
+            XCTAssertEqual(dnsRule["network"] as? String, "udp")
+            XCTAssertEqual(dnsRule["outboundTag"] as? String, "dns-out")
+        }
+
+        // Outbounds: flat Trojan/SS, allowInsecure omitted, tcpMptcp stripped, blockDelay coerced, blackhole upgraded, dns-out cleaned
+        let normOBs = try XCTUnwrap(normRoot["outbounds"] as? [[String: Any]])
+        let normTR = try XCTUnwrap(normOBs.first(where: { $0["tag"] as? String == "legacy-tr" }))
+        let normTRSet = try XCTUnwrap(normTR["settings"] as? [String: Any])
+        XCTAssertNil(normTRSet["servers"])
+        XCTAssertEqual(normTRSet["address"] as? String, "tr-raw.example.com")
+        XCTAssertEqual(normTRSet["port"] as? Int, 443)
+        XCTAssertEqual(normTRSet["password"] as? String, "raw-tr-password")
+        let normTRStream = try XCTUnwrap(normTR["streamSettings"] as? [String: Any])
+        XCTAssertNil((normTRStream["tlsSettings"] as? [String: Any])?["allowInsecure"])
+        XCTAssertNil((normTRStream["sockopt"] as? [String: Any])?["tcpMptcp"])
+        XCTAssertEqual((normTRStream["sockopt"] as? [String: Any])?["tcpNoDelay"] as? Bool, true)
+
+        let normSS = try XCTUnwrap(normOBs.first(where: { $0["tag"] as? String == "legacy-ss" }))
+        let normSSSet = try XCTUnwrap(normSS["settings"] as? [String: Any])
+        XCTAssertNil(normSSSet["servers"])
+        XCTAssertEqual(normSSSet["address"] as? String, "ss-raw.example.com")
+        XCTAssertEqual(normSSSet["port"] as? Int, 8388)
+        XCTAssertEqual(normSSSet["method"] as? String, "chacha20-ietf-poly1305")
+        XCTAssertEqual(normSSSet["password"] as? String, "raw-ss-password")
+        XCTAssertNil(normSS["streamSettings"])
+
+        let normDirect = try XCTUnwrap(normOBs.first(where: { $0["tag"] as? String == "direct" }))
+        XCTAssertEqual(((normDirect["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])?["domainStrategy"] as? String, "UseIP")
+        let normWG = try XCTUnwrap(normOBs.first(where: { $0["tag"] as? String == "wg-raw" }))
+        XCTAssertEqual(((normWG["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])?["domainStrategy"] as? String, "UseIP")
+
+        let normBlkMS = try XCTUnwrap(normOBs.first(where: { $0["tag"] as? String == "blk-ms" }))
+        let normFW = try XCTUnwrap((normBlkMS["settings"] as? [String: Any])?["firewall"] as? [[String: Any]])
+        XCTAssertEqual(normFW.map { $0["delay"] as? String }, ["0", "1-3", "0", "2"])
+        XCTAssertEqual(normFW.map { $0["logLevel"] as? String }, ["none", "none", "none", "none"])
+
+        let normBlkLegacy = try XCTUnwrap(normOBs.first(where: { $0["tag"] as? String == "blk-legacy" }))
+        XCTAssertEqual(normBlkLegacy["protocol"] as? String, "freedom")
+        let legacyFW = try XCTUnwrap((normBlkLegacy["settings"] as? [String: Any])?["firewall"] as? [[String: Any]])
+        XCTAssertEqual(legacyFW.first?["delay"] as? String, "0")
+        XCTAssertEqual(legacyFW.first?["logLevel"] as? String, "none")
+
+        let normDNSOut = try XCTUnwrap(normOBs.first(where: { $0["tag"] as? String == "dns-out" }))
+        let normDNSOutRules = try XCTUnwrap((normDNSOut["settings"] as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertEqual(normDNSOutRules.count, 2)
+        XCTAssertEqual(normDNSOutRules[0]["domain"] as? [String], ["domain:ads.example.com"])
+        XCTAssertEqual(normDNSOutRules[1]["action"] as? String, "hijack")
+        XCTAssertEqual(normDNSOutRules[1]["qType"] as? String, "1,28")
+    }
 }

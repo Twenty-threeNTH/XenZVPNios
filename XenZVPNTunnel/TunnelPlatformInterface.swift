@@ -143,11 +143,20 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
         "255.255.255.255/32",
     ]
 
-    /// Explicit IPv6 link-local/multicast/unique-local exclusions that DO NOT overlap `fdfe:dcba:9876::/126`.
+    /// Explicit IPv6 link-local/multicast/unique-local exclusions that DO NOT overlap `fdfe:dcba:9876::/126`
+    /// (splitting `fd00::/8` cleanly around `fdfe::/16` while covering the rest of `fc00::/7`).
     private static let localExcludedIPv6CIDRs: [String] = [
         "fe80::/10",
         "ff00::/8",
         "fc00::/8",
+        "fd00::/9",
+        "fd80::/10",
+        "fdc0::/11",
+        "fde0::/12",
+        "fdf0::/13",
+        "fdf8::/14",
+        "fdfc::/15",
+        "fdff::/16",
     ]
 
     public static let autoMTUWiFi = 1400
@@ -164,6 +173,8 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
         var lastInterfaceType: NWInterface.InterfaceType?
         var currentNetworkHasIPv4 = true
         var currentInterfaceType: NWInterface.InterfaceType?
+        var hasReceivedInitialPath = false
+        var initialPathWaiters: [UUID: CheckedContinuation<Bool?, Never>] = [:]
         var reassertingCount = 0
         var settingsOpInFlight = false
         var settingsOpWaiters: [CheckedContinuation<Void, Never>] = []
@@ -179,11 +190,13 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
         let previousInterfaceType: NWInterface.InterfaceType?
         let previousGatewaySignature: String?
         let previousHasIPv4: Bool
+        let initialPathWaiters: [CheckedContinuation<Bool?, Never>]
     }
 
     private struct TeardownSnapshot: Sendable {
         let monitor: UncheckedSendable<NWPathMonitor>?
         let waiters: [CheckedContinuation<Bool, Never>]
+        let initialPathWaiters: [CheckedContinuation<Bool?, Never>]
     }
 
     private weak var tunnel: PacketTunnelProvider?
@@ -194,6 +207,10 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
     init(_ tunnel: PacketTunnelProvider, engine: any ProxyEngineProtocol = LibXrayProxyEngine()) {
         self.tunnel = tunnel
         self.engine = engine
+    }
+
+    deinit {
+        reset()
     }
 
     public var currentNetworkHasIPv4: Bool {
@@ -451,19 +468,23 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
     // MARK: - Network Path Monitoring
 
     public func startNetworkPathMonitor() {
+        if state.withLock({ $0.nwMonitor != nil }) {
+            return
+        }
         let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other, .loopback])
         let monitorBox = UncheckedSendable(monitor)
-        let previousMonitor = state.withLock { state -> UncheckedSendable<NWPathMonitor>? in
-            let old = state.nwMonitor
+        let shouldStart = state.withLock { state -> Bool in
+            guard state.nwMonitor == nil else { return false }
             state.nwMonitor = monitorBox
             state.lastNetworkPath = nil
             state.lastPathStatus = nil
             state.lastGatewaySignature = nil
             state.lastInterfaceIndex = nil
             state.lastInterfaceType = nil
-            return old
+            state.hasReceivedInitialPath = false
+            return true
         }
-        previousMonitor?.value.cancel()
+        guard shouldStart else { return }
 
         monitor.pathUpdateHandler = { [weak self] path in
             self?.handleNetworkPathUpdate(path)
@@ -471,8 +492,55 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
         monitor.start(queue: monitorQueue)
     }
 
+    /// Starts the network path monitor (idempotently) and waits up to `timeoutSeconds`
+    /// for the initial satisfied `NWPath` snapshot so cold-start routing uses real
+    /// IPv4/IPv6 capability and interface type. Falls back to `NetworkInterfaceProbe.hasActiveIPv4()`
+    /// if no satisfied path arrives before the deadline or if torn down early.
+    public func awaitInitialPathSnapshot(timeoutSeconds: TimeInterval = 0.4) async -> Bool {
+        startNetworkPathMonitor()
+
+        if let known = state.withLock({ state -> Bool? in
+            state.hasReceivedInitialPath ? state.currentNetworkHasIPv4 : nil
+        }) {
+            return known
+        }
+
+        let waiterID = UUID()
+        let resolved: Bool? = await withCheckedContinuation { (continuation: CheckedContinuation<Bool?, Never>) in
+            let immediate: Bool? = state.withLock { state in
+                if state.hasReceivedInitialPath {
+                    return state.currentNetworkHasIPv4
+                }
+                state.initialPathWaiters[waiterID] = continuation
+                return nil
+            }
+            if let immediate {
+                continuation.resume(returning: immediate)
+                return
+            }
+            monitorQueue.asyncAfter(deadline: .now() + max(0, timeoutSeconds)) { [weak self] in
+                guard let self else { return }
+                let timedOutWaiter = self.state.withLock { state in
+                    state.initialPathWaiters.removeValue(forKey: waiterID)
+                }
+                timedOutWaiter?.resume(returning: nil)
+            }
+        }
+
+        if let resolved {
+            return resolved
+        }
+        let probed = NetworkInterfaceProbe.hasActiveIPv4()
+        state.withLock { state in
+            if !state.hasReceivedInitialPath {
+                state.currentNetworkHasIPv4 = probed
+            }
+        }
+        return probed
+    }
+
     public func stopNetworkPathMonitor() {
-        let monitor = state.withLock { state -> UncheckedSendable<NWPathMonitor>? in
+        let snapshot = state.withLock { state -> (UncheckedSendable<NWPathMonitor>?, [CheckedContinuation<Bool?, Never>]) in
             let existing = state.nwMonitor
             state.nwMonitor = nil
             state.lastNetworkPath = nil
@@ -480,9 +548,15 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
             state.lastGatewaySignature = nil
             state.lastInterfaceIndex = nil
             state.lastInterfaceType = nil
-            return existing
+            state.hasReceivedInitialPath = false
+            let waiters = Array(state.initialPathWaiters.values)
+            state.initialPathWaiters.removeAll()
+            return (existing, waiters)
         }
-        monitor?.value.cancel()
+        snapshot.0?.value.cancel()
+        for waiter in snapshot.1 {
+            waiter.resume(returning: nil)
+        }
     }
 
     private func handleNetworkPathUpdate(_ path: Network.NWPath) {
@@ -503,9 +577,15 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
 
         let transition = state.withLock { state -> PathTransition in
             let prevHasIPv4 = state.currentNetworkHasIPv4
+            var waitersToResume: [CheckedContinuation<Bool?, Never>] = []
             if status == .satisfied {
                 state.currentNetworkHasIPv4 = path.supportsIPv4
                 state.currentInterfaceType = currentType
+                state.hasReceivedInitialPath = true
+                if !state.initialPathWaiters.isEmpty {
+                    waitersToResume = Array(state.initialPathWaiters.values)
+                    state.initialPathWaiters.removeAll()
+                }
             }
             if description == state.lastNetworkPath {
                 return PathTransition(
@@ -514,7 +594,8 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
                     previousInterfaceIndex: nil,
                     previousInterfaceType: nil,
                     previousGatewaySignature: nil,
-                    previousHasIPv4: prevHasIPv4
+                    previousHasIPv4: prevHasIPv4,
+                    initialPathWaiters: waitersToResume
                 )
             }
             let prevStatus = state.lastPathStatus
@@ -532,8 +613,13 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
                 previousInterfaceIndex: prevIndex,
                 previousInterfaceType: prevType,
                 previousGatewaySignature: prevGateway,
-                previousHasIPv4: prevHasIPv4
+                previousHasIPv4: prevHasIPv4,
+                initialPathWaiters: waitersToResume
             )
+        }
+
+        for waiter in transition.initialPathWaiters {
+            waiter.resume(returning: path.supportsIPv4)
         }
 
         guard !transition.duplicate else { return }
@@ -717,13 +803,23 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
             state.lastGatewaySignature = nil
             state.lastInterfaceIndex = nil
             state.lastInterfaceType = nil
+            state.hasReceivedInitialPath = false
             let pendingWaiters = state.dnsFlushWaiters
             state.dnsFlushWaiters.removeAll()
-            return TeardownSnapshot(monitor: existingMonitor, waiters: pendingWaiters)
+            let pendingPathWaiters = Array(state.initialPathWaiters.values)
+            state.initialPathWaiters.removeAll()
+            return TeardownSnapshot(
+                monitor: existingMonitor,
+                waiters: pendingWaiters,
+                initialPathWaiters: pendingPathWaiters
+            )
         }
         teardown.monitor?.value.cancel()
         for waiter in teardown.waiters {
             waiter.resume(returning: false)
+        }
+        for waiter in teardown.initialPathWaiters {
+            waiter.resume(returning: nil)
         }
     }
 }

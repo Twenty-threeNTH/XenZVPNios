@@ -73,8 +73,14 @@ public enum VPNIntentController {
         let activeSub = state.activeSubscriptionID.flatMap { id in
             state.subscriptions.first(where: { $0.id == id })
         } ?? state.subscriptions.first
+        let networkHasIPv4 = NetworkInterfaceProbe.hasActiveIPv4()
         if let activeSub, activeSub.useRawConfig, let raw = activeSub.rawXrayConfig, !raw.isEmpty {
-            return try XrayConfigGenerator.normalizeRawXrayConfig(raw, settings: state.settings, geoAssets: store.geoAssetAvailability)
+            return try XrayConfigGenerator.normalizeRawXrayConfig(
+                raw,
+                settings: state.settings,
+                geoAssets: store.geoAssetAvailability,
+                networkHasIPv4: networkHasIPv4
+            )
         }
         let allNodes = state.subscriptions.flatMap(\.nodes)
         var nodes = (activeSub?.nodes.isEmpty == false) ? activeSub!.nodes : allNodes
@@ -98,7 +104,8 @@ public enum VPNIntentController {
                 nodes: nodes,
                 activeNodeID: state.activeNodeID,
                 settings: state.settings,
-                geoAssets: store.geoAssetAvailability
+                geoAssets: store.geoAssetAvailability,
+                networkHasIPv4: networkHasIPv4
             )
         }
         if let saved = store.loadActiveConfig(), !saved.isEmpty {
