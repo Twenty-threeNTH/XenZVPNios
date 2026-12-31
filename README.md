@@ -6,7 +6,9 @@ Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict c
 
 ## What's New in v2.1.1 (Build 21)
 
-### 1. Core Reliability & Push Notifications
+### 1. Core Reliability, Exit IP Verification & Push Notifications
+- **Multi-Cloud Single-Flight Exit IP & Leak Test**: Single-flight `ExitIPState` machine (`VPNConnectionManager` + `NetworkDiagnosticsService` + `DashboardView`) with 15s same-node cooldown, foreground/handoff re-verification, and a 7-provider, 4-cloud sequential fallback chain (`ipinfo.io` [GCP] → `api.ipapi.is` [Hetzner/Akamai SG] → `ipwho.is` → `api.ip.sb` → `checkip.amazonaws.com` [AWS] → `ifconfig.me` [GCP] → `api4.ipify.org`) so Cloudflare Worker VLESS nodes verify reliably without getting stuck on `Verifying…`.
+- **Protected `dns-speedtest` & Path Monitor Filtering**: Routes Exit IP & speedtest probe domains through `https://dns.google/dns-query` with pinned bootstrap hosts when using Cloudflare or filtering DoH DNS, pins DoH bootstrap hosts in `normalizeRawXrayConfig`, and filters `utun`/`.other`/`.loopback` churn out of `TunnelPlatformInterface` `NWPathMonitor`.
 - **Unbreakable Apple Push (APNs) & OTA Bypass**: Kernel-level `NEIPv4Settings`/`NEIPv6Settings` `excludedRoutes` (`17.0.0.0/8` + Apple APNs IPv6 CIDRs), `NEVPNProtocol.excludeAPNs`, Xray routing bypass for ports `2197,5223`, `10-minute` (`connIdle: 600`) persistent socket keepalive, and Global-mode rule preservation so push notifications arrive reliably in both Rule and Global modes.
 - **Fast Connection Path & Serialized DNS Flush**: Fingerprinted `NEVPNManager` saves (skipping redundant `nehelper` round-trips), 500ms-bounded priority DNS pre-resolution with a 60s cache, skipped redundant config checks on generated configs, and async-serialized `CLEAR_DNS_CACHE` (`performDNSCacheFlush` before socket reset).
 - **Real WARP+ / WireGuard / Hysteria2 / mKCP Probing (`LibXrayTestNode`)**: Ephemeral zero-TUN Xray-core probe supporting WireGuard/WARP+ (`cdn-cgi/trace` `warp=plus` verification), Salamander Hysteria2, mKCP, and multi-hop `dialerProxy` chains without disturbing an active tunnel or global log handler.
