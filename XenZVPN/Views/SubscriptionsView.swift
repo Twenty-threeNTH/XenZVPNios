@@ -46,10 +46,49 @@ struct SubscriptionsView: View {
     @State private var activeAlertTitle: LocalizedStringKey = ""
     @State private var pendingScannedCode: String?
     @State private var showFileImporter = false
+    @State private var inlineErrorMessage: String?
+    @State private var isImportingClipboard = false
 
     var body: some View {
         NavigationStack {
             List {
+                if isImportingClipboard {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Importing from clipboard…")
+                                .font(.subheadline)
+                                .foregroundStyle(XenZTheme.textPrimary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .listRowBackground(XenZTheme.card)
+                }
+
+                if let inlineErrorMessage {
+                    Section {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(XenZTheme.rose)
+                            Text(inlineErrorMessage)
+                                .font(.footnote)
+                                .foregroundStyle(XenZTheme.rose)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            Button {
+                                self.inlineErrorMessage = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(XenZTheme.textSecondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss Error")
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .listRowBackground(XenZTheme.rose.opacity(0.12))
+                }
+
                 if subscriptionService.subscriptions.isEmpty {
                     emptyState
                         .listRowBackground(Color.clear)
@@ -64,7 +103,7 @@ struct SubscriptionsView: View {
                         .listRowBackground(XenZTheme.card)
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) {
-                                subscriptionService.deleteSubscription(sub.id)
+                                deleteSubscription(sub)
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
@@ -134,47 +173,54 @@ struct SubscriptionsView: View {
                     }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Menu {
-                        Button {
-                            activeSheet = .addSubscription
-                        } label: {
-                            Label("Add Subscription / Universal Link", systemImage: "link.badge.plus")
-                        }
-                        Button {
-                            activeSheet = .warpGenerator
-                        } label: {
-                            Label("Generate Cloudflare WARP / WARP+", systemImage: "bolt.shield")
-                        }
-                        Button {
-                            activeSheet = .manualNodeEditor
-                        } label: {
-                            Label("Create Server Manually", systemImage: "server.rack")
-                        }
-                        PasteButton(payloadType: String.self) { strings in
-                            let text = strings.joined(separator: "\n")
+                    HStack(spacing: 10) {
+                        PasteButton(payloadType: PasteableClipboardText.self) { items in
+                            let text = items.map(\.text).joined(separator: "\n")
                             Task { @MainActor in
                                 importPastedText(text)
                             }
                         }
-                        Button {
-                            activeSheet = .qrScanner
+                        .labelStyle(.iconOnly)
+                        .buttonBorderShape(.capsule)
+                        .tint(accent)
+                        .disabled(isImportingClipboard)
+
+                        Menu {
+                            Button {
+                                activeSheet = .addSubscription
+                            } label: {
+                                Label("Add Subscription / Universal Link", systemImage: "link.badge.plus")
+                            }
+                            Button {
+                                activeSheet = .warpGenerator
+                            } label: {
+                                Label("Generate Cloudflare WARP / WARP+", systemImage: "bolt.shield")
+                            }
+                            Button {
+                                activeSheet = .manualNodeEditor
+                            } label: {
+                                Label("Create Server Manually", systemImage: "server.rack")
+                            }
+                            Button {
+                                activeSheet = .qrScanner
+                            } label: {
+                                Label("Scan QR / Pick QR Photo", systemImage: "qrcode.viewfinder")
+                            }
+                            Button {
+                                showFileImporter = true
+                            } label: {
+                                Label("Import Config File", systemImage: "folder.badge.plus")
+                            }
+                            Button {
+                                activeSheet = .manualURI
+                            } label: {
+                                Label("Paste Node URI / Text", systemImage: "square.and.pencil")
+                            }
                         } label: {
-                            Label("Scan QR / Pick QR Photo", systemImage: "qrcode.viewfinder")
+                            Image(systemName: "plus.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(accent)
                         }
-                        Button {
-                            showFileImporter = true
-                        } label: {
-                            Label("Import Config File", systemImage: "folder.badge.plus")
-                        }
-                        Button {
-                            activeSheet = .manualURI
-                        } label: {
-                            Label("Paste Node URI / Text", systemImage: "square.and.pencil")
-                        }
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(accent)
                     }
                 }
             }
@@ -211,6 +257,11 @@ struct SubscriptionsView: View {
                     if let url = urls.first {
                         do {
                             try subscriptionService.importFromFile(url: url)
+                        } catch let secErr as SubscriptionSecurityError {
+                            switch secErr {
+                            case .insecureCleartextHTTP(let detectedURL):
+                                presentAlert(.insecureHTTP(raw: detectedURL, source: .file, url: detectedURL))
+                            }
                         } catch {
                             presentAlert(.importError(error.localizedDescription))
                         }
@@ -232,16 +283,18 @@ struct SubscriptionsView: View {
                     Button("OK", role: .cancel) {}
                 case .insecureHTTP(let raw, let source, _):
                     Button("Import Over HTTP Anyway", role: .destructive) {
-                        Task {
+                        Task { @MainActor in
+                            inlineErrorMessage = nil
                             do {
                                 try await subscriptionService.importUniversalInput(
-                                    raw,
+                                    UniversalLinkResolver.sanitizeInput(raw),
                                     customName: nil,
                                     source: source,
-                                    allowInsecureHTTP: true
+                                    allowInsecureHTTP: true,
+                                    suppressErrorToast: true
                                 )
                             } catch {
-                                presentAlert(.importError(error.localizedDescription))
+                                inlineErrorMessage = error.localizedDescription
                             }
                         }
                     }
@@ -272,24 +325,34 @@ struct SubscriptionsView: View {
                 .foregroundStyle(XenZTheme.textSecondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 16)
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button {
                     activeSheet = .addSubscription
                 } label: {
                     Label("Add Link", systemImage: "plus")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(XenZTheme.onAccent)
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .background(accent, in: Capsule())
                 }
+                PasteButton(payloadType: PasteableClipboardText.self) { items in
+                    let text = items.map(\.text).joined(separator: "\n")
+                    Task { @MainActor in
+                        importPastedText(text)
+                    }
+                }
+                .labelStyle(.titleAndIcon)
+                .buttonBorderShape(.capsule)
+                .tint(accent)
+                .disabled(isImportingClipboard)
                 Button {
                     activeSheet = .warpGenerator
                 } label: {
                     Label("WARP", systemImage: "bolt.shield")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(XenZTheme.textPrimary)
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .background(XenZTheme.card, in: Capsule())
                         .overlay(Capsule().stroke(XenZTheme.amber.opacity(0.6), lineWidth: 1))
@@ -370,6 +433,58 @@ struct SubscriptionsView: View {
     }
 
     @MainActor
+    private func deleteSubscription(_ sub: SubscriptionProfile) {
+        let removedNodeIDs = Set(sub.nodes.map(\.id))
+        let isRunningOnDeleted = (vpnManager.isConnected || vpnManager.isTransitioning) && (
+            subscriptionService.activeSubscriptionID == sub.id ||
+            subscriptionService.activeSubscription?.id == sub.id ||
+            vpnManager.loadedSubscriptionID == sub.id ||
+            subscriptionService.activeNodeID.map { removedNodeIDs.contains($0) } == true ||
+            vpnManager.loadedActiveNodeID.map { removedNodeIDs.contains($0) } == true
+        )
+        vpnManager.clearQuarantine(for: removedNodeIDs)
+        subscriptionService.deleteSubscription(sub.id)
+        if isRunningOnDeleted || (subscriptionService.allNodes.isEmpty && (vpnManager.isConnected || vpnManager.isTransitioning)) {
+            vpnManager.disconnect()
+        }
+        let hasNodes = !subscriptionService.activeNodesForConfig.isEmpty
+        let serverName: String = {
+            guard hasNodes else { return "No Server Selected" }
+            if subscriptionService.settings.autoSelectFastest {
+                return "Auto (Fastest)"
+            }
+            return subscriptionService.activeNode?.displayName ?? "No Server Selected"
+        }()
+        let protocolTag: String = {
+            guard hasNodes else { return "" }
+            if subscriptionService.settings.autoSelectFastest {
+                return "AUTO"
+            }
+            return subscriptionService.activeNode?.protocol.shortTag ?? ""
+        }()
+        let quota: String? = {
+            guard hasNodes else { return nil }
+            if !subscriptionService.settings.autoSelectFastest && subscriptionService.activeNode == nil {
+                return nil
+            }
+            guard let info = subscriptionService.activeSubscription?.userInfo else { return nil }
+            if info.total > 0 {
+                return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
+            }
+            return SubscriptionUserInfo.formatBytes(info.usedBytes)
+        }()
+        vpnManager.syncWidgetStatus(
+            activeServerName: serverName,
+            activeProtocol: protocolTag,
+            routingMode: subscriptionService.settings.routingMode,
+            quotaSummary: quota,
+            appearanceMode: subscriptionService.settings.appearanceMode,
+            accentTheme: subscriptionService.settings.accentTheme,
+            preserveExistingQuota: false
+        )
+    }
+
+    @MainActor
     private func presentAlert(_ alert: SubscriptionsAlert) {
         switch alert {
         case .importError:
@@ -382,36 +497,52 @@ struct SubscriptionsView: View {
 
     @MainActor
     private func importPastedText(_ raw: String) {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
-            presentAlert(.importError(String(localized: "Clipboard is empty.")))
+        let sanitized = UniversalLinkResolver.sanitizeInput(raw)
+        guard !sanitized.isEmpty else {
+            inlineErrorMessage = String(localized: "Clipboard is empty or contains no valid link or config.")
             return
         }
-        Task {
+        inlineErrorMessage = nil
+        isImportingClipboard = true
+        Task { @MainActor in
+            defer { isImportingClipboard = false }
             do {
-                try await subscriptionService.importUniversalInput(text, customName: nil, source: .clipboard)
+                try await subscriptionService.importUniversalInput(
+                    sanitized,
+                    customName: nil,
+                    source: .clipboard,
+                    allowInsecureHTTP: false,
+                    suppressErrorToast: true
+                )
             } catch let secErr as SubscriptionSecurityError {
                 switch secErr {
                 case .insecureCleartextHTTP(let url):
-                    presentAlert(.insecureHTTP(raw: text, source: .clipboard, url: url))
+                    presentAlert(.insecureHTTP(raw: sanitized, source: .clipboard, url: url))
                 }
             } catch {
-                presentAlert(.importError(error.localizedDescription))
+                inlineErrorMessage = error.localizedDescription
             }
         }
     }
 
     @MainActor
     private func handleScannedCode(_ code: String) {
-        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        Task {
+        let sanitized = UniversalLinkResolver.sanitizeInput(code)
+        guard !sanitized.isEmpty else { return }
+        inlineErrorMessage = nil
+        Task { @MainActor in
             do {
-                try await subscriptionService.importUniversalInput(trimmed, customName: nil, source: .qrCode)
+                try await subscriptionService.importUniversalInput(
+                    sanitized,
+                    customName: nil,
+                    source: .qrCode,
+                    allowInsecureHTTP: false,
+                    suppressErrorToast: true
+                )
             } catch let secErr as SubscriptionSecurityError {
                 switch secErr {
                 case .insecureCleartextHTTP(let url):
-                    presentAlert(.insecureHTTP(raw: trimmed, source: .qrCode, url: url))
+                    presentAlert(.insecureHTTP(raw: sanitized, source: .qrCode, url: url))
                 }
             } catch {
                 presentAlert(.importError(error.localizedDescription))
@@ -428,6 +559,7 @@ struct WARPGeneratorSheet: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
@@ -724,6 +856,11 @@ struct WARPGeneratorSheet: View {
             .onDisappear {
                 focusedField = nil
             }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase != .active {
+                    focusedField = nil
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
@@ -854,16 +991,31 @@ struct WARPGeneratorSheet: View {
                     detourNodeID: selectedHop?.id
                 )
 
-                if let destID = destinationSubID,
-                   let idx = subscriptionService.subscriptions.firstIndex(where: { $0.id == destID })
-                {
-                    node.subscriptionID = destID
-                    subscriptionService.subscriptions[idx].nodes.insert(node, at: 0)
-                    subscriptionService.subscriptions[idx].lastUpdated = Date()
-                    subscriptionService.selectNode(node)
-                    subscriptionService.showToast("Added \"\(node.displayName)\"")
-                } else {
-                    subscriptionService.addManualNode(node)
+                let targetLocalSub: SubscriptionProfile? = {
+                    guard let destID = destinationSubID,
+                          let targetSub = subscriptionService.subscriptions.first(where: { $0.id == destID }),
+                          !targetSub.isRemote
+                    else {
+                        return nil
+                    }
+                    node.subscriptionID = targetSub.id
+                    return targetSub
+                }()
+                let mergeResult = subscriptionService.addOrMergeManualNodes(
+                    [node],
+                    groupName: targetLocalSub?.name ?? "Cloudflare WARP",
+                    targetSubscriptionID: targetLocalSub?.id
+                )
+                let matchedNode = targetLocalSub.flatMap { target in
+                    subscriptionService.subscriptions
+                        .first(where: { $0.id == target.id })?
+                        .nodes.first(where: { $0.deduplicationKey == node.deduplicationKey })
+                } ?? subscriptionService.allNodes.first(where: { $0.deduplicationKey == node.deduplicationKey })
+                if let matchedNode {
+                    subscriptionService.selectNode(matchedNode)
+                }
+                if mergeResult.added == 0 && mergeResult.skippedDuplicates > 0 {
+                    subscriptionService.showToast("WARP server already exists")
                 }
                 if vpnManager.isConnected {
                     let quota: String? = {
@@ -884,6 +1036,7 @@ struct WARPGeneratorSheet: View {
                     )
                 }
                 HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                focusedField = nil
                 dismiss()
             } catch {
                 errorMessage = error.localizedDescription
@@ -901,6 +1054,7 @@ private struct AddSubscriptionSheet: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var subscriptionService: SubscriptionService
 
     @State private var name = ""
@@ -911,25 +1065,70 @@ private struct AddSubscriptionSheet: View {
     @State private var pendingInsecureURL = ""
     @FocusState private var focusedField: Field?
 
+    private var sanitizedURL: String {
+        UniversalLinkResolver.sanitizeInput(url)
+    }
+
+    private var detectedInputHint: (text: String, icon: String)? {
+        let candidate = sanitizedURL
+        guard !candidate.isEmpty, candidate.count <= 16_384 else { return nil }
+        let lower = candidate.lowercased()
+        switch UniversalLinkResolver.resolve(candidate, enforceSSRFGuard: false) {
+        case .remoteSubscription(let resolvedURL, _):
+            if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+                return ("Remote subscription URL — will add & fetch", "cloud.fill")
+            }
+            return ("Wrapped link → \(resolvedURL)", "arrow.triangle.branch")
+        case .directPayload:
+            return ("Direct URIs / payload — will import as local servers", "internaldrive.fill")
+        case .warpImport:
+            return ("Cloudflare WARP link — will register & add server", "bolt.shield.fill")
+        case .unsupported:
+            return nil
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section("Subscription or Universal Link") {
                     TextField("Name (optional)", text: $name)
                         .focused($focusedField, equals: .name)
-                    TextField("https://…, xray://, v2box://, happ://, warp://", text: $url)
+                        .disabled(isSubmitting)
+                    TextField("https://…, xray://, v2box://, happ://, warp://", text: $url, axis: .vertical)
+                        .lineLimit(1...6)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         .focused($focusedField, equals: .url)
+                        .disabled(isSubmitting)
                         .submitLabel(.done)
                         .onSubmit {
                             attemptSubmit()
                         }
+                    PasteButton(payloadType: PasteableClipboardText.self) { items in
+                        let pasted = items.map(\.text).joined(separator: "\n")
+                        Task { @MainActor in
+                            handlePaste(pasted)
+                        }
+                    }
+                    .labelStyle(.titleAndIcon)
+                    .buttonBorderShape(.roundedRectangle)
+                    .disabled(isSubmitting)
                 }
                 .listRowBackground(XenZTheme.card)
 
-                if SubscriptionService.isCleartextHTTP(url) {
+                if let hint = detectedInputHint {
+                    Section {
+                        Label(hint.text, systemImage: hint.icon)
+                            .font(.caption)
+                            .foregroundStyle(XenZTheme.textSecondary)
+                            .lineLimit(2)
+                    }
+                    .listRowBackground(XenZTheme.card)
+                }
+
+                if SubscriptionService.isCleartextHTTP(sanitizedURL) {
                     Section {
                         Label(
                             "Cleartext http:// link detected — credentials and server lists may be exposed to MITM interception. Use https:// if your provider supports it.",
@@ -965,12 +1164,18 @@ private struct AddSubscriptionSheet: View {
             .onDisappear {
                 focusedField = nil
             }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase != .active {
+                    focusedField = nil
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
                         focusedField = nil
                         dismiss()
                     }
+                    .disabled(isSubmitting)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if isSubmitting {
@@ -979,7 +1184,7 @@ private struct AddSubscriptionSheet: View {
                         Button("Add") {
                             attemptSubmit()
                         }
-                        .disabled(url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(sanitizedURL.isEmpty)
                     }
                 }
             }
@@ -995,12 +1200,30 @@ private struct AddSubscriptionSheet: View {
     }
 
     @MainActor
+    private func handlePaste(_ raw: String) {
+        focusedField = nil
+        let sanitized = UniversalLinkResolver.sanitizeInput(raw)
+        guard !sanitized.isEmpty else {
+            errorMessage = String(localized: "Clipboard is empty.")
+            return
+        }
+        errorMessage = nil
+        url = sanitized
+        switch UniversalLinkResolver.resolve(sanitized, enforceSSRFGuard: false) {
+        case .remoteSubscription, .directPayload, .warpImport:
+            attemptSubmit()
+        case .unsupported:
+            break
+        }
+    }
+
+    @MainActor
     private func attemptSubmit() {
         focusedField = nil
-        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isSubmitting else { return }
-        if SubscriptionService.isCleartextHTTP(trimmed) {
-            pendingInsecureURL = trimmed
+        let sanitized = UniversalLinkResolver.sanitizeInput(url)
+        guard !sanitized.isEmpty, !isSubmitting else { return }
+        if SubscriptionService.isCleartextHTTP(sanitized) {
+            pendingInsecureURL = sanitized
             showInsecureHTTPConfirm = true
         } else {
             submit(allowInsecureHTTP: false)
@@ -1010,17 +1233,24 @@ private struct AddSubscriptionSheet: View {
     @MainActor
     private func submit(allowInsecureHTTP: Bool) {
         focusedField = nil
+        let sanitized = UniversalLinkResolver.sanitizeInput(url)
+        guard !sanitized.isEmpty else {
+            errorMessage = String(localized: "Enter a subscription URL or config payload.")
+            return
+        }
         isSubmitting = true
         errorMessage = nil
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
             do {
                 try await subscriptionService.importUniversalInput(
-                    url,
+                    sanitized,
                     customName: cleanName.isEmpty ? nil : cleanName,
                     source: .manualURL,
-                    allowInsecureHTTP: allowInsecureHTTP
+                    allowInsecureHTTP: allowInsecureHTTP,
+                    suppressErrorToast: true
                 )
+                focusedField = nil
                 dismiss()
             } catch let secErr as SubscriptionSecurityError {
                 switch secErr {
@@ -1044,9 +1274,10 @@ private struct ManualImportSheet: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var subscriptionService: SubscriptionService
 
-    @State private var name = "Manual Profile"
+    @State private var name = ""
     @State private var text = ""
     @State private var isSubmitting = false
     @State private var errorMessage: String?
@@ -1058,17 +1289,36 @@ private struct ManualImportSheet: View {
         NavigationStack {
             Form {
                 Section("Profile Name") {
-                    TextField("Name", text: $name)
+                    TextField("Manual Profile (Optional)", text: $name)
                         .focused($focusedField, equals: .name)
+                        .disabled(isSubmitting)
                 }
                 .listRowBackground(XenZTheme.card)
                 Section("Configuration, Universal Link, or URIs") {
+                    PasteButton(payloadType: PasteableClipboardText.self) { items in
+                        let pasted = items.map(\.text).joined(separator: "\n")
+                        Task { @MainActor in
+                            focusedField = nil
+                            let sanitized = UniversalLinkResolver.sanitizeInput(pasted)
+                            guard !sanitized.isEmpty else {
+                                errorMessage = String(localized: "Clipboard is empty.")
+                                return
+                            }
+                            errorMessage = nil
+                            text = sanitized
+                        }
+                    }
+                    .labelStyle(.titleAndIcon)
+                    .buttonBorderShape(.roundedRectangle)
+                    .disabled(isSubmitting)
+
                     TextEditor(text: $text)
                         .font(.system(.caption, design: .monospaced))
                         .frame(minHeight: 180)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .focused($focusedField, equals: .text)
+                        .disabled(isSubmitting)
                 }
                 .listRowBackground(XenZTheme.card)
                 if let errorMessage {
@@ -1088,6 +1338,11 @@ private struct ManualImportSheet: View {
             .onDisappear {
                 focusedField = nil
             }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase != .active {
+                    focusedField = nil
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
@@ -1103,7 +1358,7 @@ private struct ManualImportSheet: View {
                         Button("Import") {
                             submit(allowInsecureHTTP: false)
                         }
-                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(UniversalLinkResolver.sanitizeInput(text).isEmpty)
                     }
                 }
             }
@@ -1121,17 +1376,24 @@ private struct ManualImportSheet: View {
     @MainActor
     private func submit(allowInsecureHTTP: Bool) {
         focusedField = nil
+        let sanitized = UniversalLinkResolver.sanitizeInput(text)
+        guard !sanitized.isEmpty else {
+            errorMessage = String(localized: "Enter a configuration, link, or node URI.")
+            return
+        }
         isSubmitting = true
         errorMessage = nil
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
             do {
                 try await subscriptionService.importUniversalInput(
-                    text,
-                    customName: cleanName.isEmpty ? "Manual Profile" : cleanName,
+                    sanitized,
+                    customName: cleanName.isEmpty ? nil : cleanName,
                     source: .manualText,
-                    allowInsecureHTTP: allowInsecureHTTP
+                    allowInsecureHTTP: allowInsecureHTTP,
+                    suppressErrorToast: true
                 )
+                focusedField = nil
                 dismiss()
             } catch let secErr as SubscriptionSecurityError {
                 switch secErr {
@@ -1155,6 +1417,7 @@ private struct EditSubscriptionSheet: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var subscriptionService: SubscriptionService
     let subscription: SubscriptionProfile
 
@@ -1171,8 +1434,16 @@ private struct EditSubscriptionSheet: View {
     }
 
     private func validatedRemoteURL(_ raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsed = URL(string: trimmed),
+        let sanitized = UniversalLinkResolver.sanitizeInput(raw)
+        guard !sanitized.isEmpty else { return nil }
+        let candidate: String
+        switch UniversalLinkResolver.resolve(sanitized, enforceSSRFGuard: false) {
+        case .remoteSubscription(let resolvedURL, _):
+            candidate = resolvedURL
+        default:
+            candidate = sanitized
+        }
+        guard let parsed = URL(string: candidate),
               let scheme = parsed.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               let host = parsed.host,
@@ -1180,7 +1451,7 @@ private struct EditSubscriptionSheet: View {
         else {
             return nil
         }
-        return trimmed
+        return parsed.absoluteString
     }
 
     var body: some View {
@@ -1190,12 +1461,29 @@ private struct EditSubscriptionSheet: View {
                     TextField("Name", text: $name)
                         .focused($focusedField, equals: .name)
                     if subscription.isRemote {
-                        TextField("Subscription URL", text: $url)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .focused($focusedField, equals: .url)
-                        if SubscriptionService.isCleartextHTTP(url) {
+                        HStack(spacing: 8) {
+                            TextField("Subscription URL", text: $url)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .keyboardType(.URL)
+                                .focused($focusedField, equals: .url)
+                            PasteButton(payloadType: PasteableClipboardText.self) { items in
+                                let pasted = items.map(\.text).joined(separator: "\n")
+                                Task { @MainActor in
+                                    focusedField = nil
+                                    let sanitized = UniversalLinkResolver.sanitizeInput(pasted)
+                                    guard !sanitized.isEmpty else {
+                                        errorMessage = String(localized: "Clipboard is empty.")
+                                        return
+                                    }
+                                    errorMessage = nil
+                                    url = sanitized
+                                }
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonBorderShape(.roundedRectangle)
+                        }
+                        if SubscriptionService.isCleartextHTTP(UniversalLinkResolver.sanitizeInput(url)) {
                             Label("Cleartext http:// URL is vulnerable to MITM interception.", systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption2)
                                 .foregroundStyle(XenZTheme.amber)
@@ -1231,6 +1519,11 @@ private struct EditSubscriptionSheet: View {
             .onDisappear {
                 focusedField = nil
             }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase != .active {
+                    focusedField = nil
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
@@ -1265,6 +1558,7 @@ private struct EditSubscriptionSheet: View {
                             subscriptionService.save()
                             subscriptionService.showToast("Subscription saved")
                         }
+                        focusedField = nil
                         dismiss()
                     }
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

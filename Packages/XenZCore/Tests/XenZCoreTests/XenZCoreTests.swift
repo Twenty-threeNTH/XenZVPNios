@@ -3524,4 +3524,593 @@ final class XenZCoreTests: XCTestCase {
         let emptyState = PersistedAppState(subscriptions: [emptySub, subB], activeSubscriptionID: emptySub.id)
         XCTAssertEqual(emptyState.activeNodesForConfig.map(\.id), [hop1.id, hop2.id, warpNode.id])
     }
+
+    // MARK: - Hardening & Reliability Regression Tests
+
+    func testSanitizedPasteAndDeepLinkUnwrapping() throws {
+        // 1. BOM after whitespace, ZWSP/bidi/soft-hyphen stripping, smart quotes, backticks, angle brackets
+        let messyURL = "  \u{FEFF}“‘`\u{200B}<https://sub.example.com/pa\u{00AD}th?tok\u{2066}en=abc\u{2069}>\u{200F}`’”  "
+        XCTAssertEqual(
+            UniversalLinkResolver.sanitizeInput(messyURL),
+            "https://sub.example.com/path?token=abc"
+        )
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve(messyURL),
+            .remoteSubscription(url: "https://sub.example.com/path?token=abc", name: nil)
+        )
+
+        // Markdown link preserving balanced parentheses inside URL
+        let mdLink = "[Sub](https://example.com/sub(1))"
+        XCTAssertEqual(UniversalLinkResolver.sanitizeInput(mdLink), "https://example.com/sub(1)")
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve(mdLink),
+            .remoteSubscription(url: "https://example.com/sub(1)", name: nil)
+        )
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("Import here: [Sub](https://example.com/sub(1)) please"),
+            .remoteSubscription(url: "https://example.com/sub(1)", name: nil)
+        )
+
+        // Line-wrapped single URL repaired, while multi-URI / YAML / HTML remain intact
+        let wrappedURL = "https://example.com/sub?token=abcd\nefgh1234\n&flag=1"
+        XCTAssertEqual(
+            UniversalLinkResolver.sanitizeInput(wrappedURL),
+            "https://example.com/sub?token=abcdefgh1234&flag=1"
+        )
+        let htmlDoc = "<!doctype html>\n<html><body>ok</body></html>"
+        XCTAssertEqual(UniversalLinkResolver.sanitizeInput(htmlDoc), htmlDoc)
+
+        // Spaces in HTTP(S) subscription URL percent-encoded via parsedURL.absoluteString
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("https://example.com/my sub?a=1"),
+            .remoteSubscription(url: "https://example.com/my%20sub?a=1", name: nil)
+        )
+
+        // 2. sub:// Base64 trailing '/', unencoded inner URL preserving ?token=, and sub://import?url=
+        let subB64 = Data("https://example.com/sub".utf8).base64EncodedString()
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("sub://\(subB64)/"),
+            .remoteSubscription(url: "https://example.com/sub", name: nil)
+        )
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("sub://https://example.com/sub?token=abc#MySub"),
+            .remoteSubscription(url: "https://example.com/sub?token=abc", name: "MySub")
+        )
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("sub://import?url=https%3A%2F%2Fexample.com%2Fsub%3Ftoken%3Dxyz&name=Imported"),
+            .remoteSubscription(url: "https://example.com/sub?token=xyz", name: "Imported")
+        )
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("sub://?url=https%3A%2F%2Fexample.com%2Fqsub"),
+            .remoteSubscription(url: "https://example.com/qsub", name: nil)
+        )
+
+        // 3. clash://, v2rayng://, shadowrocket://sub/, hiddify://auto/
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("clash://install-config?url=https%3A%2F%2Fexample.com%2Fconfig.yaml&name=Clash"),
+            .remoteSubscription(url: "https://example.com/config.yaml", name: "Clash")
+        )
+        let rawVLESS = "vless://11111111-1111-4111-8111-111111111111@v.example.com:443?security=tls&sni=v.example.com#VNode"
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("v2rayng://install-sub?url=https%3A%2F%2Fexample.com%2Fng"),
+            .remoteSubscription(url: "https://example.com/ng", name: nil)
+        )
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("shadowrocket://sub/\(subB64)"),
+            .remoteSubscription(url: "https://example.com/sub", name: nil)
+        )
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("hiddify://auto/https://example.com/hiddify"),
+            .remoteSubscription(url: "https://example.com/hiddify", name: nil)
+        )
+
+        // 4. Direct payloads: raw vless://, multi-line Base64, fenced Clash YAML
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve(rawVLESS),
+            .directPayload(payload: rawVLESS, name: "VNode")
+        )
+        let b64Multi = Data("\(rawVLESS)\n".utf8).base64EncodedString()
+        let wrappedB64 = String(b64Multi.prefix(24)) + "\n" + String(b64Multi.dropFirst(24))
+        if case .directPayload(let payload, _) = UniversalLinkResolver.resolve(wrappedB64) {
+            XCTAssertTrue(payload.contains("vless://"))
+        } else {
+            XCTFail("Expected multi-line Base64 subscription to resolve as .directPayload")
+        }
+        let fencedYAML = """
+        ```yaml
+        proxies:
+          - name: Fenced-VLESS
+            type: vless
+            server: f.example.com
+            port: 443
+            uuid: 11111111-1111-4111-8111-111111111111
+            tls: true
+        ```
+        """
+        if case .directPayload(let yamlPayload, _) = UniversalLinkResolver.resolve(fencedYAML) {
+            XCTAssertFalse(yamlPayload.contains("```"))
+            let parsedYAML = try SubscriptionParser.parse(rawPayload: fencedYAML)
+            XCTAssertEqual(parsedYAML.format, .clashYAML)
+            XCTAssertEqual(parsedYAML.nodes.count, 1)
+        } else {
+            XCTFail("Expected fenced Clash YAML to resolve as .directPayload")
+        }
+
+        // 5. Root-path https://sub.example.com/#Provider is NOT an HTTP proxy node
+        XCTAssertTrue(URIProtocolParsers.extractCandidateURIs(from: "https://sub.example.com/#Provider").isEmpty)
+        XCTAssertNil(URIProtocolParsers.parseNode(from: "https://sub.example.com/#Provider"))
+        XCTAssertEqual(
+            UniversalLinkResolver.resolve("https://sub.example.com/#Provider"),
+            .remoteSubscription(url: "https://sub.example.com/", name: "Provider")
+        )
+
+        // 6. ZWSP-only input rejected everywhere
+        let zwspOnly = "  \u{FEFF}\u{200B}\u{200C}\u{2060}\u{00AD}  "
+        XCTAssertEqual(UniversalLinkResolver.sanitizeInput(zwspOnly), "")
+        if case .unsupported = UniversalLinkResolver.resolve(zwspOnly) {} else {
+            XCTFail("Expected ZWSP-only input to be unsupported")
+        }
+        XCTAssertThrowsError(try SubscriptionParser.parse(rawPayload: zwspOnly))
+        XCTAssertNil(URIProtocolParsers.parseNode(from: zwspOnly))
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("xenz-share-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let shareStore = SharedContainerStore(overrideBaseDirectory: tmpDir)
+        XCTAssertThrowsError(try shareStore.savePendingShareImport(zwspOnly))
+    }
+
+    func testAllowInsecureStrippedRecursivelyAndModernTLSParsing() throws {
+        // 1. Recursive case-insensitive stripping in xhttp.extra (dict & JSON string), splithttpSettings, inbounds, transport
+        let nestedExtraDictJSON = """
+        {
+          "downloadSettings": {
+            "security": "tls",
+            "tlsSettings": {
+              "AllowInsecure": true,
+              "allowInsecureIfPinnedPeerCertificate": true,
+              "serverName": "dl.example.com"
+            }
+          },
+          "extra": "{\\"downloadSettings\\":{\\"tlsSettings\\":{\\"allowinsecure\\":true,\\"serverName\\":\\"nested.example.com\\"}}}"
+        }
+        """
+        let sanitizedExtra = try XCTUnwrap(XrayConfigGenerator.sanitizeXHTTPExtraJSON(nestedExtraDictJSON))
+        XCTAssertFalse(sanitizedExtra.lowercased().contains("allowinsecure"))
+        XCTAssertTrue(sanitizedExtra.contains("dl.example.com"))
+        XCTAssertTrue(sanitizedExtra.contains("nested.example.com"))
+
+        let rawConfigWithNestedInsecure = """
+        {
+          "inbounds": [
+            {
+              "tag": "tun-in",
+              "protocol": "tun",
+              "settings": { "name": "utun0", "mtu": 1400 },
+              "streamSettings": { "tlsSettings": { "allowInsecure": true, "serverName": "in.example.com" } }
+            }
+          ],
+          "transport": {
+            "tlsSettings": { "allowInsecureIfPinnedPeerCertificate": true, "serverName": "tr.example.com" }
+          },
+          "outbounds": [
+            {
+              "tag": "xh-node",
+              "protocol": "vless",
+              "settings": { "address": "xh.example.com", "port": 443, "id": "11111111-1111-4111-8111-111111111111", "encryption": "none" },
+              "streamSettings": {
+                "network": "xhttp",
+                "security": "tls",
+                "tlsSettings": { "serverName": "xh.example.com", "AllowInsecure": true },
+                "xhttpSettings": {
+                  "path": "/xh",
+                  "downloadSettings": { "tlsSettings": { "allowInsecure": true, "serverName": "dl-sib.example.com" } },
+                  "extra": { "downloadSettings": { "tlsSettings": { "allowInsecureIfPinnedPeerCertificate": true } } }
+                },
+                "splithttpSettings": {
+                  "path": "/sh",
+                  "downloadSettings": { "tlsSettings": { "ALLOWINSECURE": true } }
+                },
+                "sockopt": { "TCPMptcp": true, "tcpNoDelay": true },
+                "wsSettings": { "headers": { "host": "ws-host.example.com", "User-Agent": "UA" } }
+              }
+            }
+          ]
+        }
+        """
+        let normalized = try XrayConfigGenerator.normalizeRawXrayConfig(rawConfigWithNestedInsecure, settings: VPNSettings())
+        XCTAssertFalse(normalized.lowercased().contains("allowinsecure"))
+        XCTAssertFalse(normalized.lowercased().contains("tcpmptcp"))
+        XCTAssertTrue(normalized.contains("ws-host.example.com"))
+        let normRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(normalized.utf8)) as? [String: Any])
+        let normOB = try XCTUnwrap((normRoot["outbounds"] as? [[String: Any]])?.first)
+        let normStream = try XCTUnwrap(normOB["streamSettings"] as? [String: Any])
+        let normWS = try XCTUnwrap(normStream["wsSettings"] as? [String: Any])
+        XCTAssertEqual(normWS["host"] as? String, "ws-host.example.com")
+        XCTAssertNil((normWS["headers"] as? [String: Any])?["host"])
+
+        // 2. Modern TLS fields (pcs / pinSHA256 / vcn / fp) across VLESS, VMess, Trojan, HY2, HTTPS
+        let vlessURI = "vless://11111111-1111-4111-8111-111111111111@vl.example.com:443?security=tls&sni=vl.example.com&pinSHA256=pinVL&vcn=vcn.vl.com&allowInsecure=1&fp=chrome#VL"
+        let vlessNode = try XCTUnwrap(URIProtocolParsers.parseNode(from: vlessURI))
+        XCTAssertEqual(vlessNode.tls?.pinnedPeerCertSha256, "pinVL")
+        XCTAssertEqual(vlessNode.tls?.verifyPeerCertByName, "vcn.vl.com")
+        XCTAssertEqual(vlessNode.tls?.insecure, false)
+
+        let vmessDict: [String: Any] = [
+            "v": "2", "ps": "VM", "add": "vm.example.com", "port": "443",
+            "id": "22222222-2222-4222-8222-222222222222", "aid": "0", "scy": "auto",
+            "net": "xhttp", "path": "/vmxh", "mode": "packet-up", "tls": "tls",
+            "sni": "vm.example.com", "PINSHA256": "pinVM", "VCN": "vcn.vm.com", "ALLOWINSECURE": "1",
+            "extra": ["downloadSettings": ["tlsSettings": ["allowInsecure": true, "serverName": "vm-dl.example.com"]]],
+        ]
+        let vmessData = try JSONSerialization.data(withJSONObject: vmessDict)
+        let vmessNode = try XCTUnwrap(URIProtocolParsers.parseNode(from: "vmess://" + vmessData.base64EncodedString()))
+        XCTAssertEqual(vmessNode.tls?.pinnedPeerCertSha256, "pinVM")
+        XCTAssertEqual(vmessNode.tls?.verifyPeerCertByName, "vcn.vm.com")
+        XCTAssertEqual(vmessNode.tls?.insecure, false)
+        XCTAssertEqual(vmessNode.transport?.xhttpMode, "packet-up")
+        XCTAssertFalse((vmessNode.transport?.xhttpExtra ?? "").lowercased().contains("allowinsecure"))
+
+        let trojanURI = "trojan://secret@tr.example.com:443?security=tls&sni=tr.example.com&pcs=pinTR&vcn=vcn.tr.com&insecure=1#TR"
+        let trojanNode = try XCTUnwrap(URIProtocolParsers.parseNode(from: trojanURI))
+        XCTAssertEqual(trojanNode.tls?.pinnedPeerCertSha256, "pinTR")
+        XCTAssertEqual(trojanNode.tls?.verifyPeerCertByName, "vcn.tr.com")
+        XCTAssertEqual(trojanNode.tls?.insecure, false)
+
+        let hy2URI = "hy2://pw@hy.example.com:443?sni=hy.example.com&fp=firefox&alpn=h3&pinSHA256=pinHY&vcn=vcn.hy.com&insecure=1#HY"
+        let hy2Node = try XCTUnwrap(URIProtocolParsers.parseNode(from: hy2URI))
+        XCTAssertEqual(hy2Node.tls?.fingerprint, "firefox")
+        XCTAssertEqual(hy2Node.tls?.pinnedPeerCertSha256, "pinHY")
+        XCTAssertEqual(hy2Node.tls?.verifyPeerCertByName, "vcn.hy.com")
+        XCTAssertEqual(hy2Node.tls?.insecure, false)
+
+        let httpsURI = "https://user:pass@proxy.example.com:8443?sni=p.example.com&fp=safari&alpn=h2,http/1.1&pcs=pinHT&vcn=vcn.ht.com&insecure=1&useSystemCA=1#HTTPS"
+        let httpsNode = try XCTUnwrap(URIProtocolParsers.parseNode(from: httpsURI))
+        XCTAssertEqual(httpsNode.protocol, .http)
+        XCTAssertEqual(httpsNode.tls?.serverName, "p.example.com")
+        XCTAssertEqual(httpsNode.tls?.fingerprint, "safari")
+        XCTAssertEqual(httpsNode.tls?.alpn, ["h2", "http/1.1"])
+        XCTAssertEqual(httpsNode.tls?.pinnedPeerCertSha256, "pinHT")
+        XCTAssertEqual(httpsNode.tls?.verifyPeerCertByName, "vcn.ht.com")
+        XCTAssertEqual(httpsNode.tls?.insecure, false)
+        XCTAssertEqual(httpsNode.useSystemCA, true)
+
+        // 3. Clash YAML: fingerprint: chrome must NOT pollute pinnedPeerCertSha256; Trojan reality-opts supported
+        let clashYAML = """
+        proxies:
+          - name: ClashVLESS
+            type: vless
+            server: cv.example.com
+            port: 443
+            uuid: 33333333-3333-4333-8333-333333333333
+            tls: true
+            fingerprint: chrome
+            skip-cert-verify: true
+            verify-peer-cert-by-name: vcn.cv.com
+            network: grpc
+            grpc-opts:
+              grpc-service-name: "  svc  "
+              authority: grpc.cv.com
+          - name: ClashTrojanReality
+            type: trojan
+            server: ct.example.com
+            port: 443
+            password: pw
+            sni: www.example.com
+            reality-opts:
+              public-key: pbkTR
+              short-id: "  abcd  "
+              spider-x: /tr
+              mldsa65-verify: pqvTR
+          - name: ClashHY2
+            type: hysteria2
+            server: ch.example.com
+            port: 443
+            password: pw
+            servername: sni.ch.com
+            fingerprint: firefox
+          - name: ClashHTTPS
+            type: http
+            server: cp.example.com
+            port: 8443
+            tls: true
+            servername: sni.cp.com
+            pin-sha256: pinCP
+            vcn: vcn.cp.com
+            alpn: [h2, http/1.1]
+        """
+        let clashNodes = ClashYAMLParser.parse(yamlString: clashYAML)
+        XCTAssertEqual(clashNodes.count, 4)
+        XCTAssertNil(clashNodes[0].tls?.pinnedPeerCertSha256)
+        XCTAssertEqual(clashNodes[0].tls?.fingerprint, "chrome")
+        XCTAssertEqual(clashNodes[0].tls?.insecure, true)
+        XCTAssertEqual(clashNodes[0].tls?.verifyPeerCertByName, "vcn.cv.com")
+        XCTAssertEqual(clashNodes[0].transport?.host, "grpc.cv.com")
+        XCTAssertEqual(clashNodes[1].tls?.realityPublicKey, "pbkTR")
+        XCTAssertEqual(clashNodes[1].tls?.realityShortId, "abcd")
+        XCTAssertEqual(clashNodes[1].tls?.realitySpiderX, "/tr")
+        XCTAssertEqual(clashNodes[1].tls?.realityMldsa65Verify, "pqvTR")
+        XCTAssertEqual(clashNodes[1].tls?.insecure, false)
+        XCTAssertEqual(clashNodes[2].tls?.serverName, "sni.ch.com")
+        XCTAssertNil(clashNodes[2].tls?.pinnedPeerCertSha256)
+        XCTAssertEqual(clashNodes[2].tls?.fingerprint, "firefox")
+        XCTAssertEqual(clashNodes[3].tls?.serverName, "sni.cp.com")
+        XCTAssertEqual(clashNodes[3].tls?.pinnedPeerCertSha256, "pinCP")
+        XCTAssertEqual(clashNodes[3].tls?.verifyPeerCertByName, "vcn.cp.com")
+        XCTAssertEqual(clashNodes[3].tls?.alpn, ["h2", "http/1.1"])
+
+        // 4. buildURI round-trip for PQ VLESS/REALITY/XHTTP, VMess xhttpMode/xhttpExtra/kcpSeed, HY2 fp/alpn, HTTPS TLS
+        var pqNode = VPNNode(
+            name: "PQ-RT",
+            protocol: .vless,
+            server: "pq.example.com",
+            port: 443,
+            uuid: "44444444-4444-4444-8444-444444444444",
+            vlessEncryption: "mlkem768x25519plus.native.0rtt.KEY",
+            transport: VPNTransportConfig(type: .xhttp, path: "/pq", host: "pq.example.com", xhttpMode: "stream-one"),
+            tls: VPNTLSConfig(enabled: true, serverName: "  www.apple.com  ", fingerprint: "  chrome  ", realityPublicKey: "  pbkPQ  ", realityShortId: "  01ab  ", realitySpiderX: "  /  ", realityMldsa65Verify: "  pqvKey  ")
+        )
+        let pqURI = XrayConfigGenerator.buildURI(for: pqNode)
+        let pqParsed = try XCTUnwrap(URIProtocolParsers.parseNode(from: pqURI))
+        XCTAssertEqual(pqParsed.vlessEncryption, "mlkem768x25519plus.native.0rtt.KEY")
+        XCTAssertEqual(pqParsed.tls?.realityPublicKey, "pbkPQ")
+        XCTAssertEqual(pqParsed.tls?.realityShortId, "01ab")
+        XCTAssertEqual(pqParsed.tls?.realityMldsa65Verify, "pqvKey")
+        XCTAssertEqual(pqParsed.transport?.xhttpMode, "stream-one")
+
+        let vmessKCP = VPNNode(
+            name: "VM-KCP",
+            protocol: .vmess,
+            server: "kcp.example.com",
+            port: 443,
+            uuid: "55555555-5555-4555-8555-555555555555",
+            transport: VPNTransportConfig(type: .kcp, kcpSeed: "my-seed", kcpHeaderType: "srtp")
+        )
+        let vmessKCPURI = XrayConfigGenerator.buildURI(for: vmessKCP)
+        let vmessKCPParsed = try XCTUnwrap(URIProtocolParsers.parseNode(from: vmessKCPURI))
+        XCTAssertEqual(vmessKCPParsed.transport?.kcpSeed, "my-seed")
+
+        var vmessXH = vmessNode
+        vmessXH.originalURI = nil
+        let vmessXHURI = XrayConfigGenerator.buildURI(for: vmessXH)
+        let vmessXHParsed = try XCTUnwrap(URIProtocolParsers.parseNode(from: vmessXHURI))
+        XCTAssertEqual(vmessXHParsed.transport?.xhttpMode, "packet-up")
+        XCTAssertFalse((vmessXHParsed.transport?.xhttpExtra ?? "").lowercased().contains("allowinsecure"))
+
+        var hy2Export = hy2Node
+        hy2Export.originalURI = nil
+        hy2Export.tls?.alpn = ["h3"]
+        let hy2ExportURI = XrayConfigGenerator.buildURI(for: hy2Export)
+        XCTAssertTrue(hy2ExportURI.contains("fp=firefox"))
+        XCTAssertTrue(hy2ExportURI.contains("alpn=h3"))
+
+        var httpsExport = httpsNode
+        httpsExport.originalURI = nil
+        let httpsExportURI = XrayConfigGenerator.buildURI(for: httpsExport)
+        XCTAssertTrue(httpsExportURI.contains("sni=p.example.com"))
+        XCTAssertTrue(httpsExportURI.contains("pcs=pinHT"))
+        XCTAssertTrue(httpsExportURI.contains("vcn=vcn.ht.com"))
+        XCTAssertTrue(httpsExportURI.contains("fp=safari"))
+        XCTAssertTrue(httpsExportURI.contains("alpn="))
+
+        // Outbound generation strips nested allowInsecure and trims grpc serviceName / reality shortId
+        pqNode.transport = VPNTransportConfig(type: .grpc, serviceName: "  mySvc  ")
+        let genJSON = try XrayConfigGenerator.generate(nodes: [pqNode, vmessXH], activeNodeID: pqNode.id, settings: VPNSettings())
+        XCTAssertFalse(genJSON.lowercased().contains("allowinsecure"))
+        let genRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(genJSON.utf8)) as? [String: Any])
+        let genOBs = try XCTUnwrap(genRoot["outbounds"] as? [[String: Any]])
+        let genPQ = try XCTUnwrap(genOBs.first(where: { $0["tag"] as? String == "PQ-RT" }))
+        let genPQStream = try XCTUnwrap(genPQ["streamSettings"] as? [String: Any])
+        XCTAssertEqual((genPQStream["grpcSettings"] as? [String: Any])?["serviceName"] as? String, "mySvc")
+        XCTAssertEqual((genPQStream["realitySettings"] as? [String: Any])?["shortId"] as? String, "01ab")
+    }
+
+    func testIPv6HostNormalizationAndDeterministicDeduplication() throws {
+        // 1. normalizeHost, formatHostForEndpoint, isIPLiteral, endpointDescription
+        XCTAssertEqual(VPNNode.normalizeHost("  \u{200B}[ 2001:db8::1 ]\u{FEFF}  "), "2001:db8::1")
+        XCTAssertEqual(VPNNode.normalizeHost("[]"), "")
+        XCTAssertEqual(VPNNode.normalizeHost("[  ]"), "")
+        XCTAssertEqual(VPNNode.formatHostForEndpoint("[2001:db8::1]"), "[2001:db8::1]")
+        XCTAssertEqual(VPNNode.formatHostForEndpoint("example.com"), "example.com")
+        XCTAssertTrue(VPNNode.isIPLiteral("[2001:db8::1]"))
+        XCTAssertTrue(VPNNode.isIPLiteral("203.0.113.10"))
+        XCTAssertFalse(VPNNode.isIPLiteral("vpn.example.com"))
+
+        let v6Node = VPNNode(name: "V6", protocol: .trojan, server: "[2001:db8::1]", port: 443, password: "pw", tls: VPNTLSConfig(enabled: true))
+        XCTAssertEqual(v6Node.endpointDescription, "[2001:db8::1]:443")
+        XCTAssertFalse(VPNNode(name: "Empty", protocol: .trojan, server: "[  ]", port: 443, password: "pw", tls: VPNTLSConfig(enabled: true)).isXraySupported)
+        XCTAssertFalse(VPNNode(name: "BadPort", protocol: .trojan, server: "a.com", port: 0, password: "pw", tls: VPNTLSConfig(enabled: true)).isXraySupported)
+        XCTAssertFalse(VPNNode(name: "HighPort", protocol: .trojan, server: "a.com", port: 70000, password: "pw", tls: VPNTLSConfig(enabled: true)).isXraySupported)
+
+        // 2. splitHostPort rejects []:443, [  ]:443, bare IPv6, invalid ports
+        let badWG = """
+        [Interface]
+        PrivateKey = cHJpdmF0ZS1rZXktdGVzdC0wMDAwMDAwMDAwMDAwMDA=
+        [Peer]
+        PublicKey = cHVibGljLWtleS10ZXN0LTAwMDAwMDAwMDAwMDAwMDA=
+        Endpoint = []:443
+        [Peer]
+        PublicKey = cHVibGljLWtleS10ZXN0LTAwMDAwMDAwMDAwMDAwMDA=
+        Endpoint = [  ]:443
+        [Peer]
+        PublicKey = cHVibGljLWtleS10ZXN0LTAwMDAwMDAwMDAwMDAwMDA=
+        Endpoint = 2001:db8::1:443
+        [Peer]
+        PublicKey = cHVibGljLWtleS10ZXN0LTAwMDAwMDAwMDAwMDAwMDA=
+        Endpoint = [ 2001:db8::1 ]: 51820
+        """
+        let wgNodes = URIProtocolParsers.parseWireGuardConf(badWG)
+        XCTAssertEqual(wgNodes.count, 1)
+        XCTAssertEqual(wgNodes[0].server, "2001:db8::1")
+        XCTAssertEqual(wgNodes[0].port, 51820)
+
+        // Xray JSON Hysteria2 rejects explicit invalid port while defaulting absent port to 443
+        let hy2PortJSON = """
+        {
+          "outbounds": [
+            { "tag": "HY-Bad", "protocol": "hysteria2", "settings": { "address": "h.example.com", "port": 0 }, "streamSettings": { "hysteriaSettings": { "auth": "pw" } } },
+            { "tag": "HY-Default", "protocol": "hysteria2", "settings": { "address": "h.example.com" }, "streamSettings": { "hysteriaSettings": { "auth": "pw" } } }
+          ]
+        }
+        """
+        let hy2Parsed = try SubscriptionParser.parse(rawPayload: hy2PortJSON)
+        XCTAssertEqual(hy2Parsed.nodes.count, 1)
+        XCTAssertEqual(hy2Parsed.nodes[0].name, "HY-Default")
+        XCTAssertEqual(hy2Parsed.nodes[0].port, 443)
+
+        // 3. Deterministic order-preserving deduplication (brackets, trailing dots, CDN SNI/Host, credentials)
+        let dup1 = VPNNode(
+            name: "First",
+            protocol: .vless,
+            server: "[2001:db8::1]",
+            port: 443,
+            uuid: "11111111-1111-4111-8111-111111111111",
+            transport: VPNTransportConfig(type: .ws, path: "/ws", host: "cdn1.example.com."),
+            tls: VPNTLSConfig(enabled: true, serverName: "CDN1.EXAMPLE.COM.")
+        )
+        let dup1Clone = VPNNode(
+            name: "Duplicate",
+            protocol: .vless,
+            server: "2001:db8::1",
+            port: 443,
+            uuid: "11111111-1111-4111-8111-111111111111",
+            transport: VPNTransportConfig(type: .ws, path: "/ws", host: "cdn1.example.com"),
+            tls: VPNTLSConfig(enabled: true, serverName: "cdn1.example.com")
+        )
+        let cdnVariant = VPNNode(
+            name: "CDN2",
+            protocol: .vless,
+            server: "2001:db8::1",
+            port: 443,
+            uuid: "11111111-1111-4111-8111-111111111111",
+            transport: VPNTransportConfig(type: .ws, path: "/ws", host: "cdn2.example.com"),
+            tls: VPNTLSConfig(enabled: true, serverName: "cdn2.example.com")
+        )
+        let credVariant = VPNNode(
+            name: "Cred2",
+            protocol: .vless,
+            server: "2001:db8::1",
+            port: 443,
+            uuid: "99999999-9999-4999-8999-999999999999",
+            transport: VPNTransportConfig(type: .ws, path: "/ws", host: "cdn1.example.com"),
+            tls: VPNTLSConfig(enabled: true, serverName: "cdn1.example.com")
+        )
+        let deduped = SubscriptionParser.deduplicateNodes([dup1, dup1Clone, cdnVariant, credVariant])
+        XCTAssertEqual(deduped.map(\.name), ["First", "CDN2", "Cred2"])
+    }
+
+    func testNodeCountryResolverStrictBoundariesAndQuarantineFiltering() throws {
+        func groupCode(_ name: String, custom: String? = nil) -> String {
+            NodeCountryResolver.resolve(for: VPNNode(name: name, protocol: .vless, server: "1.2.3.4", port: 443, customDisplayName: custom)).code
+        }
+
+        // Flag pair strict run-length=2 & valid ISO-2 country checks
+        XCTAssertEqual(groupCode("🇻🇵🇳"), "OTHER")
+        XCTAssertEqual(groupCode("🇻🇮🇵 Singapore"), "SG")
+        XCTAssertEqual(groupCode("🇫🇷🇪🇪"), "OTHER")
+        XCTAssertEqual(groupCode("🇺🇳 Global"), "OTHER")
+        XCTAssertEqual(groupCode("🇪🇺 Europe"), "OTHER")
+        XCTAssertEqual(groupCode("🇸🇬 Edge"), "SG")
+
+        // Unicode scalar boundaries, diacritic folding & compound city keywords
+        XCTAssertEqual(groupCode("ÉUS"), "OTHER")
+        XCTAssertEqual(groupCode("Zürich-01"), "CH")
+        XCTAssertEqual(groupCode("Türkiye-01"), "TR")
+        XCTAssertEqual(groupCode("phnompenh-01"), "KH")
+        XCTAssertEqual(groupCode("siemreap"), "KH")
+        XCTAssertEqual(groupCode("losangeles-1"), "US")
+        XCTAssertEqual(groupCode("kualalumpur"), "MY")
+        XCTAssertEqual(groupCode("hochiminh"), "VN")
+        XCTAssertEqual(groupCode("saopaulo"), "BR")
+        XCTAssertEqual(groupCode("sanfrancisco"), "US")
+        XCTAssertEqual(groupCode("lasvegas"), "US")
+        XCTAssertEqual(groupCode("newdelhi"), "IN")
+
+        // Unambiguous lowercase ISO-2 matches
+        XCTAssertEqual(groupCode("hk-01"), "HK")
+        XCTAssertEqual(groupCode("sg-01"), "SG")
+        XCTAssertEqual(groupCode("jp_01"), "JP")
+        XCTAssertEqual(groupCode("de-fra"), "DE")
+        XCTAssertEqual(groupCode("nl-01"), "NL")
+        XCTAssertEqual(groupCode("uk-01"), "GB")
+        XCTAssertEqual(groupCode("kh-01"), "KH")
+
+        // Ambiguous lowercase & English/VPN contexts rejected
+        for falsePositive in [
+            "my-server", "in-app", "id-01", "it-support", "for-us", "custom",
+            "MY-Server", "MY VPN", "MY Home", "MY Node",
+            "Node ID 01", "Server ID-5", "ALL IN ONE", "BUILT-IN",
+            "IT-Office", "IT Support", "System CA", "Custom CA",
+            "TR-Flat", "TR-01",
+        ] {
+            XCTAssertEqual(groupCode(falsePositive), "OTHER", "Unexpected match for \(falsePositive)")
+        }
+
+        // Valid uppercase US & bracketed/pipe-delimited ambiguous codes
+        XCTAssertEqual(groupCode("US-01"), "US")
+        XCTAssertEqual(groupCode("US | Fast"), "US")
+        XCTAssertEqual(groupCode("🇺🇸 US-01"), "US")
+        XCTAssertEqual(groupCode("US_West"), "US")
+        XCTAssertEqual(groupCode("[MY] Edge"), "MY")
+        XCTAssertEqual(groupCode("(MY) Fast"), "MY")
+        XCTAssertEqual(groupCode("TR | Fast"), "TR")
+        XCTAssertEqual(groupCode("TR-Istanbul"), "TR")
+        XCTAssertEqual(groupCode("[TR] Relay"), "TR")
+
+        // Dynamic remark edit: region customDisplayName overrides; generic label preserves base region
+        XCTAssertEqual(groupCode("🇸🇬 SG-01", custom: "🇯🇵 Tokyo Relay"), "JP")
+        XCTAssertEqual(groupCode("🇸🇬 SG-01", custom: "Work Relay"), "SG")
+
+        // SharedContainerStore quarantine lifecycle (3 failures -> 30 min quarantine)
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("xenz-quar-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = SharedContainerStore(overrideBaseDirectory: tempDir)
+        let n1 = VPNNode(name: "NodeA", protocol: .trojan, server: "a.example.com", port: 443, password: "p", tls: VPNTLSConfig(enabled: true))
+        let n2 = VPNNode(name: "NodeB", protocol: .trojan, server: "b.example.com", port: 443, password: "p", tls: VPNTLSConfig(enabled: true))
+        let n3 = VPNNode(name: "NodeC", protocol: .trojan, server: "c.example.com", port: 443, password: "p", tls: VPNTLSConfig(enabled: true))
+        let t0 = Date()
+
+        XCTAssertFalse(store.recordNodeFailure(n1.id, now: t0))
+        XCTAssertFalse(store.recordNodeFailure(n1.id, now: t0))
+        XCTAssertFalse(store.isNodeQuarantined(n1.id, now: t0))
+        XCTAssertTrue(store.recordNodeFailure(n1.id, now: t0))
+        XCTAssertTrue(store.isNodeQuarantined(n1.id, now: t0.addingTimeInterval(1799)))
+        XCTAssertFalse(store.isNodeQuarantined(n1.id, now: t0.addingTimeInterval(1800)))
+
+        store.quarantineNode(n1.id, now: t0)
+        XCTAssertEqual(store.activeQuarantinedNodeIDs(now: t0), [n1.id])
+
+        // XrayConfigGenerator filters quarantined nodes from balancer & burstObservatory (and falls back if all quarantined)
+        var autoSettings = VPNSettings()
+        autoSettings.autoSelectFastest = true
+        let filteredJSON = try XrayConfigGenerator.generate(
+            nodes: [n1, n2, n3],
+            activeNodeID: n1.id,
+            settings: autoSettings,
+            quarantinedNodeIDs: [n1.id]
+        )
+        let filteredRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(filteredJSON.utf8)) as? [String: Any])
+        let burst = try XCTUnwrap(filteredRoot["burstObservatory"] as? [String: Any])
+        XCTAssertEqual(burst["subjectSelector"] as? [String], ["NodeB", "NodeC"])
+        let balancer = try XCTUnwrap(((filteredRoot["routing"] as? [String: Any])?["balancers"] as? [[String: Any]])?.first)
+        XCTAssertEqual(balancer["selector"] as? [String], ["NodeB", "NodeC"])
+        XCTAssertEqual(balancer["fallbackTag"] as? String, "NodeB")
+
+        let allQuarJSON = try XrayConfigGenerator.generate(
+            nodes: [n1, n2, n3],
+            activeNodeID: n1.id,
+            settings: autoSettings,
+            quarantinedNodeIDs: [n1.id, n2.id, n3.id]
+        )
+        let allQuarRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(allQuarJSON.utf8)) as? [String: Any])
+        let allQuarBurst = try XCTUnwrap(allQuarRoot["burstObservatory"] as? [String: Any])
+        XCTAssertEqual(allQuarBurst["subjectSelector"] as? [String], ["NodeA", "NodeB", "NodeC"])
+
+        store.recordNodeSuccess(n1.id)
+        XCTAssertTrue(store.activeQuarantinedNodeIDs(now: t0).isEmpty)
+        store.quarantineNode(n2.id, now: t0)
+        store.quarantineNode(n3.id, now: t0)
+        store.clearQuarantine(for: Set([n2.id]))
+        XCTAssertEqual(store.activeQuarantinedNodeIDs(now: t0), [n3.id])
+        store.clearQuarantine()
+        XCTAssertTrue(store.activeQuarantinedNodeIDs(now: t0).isEmpty)
+    }
 }

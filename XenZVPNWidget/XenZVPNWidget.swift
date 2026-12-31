@@ -104,7 +104,7 @@ struct XenZVPNTimelineProvider: TimelineProvider {
     }
 
     func getSnapshot(in _: Context, completion: @escaping (XenZVPNWidgetEntry) -> Void) {
-        let status = SharedContainerStore.shared.loadWidgetStatus() ?? WidgetVPNStatus()
+        let status = Self.reconciledStatus(from: SharedContainerStore.shared.loadWidgetStatus())
         completion(XenZVPNWidgetEntry(date: Date(), status: status))
     }
 
@@ -112,7 +112,7 @@ struct XenZVPNTimelineProvider: TimelineProvider {
         let sendCompletion = SendableWidgetCompletion(call: completion)
         Task {
             let liveConnected = await VPNIntentController.currentConnectedState()
-            var status = SharedContainerStore.shared.loadWidgetStatus() ?? WidgetVPNStatus()
+            var status = Self.reconciledStatus(from: SharedContainerStore.shared.loadWidgetStatus())
             if status.isConnected != liveConnected {
                 status.isConnected = liveConnected
                 status.statusText = liveConnected ? "Connected" : "Disconnected"
@@ -121,6 +121,61 @@ struct XenZVPNTimelineProvider: TimelineProvider {
             let nextUpdate = Calendar.current.date(byAdding: .minute, value: 30, to: Date()) ?? Date().addingTimeInterval(1800)
             sendCompletion.call(Timeline(entries: [entry], policy: .after(nextUpdate)))
         }
+    }
+
+    private static func reconciledStatus(from stored: WidgetVPNStatus?) -> WidgetVPNStatus {
+        let state = SharedContainerStore.shared.loadAppState()
+        let allNodes = state.subscriptions.flatMap(\.nodes)
+        var status = stored ?? WidgetVPNStatus(
+            routingMode: state.settings.routingMode,
+            appearanceMode: state.settings.appearanceMode,
+            accentTheme: state.settings.accentTheme
+        )
+        status.routingMode = state.settings.routingMode
+        status.appearanceMode = state.settings.appearanceMode
+        status.accentTheme = state.settings.accentTheme
+
+        if allNodes.isEmpty {
+            status.activeServerName = "No Server Selected"
+            status.activeProtocol = ""
+            status.quotaSummary = nil
+        } else if !state.settings.autoSelectFastest {
+            let resolvedNode = state.activeNodeID.flatMap { id in
+                allNodes.first(where: { $0.id == id })
+            } ?? allNodes.first
+            if let node = resolvedNode {
+                status.activeServerName = node.displayName
+                status.activeProtocol = node.protocol.shortTag
+                let owningSub = node.subscriptionID.flatMap { id in
+                    state.subscriptions.first(where: { $0.id == id })
+                } ?? state.subscriptions.first(where: { sub in
+                    sub.nodes.contains(where: { $0.id == node.id })
+                }) ?? state.activeSubscriptionID.flatMap { id in
+                    state.subscriptions.first(where: { $0.id == id })
+                } ?? state.subscriptions.first
+                status.quotaSummary = quotaSummary(for: owningSub)
+            } else {
+                status.activeServerName = "No Server Selected"
+                status.activeProtocol = ""
+                status.quotaSummary = nil
+            }
+        } else {
+            status.activeServerName = "Auto (Fastest)"
+            status.activeProtocol = "AUTO"
+            let activeSub = state.activeSubscriptionID.flatMap { id in
+                state.subscriptions.first(where: { $0.id == id })
+            } ?? state.subscriptions.first
+            status.quotaSummary = quotaSummary(for: activeSub)
+        }
+        return status
+    }
+
+    private static func quotaSummary(for subscription: SubscriptionProfile?) -> String? {
+        guard let info = subscription?.userInfo else { return nil }
+        if info.total > 0 {
+            return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
+        }
+        return SubscriptionUserInfo.formatBytes(info.usedBytes)
     }
 }
 

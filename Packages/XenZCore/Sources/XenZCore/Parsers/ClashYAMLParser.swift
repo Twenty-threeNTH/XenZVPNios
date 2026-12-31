@@ -27,10 +27,7 @@ public enum ClashYAMLParser {
                 depthEstimate = max(0, depthEstimate - 1)
             }
         }
-        var cleaned = yamlString
-        while cleaned.hasPrefix("\u{FEFF}") {
-            cleaned.removeFirst()
-        }
+        let cleaned = UniversalLinkResolver.sanitizeInput(yamlString)
         guard let root = try? Yams.load(yaml: cleaned) as? [String: Any],
               let proxies = root["proxies"] as? [[String: Any]]
         else {
@@ -62,8 +59,73 @@ public enum ClashYAMLParser {
         return nodes
     }
 
+    private static let uTLSProfileNames: Set<String> = [
+        "chrome", "firefox", "safari", "ios", "android", "edge",
+        "360", "qq", "random", "randomized", "none",
+    ]
+
+    private static func looksLikeUTLSFingerprint(_ value: String) -> Bool {
+        uTLSProfileNames.contains(value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    private static func ciValue(_ dict: [String: Any], keys: [String]) -> Any? {
+        for key in keys {
+            if let val = dict[key] { return val }
+        }
+        var lowerMap: [String: Any] = [:]
+        lowerMap.reserveCapacity(dict.count)
+        for (k, v) in dict {
+            let lk = k.lowercased()
+            if lowerMap[lk] == nil {
+                lowerMap[lk] = v
+            }
+        }
+        for key in keys {
+            if let val = lowerMap[key.lowercased()] { return val }
+        }
+        return nil
+    }
+
+    private static func extractTLSFields(from dict: [String: Any]) -> (pin: String?, uTLSFingerprint: String?, vcn: String?) {
+        let explicitPin = nonEmpty(stringValue(ciValue(dict, keys: [
+            "pcs", "pinSHA256", "pin-sha256", "pinned-peer-cert-sha256", "pinnedPeerCertSha256",
+        ])))
+        let rawFingerprint = nonEmpty(stringValue(ciValue(dict, keys: ["fingerprint"])))
+        let rawClientFP = nonEmpty(stringValue(ciValue(dict, keys: ["client-fingerprint", "clientFingerprint"])))
+        let pin: String?
+        if let explicitPin {
+            pin = explicitPin
+        } else if let rawFingerprint, !looksLikeUTLSFingerprint(rawFingerprint) {
+            pin = rawFingerprint
+        } else {
+            pin = nil
+        }
+        let uTLSFP: String?
+        if let rawClientFP {
+            uTLSFP = rawClientFP
+        } else if let rawFingerprint, looksLikeUTLSFingerprint(rawFingerprint), rawFingerprint.lowercased() != "none" {
+            uTLSFP = rawFingerprint
+        } else {
+            uTLSFP = nil
+        }
+        let vcn = nonEmpty(stringValue(ciValue(dict, keys: ["vcn", "verify-peer-cert-by-name", "verifyPeerCertByName"])))
+        return (pin, uTLSFP, vcn)
+    }
+
+    private static func extractRealityOpts(from dict: [String: Any]) -> (pubKey: String?, shortId: String?, spiderX: String?, pqv: String?) {
+        guard let realityOpts = ciValue(dict, keys: ["reality-opts", "realityOpts"]) as? [String: Any] else {
+            return (nil, nil, nil, nil)
+        }
+        return (
+            pubKey: nonEmpty(stringValue(ciValue(realityOpts, keys: ["public-key", "publicKey", "pbk"]))),
+            shortId: nonEmpty(stringValue(ciValue(realityOpts, keys: ["short-id", "shortId", "sid"]))),
+            spiderX: nonEmpty(stringValue(ciValue(realityOpts, keys: ["spider-x", "spiderX", "spx"]))),
+            pqv: nonEmpty(stringValue(ciValue(realityOpts, keys: ["mldsa65-verify", "mldsa65Verify", "pqv"])))
+        )
+    }
+
     private static func cleanIPv6Host(_ host: String) -> String {
-        host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        VPNNode.normalizeHost(host)
     }
 
     private static func parseProxy(_ dict: [String: Any], subscriptionID: UUID?) -> VPNNode? {
@@ -75,35 +137,36 @@ public enum ClashYAMLParser {
             return nil
         }
         let server = cleanIPv6Host(rawServer)
-        let useSystemCA = dict["use-system-ca"] != nil || dict["useSystemCA"] != nil
-            ? (boolValue(dict["use-system-ca"]) || boolValue(dict["useSystemCA"]))
+        guard !server.isEmpty else { return nil }
+        let useSystemCA = (ciValue(dict, keys: ["use-system-ca", "useSystemCA"]) != nil)
+            ? boolValue(ciValue(dict, keys: ["use-system-ca", "useSystemCA"]))
             : nil
         let xhttpOpts = (dict["xhttp-opts"] as? [String: Any]) ?? (dict["splithttp-opts"] as? [String: Any])
-        let disableChromeParrot = (boolValue(dict["disable-chrome-parrot"]) || boolValue(xhttpOpts?["disable-chrome-parrot"])) ? true : nil
+        let disableChromeParrot = (boolValue(ciValue(dict, keys: ["disable-chrome-parrot", "disableChromeParrot"]))
+            || boolValue(xhttpOpts.flatMap { ciValue($0, keys: ["disable-chrome-parrot", "disableChromeParrot"]) })) ? true : nil
 
         switch type {
         case "vless":
             guard let uuid = nonEmpty(stringValue(dict["uuid"])) else { return nil }
             let transport = parseClashTransport(dict)
-            let realityOpts = dict["reality-opts"] as? [String: Any]
-            let realityPubKey = nonEmpty(stringValue(realityOpts?["public-key"]))
-            let tlsEnabled = boolValue(dict["tls"]) || realityPubKey != nil
+            let reality = extractRealityOpts(from: dict)
+            let tlsFields = extractTLSFields(from: dict)
+            let tlsEnabled = boolValue(dict["tls"]) || reality.pubKey != nil
             let rawEnc = nonEmpty(stringValue(dict["encryption"]))
             let vlessEnc = (rawEnc?.lowercased() == "none") ? nil : rawEnc
-            let pin = nonEmpty(stringValue(dict["fingerprint"]) ?? stringValue(dict["pcs"]))
-            let insecure = pin == nil && realityPubKey == nil && boolValue(dict["skip-cert-verify"])
+            let insecure = tlsFields.pin == nil && reality.pubKey == nil && boolValue(ciValue(dict, keys: ["skip-cert-verify", "skipCertVerify"]))
             let tls = tlsEnabled ? VPNTLSConfig(
                 enabled: true,
-                serverName: nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(transport?.host) ?? server,
+                serverName: nonEmpty(stringValue(ciValue(dict, keys: ["servername", "serverName", "sni"]))) ?? nonEmpty(transport?.host) ?? server,
                 insecure: insecure,
-                alpn: stringArray(dict["alpn"]),
-                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"])),
-                realityPublicKey: realityPubKey,
-                realityShortId: nonEmpty(stringValue(realityOpts?["short-id"])),
-                pinnedPeerCertSha256: pin,
-                verifyPeerCertByName: nonEmpty(stringValue(dict["vcn"])),
-                realitySpiderX: nonEmpty(stringValue(realityOpts?["spider-x"]) ?? stringValue(realityOpts?["spiderX"])),
-                realityMldsa65Verify: nonEmpty(stringValue(realityOpts?["mldsa65-verify"]) ?? stringValue(realityOpts?["pqv"]))
+                alpn: stringArray(ciValue(dict, keys: ["alpn"])),
+                fingerprint: tlsFields.uTLSFingerprint,
+                realityPublicKey: reality.pubKey,
+                realityShortId: reality.shortId,
+                pinnedPeerCertSha256: tlsFields.pin,
+                verifyPeerCertByName: tlsFields.vcn,
+                realitySpiderX: reality.spiderX,
+                realityMldsa65Verify: reality.pqv
             ) : nil
             return VPNNode(
                 name: name,
@@ -126,16 +189,16 @@ public enum ClashYAMLParser {
             guard let uuid = nonEmpty(stringValue(dict["uuid"])) else { return nil }
             let tlsEnabled = boolValue(dict["tls"])
             let transport = parseClashTransport(dict)
-            let pin = nonEmpty(stringValue(dict["fingerprint"]) ?? stringValue(dict["pcs"]))
-            let insecure = pin == nil && boolValue(dict["skip-cert-verify"])
+            let tlsFields = extractTLSFields(from: dict)
+            let insecure = tlsFields.pin == nil && boolValue(ciValue(dict, keys: ["skip-cert-verify", "skipCertVerify"]))
             let tls = tlsEnabled ? VPNTLSConfig(
                 enabled: true,
-                serverName: nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(transport?.host) ?? server,
+                serverName: nonEmpty(stringValue(ciValue(dict, keys: ["servername", "serverName", "sni"]))) ?? nonEmpty(transport?.host) ?? server,
                 insecure: insecure,
-                alpn: stringArray(dict["alpn"]),
-                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"])),
-                pinnedPeerCertSha256: pin,
-                verifyPeerCertByName: nonEmpty(stringValue(dict["vcn"]))
+                alpn: stringArray(ciValue(dict, keys: ["alpn"])),
+                fingerprint: tlsFields.uTLSFingerprint,
+                pinnedPeerCertSha256: tlsFields.pin,
+                verifyPeerCertByName: tlsFields.vcn
             ) : nil
             return VPNNode(
                 name: name,
@@ -156,16 +219,21 @@ public enum ClashYAMLParser {
         case "trojan":
             guard let password = nonEmpty(stringValue(dict["password"])) else { return nil }
             let transport = parseClashTransport(dict)
-            let pin = nonEmpty(stringValue(dict["fingerprint"]) ?? stringValue(dict["pcs"]))
-            let insecure = pin == nil && boolValue(dict["skip-cert-verify"])
+            let reality = extractRealityOpts(from: dict)
+            let tlsFields = extractTLSFields(from: dict)
+            let insecure = tlsFields.pin == nil && reality.pubKey == nil && boolValue(ciValue(dict, keys: ["skip-cert-verify", "skipCertVerify"]))
             let tls = VPNTLSConfig(
                 enabled: true,
-                serverName: nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(stringValue(dict["servername"])) ?? nonEmpty(transport?.host) ?? server,
+                serverName: nonEmpty(stringValue(ciValue(dict, keys: ["sni", "servername", "serverName"]))) ?? nonEmpty(transport?.host) ?? server,
                 insecure: insecure,
-                alpn: stringArray(dict["alpn"]),
-                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"])),
-                pinnedPeerCertSha256: pin,
-                verifyPeerCertByName: nonEmpty(stringValue(dict["vcn"]))
+                alpn: stringArray(ciValue(dict, keys: ["alpn"])),
+                fingerprint: tlsFields.uTLSFingerprint,
+                realityPublicKey: reality.pubKey,
+                realityShortId: reality.shortId,
+                pinnedPeerCertSha256: tlsFields.pin,
+                verifyPeerCertByName: tlsFields.vcn,
+                realitySpiderX: reality.spiderX,
+                realityMldsa65Verify: reality.pqv
             )
             return VPNNode(
                 name: name,
@@ -199,16 +267,16 @@ public enum ClashYAMLParser {
 
         case "hysteria2", "hy2":
             guard let password = stringValue(dict["password"]) else { return nil }
-            let pin = nonEmpty(stringValue(dict["fingerprint"]) ?? stringValue(dict["pcs"]))
-            let insecure = pin == nil && boolValue(dict["skip-cert-verify"])
+            let tlsFields = extractTLSFields(from: dict)
+            let insecure = tlsFields.pin == nil && boolValue(ciValue(dict, keys: ["skip-cert-verify", "skipCertVerify"]))
             let tls = VPNTLSConfig(
                 enabled: true,
-                serverName: nonEmpty(stringValue(dict["sni"])) ?? server,
+                serverName: nonEmpty(stringValue(ciValue(dict, keys: ["sni", "servername", "serverName"]))) ?? server,
                 insecure: insecure,
-                alpn: stringArray(dict["alpn"]),
-                fingerprint: nonEmpty(stringValue(dict["client-fingerprint"])),
-                pinnedPeerCertSha256: pin,
-                verifyPeerCertByName: nonEmpty(stringValue(dict["vcn"]))
+                alpn: stringArray(ciValue(dict, keys: ["alpn"])),
+                fingerprint: tlsFields.uTLSFingerprint,
+                pinnedPeerCertSha256: tlsFields.pin,
+                verifyPeerCertByName: tlsFields.vcn
             )
             return VPNNode(
                 name: name,
@@ -257,12 +325,16 @@ public enum ClashYAMLParser {
 
         case "tuic":
             guard let uuid = nonEmpty(stringValue(dict["uuid"])) else { return nil }
-            let alpnList = stringArray(dict["alpn"])
+            let alpnList = stringArray(ciValue(dict, keys: ["alpn"]))
+            let tlsFields = extractTLSFields(from: dict)
             let tls = VPNTLSConfig(
                 enabled: true,
-                serverName: nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(stringValue(dict["servername"])) ?? server,
-                insecure: boolValue(dict["skip-cert-verify"]),
-                alpn: alpnList.isEmpty ? ["h3"] : alpnList
+                serverName: nonEmpty(stringValue(ciValue(dict, keys: ["sni", "servername", "serverName"]))) ?? server,
+                insecure: tlsFields.pin == nil && boolValue(ciValue(dict, keys: ["skip-cert-verify", "skipCertVerify"])),
+                alpn: alpnList.isEmpty ? ["h3"] : alpnList,
+                fingerprint: tlsFields.uTLSFingerprint,
+                pinnedPeerCertSha256: tlsFields.pin,
+                verifyPeerCertByName: tlsFields.vcn
             )
             return VPNNode(
                 name: name,
@@ -353,10 +425,16 @@ public enum ClashYAMLParser {
 
         case "http":
             let tlsEnabled = boolValue(dict["tls"])
+            let tlsFields = extractTLSFields(from: dict)
+            let insecure = tlsFields.pin == nil && boolValue(ciValue(dict, keys: ["skip-cert-verify", "skipCertVerify"]))
             let tls = tlsEnabled ? VPNTLSConfig(
                 enabled: true,
-                serverName: nonEmpty(stringValue(dict["sni"])) ?? server,
-                insecure: boolValue(dict["skip-cert-verify"])
+                serverName: nonEmpty(stringValue(ciValue(dict, keys: ["sni", "servername", "serverName"]))) ?? server,
+                insecure: insecure,
+                alpn: stringArray(ciValue(dict, keys: ["alpn"])),
+                fingerprint: tlsFields.uTLSFingerprint,
+                pinnedPeerCertSha256: tlsFields.pin,
+                verifyPeerCertByName: tlsFields.vcn
             ) : nil
             return VPNNode(
                 name: name,
@@ -365,6 +443,7 @@ public enum ClashYAMLParser {
                 port: port,
                 password: nonEmpty(stringValue(dict["password"])),
                 username: nonEmpty(stringValue(dict["username"])),
+                useSystemCA: useSystemCA,
                 tls: tls,
                 subscriptionID: subscriptionID
             )
@@ -411,8 +490,10 @@ public enum ClashYAMLParser {
             )
         case "grpc":
             let opts = dict["grpc-opts"] as? [String: Any]
+            let authority = opts.flatMap { nonEmpty(stringValue(ciValue($0, keys: ["authority", "host"]))) }
             return VPNTransportConfig(
                 type: .grpc,
+                host: authority,
                 serviceName: nonEmpty(stringValue(opts?["grpc-service-name"])) ?? ""
             )
         case "h2", "http":
@@ -426,18 +507,10 @@ public enum ClashYAMLParser {
             )
         case "xhttp", "splithttp":
             let opts = (dict["xhttp-opts"] as? [String: Any]) ?? (dict["splithttp-opts"] as? [String: Any])
-            let extraString: String?
-            if let s = nonEmpty(stringValue(opts?["extra"])) {
-                extraString = s
-            } else if let obj = opts?["extra"],
-                      JSONSerialization.isValidJSONObject(obj),
-                      let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
-                      let serialized = String(data: data, encoding: .utf8)
-            {
-                extraString = serialized
-            } else {
-                extraString = nil
-            }
+            let extraString = XrayConfigGenerator.mergeAndSanitizeXHTTPExtra(
+                extra: opts.flatMap { ciValue($0, keys: ["extra"]) },
+                downloadSettings: opts.flatMap { ciValue($0, keys: ["downloadSettings", "download-settings"]) }
+            )
             return VPNTransportConfig(
                 type: .xhttp,
                 path: nonEmpty(stringValue(opts?["path"])) ?? "/",
@@ -525,7 +598,7 @@ public enum ClashYAMLParser {
         case let b as Bool: return b
         case let n as NSNumber: return n.boolValue
         case let s as String:
-            let l = s.lowercased()
+            let l = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return l == "true" || l == "1" || l == "yes"
         default: return false
         }

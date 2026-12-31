@@ -26,23 +26,28 @@ struct RootTabView: View {
     @State private var didOfferOnboardingThisLaunch = false
     @State private var previousVPNStatus: NEVPNStatus = .disconnected
     @State private var lastAutoSelectedNodeTag = ""
-    @State private var pendingInsecureShare: (raw: String, url: String)?
 
     private var currentAccent: Color {
         XenZTheme.accentColor(for: subscriptionService.settings.accentTheme)
     }
 
     private var currentServerName: String {
+        guard !subscriptionService.activeNodesForConfig.isEmpty else {
+            return "No Server Selected"
+        }
         if subscriptionService.settings.autoSelectFastest {
-            if !commandClient.autoSelectedNodeTag.isEmpty {
+            if !commandClient.autoSelectedNodeTag.isEmpty && vpnManager.isConnected {
                 return "Auto → \(commandClient.autoSelectedNodeTag)"
             }
-            return String(localized: "Auto (Fastest Server)")
+            return "Auto (Fastest)"
         }
-        return subscriptionService.activeNode?.displayName ?? "XenZVPN"
+        return subscriptionService.activeNode?.displayName ?? "No Server Selected"
     }
 
     private var currentProtocolTag: String {
+        guard !subscriptionService.activeNodesForConfig.isEmpty else {
+            return ""
+        }
         if subscriptionService.settings.autoSelectFastest {
             return "AUTO"
         }
@@ -50,6 +55,10 @@ struct RootTabView: View {
     }
 
     private var currentQuotaSummary: String? {
+        guard !subscriptionService.activeNodesForConfig.isEmpty else { return nil }
+        if !subscriptionService.settings.autoSelectFastest && subscriptionService.activeNode == nil {
+            return nil
+        }
         guard let info = subscriptionService.activeSubscription?.userInfo else { return nil }
         if info.total > 0 {
             return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
@@ -164,6 +173,17 @@ struct RootTabView: View {
         .onChange(of: subscriptionService.activeNodeID) { _ in
             syncWidget()
             pushLiveActivityMetadataIfConnected()
+        }
+        .onChange(of: subscriptionService.activeSubscriptionID) { _ in
+            syncWidget()
+            pushLiveActivityMetadataIfConnected()
+        }
+        .onChange(of: subscriptionService.dataRevision) { _ in
+            syncWidget()
+            pushLiveActivityMetadataIfConnected()
+        }
+        .onChange(of: subscriptionService.pendingShareImportTrigger) { _ in
+            consumePendingShareImportIfNeeded()
         }
         .onChange(of: subscriptionService.settings.routingMode) { _ in
             syncWidget()
@@ -306,22 +326,22 @@ struct RootTabView: View {
         .alert(
             "Unencrypted HTTP Subscription",
             isPresented: Binding(
-                get: { pendingInsecureShare != nil },
-                set: { if !$0 { pendingInsecureShare = nil } }
+                get: { subscriptionService.pendingInsecureImport != nil },
+                set: { if !$0 { subscriptionService.pendingInsecureImport = nil } }
             )
         ) {
             Button("Cancel", role: .cancel) {
-                pendingInsecureShare = nil
+                subscriptionService.pendingInsecureImport = nil
             }
             Button("Proceed Over HTTP", role: .destructive) {
-                guard let pending = pendingInsecureShare else { return }
-                pendingInsecureShare = nil
+                guard let pending = subscriptionService.pendingInsecureImport else { return }
+                subscriptionService.pendingInsecureImport = nil
                 Task { @MainActor in
                     do {
                         try await subscriptionService.importUniversalInput(
                             pending.raw,
                             customName: nil,
-                            source: .shareExtension,
+                            source: pending.source,
                             allowInsecureHTTP: true
                         )
                         HapticsManager.connectSuccess()
@@ -332,7 +352,7 @@ struct RootTabView: View {
                 }
             }
         } message: {
-            Text("This shared subscription uses cleartext http:// (\(pendingInsecureShare?.url ?? "http://")), which could be intercepted or modified in transit. Continue anyway?")
+            Text("This subscription uses cleartext http:// (\(subscriptionService.pendingInsecureImport?.url ?? "http://")), which could be intercepted or modified in transit. Continue anyway?")
         }
         .overlay(alignment: .top) {
             if let toast = subscriptionService.toastMessage {
@@ -369,16 +389,16 @@ struct RootTabView: View {
     private func consumePendingShareImportIfNeeded() {
         guard !authManager.isLocked else { return }
         guard let pending = SharedContainerStore.shared.consumePendingShareImport() else { return }
-        let trimmed = pending.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        let sanitized = UniversalLinkResolver.sanitizeInput(pending.text)
+        guard !sanitized.isEmpty else { return }
         Task { @MainActor in
             do {
-                try await subscriptionService.importUniversalInput(trimmed, customName: nil, source: .shareExtension)
+                try await subscriptionService.importUniversalInput(sanitized, customName: nil, source: .shareExtension)
                 HapticsManager.connectSuccess()
             } catch let secErr as SubscriptionSecurityError {
                 switch secErr {
                 case .insecureCleartextHTTP(let detectedURL):
-                    pendingInsecureShare = (raw: trimmed, url: detectedURL)
+                    subscriptionService.pendingInsecureImport = (raw: sanitized, url: detectedURL, source: .shareExtension)
                 }
             } catch {
                 subscriptionService.showToast(error.localizedDescription)
@@ -480,7 +500,8 @@ struct RootTabView: View {
             routingMode: subscriptionService.settings.routingMode,
             quotaSummary: currentQuotaSummary,
             appearanceMode: subscriptionService.settings.appearanceMode,
-            accentTheme: subscriptionService.settings.accentTheme
+            accentTheme: subscriptionService.settings.accentTheme,
+            preserveExistingQuota: false
         )
     }
 }

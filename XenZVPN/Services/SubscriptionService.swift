@@ -412,33 +412,30 @@ final class SubscriptionService: ObservableObject {
     private static let fallbackURLKeychainService = "com.xenzvpn.ios.sub.fallback"
     private static let fallbackURLDefaultsPrefix = "xenz.sub.fallback."
 
+    static let quarantineDidChangeNotification = Notification.Name("XenZVPN.QuarantineDidChange")
+
     nonisolated static func isCleartextHTTP(_ urlString: String) -> Bool {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased() {
+        let sanitized = UniversalLinkResolver.sanitizeInput(urlString)
+        guard !sanitized.isEmpty else { return false }
+        let candidate: String
+        switch UniversalLinkResolver.resolve(sanitized, enforceSSRFGuard: false) {
+        case .remoteSubscription(let resolvedURL, _):
+            candidate = resolvedURL
+        default:
+            candidate = sanitized
+        }
+        if let url = URL(string: candidate), let scheme = url.scheme?.lowercased() {
             return scheme == "http"
         }
-        return trimmed.lowercased().hasPrefix("http://")
+        return candidate.lowercased().hasPrefix("http://")
     }
 
     nonisolated static func endpointDedupKey(for node: VPNNode) -> String {
-        let proto = node.protocol.rawValue.lowercased()
-        let host = node.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let cred = (node.uuid ?? node.password ?? node.privateKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let path = (node.transport?.path ?? node.transport?.serviceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(proto):\(host):\(node.port):\(cred):\(path)"
+        node.deduplicationKey
     }
 
     nonisolated static func deduplicateNodes(_ nodes: [VPNNode]) -> [VPNNode] {
-        var seen = Set<String>()
-        var result: [VPNNode] = []
-        result.reserveCapacity(nodes.count)
-        for node in nodes {
-            if seen.insert(endpointDedupKey(for: node)).inserted {
-                result.append(node)
-            }
-        }
-        return result
+        SubscriptionParser.deduplicateNodes(nodes)
     }
 
     @Published var subscriptions: [SubscriptionProfile] = [] {
@@ -455,6 +452,9 @@ final class SubscriptionService: ObservableObject {
             }
         }
     }
+    @Published var dataRevision: Int = 0
+    @Published var pendingShareImportTrigger: Int = 0
+    @Published var pendingInsecureImport: (raw: String, url: String, source: ImportSource)?
     @Published var isRefreshing = false
     @Published var isTestingLatency = false
     @Published private(set) var isDownloadingGeoAssets = false
@@ -542,6 +542,7 @@ final class SubscriptionService: ObservableObject {
     func save() {
         debouncedSaveTask?.cancel()
         debouncedSaveTask = nil
+        dataRevision &+= 1
         HapticsManager.isEnabled = settings.hapticFeedbackEnabled
         let snapshot = currentAppStateSnapshot()
         let storeRef = store
@@ -650,13 +651,16 @@ final class SubscriptionService: ObservableObject {
     func importUniversalInput(
         _ raw: String,
         customName: String? = nil,
-        source: ImportSource,
-        allowInsecureHTTP: Bool = false
+        source: ImportSource = .clipboard,
+        allowInsecureHTTP: Bool = false,
+        suppressErrorToast: Bool = false
     ) async throws {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = UniversalLinkResolver.sanitizeInput(raw)
         guard !trimmed.isEmpty else {
             let err = makeError("Import input is empty.", code: 400)
-            showToast(err.localizedDescription)
+            if !suppressErrorToast {
+                showToast(err.localizedDescription)
+            }
             throw err
         }
 
@@ -690,13 +694,46 @@ final class SubscriptionService: ObservableObject {
                 name: overrideName ?? resolvedName,
                 detourNodeID: detourNodeID
             )
-            appendManualNodes([node], groupName: "Cloudflare WARP")
-            showToast("Added \"\(node.name)\"")
+            let result = addOrMergeManualNodes([node], groupName: "Cloudflare WARP")
+            if result.added > 0 {
+                showToast("Added \"\(node.name)\"")
+            } else {
+                showToast("Skipped duplicate: \"\(node.name)\" already exists")
+            }
 
         case .unsupported(let message):
-            showToast(message)
+            if !suppressErrorToast {
+                showToast(message)
+            }
             throw makeError(message, code: 422)
         }
+    }
+
+    nonisolated private static func normalizedRemoteURLKey(_ raw: String) -> String {
+        let sanitized = UniversalLinkResolver.sanitizeInput(raw)
+        guard !sanitized.isEmpty else { return "" }
+        guard var components = URLComponents(string: sanitized),
+              let scheme = components.scheme?.lowercased(),
+              let rawHost = components.host
+        else {
+            return sanitized.lowercased()
+        }
+        var host = VPNNode.normalizeHost(rawHost).lowercased()
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        components.scheme = scheme
+        components.host = host.contains(":") ? "[\(host)]" : host
+        if let port = components.port,
+           (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+        {
+            components.port = nil
+        }
+        if components.path == "/" {
+            components.path = ""
+        }
+        components.fragment = nil
+        return components.string ?? sanitized.lowercased()
     }
 
     func addRemoteSubscription(
@@ -705,7 +742,7 @@ final class SubscriptionService: ObservableObject {
         allowLocalHost: Bool = true,
         allowInsecureHTTP: Bool = false
     ) async throws {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = UniversalLinkResolver.sanitizeInput(urlString)
         if Self.isCleartextHTTP(trimmed) && !allowInsecureHTTP {
             throw SubscriptionSecurityError.insecureCleartextHTTP(url: trimmed)
         }
@@ -716,6 +753,33 @@ final class SubscriptionService: ObservableObject {
                     : "Blocked unsafe local/loopback subscription link.",
                 code: 1
             )
+        }
+
+        let incomingURLKey = Self.normalizedRemoteURLKey(trimmed)
+        if let existing = subscriptions.first(where: {
+            guard let existingURL = $0.url else { return false }
+            return Self.normalizedRemoteURLKey(existingURL) == incomingURLKey
+        }) {
+            let overrideName = customName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            if let overrideName, let idx = subscriptions.firstIndex(where: { $0.id == existing.id }) {
+                subscriptions[idx].name = overrideName
+            }
+            await refreshSubscription(existing.id)
+            if let idx = subscriptions.firstIndex(where: { $0.id == existing.id }) {
+                let needsSelectionUpdate = activeSubscriptionID != existing.id
+                    || activeNodeID == nil
+                    || !subscriptions[idx].nodes.contains(where: { $0.id == activeNodeID })
+                if needsSelectionUpdate {
+                    activeSubscriptionID = existing.id
+                    if !subscriptions[idx].nodes.contains(where: { $0.id == activeNodeID }) {
+                        activeNodeID = subscriptions[idx].nodes.first(where: \.isXraySupported)?.id
+                            ?? subscriptions[idx].nodes.first?.id
+                    }
+                    normalizeSelection()
+                    save()
+                }
+            }
+            return
         }
 
         beginRefreshActivity()
@@ -734,11 +798,31 @@ final class SubscriptionService: ObservableObject {
             allowLocalHost: allowLocalHost
         )
 
+        let persistedURL = outcome.permanentRedirectURL ?? trimmed
+        let persistedKey = Self.normalizedRemoteURLKey(persistedURL)
+        if let existing = subscriptions.first(where: {
+            guard let existingURL = $0.url else { return false }
+            return Self.normalizedRemoteURLKey(existingURL) == persistedKey
+        }) {
+            let overrideName = customName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            applyFetchedOutcome(outcome, to: existing.id, overrideName: overrideName)
+            if let idx = subscriptions.firstIndex(where: { $0.id == existing.id }) {
+                activeSubscriptionID = existing.id
+                if !subscriptions[idx].nodes.contains(where: { $0.id == activeNodeID }) {
+                    activeNodeID = subscriptions[idx].nodes.first(where: \.isXraySupported)?.id
+                        ?? subscriptions[idx].nodes.first?.id
+                }
+                normalizeSelection()
+                save()
+            }
+            return
+        }
+
         let resolvedName = customName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             ?? outcome.metadata.title
             ?? initialFallbackName
-        let persistedURL = outcome.permanentRedirectURL ?? trimmed
         let dedupedNodes = Self.deduplicateNodes(outcome.parsed.nodes)
+        let skippedDuplicates = max(0, outcome.parsed.nodes.count - dedupedNodes.count)
 
         let profile = SubscriptionProfile(
             id: subID,
@@ -757,9 +841,135 @@ final class SubscriptionService: ObservableObject {
         persistFallbackURL(outcome.metadata.fallbackURL, for: subID)
         subscriptions.insert(profile, at: 0)
         activeSubscriptionID = profile.id
-        activeNodeID = profile.nodes.first?.id
+        activeNodeID = profile.nodes.first(where: \.isXraySupported)?.id ?? profile.nodes.first?.id
+        normalizeSelection()
         save()
-        showToast("Added \"\(profile.name)\" (\(profile.nodes.count) nodes)")
+        if skippedDuplicates > 0 {
+            showToast("Added \"\(profile.name)\" (\(profile.nodes.count) nodes, \(skippedDuplicates) duplicate(s) skipped)")
+        } else {
+            showToast("Added \"\(profile.name)\" (\(profile.nodes.count) nodes)")
+        }
+    }
+
+    private func applyFetchedOutcome(_ outcome: SubscriptionFetchOutcome, to profileID: UUID, overrideName: String? = nil) {
+        // Re-resolve index after await so concurrent add/delete never causes stale index crashes
+        guard let idx = subscriptions.firstIndex(where: { $0.id == profileID }) else { return }
+
+        let previousNodes = subscriptions[idx].nodes
+        let previousByEndpoint = Dictionary(
+            previousNodes.map { (Self.endpointDedupKey(for: $0), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let previousByLegacyKey = Dictionary(
+            previousNodes.map { ("\($0.server):\($0.port):\($0.name)", $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        let dedupedIncoming = Self.deduplicateNodes(outcome.parsed.nodes)
+        var usedPriorIDs = Set<UUID>()
+        let updatedNodes = dedupedIncoming.map { node -> VPNNode in
+            var copy = node
+            copy.subscriptionID = profileID
+            let candidate = previousByEndpoint[Self.endpointDedupKey(for: node)]
+                ?? previousByLegacyKey["\(node.server):\(node.port):\(node.name)"]
+            if let prior = candidate, usedPriorIDs.insert(prior.id).inserted {
+                copy.id = prior.id
+                copy.detourNodeID = prior.detourNodeID
+                copy.latencyMs = prior.latencyMs
+                copy.quality = prior.quality
+                copy.isFavorite = prior.isFavorite
+                copy.customDisplayName = prior.customDisplayName
+            }
+            return copy
+        }
+
+        let oldKeys = Set(previousNodes.map { Self.endpointDedupKey(for: $0) })
+        let newKeys = Set(updatedNodes.map { Self.endpointDedupKey(for: $0) })
+        let addedCount = newKeys.subtracting(oldKeys).count
+        let removedCount = oldKeys.subtracting(newKeys).count
+
+        let previousActiveID = activeNodeID
+        let activeBelongedToProfile = previousActiveID.map { id in
+            previousNodes.contains(where: { $0.id == id })
+        } ?? false
+        let previousActiveEndpointKey = previousActiveID.flatMap { id in
+            previousNodes.first(where: { $0.id == id }).map { Self.endpointDedupKey(for: $0) }
+        }
+        let previousActiveLegacyKey = previousActiveID.flatMap { id in
+            previousNodes.first(where: { $0.id == id }).map { "\($0.server):\($0.port):\($0.name)" }
+        }
+
+        if let overrideName {
+            subscriptions[idx].name = overrideName
+        }
+        subscriptions[idx].nodes = updatedNodes
+        subscriptions[idx].rawXrayConfig = outcome.parsed.rawXrayConfig
+        subscriptions[idx].lastUpdated = Date()
+        subscriptions[idx].lastError = nil
+        if let permanentRedirect = outcome.permanentRedirectURL {
+            subscriptions[idx].url = permanentRedirect
+        }
+        if let userInfo = outcome.metadata.userInfo {
+            subscriptions[idx].userInfo = userInfo
+        }
+        if let interval = outcome.metadata.updateIntervalHours {
+            subscriptions[idx].autoUpdateIntervalHours = interval
+        }
+        if let web = outcome.metadata.webPageURL {
+            subscriptions[idx].webPageURL = web
+        }
+        if let support = outcome.metadata.supportURL {
+            subscriptions[idx].supportURL = support
+        }
+        persistFallbackURL(outcome.metadata.fallbackURL, for: profileID)
+
+        let removedNodeIDs = Set(previousNodes.map(\.id)).subtracting(updatedNodes.map(\.id))
+        if !removedNodeIDs.isEmpty {
+            clearDanglingDetours(removedIDs: removedNodeIDs)
+            store.clearQuarantine(for: removedNodeIDs)
+            NotificationCenter.default.post(name: Self.quarantineDidChangeNotification, object: nil)
+        }
+
+        if activeBelongedToProfile || activeSubscriptionID == profileID {
+            if let previousActiveID,
+               updatedNodes.contains(where: { $0.id == previousActiveID })
+            {
+                activeNodeID = previousActiveID
+            } else if let previousActiveEndpointKey,
+                      let match = updatedNodes.first(where: { Self.endpointDedupKey(for: $0) == previousActiveEndpointKey })
+            {
+                activeNodeID = match.id
+            } else if let previousActiveLegacyKey,
+                      let match = updatedNodes.first(where: { "\($0.server):\($0.port):\($0.name)" == previousActiveLegacyKey })
+            {
+                activeNodeID = match.id
+            } else if activeBelongedToProfile {
+                activeNodeID = updatedNodes.first(where: \.isXraySupported)?.id
+                    ?? updatedNodes.first?.id
+                    ?? allNodes.first(where: \.isXraySupported)?.id
+                    ?? allNodes.first?.id
+            } else {
+                activeNodeID = updatedNodes.first(where: \.isXraySupported)?.id
+                    ?? updatedNodes.first?.id
+            }
+            normalizeSelection()
+        }
+        if allNodes.isEmpty {
+            activeNodeID = nil
+            store.clearActiveConfig()
+        }
+        save()
+        if addedCount > 0 || removedCount > 0 {
+            showToast("Updated \"\(subscriptions[idx].name)\": +\(addedCount) added, -\(removedCount) removed")
+        } else {
+            showToast("Updated \"\(subscriptions[idx].name)\" (\(updatedNodes.count) nodes)")
+        }
+        Task {
+            await SubscriptionAlertService.shared.evaluateAlerts(
+                subscriptions: subscriptions,
+                enabled: settings.usageAlertsEnabled
+            )
+        }
     }
 
     func refreshSubscription(_ profileID: UUID) async {
@@ -790,87 +1000,7 @@ final class SubscriptionService: ObservableObject {
             )
 
             guard !Task.isCancelled else { return }
-
-            // Re-resolve index after await so concurrent add/delete never causes stale index crashes
-            guard let idx = subscriptions.firstIndex(where: { $0.id == profileID }) else { return }
-
-            let previousNodes = subscriptions[idx].nodes
-            let previousByEndpoint = Dictionary(
-                previousNodes.map { (Self.endpointDedupKey(for: $0), $0) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            let previousByLegacyKey = Dictionary(
-                previousNodes.map { ("\($0.server):\($0.port):\($0.name)", $0) },
-                uniquingKeysWith: { first, _ in first }
-            )
-
-            let dedupedIncoming = Self.deduplicateNodes(outcome.parsed.nodes)
-            let updatedNodes = dedupedIncoming.map { node -> VPNNode in
-                var copy = node
-                let prior = previousByEndpoint[Self.endpointDedupKey(for: node)]
-                    ?? previousByLegacyKey["\(node.server):\(node.port):\(node.name)"]
-                if let prior {
-                    copy.latencyMs = prior.latencyMs
-                    copy.quality = prior.quality
-                    copy.isFavorite = prior.isFavorite
-                    copy.customDisplayName = prior.customDisplayName
-                }
-                return copy
-            }
-
-            let oldKeys = Set(previousNodes.map { Self.endpointDedupKey(for: $0) })
-            let newKeys = Set(updatedNodes.map { Self.endpointDedupKey(for: $0) })
-            let addedCount = newKeys.subtracting(oldKeys).count
-            let removedCount = oldKeys.subtracting(newKeys).count
-
-            let previousActiveEndpointKey = activeNode.map { Self.endpointDedupKey(for: $0) }
-            let previousActiveLegacyKey = activeNode.map { "\($0.server):\($0.port):\($0.name)" }
-            subscriptions[idx].nodes = updatedNodes
-            subscriptions[idx].rawXrayConfig = outcome.parsed.rawXrayConfig
-            subscriptions[idx].lastUpdated = Date()
-            subscriptions[idx].lastError = nil
-            if let permanentRedirect = outcome.permanentRedirectURL {
-                subscriptions[idx].url = permanentRedirect
-            }
-            if let userInfo = outcome.metadata.userInfo {
-                subscriptions[idx].userInfo = userInfo
-            }
-            if let interval = outcome.metadata.updateIntervalHours {
-                subscriptions[idx].autoUpdateIntervalHours = interval
-            }
-            if let web = outcome.metadata.webPageURL {
-                subscriptions[idx].webPageURL = web
-            }
-            if let support = outcome.metadata.supportURL {
-                subscriptions[idx].supportURL = support
-            }
-            persistFallbackURL(outcome.metadata.fallbackURL, for: profileID)
-
-            if activeSubscriptionID == profileID {
-                if let previousActiveEndpointKey,
-                   let match = updatedNodes.first(where: { Self.endpointDedupKey(for: $0) == previousActiveEndpointKey })
-                {
-                    activeNodeID = match.id
-                } else if let previousActiveLegacyKey,
-                          let match = updatedNodes.first(where: { "\($0.server):\($0.port):\($0.name)" == previousActiveLegacyKey })
-                {
-                    activeNodeID = match.id
-                } else {
-                    activeNodeID = updatedNodes.first?.id
-                }
-            }
-            save()
-            if addedCount > 0 || removedCount > 0 {
-                showToast("Updated \"\(subscriptions[idx].name)\": +\(addedCount) added, -\(removedCount) removed")
-            } else {
-                showToast("Updated \"\(subscriptions[idx].name)\" (\(updatedNodes.count) nodes)")
-            }
-            Task {
-                await SubscriptionAlertService.shared.evaluateAlerts(
-                    subscriptions: subscriptions,
-                    enabled: settings.usageAlertsEnabled
-                )
-            }
+            applyFetchedOutcome(outcome, to: profileID)
         } catch is CancellationError {
             return
         } catch {
@@ -896,7 +1026,7 @@ final class SubscriptionService: ObservableObject {
     }
 
     func importPayload(_ payload: String, name: String = "Imported Profile") throws {
-        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = UniversalLinkResolver.sanitizeInput(payload)
         guard trimmed.utf8.count <= Self.maxPayloadBytes else {
             throw makeError("Imported configuration exceeds the 10 MB safety limit.", code: 413)
         }
@@ -915,12 +1045,21 @@ final class SubscriptionService: ObservableObject {
         let parsed = try SubscriptionParser.parse(rawPayload: trimmed, fallbackName: effectiveName, subscriptionID: subID)
         let dedupedNodes = Self.deduplicateNodes(parsed.nodes)
 
-        if dedupedNodes.count == 1 && parsed.format == .uriList && bodyMeta.userInfo == nil {
-            appendManualNodes(dedupedNodes, groupName: effectiveName)
-            showToast("Imported \(dedupedNodes[0].name)")
+        if !dedupedNodes.isEmpty && parsed.rawXrayConfig == nil && bodyMeta.userInfo == nil && (parsed.format == .uriList || dedupedNodes.count == 1) {
+            let result = addOrMergeManualNodes(parsed.nodes, groupName: effectiveName)
+            if result.added == 1 && result.skippedDuplicates == 0 {
+                showToast("Imported \"\(dedupedNodes[0].name)\"")
+            } else if result.added > 0 && result.skippedDuplicates > 0 {
+                showToast("Added \(result.added) node(s) to \"\(effectiveName)\" (\(result.skippedDuplicates) duplicate(s) skipped)")
+            } else if result.added > 0 {
+                showToast("Added \(result.added) node(s) to \"\(effectiveName)\"")
+            } else {
+                showToast("Skipped \(result.skippedDuplicates) duplicate(s) — already exists")
+            }
             return
         }
 
+        let skippedDuplicates = max(0, parsed.nodes.count - dedupedNodes.count)
         let profile = SubscriptionProfile(
             id: subID,
             name: effectiveName,
@@ -936,9 +1075,14 @@ final class SubscriptionService: ObservableObject {
         persistFallbackURL(bodyMeta.fallbackURL, for: subID)
         subscriptions.insert(profile, at: 0)
         activeSubscriptionID = profile.id
-        activeNodeID = profile.nodes.first?.id
+        activeNodeID = profile.nodes.first(where: \.isXraySupported)?.id ?? profile.nodes.first?.id
+        normalizeSelection()
         save()
-        showToast("Imported \"\(effectiveName)\" (\(dedupedNodes.count) nodes)")
+        if skippedDuplicates > 0 {
+            showToast("Imported \"\(effectiveName)\" (\(dedupedNodes.count) nodes, \(skippedDuplicates) duplicate(s) skipped)")
+        } else {
+            showToast("Imported \"\(effectiveName)\" (\(dedupedNodes.count) nodes)")
+        }
     }
 
     func importFromFile(url: URL) throws {
@@ -1013,8 +1157,12 @@ final class SubscriptionService: ObservableObject {
     }
 
     func addManualNode(_ node: VPNNode) {
-        appendManualNodes([node], groupName: "Manual Servers")
-        showToast("Added \"\(node.name)\"")
+        let result = addOrMergeManualNodes([node], groupName: "Manual Servers")
+        if result.added > 0 {
+            showToast("Added \"\(node.name)\"")
+        } else {
+            showToast("Skipped duplicate: \"\(node.name)\" already exists")
+        }
     }
 
     func updateNode(_ updated: VPNNode, in subscriptionID: UUID) {
@@ -1138,18 +1286,47 @@ final class SubscriptionService: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Self.fallbackURLDefaultsPrefix + id.uuidString)
         Self.deleteKeychainData(service: Self.fallbackURLKeychainService, account: id.uuidString)
         clearDanglingDetours(removedIDs: removedNodeIDs)
+        if !removedNodeIDs.isEmpty {
+            store.clearQuarantine(for: removedNodeIDs)
+            NotificationCenter.default.post(name: Self.quarantineDidChangeNotification, object: nil)
+        }
         normalizeSelection()
+        if allNodes.isEmpty {
+            activeNodeID = nil
+            store.clearActiveConfig()
+        }
         save()
     }
 
-    func deleteNode(_ nodeID: UUID, from subscriptionID: UUID) {
-        guard let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) else { return }
+    @discardableResult
+    func deleteNode(_ nodeID: UUID, from subscriptionID: UUID) -> Bool {
+        guard let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) else { return false }
+        let wasActiveNode = (activeNodeID == nodeID)
         subscriptions[idx].nodes.removeAll { $0.id == nodeID }
+        let subscriptionNowEmpty = subscriptions[idx].nodes.isEmpty
         clearDanglingDetours(removedIDs: [nodeID])
-        if activeNodeID == nodeID {
-            activeNodeID = subscriptions[idx].nodes.first?.id ?? allNodes.first?.id
+        store.clearQuarantine(for: [nodeID])
+        NotificationCenter.default.post(name: Self.quarantineDidChangeNotification, object: nil)
+        if wasActiveNode {
+            if let sameSubFallback = subscriptions[idx].nodes.first(where: \.isXraySupported) ?? subscriptions[idx].nodes.first {
+                activeNodeID = sameSubFallback.id
+                activeSubscriptionID = subscriptions[idx].id
+            } else if let other = allNodes.first(where: \.isXraySupported) ?? allNodes.first {
+                activeNodeID = other.id
+                activeSubscriptionID = ownerSubscriptionID(for: other.id)
+            } else {
+                activeNodeID = nil
+                activeSubscriptionID = subscriptions.first?.id
+                store.clearActiveConfig()
+            }
+        }
+        normalizeSelection()
+        if allNodes.isEmpty {
+            activeNodeID = nil
+            store.clearActiveConfig()
         }
         save()
+        return wasActiveNode || subscriptionNowEmpty
     }
 
     private func clearDanglingDetours(removedIDs: Set<UUID>) {
@@ -1176,6 +1353,27 @@ final class SubscriptionService: ObservableObject {
         save()
     }
 
+    private func recordProbeResult(nodeID: UUID, latencyMs: Int?) {
+        recordProbeResults([(nodeID, latencyMs)])
+    }
+
+    private func recordProbeResults(_ results: [(UUID, Int?)]) {
+        guard !results.isEmpty else { return }
+        var didRecord = false
+        for (nodeID, ms) in results {
+            if let ms, ms > 0 {
+                store.recordNodeSuccess(nodeID)
+                didRecord = true
+            } else if ms == nil || (ms ?? 0) < 0 {
+                _ = store.recordNodeFailure(nodeID)
+                didRecord = true
+            }
+        }
+        if didRecord {
+            NotificationCenter.default.post(name: Self.quarantineDidChangeNotification, object: nil)
+        }
+    }
+
     @discardableResult
     func testNode(
         _ node: VPNNode,
@@ -1190,17 +1388,28 @@ final class SubscriptionService: ObservableObject {
         // Prefer fresh in-tunnel URLTest when connected and node is loaded in the active Xray instance.
         if isVPNConnected,
            let commandClient,
+           commandClient.isConnected,
            let activeSub = activeSubscription,
            !activeSub.useRawConfig,
            let tag = activeOutboundTagMap[node.id]
         {
             let testURL = XrayConfigGenerator.validatedHTTPURL(settings.urlTestURL)
+            let previousDelays = commandClient.groupItemDelays
             let delays = await commandClient.runURLTest(groupTag: "auto", url: testURL, tags: [tag])
+            guard !Task.isCancelled else { return nil }
+            let isFreshIPC = commandClient.isConnected && !delays.isEmpty
+            let tagChangedOrNew = isFreshIPC && (previousDelays[tag] == nil || delays[tag] != previousDelays[tag] || delays != previousDelays)
             if let ms = delays[tag], ms > 0, ms <= TunnelCommandClient.maxValidDelayMs {
                 updateNodeLatency(nodeID: node.id, latencyMs: ms)
+                if isFreshIPC {
+                    recordProbeResult(nodeID: node.id, latencyMs: ms)
+                }
                 return ms
             }
             updateNodeLatency(nodeID: node.id, latencyMs: -1)
+            if tagChangedOrNew {
+                recordProbeResult(nodeID: node.id, latencyMs: nil)
+            }
             return nil
         }
 
@@ -1240,7 +1449,9 @@ final class SubscriptionService: ObservableObject {
             )
         }
 
+        guard !Task.isCancelled else { return nil }
         updateNodeLatency(nodeID: node.id, latencyMs: measured ?? -1)
+        recordProbeResult(nodeID: node.id, latencyMs: measured)
         return measured
     }
 
@@ -1266,6 +1477,9 @@ final class SubscriptionService: ObservableObject {
         if found {
             subscriptions = updated
             save()
+            if !Task.isCancelled {
+                recordProbeResult(nodeID: node.id, latencyMs: metrics.medianLatencyMs)
+            }
         }
         return metrics
     }
@@ -1306,30 +1520,42 @@ final class SubscriptionService: ObservableObject {
         var usedInTunnelURLTest = false
         if vpnConnected,
            let commandClient,
+           commandClient.isConnected,
            let activeSub = activeSubscription,
            !activeSub.useRawConfig,
            (subscriptionID == nil || subscriptionID == activeSub.id)
         {
             let tagMap = activeOutboundTagMap
             let testURL = XrayConfigGenerator.validatedHTTPURL(settings.urlTestURL)
+            let previousDelays = commandClient.groupItemDelays
             let delays = await commandClient.runURLTest(groupTag: "auto", url: testURL)
-            if !delays.isEmpty {
+            if !Task.isCancelled, commandClient.isConnected, !delays.isEmpty {
                 usedInTunnelURLTest = true
+                let didReceiveFreshMap = (delays != previousDelays)
                 var updated = subscriptions
+                var probeResults: [(UUID, Int?)] = []
                 for sIdx in updated.indices where updated[sIdx].id == activeSub.id {
                     for nIdx in updated[sIdx].nodes.indices {
                         let nodeID = updated[sIdx].nodes[nIdx].id
                         if let tag = tagMap[nodeID], let ms = delays[tag] {
+                            let isFreshEntry = didReceiveFreshMap || previousDelays[tag] == nil || previousDelays[tag] != ms
                             if ms > 0 && ms <= TunnelCommandClient.maxValidDelayMs {
                                 updated[sIdx].nodes[nIdx].latencyMs = ms
+                                if isFreshEntry {
+                                    probeResults.append((nodeID, ms))
+                                }
                             } else {
                                 updated[sIdx].nodes[nIdx].latencyMs = -1
+                                if isFreshEntry {
+                                    probeResults.append((nodeID, nil))
+                                }
                             }
                         }
                     }
                 }
                 subscriptions = updated
                 save()
+                recordProbeResults(probeResults)
                 if subscriptionID == activeSub.id {
                     return
                 }
@@ -1361,7 +1587,7 @@ final class SubscriptionService: ObservableObject {
             ipv4Only: !settings.enableIPv6 && NetworkInterfaceProbe.hasActiveIPv4(),
             bypassVPN: true
         )
-        guard !probedIDs.isEmpty else { return }
+        guard !Task.isCancelled, !probedIDs.isEmpty else { return }
         if vpnConnected && results.isEmpty {
             showToast(
                 usedInTunnelURLTest
@@ -1371,16 +1597,20 @@ final class SubscriptionService: ObservableObject {
             return
         }
         var updated = subscriptions
+        var probeResults: [(UUID, Int?)] = []
         for sIdx in updated.indices {
             if let subscriptionID, updated[sIdx].id != subscriptionID { continue }
             for nIdx in updated[sIdx].nodes.indices {
                 let id = updated[sIdx].nodes[nIdx].id
                 guard probedIDs.contains(id) else { continue }
-                updated[sIdx].nodes[nIdx].latencyMs = results[id] ?? -1
+                let ms = results[id]
+                updated[sIdx].nodes[nIdx].latencyMs = ms ?? -1
+                probeResults.append((id, ms))
             }
         }
         subscriptions = updated
         save()
+        recordProbeResults(probeResults)
     }
 
     @discardableResult
@@ -1395,7 +1625,7 @@ final class SubscriptionService: ObservableObject {
             candidates = allNodes
         }
         let reachable = candidates.filter { $0.isXraySupported && ($0.latencyMs ?? -1) > 0 }
-        let quarantined = excludedNodeIDs ?? VPNConnectionManager.activeQuarantinedNodeIDs(in: store.baseDirectory)
+        let quarantined = excludedNodeIDs ?? store.activeQuarantinedNodeIDs()
         let nonQuarantined = quarantined.isEmpty ? reachable : reachable.filter { !quarantined.contains($0.id) }
         let pool = nonQuarantined.isEmpty ? reachable : nonQuarantined
         guard let fastest = pool.min(by: { lhs, rhs in
@@ -1988,8 +2218,11 @@ final class SubscriptionService: ObservableObject {
             }
             return
         }
+        let sanitized = UniversalLinkResolver.sanitizeInput(url.absoluteString)
         do {
-            try await importUniversalInput(url.absoluteString, source: .deepLink)
+            try await importUniversalInput(sanitized, source: .deepLink)
+        } catch SubscriptionSecurityError.insecureCleartextHTTP(let detectedURL) {
+            pendingInsecureImport = (raw: sanitized, url: detectedURL, source: .deepLink)
         } catch {
             showToast("Import failed: \(error.localizedDescription)")
         }
@@ -2406,7 +2639,8 @@ final class SubscriptionService: ObservableObject {
     }
 
     private func validateSubscriptionURL(_ raw: String, allowLocalHost: Bool) -> URL? {
-        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let sanitized = UniversalLinkResolver.sanitizeInput(raw)
+        guard let url = URL(string: sanitized),
               let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http",
               let host = url.host?.lowercased(),
@@ -2421,25 +2655,85 @@ final class SubscriptionService: ObservableObject {
         return url
     }
 
-    private func appendManualNodes(_ nodes: [VPNNode], groupName: String) {
-        if let idx = subscriptions.firstIndex(where: { !$0.isRemote && $0.name == groupName }) {
-            let subID = subscriptions[idx].id
-            let tagged = nodes.map { node -> VPNNode in
-                var copy = node
-                copy.subscriptionID = subID
-                return copy
+    @discardableResult
+    func addOrMergeManualNodes(
+        _ nodes: [VPNNode],
+        groupName: String,
+        targetSubscriptionID: UUID? = nil
+    ) -> (added: Int, skippedDuplicates: Int) {
+        guard !nodes.isEmpty else { return (0, 0) }
+        let uniqueIncoming = Self.deduplicateNodes(nodes)
+        let targetIdx: Int? = {
+            if let targetSubscriptionID,
+               let exactIdx = subscriptions.firstIndex(where: { !$0.isRemote && $0.id == targetSubscriptionID })
+            {
+                return exactIdx
             }
-            subscriptions[idx].nodes.append(contentsOf: tagged)
-            subscriptions[idx].lastUpdated = Date()
-            activeSubscriptionID = subID
-            activeNodeID = tagged.first?.id
+            return subscriptions.firstIndex(where: { !$0.isRemote && $0.name == groupName })
+        }()
+
+        if uniqueIncoming.count == 1, let single = uniqueIncoming.first {
+            let key = single.deduplicationKey
+            // Check target local profile first, then any other local profile so pasting the same URI twice never duplicates.
+            if let targetIdx,
+               let existing = subscriptions[targetIdx].nodes.first(where: { $0.deduplicationKey == key })
+            {
+                activeSubscriptionID = subscriptions[targetIdx].id
+                activeNodeID = existing.id
+                normalizeSelection()
+                save()
+                return (0, nodes.count)
+            }
+            if let otherSub = subscriptions.first(where: { !$0.isRemote && $0.nodes.contains(where: { $0.deduplicationKey == key }) }),
+               let existing = otherSub.nodes.first(where: { $0.deduplicationKey == key })
+            {
+                activeSubscriptionID = otherSub.id
+                activeNodeID = existing.id
+                normalizeSelection()
+                save()
+                return (0, nodes.count)
+            }
+        }
+
+        if let idx = targetIdx {
+            let subID = subscriptions[idx].id
+            var existingKeys = Set(subscriptions[idx].nodes.map(\.deduplicationKey))
+            var toAppend: [VPNNode] = []
+            toAppend.reserveCapacity(uniqueIncoming.count)
+            for node in uniqueIncoming {
+                let key = node.deduplicationKey
+                if existingKeys.insert(key).inserted {
+                    var copy = node
+                    copy.subscriptionID = subID
+                    toAppend.append(copy)
+                }
+            }
+            let skipped = max(0, nodes.count - toAppend.count)
+            if !toAppend.isEmpty {
+                subscriptions[idx].nodes.append(contentsOf: toAppend)
+                subscriptions[idx].lastUpdated = Date()
+                activeSubscriptionID = subID
+                activeNodeID = toAppend.first(where: \.isXraySupported)?.id ?? toAppend.first?.id
+            } else if let firstKey = uniqueIncoming.first?.deduplicationKey,
+                      let existingMatch = subscriptions[idx].nodes.first(where: { $0.deduplicationKey == firstKey })
+            {
+                activeSubscriptionID = subID
+                activeNodeID = existingMatch.id
+            } else {
+                activeSubscriptionID = subID
+                activeNodeID = subscriptions[idx].nodes.first(where: \.isXraySupported)?.id ?? subscriptions[idx].nodes.first?.id
+            }
+            normalizeSelection()
+            save()
+            return (toAppend.count, skipped)
         } else {
             let subID = UUID()
-            let tagged = nodes.map { node -> VPNNode in
+            let tagged = uniqueIncoming.map { node -> VPNNode in
                 var copy = node
                 copy.subscriptionID = subID
                 return copy
             }
+            let skipped = max(0, nodes.count - tagged.count)
             let profile = SubscriptionProfile(
                 id: subID,
                 name: groupName,
@@ -2450,22 +2744,39 @@ final class SubscriptionService: ObservableObject {
             )
             subscriptions.insert(profile, at: 0)
             activeSubscriptionID = subID
-            activeNodeID = tagged.first?.id
+            activeNodeID = tagged.first(where: \.isXraySupported)?.id ?? tagged.first?.id
+            normalizeSelection()
+            save()
+            return (tagged.count, skipped)
         }
-        save()
+    }
+
+    private func appendManualNodes(_ nodes: [VPNNode], groupName: String) {
+        _ = addOrMergeManualNodes(nodes, groupName: groupName)
+    }
+
+    private func ownerSubscriptionID(for nodeID: UUID) -> UUID? {
+        subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) })?.id
     }
 
     private func normalizeSelection() {
-        if let activeSubscriptionID, !subscriptions.contains(where: { $0.id == activeSubscriptionID }) {
-            self.activeSubscriptionID = subscriptions.first?.id
-        } else if activeSubscriptionID == nil {
-            activeSubscriptionID = subscriptions.first?.id
+        let nodes = allNodes
+        guard !nodes.isEmpty else {
+            activeNodeID = nil
+            if let activeSubscriptionID, !subscriptions.contains(where: { $0.id == activeSubscriptionID }) {
+                self.activeSubscriptionID = subscriptions.first?.id
+            } else if activeSubscriptionID == nil {
+                activeSubscriptionID = subscriptions.first?.id
+            }
+            return
         }
 
-        if let activeNodeID, !allNodes.contains(where: { $0.id == activeNodeID }) {
-            self.activeNodeID = allNodes.first?.id
-        } else if activeNodeID == nil {
-            activeNodeID = allNodes.first?.id
+        if let activeNodeID, let ownerID = ownerSubscriptionID(for: activeNodeID) {
+            activeSubscriptionID = ownerID
+        } else {
+            let fallbackNode = nodes.first(where: \.isXraySupported) ?? nodes.first
+            activeNodeID = fallbackNode?.id
+            activeSubscriptionID = fallbackNode.flatMap { ownerSubscriptionID(for: $0.id) } ?? subscriptions.first?.id
         }
     }
 

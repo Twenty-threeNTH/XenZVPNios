@@ -64,10 +64,252 @@ public enum UniversalLinkResolver {
         wrapperTargetKeys + wrapperNameKeys + ["detour", "proxy", "chain"]
     )
 
+    private static let lineWrapSchemes: [String] = [
+        "http://", "https://", "sub://", "clash://", "v2rayng://",
+        "shadowrocket://", "v2box://", "sing-box://", "streisand://",
+        "hiddify://", "happ://", "xray://", "vless://", "vmess://",
+        "trojan://", "ss://", "hy2://", "hysteria2://", "tuic://",
+        "wireguard://", "wg://", "warp://",
+    ]
+
     // MARK: - Public API
 
+    /// Sanitizes pasted or deep-linked input by removing invisible/BOM/bidi scalars everywhere,
+    /// normalizing CRLF/CR newlines, unwrapping markdown code fences / standalone markdown links /
+    /// matching surrounding quotes & angle brackets, and repairing line-wrapped single URLs.
+    public static func sanitizeInput(_ raw: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(raw.unicodeScalars.count)
+        var prevCR = false
+        for scalar in raw.unicodeScalars {
+            if isInvisibleScalar(scalar) { continue }
+            if scalar.value == 0x0D { // \r
+                scalars.append("\n")
+                prevCR = true
+            } else if scalar.value == 0x0A { // \n
+                if !prevCR {
+                    scalars.append(scalar)
+                }
+                prevCR = false
+            } else {
+                scalars.append(scalar)
+                prevCR = false
+            }
+        }
+        var current = String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !current.isEmpty else { return "" }
+
+        // Unwrap markdown code fence (```[lang]\n...\n```) if the entire payload is fenced
+        current = unwrapMarkdownCodeFence(current)
+
+        // Iteratively unwrap matching surrounding quotes/backticks/angle-brackets and standalone markdown link
+        for _ in 0..<4 {
+            let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            var next = unwrapStandaloneMarkdownLink(trimmed)
+            if next == trimmed {
+                next = unwrapSurroundingDelimiter(trimmed)
+            }
+            next = next.trimmingCharacters(in: .whitespacesAndNewlines)
+            if next == current { break }
+            current = next
+        }
+
+        // Single-URL line-wrap repair
+        let nonEmptyLines = current
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if nonEmptyLines.count > 1 {
+            let firstLower = nonEmptyLines[0].lowercased()
+            let startsWithKnownScheme = lineWrapSchemes.contains { firstLower.hasPrefix($0) }
+            if startsWithKnownScheme {
+                let allContinuationsSafe = nonEmptyLines.dropFirst().allSatisfy { line in
+                    if line.contains(" ") || line.contains("\t") { return false }
+                    if line.hasPrefix("#") || line.hasPrefix("{") || line.hasPrefix("[") { return false }
+                    if hasAnyRecognizedSchemePrefix(line.lowercased()) { return false }
+                    if looksLikeYAMLKeyPrefix(line) { return false }
+                    return true
+                }
+                if allContinuationsSafe {
+                    current = nonEmptyLines.joined()
+                }
+            }
+        }
+
+        return current.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    internal static func stripInvisibleCharacters(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: isInvisibleScalar) else {
+            return text
+        }
+        var output = String.UnicodeScalarView()
+        output.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars where !isInvisibleScalar(scalar) {
+            output.append(scalar)
+        }
+        return String(output)
+    }
+
+    private static func isInvisibleScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0xFEFF, 0x200B, 0x200C, 0x200D, 0x2060,
+             0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069, 0x00AD:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func unwrapMarkdownCodeFence(_ text: String) -> String {
+        guard text.hasPrefix("```"), text.hasSuffix("```"), text.count >= 6 else {
+            return text
+        }
+        let afterOpen = text.dropFirst(3)
+        if let firstNewline = afterOpen.firstIndex(of: "\n") {
+            let langTag = afterOpen[..<firstNewline].trimmingCharacters(in: .whitespaces)
+            let bodyAndClose = afterOpen[afterOpen.index(after: firstNewline)...]
+            let withoutClosing = bodyAndClose.dropLast(3)
+            let langValid = !langTag.contains("`") && !langTag.contains("://")
+            if langValid && !withoutClosing.contains("```") {
+                let inner = String(withoutClosing).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty {
+                    return inner
+                }
+            }
+            return text
+        }
+        let innerRange = afterOpen.dropLast(3)
+        if !innerRange.contains("```") {
+            let inner = String(innerRange).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty {
+                return inner
+            }
+        }
+        return text
+    }
+
+    private static func unwrapStandaloneMarkdownLink(_ text: String) -> String {
+        guard text.hasPrefix("["), text.hasSuffix(")") else { return text }
+        var bracketDepth = 0
+        var closeBracketIdx: String.Index?
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch == "[" {
+                bracketDepth += 1
+            } else if ch == "]" {
+                bracketDepth -= 1
+                if bracketDepth == 0 {
+                    closeBracketIdx = idx
+                    break
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        guard let closeBracketIdx else { return text }
+        let openParenIdx = text.index(after: closeBracketIdx)
+        guard openParenIdx < text.endIndex, text[openParenIdx] == "(" else { return text }
+
+        var parenDepth = 0
+        var closeParenIdx: String.Index?
+        var pIdx = openParenIdx
+        while pIdx < text.endIndex {
+            let ch = text[pIdx]
+            if ch == "(" {
+                parenDepth += 1
+            } else if ch == ")" {
+                parenDepth -= 1
+                if parenDepth == 0 {
+                    closeParenIdx = pIdx
+                    break
+                }
+            }
+            pIdx = text.index(after: pIdx)
+        }
+        guard let closeParenIdx, text.index(after: closeParenIdx) == text.endIndex else {
+            return text
+        }
+        let target = String(text[text.index(after: openParenIdx)..<closeParenIdx])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, !target.contains("\n"), target.contains("://") else {
+            return text
+        }
+        return target
+    }
+
+    private static func unwrapSurroundingDelimiter(_ text: String) -> String {
+        guard text.count >= 2, let first = text.first, let last = text.last else { return text }
+
+        let symmetricPairs: [Character] = ["\"", "'", "`"]
+        if symmetricPairs.contains(first) && last == first {
+            let inner = text.dropFirst().dropLast()
+            if !inner.isEmpty && !inner.contains(first) {
+                return String(inner)
+            }
+            return text
+        }
+
+        let asymmetricPairs: [(open: Character, close: Character)] = [
+            ("“", "”"),
+            ("‘", "’"),
+            ("«", "»"),
+            ("「", "」"),
+            ("『", "』"),
+            ("<", ">"),
+        ]
+        for pair in asymmetricPairs where first == pair.open && last == pair.close {
+            if pair.open == "<" {
+                let lower = text.lowercased()
+                if lower.hasPrefix("<!doctype") || lower.hasPrefix("<html") || lower.hasPrefix("<?xml") {
+                    return text
+                }
+            }
+            var depth = 0
+            var matchedAtEnd = false
+            var idx = text.startIndex
+            while idx < text.endIndex {
+                let ch = text[idx]
+                if ch == pair.open {
+                    depth += 1
+                } else if ch == pair.close {
+                    depth -= 1
+                    if depth == 0 {
+                        matchedAtEnd = (text.index(after: idx) == text.endIndex)
+                        break
+                    }
+                }
+                idx = text.index(after: idx)
+            }
+            if matchedAtEnd {
+                let inner = String(text.dropFirst().dropLast())
+                if !inner.isEmpty {
+                    return inner
+                }
+            }
+            return text
+        }
+
+        return text
+    }
+
+    private static func looksLikeYAMLKeyPrefix(_ line: String) -> Bool {
+        guard let colonIdx = line.firstIndex(of: ":"), colonIdx > line.startIndex else {
+            return false
+        }
+        let prefix = line[..<colonIdx]
+        return prefix.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                || (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || scalar.value == 0x5F // _
+                || scalar.value == 0x2D // -
+        }
+    }
+
     public static func resolve(_ raw: String, enforceSSRFGuard: Bool = false) -> UniversalLinkTarget {
-        resolveInternal(raw, explicitName: nil, enforceSSRFGuard: enforceSSRFGuard, depth: 0)
+        let sanitized = sanitizeInput(raw)
+        return resolveInternal(sanitized, explicitName: nil, enforceSSRFGuard: enforceSSRFGuard, depth: 0)
     }
 
     public static func isBlockedLocalHost(_ url: URL) -> Bool {
@@ -244,7 +486,7 @@ public enum UniversalLinkResolver {
             return .unsupported(message: "Link wrapper nesting exceeded the safety limit.")
         }
 
-        let trimmed = stripBOM(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = sanitizeInput(raw)
         guard !trimmed.isEmpty else {
             return .unsupported(message: "Input is empty.")
         }
@@ -726,8 +968,8 @@ public enum UniversalLinkResolver {
         let afterScheme = String(raw.dropFirst("shadowrocket://".count))
         let lowerAfter = afterScheme.lowercased()
 
-        // shadowrocket://add/sub://<base64>?remark=..., shadowrocket://add/<protocol-uri>, shadowrocket://config/add/<url>
-        for prefix in ["add/", "import/", "config/add/"] {
+        // shadowrocket://add/sub://<base64>?remark=..., shadowrocket://sub/..., shadowrocket://add/<protocol-uri>, shadowrocket://config/add/<url>
+        for prefix in ["add/", "import/", "sub/", "config/add/"] {
             if lowerAfter.hasPrefix(prefix) {
                 let targetRaw = String(afterScheme.dropFirst(prefix.count))
                 let decoded = decodePercentEncodedTarget(targetRaw)
@@ -772,12 +1014,43 @@ public enum UniversalLinkResolver {
         depth: Int
     ) -> UniversalLinkTarget {
         let afterScheme = String(raw.dropFirst("sub://".count))
+        let lowerAfter = afterScheme.lowercased()
+
+        // 1. Query-based wrappers: sub://import?url=..., sub://subscribe?url=..., sub://add?url=..., sub://?url=...
+        if lowerAfter.hasPrefix("?")
+            || lowerAfter.hasPrefix("import?")
+            || lowerAfter.hasPrefix("subscribe?")
+            || lowerAfter.hasPrefix("add?")
+        {
+            if let extracted = extractWrapperQueryTarget(from: afterScheme) {
+                let decoded = decodePercentEncodedTarget(extracted.target)
+                return resolveInternal(
+                    decoded,
+                    explicitName: explicitName ?? extracted.name,
+                    enforceSSRFGuard: enforceSSRFGuard,
+                    depth: depth + 1
+                )
+            }
+        }
+
         let (beforeHash, rawFragment) = splitFragment(afterScheme)
+        let fragmentName = decodeName(rawFragment)
+
+        // 2. Unencoded inner http(s):// URL (preserve inner query parameters like ?token=abc)
+        let lowerBeforeHash = beforeHash.lowercased()
+        if lowerBeforeHash.hasPrefix("http://") || lowerBeforeHash.hasPrefix("https://") {
+            return resolveInternal(
+                beforeHash,
+                explicitName: explicitName ?? fragmentName,
+                enforceSSRFGuard: enforceSSRFGuard,
+                depth: depth + 1
+            )
+        }
+
         let (bodyPart, rawQuery) = splitQuery(beforeHash)
         let params = parseSimpleQuery(rawQuery)
 
         let queryName = decodeName(params["remark"] ?? params["remarks"] ?? params["name"] ?? params["title"])
-        let fragmentName = decodeName(rawFragment)
         let resolvedName = explicitName ?? queryName ?? fragmentName
 
         let decodedBody = decodePercentEncodedTarget(bodyPart)
@@ -790,7 +1063,11 @@ public enum UniversalLinkResolver {
             )
         }
 
-        if let b64Decoded = Base64Helper.decodeString(decodedBody) {
+        var base64Candidate = decodedBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base64Candidate.hasSuffix("/") {
+            base64Candidate.removeLast()
+        }
+        if let b64Decoded = Base64Helper.decodeString(base64Candidate) {
             let cleaned = stripBOM(b64Decoded).trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleaned.isEmpty {
                 return resolveInternal(
@@ -815,8 +1092,8 @@ public enum UniversalLinkResolver {
         let afterScheme = String(raw.dropFirst(scheme.count))
         let lowerAfter = afterScheme.lowercased()
 
-        // 1. Path-based wrappers: import/, add/, sub/, install-sub/, install-config/, install-proxy/, import-remote-profile/
-        for prefix in [
+        // 1. Path-based wrappers: import/, add/, sub/, auto/ (hiddify), install-sub/, install-config/, install-proxy/, import-remote-profile/
+        let pathPrefixes: [String] = [
             "import/",
             "add/",
             "sub/",
@@ -824,7 +1101,8 @@ public enum UniversalLinkResolver {
             "install-config/",
             "install-proxy/",
             "import-remote-profile/",
-        ] {
+        ] + (scheme == "hiddify://" ? ["auto/"] : [])
+        for prefix in pathPrefixes {
             if lowerAfter.hasPrefix(prefix) {
                 let targetRaw = String(afterScheme.dropFirst(prefix.count))
                 let decoded = decodePercentEncodedTarget(targetRaw)
@@ -943,7 +1221,7 @@ public enum UniversalLinkResolver {
             return .unsupported(message: ssrfBlockedMessage)
         }
 
-        return .remoteSubscription(url: cleanURLString, name: explicitName ?? fragmentName)
+        return .remoteSubscription(url: parsedURL.absoluteString, name: explicitName ?? fragmentName)
     }
 
     // MARK: - Base64 & Payload Helpers
@@ -1318,26 +1596,43 @@ public enum UniversalLinkResolver {
         var idx = start
         while idx < text.endIndex {
             let ch = text[idx]
-            if ch.isWhitespace || ch.isNewline || ch == "`" || ch == "\"" || ch == "'" || ch == "<" || ch == ">" {
+            if ch.isWhitespace || ch.isNewline
+                || ch == "`" || ch == "\"" || ch == "'" || ch == "<" || ch == ">"
+                || ch == "“" || ch == "”" || ch == "‘" || ch == "’"
+                || ch == "«" || ch == "»" || ch == "「" || ch == "」"
+                || ch == "『" || ch == "』"
+            {
                 end = idx
                 break
             }
             idx = text.index(after: idx)
         }
         var candidate = String(text[start..<end])
-        while let last = candidate.last, last == "," || last == ";" || last == "." || last == ")" {
-            if last == ")" && candidate.contains("(") { break }
-            candidate.removeLast()
+        while let last = candidate.last {
+            if last == "," || last == ";" || last == "."
+                || last == "`" || last == "\"" || last == "'" || last == "<" || last == ">"
+                || last == "“" || last == "”" || last == "‘" || last == "’"
+                || last == "«" || last == "»" || last == "「" || last == "」"
+                || last == "『" || last == "』"
+            {
+                candidate.removeLast()
+            } else if last == ")" {
+                let openCount = candidate.filter { $0 == "(" }.count
+                let closeCount = candidate.filter { $0 == ")" }.count
+                if closeCount > openCount {
+                    candidate.removeLast()
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
         }
         return nonEmpty(candidate)
     }
 
     private static func stripBOM(_ text: String) -> String {
-        var result = text
-        while result.hasPrefix("\u{FEFF}") {
-            result.removeFirst()
-        }
-        return result
+        stripInvisibleCharacters(text)
     }
 
     private static func nonEmpty(_ value: String?) -> String? {

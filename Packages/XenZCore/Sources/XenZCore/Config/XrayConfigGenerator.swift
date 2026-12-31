@@ -598,7 +598,8 @@ public enum XrayConfigGenerator {
         preResolvedHosts: [String: [String]] = [:],
         geoAssets: GeoAssetAvailability = .none,
         networkHasIPv4: Bool = true,
-        highMemoryProfile: Bool = false
+        highMemoryProfile: Bool = false,
+        quarantinedNodeIDs: Set<UUID> = []
     ) throws -> String {
         guard !nodes.isEmpty else {
             throw GeneratorError.noNodes
@@ -654,12 +655,16 @@ public enum XrayConfigGenerator {
         let nodeTagsByID = outboundTagMap(for: nodes)
         let supportedNodesByID = Dictionary(supportedNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var supportedNodeTags: [String] = []
+        var nonQuarantinedNodeTags: [String] = []
         var outbounds: [[String: Any]] = []
         var warpNodeTag: String?
 
         for node in supportedNodes {
             guard let tag = nodeTagsByID[node.id] else { continue }
             supportedNodeTags.append(tag)
+            if !quarantinedNodeIDs.contains(node.id) {
+                nonQuarantinedNodeTags.append(tag)
+            }
             if warpNodeTag == nil && NodeCountryResolver.resolve(for: node) == NodeCountryResolver.warpGroup {
                 warpNodeTag = tag
             }
@@ -676,7 +681,10 @@ public enum XrayConfigGenerator {
 
         let hasWireGuard = supportedNodes.contains { $0.protocol == .wireguard }
         let useFakeIP = settings.enableFakeIP && !hasWireGuard && settings.routingMode != .direct
-        let useBalancer = settings.autoSelectFastest && settings.routingMode != .direct
+        let useBalancer = settings.autoSelectFastest && settings.routingMode != .direct && supportedNodeTags.count > 1
+
+        let balancerNodeTags = nonQuarantinedNodeTags.isEmpty ? supportedNodeTags : nonQuarantinedNodeTags
+        let balancerFallbackTag = balancerNodeTags.contains(activeNodeTag) ? activeNodeTag : balancerNodeTags[0]
 
         let bypassDomains = settings.customBypassDomains
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -722,7 +730,7 @@ public enum XrayConfigGenerator {
         let routingConfig = buildRoutingConfig(
             settings: settings,
             activeNodeTag: activeNodeTag,
-            supportedNodeTags: supportedNodeTags,
+            supportedNodeTags: useBalancer ? balancerNodeTags : supportedNodeTags,
             useBalancer: useBalancer,
             useFakeIP: useFakeIP,
             bypassDomains: bypassDomains,
@@ -730,7 +738,8 @@ public enum XrayConfigGenerator {
             speedtestDomains: speedtestDomains,
             geoAssets: geoAssets,
             networkHasIPv4: networkHasIPv4,
-            warpNodeTag: warpNodeTag
+            warpNodeTag: warpNodeTag,
+            balancerFallbackTag: balancerFallbackTag
         )
 
         let logLevel = normalizeXrayLogLevel(settings.logLevel)
@@ -779,7 +788,7 @@ public enum XrayConfigGenerator {
         if useBalancer {
             let clampedInterval = max(60, min(3600, settings.urlTestIntervalSeconds))
             root["burstObservatory"] = [
-                "subjectSelector": supportedNodeTags,
+                "subjectSelector": balancerNodeTags,
                 "pingConfig": [
                     "destination": validatedHTTPURL(settings.urlTestURL),
                     "interval": "\(clampedInterval)s",
@@ -1058,7 +1067,7 @@ public enum XrayConfigGenerator {
         {
             inbounds.append(lan)
         }
-        root["inbounds"] = inbounds
+        root["inbounds"] = inbounds.map { sanitizeTLSAndTransportDict($0, parentKeyLower: nil) }
 
         // 3. Synthesize fakeDns when implied by dns.servers, or clamp existing fakeDns poolSize to 1...4096
         if existingFakeDNSKeys.isEmpty,
@@ -1085,6 +1094,10 @@ public enum XrayConfigGenerator {
             root["outbounds"] = rawOutbounds.map {
                 normalizeRawOutbound($0, geoAssets: geoAssets, networkHasIPv4: networkHasIPv4, activeLevel: activeLevel)
             }
+        }
+
+        if let transport = root["transport"] {
+            root["transport"] = sanitizeTLSAndTransportTree(transport)
         }
 
         // 5. Normalize DNS config (relax UseIPv4 when !networkHasIPv4, strip localhost & unavailable geo references, deduplicate tags, pin DoH hosts)
@@ -1522,36 +1535,8 @@ public enum XrayConfigGenerator {
         }
         copy["settings"] = settings
 
-        // Strip removed allowInsecure from tlsSettings
-        if var tlsSettings = stream["tlsSettings"] as? [String: Any] {
-            tlsSettings.removeValue(forKey: "allowInsecure")
-            stream["tlsSettings"] = tlsSettings
-        }
-
-        // Hoist Host out of wsSettings.headers / httpupgradeSettings.headers
-        for key in ["wsSettings", "httpupgradeSettings"] {
-            if var transportDict = stream[key] as? [String: Any],
-               var headers = transportDict["headers"] as? [String: Any]
-            {
-                if let hostKey = headers.keys.first(where: { $0.caseInsensitiveCompare("Host") == .orderedSame }) {
-                    if (transportDict["host"] as? String)?.isEmpty ?? true,
-                       let hostVal = headers[hostKey] as? String, !hostVal.isEmpty
-                    {
-                        transportDict["host"] = hostVal
-                    }
-                    headers.removeValue(forKey: hostKey)
-                    if headers.isEmpty {
-                        transportDict.removeValue(forKey: "headers")
-                    } else {
-                        transportDict["headers"] = headers
-                    }
-                    stream[key] = transportDict
-                }
-            }
-        }
-
-        // Strip unsupported iOS tcpMptcp and relax UseIPv4 on IPv6-only networks
-        sockopt.removeValue(forKey: "tcpMptcp")
+        // Strip removed allowInsecure/allowInsecureIfPinnedPeerCertificate, nested extra JSON flags,
+        // unsupported iOS tcpMptcp, and hoist wsSettings/httpupgradeSettings headers.Host recursively.
         if !networkHasIPv4,
            let ds = sockopt["domainStrategy"] as? String,
            ds.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("UseIPv4") == .orderedSame
@@ -1564,6 +1549,10 @@ public enum XrayConfigGenerator {
         } else {
             stream.removeValue(forKey: "sockopt")
         }
+        stream = sanitizeTLSAndTransportDict(stream, parentKeyLower: "streamsettings")
+        if let sanitizedSockopt = stream["sockopt"] as? [String: Any], sanitizedSockopt.isEmpty {
+            stream.removeValue(forKey: "sockopt")
+        }
         if !stream.isEmpty {
             copy["streamSettings"] = stream
         } else {
@@ -1573,6 +1562,165 @@ public enum XrayConfigGenerator {
         // Remove legacy ignored top-level mux block
         copy.removeValue(forKey: "mux")
         return copy
+    }
+
+    // MARK: - Recursive TLS & Transport Sanitization
+
+    private static let strippedInsecureTLSKeys: Set<String> = [
+        "allowinsecure",
+        "allowinsecureifpinnedpeercertificate",
+    ]
+
+    /// Recursively strips removed Xray-core v26 TLS keys (`allowInsecure`, `allowInsecureIfPinnedPeerCertificate`)
+    /// and `sockopt.tcpMptcp`, sanitizes JSON-object strings under any `extra` key, and promotes
+    /// `wsSettings`/`httpupgradeSettings` `headers.Host` to top-level `host`.
+    internal static func sanitizeTLSAndTransportTree(_ value: Any) -> Any {
+        if let dict = value as? [String: Any] {
+            return sanitizeTLSAndTransportDict(dict, parentKeyLower: nil)
+        }
+        if let arr = value as? [Any] {
+            return arr.map { sanitizeTLSAndTransportTree($0) }
+        }
+        return value
+    }
+
+    private static func sanitizeTLSAndTransportDict(_ dict: [String: Any], parentKeyLower: String?) -> [String: Any] {
+        var result: [String: Any] = [:]
+        result.reserveCapacity(dict.count)
+
+        let isSockopt = parentKeyLower == "sockopt"
+        for (rawKey, rawVal) in dict {
+            let lowerKey = rawKey.lowercased()
+            if strippedInsecureTLSKeys.contains(lowerKey) {
+                continue
+            }
+            if isSockopt && lowerKey == "tcpmptcp" {
+                continue
+            }
+            if lowerKey == "extra", let strVal = rawVal as? String {
+                if let sanitizedJSON = sanitizeXHTTPExtraJSON(strVal) {
+                    result[rawKey] = sanitizedJSON
+                }
+                continue
+            }
+            if let subDict = rawVal as? [String: Any] {
+                result[rawKey] = sanitizeTLSAndTransportDict(subDict, parentKeyLower: lowerKey)
+            } else if let subArr = rawVal as? [Any] {
+                result[rawKey] = subArr.map { elem -> Any in
+                    if let elemDict = elem as? [String: Any] {
+                        return sanitizeTLSAndTransportDict(elemDict, parentKeyLower: lowerKey)
+                    }
+                    return sanitizeTLSAndTransportTree(elem)
+                }
+            } else {
+                result[rawKey] = rawVal
+            }
+        }
+
+        if parentKeyLower == "wssettings" || parentKeyLower == "httpupgradesettings" {
+            if let headersKey = result.keys.first(where: { $0.lowercased() == "headers" }),
+               var headers = result[headersKey] as? [String: Any],
+               let hostHeaderKey = headers.keys.first(where: { $0.lowercased() == "host" })
+            {
+                let existingHostKey = result.keys.first(where: { $0.lowercased() == "host" })
+                let existingHostEmpty = existingHostKey
+                    .flatMap { (result[$0] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .map(\.isEmpty) ?? true
+                if existingHostEmpty,
+                   let promoted = (headers[hostHeaderKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !promoted.isEmpty
+                {
+                    result["host"] = promoted
+                }
+                headers.removeValue(forKey: hostHeaderKey)
+                if headers.isEmpty {
+                    result.removeValue(forKey: headersKey)
+                } else {
+                    result[headersKey] = headers
+                }
+            }
+        }
+
+        return result
+    }
+
+    public static func sanitizeXHTTPExtraJSON(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        guard let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data)
+        else {
+            return trimmed
+        }
+        if let dict = obj as? [String: Any] {
+            let sanitized = sanitizeTLSAndTransportDict(dict, parentKeyLower: "extra")
+            guard !sanitized.isEmpty,
+                  JSONSerialization.isValidJSONObject(sanitized),
+                  let outData = try? JSONSerialization.data(withJSONObject: sanitized, options: [.sortedKeys, .withoutEscapingSlashes]),
+                  let outStr = String(data: outData, encoding: .utf8)
+            else {
+                return nil
+            }
+            return outStr
+        }
+        if let arr = obj as? [Any] {
+            let sanitized = sanitizeTLSAndTransportTree(arr)
+            guard JSONSerialization.isValidJSONObject(sanitized),
+                  let outData = try? JSONSerialization.data(withJSONObject: sanitized, options: [.sortedKeys, .withoutEscapingSlashes]),
+                  let outStr = String(data: outData, encoding: .utf8)
+            else {
+                return nil
+            }
+            return outStr
+        }
+        return trimmed
+    }
+
+    internal static func mergeAndSanitizeXHTTPExtra(extra: Any?, downloadSettings: Any?) -> String? {
+        var merged: [String: Any] = [:]
+        if let extraStr = extra as? String {
+            let trimmed = extraStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                if let data = trimmed.data(using: .utf8),
+                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                {
+                    merged = obj
+                } else if downloadSettings == nil {
+                    return trimmed
+                }
+            }
+        } else if let extraDict = extra as? [String: Any] {
+            merged = extraDict
+        }
+
+        if let downloadSettings {
+            let hasDownloadSettings = merged.keys.contains {
+                let lk = $0.lowercased()
+                return lk == "downloadsettings" || lk == "download-settings"
+            }
+            if !hasDownloadSettings {
+                if let dlStr = downloadSettings as? String,
+                   let dlData = dlStr.data(using: .utf8),
+                   let dlObj = (try? JSONSerialization.jsonObject(with: dlData)) as? [String: Any]
+                {
+                    merged["downloadSettings"] = dlObj
+                } else if JSONSerialization.isValidJSONObject(downloadSettings) {
+                    merged["downloadSettings"] = downloadSettings
+                }
+            }
+        }
+
+        guard !merged.isEmpty else { return nil }
+        let sanitized = sanitizeTLSAndTransportDict(merged, parentKeyLower: "extra")
+        guard !sanitized.isEmpty,
+              JSONSerialization.isValidJSONObject(sanitized),
+              let outData = try? JSONSerialization.data(withJSONObject: sanitized, options: [.sortedKeys, .withoutEscapingSlashes]),
+              let outStr = String(data: outData, encoding: .utf8)
+        else {
+            return nil
+        }
+        return outStr
     }
 
     // MARK: - Validation & Normalization Helpers
@@ -1704,8 +1852,7 @@ public enum XrayConfigGenerator {
     }
 
     internal static func cleanHost(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        VPNNode.normalizeHost(value)
     }
 
     internal static func deduplicated(_ items: [String]) -> [String] {
@@ -1770,10 +1917,22 @@ public enum XrayConfigGenerator {
 
     // MARK: - URI Export
 
+    private static func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func trimmedALPN(_ values: [String]?) -> [String] {
+        (values ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     /// Builds a shareable URI for any VPNNode (falling back to reconstructing from node fields).
     public static func buildURI(for node: VPNNode) -> String {
-        if let original = node.originalURI?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !original.isEmpty,
+        if let original = nonEmptyTrimmed(node.originalURI),
            original.contains("://")
         {
             return original
@@ -1790,43 +1949,46 @@ public enum XrayConfigGenerator {
             comps.user = node.uuid ?? ""
             setComponentHost(cleanServer, on: &comps)
             comps.port = node.port
-            let encryptionVal = (node.vlessEncryption?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "none"
+            let encryptionVal = nonEmptyTrimmed(node.vlessEncryption) ?? "none"
             var items: [URLQueryItem] = [URLQueryItem(name: "encryption", value: encryptionVal)]
-            if let flow = node.flow, !flow.isEmpty {
+            if let flow = nonEmptyTrimmed(node.flow) {
                 items.append(URLQueryItem(name: "flow", value: flow))
             }
             if let tls = node.tls, tls.enabled {
-                let hasReality = !(tls.realityPublicKey?.isEmpty ?? true)
-                let hasPin = !(tls.pinnedPeerCertSha256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                if let pbk = tls.realityPublicKey, !pbk.isEmpty {
+                let pbk = nonEmptyTrimmed(tls.realityPublicKey)
+                let pcs = nonEmptyTrimmed(tls.pinnedPeerCertSha256)
+                let hasReality = pbk != nil
+                let hasPin = pcs != nil
+                if let pbk {
                     items.append(URLQueryItem(name: "security", value: "reality"))
                     items.append(URLQueryItem(name: "pbk", value: pbk))
-                    if let sid = tls.realityShortId, !sid.isEmpty {
+                    if let sid = nonEmptyTrimmed(tls.realityShortId) {
                         items.append(URLQueryItem(name: "sid", value: sid))
                     }
-                    if let spx = tls.realitySpiderX, !spx.isEmpty {
+                    if let spx = nonEmptyTrimmed(tls.realitySpiderX) {
                         items.append(URLQueryItem(name: "spx", value: spx))
                     }
-                    if let pqv = tls.realityMldsa65Verify, !pqv.isEmpty {
+                    if let pqv = nonEmptyTrimmed(tls.realityMldsa65Verify) {
                         items.append(URLQueryItem(name: "pqv", value: pqv))
                     }
                 } else {
                     items.append(URLQueryItem(name: "security", value: "tls"))
-                    if let pcs = tls.pinnedPeerCertSha256, !pcs.isEmpty {
+                    if let pcs {
                         items.append(URLQueryItem(name: "pcs", value: pcs))
                     }
-                    if let vcn = tls.verifyPeerCertByName, !vcn.isEmpty {
+                    if let vcn = nonEmptyTrimmed(tls.verifyPeerCertByName) {
                         items.append(URLQueryItem(name: "vcn", value: vcn))
                     }
                 }
-                if let sni = tls.serverName, !sni.isEmpty {
+                if let sni = nonEmptyTrimmed(tls.serverName) {
                     items.append(URLQueryItem(name: "sni", value: sni))
                 }
-                if let fp = tls.fingerprint, !fp.isEmpty {
+                if let fp = nonEmptyTrimmed(tls.fingerprint) {
                     items.append(URLQueryItem(name: "fp", value: fp))
                 }
-                if !tls.alpn.isEmpty {
-                    items.append(URLQueryItem(name: "alpn", value: tls.alpn.joined(separator: ",")))
+                let alpn = trimmedALPN(tls.alpn)
+                if !alpn.isEmpty {
+                    items.append(URLQueryItem(name: "alpn", value: alpn.joined(separator: ",")))
                 }
                 if node.useSystemCA == true && !hasReality {
                     items.append(URLQueryItem(name: "useSystemCA", value: "1"))
@@ -1851,25 +2013,39 @@ public enum XrayConfigGenerator {
                 "port": String(node.port),
                 "id": node.uuid ?? "",
                 "aid": String(node.alterId ?? 0),
-                "scy": node.security ?? "auto",
+                "scy": nonEmptyTrimmed(node.security) ?? "auto",
                 "net": node.transport?.type.rawValue ?? "tcp",
                 "tls": (node.tls?.enabled == true) ? "tls" : "",
             ]
-            if let sni = node.tls?.serverName, !sni.isEmpty { dict["sni"] = sni }
-            if let fp = node.tls?.fingerprint, !fp.isEmpty { dict["fp"] = fp }
-            if let alpn = node.tls?.alpn, !alpn.isEmpty { dict["alpn"] = alpn.joined(separator: ",") }
-            if let pcs = node.tls?.pinnedPeerCertSha256, !pcs.isEmpty { dict["pcs"] = pcs }
-            if let vcn = node.tls?.verifyPeerCertByName, !vcn.isEmpty { dict["vcn"] = vcn }
+            if let sni = nonEmptyTrimmed(node.tls?.serverName) { dict["sni"] = sni }
+            if let fp = nonEmptyTrimmed(node.tls?.fingerprint) { dict["fp"] = fp }
+            let alpn = trimmedALPN(node.tls?.alpn)
+            if !alpn.isEmpty { dict["alpn"] = alpn.joined(separator: ",") }
+            if let pcs = nonEmptyTrimmed(node.tls?.pinnedPeerCertSha256) { dict["pcs"] = pcs }
+            if let vcn = nonEmptyTrimmed(node.tls?.verifyPeerCertByName) { dict["vcn"] = vcn }
             if node.useSystemCA == true { dict["useSystemCA"] = "1" }
-            if let hostHeader = node.transport?.host, !hostHeader.isEmpty { dict["host"] = hostHeader }
-            if let path = node.transport?.path ?? node.transport?.serviceName, !path.isEmpty {
+            if let hostHeader = nonEmptyTrimmed(node.transport?.host) { dict["host"] = hostHeader }
+            if let path = nonEmptyTrimmed(node.transport?.path) ?? nonEmptyTrimmed(node.transport?.serviceName) {
                 if node.transport?.type == .ws, let ed = node.effectiveWSEarlyData, ed > 0, !path.contains("ed=") {
                     dict["path"] = path + (path.contains("?") ? "&" : "?") + "ed=\(ed)"
                 } else {
                     dict["path"] = path
                 }
             }
-            if let headerType = node.transport?.kcpHeaderType ?? node.transport?.tcpHeaderType, !headerType.isEmpty {
+            if node.transport?.type == .xhttp {
+                if let mode = nonEmptyTrimmed(node.transport?.xhttpMode) {
+                    dict["mode"] = mode
+                }
+                if let extra = sanitizeXHTTPExtraJSON(node.transport?.xhttpExtra) {
+                    dict["extra"] = extra
+                }
+            }
+            if node.transport?.type == .kcp {
+                if let seed = nonEmptyTrimmed(node.transport?.kcpSeed) {
+                    dict["seed"] = seed
+                }
+            }
+            if let headerType = nonEmptyTrimmed(node.transport?.kcpHeaderType) ?? nonEmptyTrimmed(node.transport?.tcpHeaderType) {
                 dict["type"] = headerType
             }
             if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) {
@@ -1885,34 +2061,37 @@ public enum XrayConfigGenerator {
             comps.port = node.port
             var items: [URLQueryItem] = []
             if let tls = node.tls, tls.enabled {
-                let hasReality = !(tls.realityPublicKey?.isEmpty ?? true)
-                let hasPin = !(tls.pinnedPeerCertSha256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                if let pbk = tls.realityPublicKey, !pbk.isEmpty {
+                let pbk = nonEmptyTrimmed(tls.realityPublicKey)
+                let pcs = nonEmptyTrimmed(tls.pinnedPeerCertSha256)
+                let hasReality = pbk != nil
+                let hasPin = pcs != nil
+                if let pbk {
                     items.append(URLQueryItem(name: "security", value: "reality"))
                     items.append(URLQueryItem(name: "pbk", value: pbk))
-                    if let sid = tls.realityShortId, !sid.isEmpty {
+                    if let sid = nonEmptyTrimmed(tls.realityShortId) {
                         items.append(URLQueryItem(name: "sid", value: sid))
                     }
-                    if let spx = tls.realitySpiderX, !spx.isEmpty {
+                    if let spx = nonEmptyTrimmed(tls.realitySpiderX) {
                         items.append(URLQueryItem(name: "spx", value: spx))
                     }
-                    if let pqv = tls.realityMldsa65Verify, !pqv.isEmpty {
+                    if let pqv = nonEmptyTrimmed(tls.realityMldsa65Verify) {
                         items.append(URLQueryItem(name: "pqv", value: pqv))
                     }
                 } else {
                     items.append(URLQueryItem(name: "security", value: "tls"))
-                    if let pcs = tls.pinnedPeerCertSha256, !pcs.isEmpty {
+                    if let pcs {
                         items.append(URLQueryItem(name: "pcs", value: pcs))
                     }
-                    if let vcn = tls.verifyPeerCertByName, !vcn.isEmpty {
+                    if let vcn = nonEmptyTrimmed(tls.verifyPeerCertByName) {
                         items.append(URLQueryItem(name: "vcn", value: vcn))
                     }
                 }
-                if let sni = tls.serverName, !sni.isEmpty {
+                if let sni = nonEmptyTrimmed(tls.serverName) {
                     items.append(URLQueryItem(name: "sni", value: sni))
                 }
-                if !tls.alpn.isEmpty {
-                    items.append(URLQueryItem(name: "alpn", value: tls.alpn.joined(separator: ",")))
+                let alpn = trimmedALPN(tls.alpn)
+                if !alpn.isEmpty {
+                    items.append(URLQueryItem(name: "alpn", value: alpn.joined(separator: ",")))
                 }
                 if node.useSystemCA == true && !hasReality {
                     items.append(URLQueryItem(name: "useSystemCA", value: "1"))
@@ -1920,7 +2099,7 @@ public enum XrayConfigGenerator {
                 if tls.insecure && !hasReality && !hasPin {
                     items.append(URLQueryItem(name: "allowInsecure", value: "1"))
                 }
-                if let fp = tls.fingerprint, !fp.isEmpty {
+                if let fp = nonEmptyTrimmed(tls.fingerprint) {
                     items.append(URLQueryItem(name: "fp", value: fp))
                 }
             }
@@ -1948,14 +2127,22 @@ public enum XrayConfigGenerator {
             setComponentHost(cleanServer, on: &comps)
             comps.port = node.port
             var items: [URLQueryItem] = []
-            let hasPin = !(node.tls?.pinnedPeerCertSha256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            if let sni = node.tls?.serverName, !sni.isEmpty {
+            let pcs = nonEmptyTrimmed(node.tls?.pinnedPeerCertSha256)
+            let hasPin = pcs != nil
+            if let sni = nonEmptyTrimmed(node.tls?.serverName) {
                 items.append(URLQueryItem(name: "sni", value: sni))
             }
-            if let pcs = node.tls?.pinnedPeerCertSha256, !pcs.isEmpty {
+            if let fp = nonEmptyTrimmed(node.tls?.fingerprint) {
+                items.append(URLQueryItem(name: "fp", value: fp))
+            }
+            let alpn = trimmedALPN(node.tls?.alpn)
+            if !alpn.isEmpty {
+                items.append(URLQueryItem(name: "alpn", value: alpn.joined(separator: ",")))
+            }
+            if let pcs {
                 items.append(URLQueryItem(name: "pcs", value: pcs))
             }
-            if let vcn = node.tls?.verifyPeerCertByName, !vcn.isEmpty {
+            if let vcn = nonEmptyTrimmed(node.tls?.verifyPeerCertByName) {
                 items.append(URLQueryItem(name: "vcn", value: vcn))
             }
             if node.useSystemCA == true {
@@ -1964,9 +2151,9 @@ public enum XrayConfigGenerator {
             if node.tls?.insecure == true && !hasPin {
                 items.append(URLQueryItem(name: "insecure", value: "1"))
             }
-            if let obfsType = node.obfsType, !obfsType.isEmpty {
+            if let obfsType = nonEmptyTrimmed(node.obfsType) {
                 items.append(URLQueryItem(name: "obfs", value: obfsType))
-                if let obfsPass = node.obfsPassword, !obfsPass.isEmpty {
+                if let obfsPass = nonEmptyTrimmed(node.obfsPassword) {
                     items.append(URLQueryItem(name: "obfs-password", value: obfsPass))
                 }
             }
@@ -1987,10 +2174,10 @@ public enum XrayConfigGenerator {
             setComponentHost(cleanServer, on: &comps)
             comps.port = node.port
             var items: [URLQueryItem] = []
-            if let pub = node.publicKey, !pub.isEmpty {
+            if let pub = nonEmptyTrimmed(node.publicKey) {
                 items.append(URLQueryItem(name: "publickey", value: pub))
             }
-            if let psk = node.preSharedKey, !psk.isEmpty {
+            if let psk = nonEmptyTrimmed(node.preSharedKey) {
                 items.append(URLQueryItem(name: "presharedkey", value: psk))
             }
             if let addrs = node.localAddresses, !addrs.isEmpty {
@@ -2014,24 +2201,35 @@ public enum XrayConfigGenerator {
             setComponentHost(cleanServer, on: &comps)
             comps.port = node.port
             var items: [URLQueryItem] = [
-                URLQueryItem(name: "congestion_control", value: (node.congestionControl?.isEmpty == false) ? node.congestionControl! : "bbr"),
-                URLQueryItem(name: "udp_relay_mode", value: (node.udpRelayMode?.isEmpty == false) ? node.udpRelayMode! : "native"),
+                URLQueryItem(name: "congestion_control", value: nonEmptyTrimmed(node.congestionControl) ?? "bbr"),
+                URLQueryItem(name: "udp_relay_mode", value: nonEmptyTrimmed(node.udpRelayMode) ?? "native"),
             ]
-            if let sni = node.tls?.serverName, !sni.isEmpty {
+            if let sni = nonEmptyTrimmed(node.tls?.serverName) {
                 items.append(URLQueryItem(name: "sni", value: sni))
             }
-            if let alpn = node.tls?.alpn, !alpn.isEmpty {
+            if let fp = nonEmptyTrimmed(node.tls?.fingerprint) {
+                items.append(URLQueryItem(name: "fp", value: fp))
+            }
+            let alpn = trimmedALPN(node.tls?.alpn)
+            if !alpn.isEmpty {
                 items.append(URLQueryItem(name: "alpn", value: alpn.joined(separator: ",")))
             } else {
                 items.append(URLQueryItem(name: "alpn", value: "h3"))
             }
-            if node.tls?.insecure == true {
+            let pcs = nonEmptyTrimmed(node.tls?.pinnedPeerCertSha256)
+            if let pcs {
+                items.append(URLQueryItem(name: "pcs", value: pcs))
+            }
+            if let vcn = nonEmptyTrimmed(node.tls?.verifyPeerCertByName) {
+                items.append(URLQueryItem(name: "vcn", value: vcn))
+            }
+            if node.tls?.insecure == true && pcs == nil {
                 items.append(URLQueryItem(name: "allow_insecure", value: "1"))
             }
             if node.zeroRTTHandshake == true {
                 items.append(URLQueryItem(name: "zero_rtt_handshake", value: "1"))
             }
-            if let hb = node.heartbeat, !hb.isEmpty {
+            if let hb = nonEmptyTrimmed(node.heartbeat) {
                 items.append(URLQueryItem(name: "heartbeat", value: hb))
             }
             comps.queryItems = items
@@ -2045,22 +2243,25 @@ public enum XrayConfigGenerator {
             setComponentHost(cleanServer, on: &comps)
             comps.port = node.port
             var items: [URLQueryItem] = []
-            if let sni = node.tls?.serverName, !sni.isEmpty {
+            if let sni = nonEmptyTrimmed(node.tls?.serverName) {
                 items.append(URLQueryItem(name: "sni", value: sni))
             }
-            if let fp = node.tls?.fingerprint, !fp.isEmpty {
+            if let fp = nonEmptyTrimmed(node.tls?.fingerprint) {
                 items.append(URLQueryItem(name: "fp", value: fp))
             }
-            if let alpn = node.tls?.alpn, !alpn.isEmpty {
+            let alpn = trimmedALPN(node.tls?.alpn)
+            if !alpn.isEmpty {
                 items.append(URLQueryItem(name: "alpn", value: alpn.joined(separator: ",")))
             }
-            if node.tls?.insecure == true {
+            let anyTLSHasPin = nonEmptyTrimmed(node.tls?.pinnedPeerCertSha256) != nil
+            let anyTLSHasReality = nonEmptyTrimmed(node.tls?.realityPublicKey) != nil
+            if node.tls?.insecure == true && !anyTLSHasPin && !anyTLSHasReality {
                 items.append(URLQueryItem(name: "insecure", value: "1"))
             }
-            if let ci = node.idleSessionCheckInterval, !ci.isEmpty {
+            if let ci = nonEmptyTrimmed(node.idleSessionCheckInterval) {
                 items.append(URLQueryItem(name: "idle_session_check_interval", value: ci))
             }
-            if let to = node.idleSessionTimeout, !to.isEmpty {
+            if let to = nonEmptyTrimmed(node.idleSessionTimeout) {
                 items.append(URLQueryItem(name: "idle_session_timeout", value: to))
             }
             if let minIdle = node.minIdleSession, minIdle > 0 {
@@ -2079,16 +2280,19 @@ public enum XrayConfigGenerator {
             var items: [URLQueryItem] = [
                 URLQueryItem(name: "version", value: String(max(1, min(3, node.shadowTLSVersion ?? 3)))),
             ]
-            if let sni = node.tls?.serverName, !sni.isEmpty {
+            if let sni = nonEmptyTrimmed(node.tls?.serverName) {
                 items.append(URLQueryItem(name: "sni", value: sni))
             }
-            if let fp = node.tls?.fingerprint, !fp.isEmpty {
+            if let fp = nonEmptyTrimmed(node.tls?.fingerprint) {
                 items.append(URLQueryItem(name: "fp", value: fp))
             }
-            if let alpn = node.tls?.alpn, !alpn.isEmpty {
+            let alpn = trimmedALPN(node.tls?.alpn)
+            if !alpn.isEmpty {
                 items.append(URLQueryItem(name: "alpn", value: alpn.joined(separator: ",")))
             }
-            if node.tls?.insecure == true {
+            let shadowTLSHasPin = nonEmptyTrimmed(node.tls?.pinnedPeerCertSha256) != nil
+            let shadowTLSHasReality = nonEmptyTrimmed(node.tls?.realityPublicKey) != nil
+            if node.tls?.insecure == true && !shadowTLSHasPin && !shadowTLSHasReality {
                 items.append(URLQueryItem(name: "insecure", value: "1"))
             }
             comps.queryItems = items
@@ -2113,7 +2317,8 @@ public enum XrayConfigGenerator {
 
         case .http:
             var comps = URLComponents()
-            comps.scheme = (node.tls?.enabled == true) ? "https" : "http"
+            let isTLS = node.tls?.enabled == true
+            comps.scheme = isTLS ? "https" : "http"
             if let user = node.username, !user.isEmpty {
                 comps.user = user
                 if let pass = node.password, !pass.isEmpty {
@@ -2122,6 +2327,29 @@ public enum XrayConfigGenerator {
             }
             setComponentHost(cleanServer, on: &comps)
             comps.port = node.port
+            if isTLS, let tls = node.tls {
+                var items: [URLQueryItem] = []
+                if let sni = nonEmptyTrimmed(tls.serverName) {
+                    items.append(URLQueryItem(name: "sni", value: sni))
+                }
+                if let pcs = nonEmptyTrimmed(tls.pinnedPeerCertSha256) {
+                    items.append(URLQueryItem(name: "pcs", value: pcs))
+                }
+                if let vcn = nonEmptyTrimmed(tls.verifyPeerCertByName) {
+                    items.append(URLQueryItem(name: "vcn", value: vcn))
+                }
+                if let fp = nonEmptyTrimmed(tls.fingerprint) {
+                    items.append(URLQueryItem(name: "fp", value: fp))
+                }
+                let alpn = trimmedALPN(tls.alpn)
+                if !alpn.isEmpty {
+                    items.append(URLQueryItem(name: "alpn", value: alpn.joined(separator: ",")))
+                }
+                if node.useSystemCA == true {
+                    items.append(URLQueryItem(name: "useSystemCA", value: "1"))
+                }
+                if !items.isEmpty { comps.queryItems = items }
+            }
             comps.fragment = node.name
             return comps.string ?? "\(comps.scheme ?? "http")://\(host):\(node.port)#\(fragment)"
 
@@ -2148,12 +2376,12 @@ public enum XrayConfigGenerator {
         }
         if transport.type == .tcp {
             items.append(URLQueryItem(name: "type", value: "tcp"))
-            if let hdr = transport.tcpHeaderType, !hdr.isEmpty, hdr.lowercased() != "none" {
+            if let hdr = nonEmptyTrimmed(transport.tcpHeaderType), hdr.lowercased() != "none" {
                 items.append(URLQueryItem(name: "headerType", value: hdr))
-                if let host = transport.host, !host.isEmpty {
+                if let host = nonEmptyTrimmed(transport.host) {
                     items.append(URLQueryItem(name: "host", value: host))
                 }
-                if let path = transport.path, !path.isEmpty {
+                if let path = nonEmptyTrimmed(transport.path) {
                     items.append(URLQueryItem(name: "path", value: path))
                 }
             }
@@ -2161,32 +2389,32 @@ public enum XrayConfigGenerator {
         }
 
         items.append(URLQueryItem(name: "type", value: transport.type.rawValue))
-        if let host = transport.host, !host.isEmpty {
+        if let host = nonEmptyTrimmed(transport.host) {
             items.append(URLQueryItem(name: "host", value: host))
         }
-        if var path = transport.path, !path.isEmpty {
+        if var path = nonEmptyTrimmed(transport.path) {
             let effectiveED = (wsEarlyDataOverride ?? 0) > 0 ? wsEarlyDataOverride : transport.maxEarlyData
             if transport.type == .ws, let ed = effectiveED, ed > 0, !path.contains("ed=") {
                 path += (path.contains("?") ? "&" : "?") + "ed=\(ed)"
             }
             items.append(URLQueryItem(name: "path", value: path))
         }
-        if let svc = transport.serviceName, !svc.isEmpty {
+        if let svc = nonEmptyTrimmed(transport.serviceName) {
             items.append(URLQueryItem(name: "serviceName", value: svc))
         }
         if transport.type == .xhttp {
-            if let mode = transport.xhttpMode, !mode.isEmpty {
+            if let mode = nonEmptyTrimmed(transport.xhttpMode) {
                 items.append(URLQueryItem(name: "mode", value: mode))
             }
-            if let extra = transport.xhttpExtra, !extra.isEmpty {
+            if let extra = sanitizeXHTTPExtraJSON(transport.xhttpExtra) {
                 items.append(URLQueryItem(name: "extra", value: extra))
             }
         }
         if transport.type == .kcp {
-            if let seed = transport.kcpSeed, !seed.isEmpty {
+            if let seed = nonEmptyTrimmed(transport.kcpSeed) {
                 items.append(URLQueryItem(name: "seed", value: seed))
             }
-            if let hdr = transport.kcpHeaderType, !hdr.isEmpty, hdr.lowercased() != "none" {
+            if let hdr = nonEmptyTrimmed(transport.kcpHeaderType), hdr.lowercased() != "none" {
                 items.append(URLQueryItem(name: "headerType", value: hdr))
             }
         }

@@ -105,8 +105,10 @@ public enum URIProtocolParsers {
 
     public static func extractCandidateURIs(from text: String) -> [String] {
         guard text.utf8.count <= maxPayloadBytes else { return [] }
+        let sanitized = UniversalLinkResolver.sanitizeInput(text)
+        guard !sanitized.isEmpty else { return [] }
         var results: [String] = []
-        for rawLine in text.components(separatedBy: .newlines) {
+        for rawLine in sanitized.components(separatedBy: .newlines) {
             if results.count >= maxURIs { break }
             let line = stripBOM(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
@@ -131,7 +133,7 @@ public enum URIProtocolParsers {
     }
 
     public static func parseNode(from rawURI: String, subscriptionID: UUID? = nil) -> VPNNode? {
-        let trimmed = stripBOM(rawURI).trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = UniversalLinkResolver.sanitizeInput(rawURI)
         guard !trimmed.isEmpty, !shouldSkipMetadataOrRoutingLine(trimmed) else { return nil }
 
         if let direct = parseNodeDirectly(from: trimmed, subscriptionID: subscriptionID) {
@@ -148,7 +150,7 @@ public enum URIProtocolParsers {
     }
 
     private static func parseNodeDirectly(from rawURI: String, subscriptionID: UUID? = nil) -> VPNNode? {
-        let trimmed = stripBOM(rawURI).trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = UniversalLinkResolver.sanitizeInput(rawURI)
         guard !trimmed.isEmpty, !shouldSkipMetadataOrRoutingLine(trimmed) else { return nil }
 
         let lower = trimmed.lowercased()
@@ -188,7 +190,7 @@ public enum URIProtocolParsers {
     }
 
     public static func parseWireGuardConf(_ text: String, fallbackName: String = "WireGuard", subscriptionID: UUID? = nil) -> [VPNNode] {
-        let cleanText = stripBOM(text)
+        let cleanText = UniversalLinkResolver.sanitizeInput(text)
         var privateKey: String?
         var addresses: [String] = []
         var mtu: Int?
@@ -300,31 +302,32 @@ public enum URIProtocolParsers {
     private static func parseVLESS(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let uuid = nonEmpty(components.user),
-              let host = nonEmpty(components.host),
+              let rawHost = nonEmpty(components.host),
+              let server = nonEmpty(cleanIPv6Host(rawHost)),
               let port = validatedPort(components.port)
         else {
             return nil
         }
 
         let params = queryDictionary(components)
-        let name = fragmentName ?? "VLESS \(host)"
+        let name = fragmentName ?? "VLESS \(server)"
         let security = params["security"]?.lowercased() ?? "none"
         let realityPubKey = nonEmpty(params["pbk"])
-        let pin = nonEmpty(params["pcs"] ?? params["pinnedpeercertsha256"])
+        let pin = extractCertPin(from: params)
         let tlsEnabled = security == "tls" || security == "reality" || realityPubKey != nil
-        let insecure = realityPubKey == nil && pin == nil && parseBool(params["allowinsecure"] ?? params["insecure"])
+        let insecure = realityPubKey == nil && pin == nil && extractInsecureFlag(from: params)
         let useSystemCA = params["usesystemca"].map { parseBool($0) }
         let disableChromeParrot = parseBool(params["disablechromeparrot"]) ? true : nil
         let tls = tlsEnabled ? VPNTLSConfig(
             enabled: true,
-            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? nonEmpty(params["host"]) ?? cleanIPv6Host(host),
+            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? nonEmpty(params["host"]) ?? server,
             insecure: insecure,
             alpn: parseCSV(params["alpn"]),
             fingerprint: nonEmpty(params["fp"]),
             realityPublicKey: realityPubKey,
             realityShortId: nonEmpty(params["sid"]),
             pinnedPeerCertSha256: pin,
-            verifyPeerCertByName: nonEmpty(params["vcn"] ?? params["verifypeercertbyname"]),
+            verifyPeerCertByName: extractVerifyCertName(from: params),
             realitySpiderX: nonEmpty(params["spx"] ?? params["spiderx"]),
             realityMldsa65Verify: nonEmpty(params["pqv"] ?? params["mldsa65verify"])
         ) : nil
@@ -348,7 +351,7 @@ public enum URIProtocolParsers {
         return VPNNode(
             name: name,
             protocol: .vless,
-            server: cleanIPv6Host(host),
+            server: server,
             port: port,
             uuid: uuid,
             flow: nonEmpty(params["flow"]),
@@ -373,47 +376,50 @@ public enum URIProtocolParsers {
         let payloadWithoutFragment = body.split(separator: "#", maxSplits: 1).first.map(String.init) ?? body
         if let jsonData = Base64Helper.decodeData(payloadWithoutFragment),
            let dict = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any],
-           let host = nonEmpty(stringValue(dict["add"])),
-           let port = validatedPort(intValue(dict["port"])),
-           let uuid = nonEmpty(stringValue(dict["id"]))
+           let rawHost = nonEmpty(stringValue(ciDictValue(dict, keys: ["add"]))),
+           let server = nonEmpty(cleanIPv6Host(rawHost)),
+           let port = validatedPort(intValue(ciDictValue(dict, keys: ["port"]))),
+           let uuid = nonEmpty(stringValue(ciDictValue(dict, keys: ["id"])))
         {
-            let name = nonEmpty(stringValue(dict["ps"])) ?? "VMess \(host)"
-            let alterId = intValue(dict["aid"]) ?? 0
-            let security = nonEmpty(stringValue(dict["scy"])) ?? "auto"
-            let tlsFlag = stringValue(dict["tls"])?.lowercased() ?? ""
+            let name = nonEmpty(stringValue(ciDictValue(dict, keys: ["ps"]))) ?? "VMess \(server)"
+            let alterId = intValue(ciDictValue(dict, keys: ["aid"])) ?? 0
+            let security = nonEmpty(stringValue(ciDictValue(dict, keys: ["scy"]))) ?? "auto"
+            let tlsFlag = stringValue(ciDictValue(dict, keys: ["tls"]))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
             let tlsEnabled = tlsFlag == "tls" || tlsFlag == "1" || tlsFlag == "true"
-            let pin = nonEmpty(stringValue(dict["pcs"]) ?? stringValue(dict["pinnedPeerCertSha256"]))
-            let insecure = pin == nil && parseBool(stringValue(dict["allowInsecure"]) ?? stringValue(dict["insecure"]))
-            let useSystemCA = (dict["useSystemCA"] ?? dict["usesystemca"]).flatMap { stringValue($0).map { parseBool($0) } }
-            let sni = nonEmpty(stringValue(dict["sni"])) ?? nonEmpty(stringValue(dict["host"])) ?? cleanIPv6Host(host)
+            let pin = nonEmpty(stringValue(ciDictValue(dict, keys: ["pcs", "pinSHA256", "pinnedPeerCertSha256"])))
+            let insecure = pin == nil && parseBool(stringValue(ciDictValue(dict, keys: ["allowInsecure", "insecure", "allow_insecure", "skip-cert-verify"])))
+            let useSystemCA = ciDictValue(dict, keys: ["useSystemCA", "usesystemca"]).flatMap { stringValue($0).map { parseBool($0) } }
+            let sni = nonEmpty(stringValue(ciDictValue(dict, keys: ["sni"]))) ?? nonEmpty(stringValue(ciDictValue(dict, keys: ["host"]))) ?? server
             let tls = tlsEnabled ? VPNTLSConfig(
                 enabled: true,
                 serverName: sni,
                 insecure: insecure,
-                alpn: parseCSV(stringValue(dict["alpn"])),
-                fingerprint: nonEmpty(stringValue(dict["fp"])),
+                alpn: parseCSV(stringValue(ciDictValue(dict, keys: ["alpn"]))),
+                fingerprint: nonEmpty(stringValue(ciDictValue(dict, keys: ["fp"]))),
                 pinnedPeerCertSha256: pin,
-                verifyPeerCertByName: nonEmpty(stringValue(dict["vcn"]) ?? stringValue(dict["verifyPeerCertByName"]))
+                verifyPeerCertByName: nonEmpty(stringValue(ciDictValue(dict, keys: ["vcn", "verifyPeerCertByName"])))
             ) : nil
 
-            let net = stringValue(dict["net"]) ?? "tcp"
+            let net = stringValue(ciDictValue(dict, keys: ["net"])) ?? "tcp"
+            let extraJSON = extractJSONExtraString(ciDictValue(dict, keys: ["extra"]))
             let transport = parseTransport(
                 typeString: net,
-                path: stringValue(dict["path"]),
-                host: stringValue(dict["host"]),
-                serviceName: stringValue(dict["path"]),
-                headerType: stringValue(dict["type"]),
-                xhttpMode: stringValue(dict["mode"]),
-                xhttpExtra: stringValue(dict["extra"]),
-                kcpSeed: stringValue(dict["seed"]) ?? stringValue(dict["path"]),
-                sniFallback: nonEmpty(stringValue(dict["sni"])),
-                valuesAlreadyDecoded: false
+                path: stringValue(ciDictValue(dict, keys: ["path"])),
+                host: stringValue(ciDictValue(dict, keys: ["host"])),
+                serviceName: stringValue(ciDictValue(dict, keys: ["path"])),
+                headerType: stringValue(ciDictValue(dict, keys: ["type"])),
+                xhttpMode: stringValue(ciDictValue(dict, keys: ["mode"])),
+                xhttpExtra: extraJSON,
+                kcpSeed: stringValue(ciDictValue(dict, keys: ["seed"])) ?? stringValue(ciDictValue(dict, keys: ["path"])),
+                sniFallback: nonEmpty(stringValue(ciDictValue(dict, keys: ["sni"]))),
+                valuesAlreadyDecoded: false,
+                xhttpExtraAlreadyDecoded: true
             )
 
             return VPNNode(
                 name: name,
                 protocol: .vmess,
-                server: cleanIPv6Host(host),
+                server: server,
                 port: port,
                 uuid: uuid,
                 security: security,
@@ -442,7 +448,9 @@ public enum URIProtocolParsers {
             let credPart = String(decoded[..<atIdx])
             var serverPart = String(decoded[decoded.index(after: atIdx)...])
             while serverPart.hasSuffix("/") { serverPart.removeLast() }
-            if let (host, port) = splitHostPort(serverPart) {
+            if let (rawHost, port) = splitHostPort(serverPart),
+               let server = nonEmpty(cleanIPv6Host(rawHost))
+            {
                 let cipherFromCred: String
                 let uuid: String
                 if let colonIdx = credPart.firstIndex(of: ":") {
@@ -457,16 +465,16 @@ public enum URIProtocolParsers {
                     let params = parseQueryParameters(rawQuery)
                     let name = decodedFragment(params["remarks"] ?? params["remark"] ?? params["ps"])
                         ?? srFragmentName
-                        ?? "VMess \(host)"
+                        ?? "VMess \(server)"
                     let obfsHost = extractShadowrocketObfsHost(params["obfsparam"])
                     let hostHeader = nonEmpty(params["host"]) ?? obfsHost
                     let secParam = params["security"]?.lowercased() ?? ""
                     let tlsFlag = params["tls"]?.lowercased() ?? ""
                     let tlsEnabled = parseBool(tlsFlag) || tlsFlag == "tls" || secParam == "tls"
-                    let pin = nonEmpty(params["pcs"] ?? params["pinnedpeercertsha256"])
-                    let insecure = pin == nil && parseBool(params["allowinsecure"] ?? params["insecure"])
+                    let pin = extractCertPin(from: params)
+                    let insecure = pin == nil && extractInsecureFlag(from: params)
                     let useSystemCA = params["usesystemca"].map { parseBool($0) }
-                    let sni = nonEmpty(params["peer"]) ?? nonEmpty(params["sni"]) ?? hostHeader ?? cleanIPv6Host(host)
+                    let sni = nonEmpty(params["peer"]) ?? nonEmpty(params["sni"]) ?? hostHeader ?? server
                     let tls = tlsEnabled ? VPNTLSConfig(
                         enabled: true,
                         serverName: sni,
@@ -474,7 +482,7 @@ public enum URIProtocolParsers {
                         alpn: parseCSV(params["alpn"]),
                         fingerprint: nonEmpty(params["fp"]),
                         pinnedPeerCertSha256: pin,
-                        verifyPeerCertByName: nonEmpty(params["vcn"] ?? params["verifypeercertbyname"])
+                        verifyPeerCertByName: extractVerifyCertName(from: params)
                     ) : nil
 
                     let transportTypeStr = nonEmpty(params["obfs"])
@@ -506,7 +514,7 @@ public enum URIProtocolParsers {
                     return VPNNode(
                         name: name,
                         protocol: .vmess,
-                        server: cleanIPv6Host(host),
+                        server: server,
                         port: port,
                         uuid: uuid,
                         security: resolvedCipher,
@@ -525,29 +533,30 @@ public enum URIProtocolParsers {
         // Standard URI fallback: vmess://uuid@host:port?...#name
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let uuid = nonEmpty(components.user),
-              let host = nonEmpty(components.host),
+              let rawHost = nonEmpty(components.host),
+              let server = nonEmpty(cleanIPv6Host(rawHost)),
               let port = validatedPort(components.port)
         else {
             return nil
         }
 
         let params = queryDictionary(components)
-        let name = fragmentName ?? decodedFragment(params["remarks"] ?? params["remark"]) ?? "VMess \(host)"
+        let name = fragmentName ?? decodedFragment(params["remarks"] ?? params["remark"]) ?? "VMess \(server)"
         let obfsHost = extractShadowrocketObfsHost(params["obfsparam"])
         let hostHeader = nonEmpty(params["host"]) ?? obfsHost
         let security = params["security"]?.lowercased() ?? ""
         let tlsEnabled = security == "tls" || parseBool(params["tls"]) || params["tls"]?.lowercased() == "tls"
-        let pin = nonEmpty(params["pcs"] ?? params["pinnedpeercertsha256"])
-        let insecure = pin == nil && parseBool(params["allowinsecure"] ?? params["insecure"])
+        let pin = extractCertPin(from: params)
+        let insecure = pin == nil && extractInsecureFlag(from: params)
         let useSystemCA = params["usesystemca"].map { parseBool($0) }
         let tls = tlsEnabled ? VPNTLSConfig(
             enabled: true,
-            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? hostHeader ?? cleanIPv6Host(host),
+            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? hostHeader ?? server,
             insecure: insecure,
             alpn: parseCSV(params["alpn"]),
             fingerprint: nonEmpty(params["fp"]),
             pinnedPeerCertSha256: pin,
-            verifyPeerCertByName: nonEmpty(params["vcn"] ?? params["verifypeercertbyname"])
+            verifyPeerCertByName: extractVerifyCertName(from: params)
         ) : nil
         let transport = parseTransport(
             typeString: params["obfs"] ?? params["type"] ?? params["net"] ?? "tcp",
@@ -565,7 +574,7 @@ public enum URIProtocolParsers {
         return VPNNode(
             name: name,
             protocol: .vmess,
-            server: cleanIPv6Host(host),
+            server: server,
             port: port,
             uuid: uuid,
             security: nonEmpty(params["encryption"] ?? params["scy"]) ?? "auto",
@@ -584,31 +593,32 @@ public enum URIProtocolParsers {
     private static func parseTrojan(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
               let password = nonEmpty(components.user),
-              let host = nonEmpty(components.host),
+              let rawHost = nonEmpty(components.host),
+              let server = nonEmpty(cleanIPv6Host(rawHost)),
               let port = validatedPort(components.port)
         else {
             return nil
         }
 
         let params = queryDictionary(components)
-        let name = fragmentName ?? "Trojan \(host)"
+        let name = fragmentName ?? "Trojan \(server)"
         let sec = params["security"]?.lowercased()
         let realityPubKey = nonEmpty(params["pbk"])
-        let pin = nonEmpty(params["pcs"] ?? params["pinnedpeercertsha256"])
+        let pin = extractCertPin(from: params)
         let tlsEnabled = sec != "none" || realityPubKey != nil
-        let insecure = realityPubKey == nil && pin == nil && parseBool(params["allowinsecure"] ?? params["insecure"])
+        let insecure = realityPubKey == nil && pin == nil && extractInsecureFlag(from: params)
         let useSystemCA = params["usesystemca"].map { parseBool($0) }
         let disableChromeParrot = parseBool(params["disablechromeparrot"]) ? true : nil
         let tls = tlsEnabled ? VPNTLSConfig(
             enabled: true,
-            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? nonEmpty(params["host"]) ?? cleanIPv6Host(host),
+            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? nonEmpty(params["host"]) ?? server,
             insecure: insecure,
             alpn: parseCSV(params["alpn"]),
             fingerprint: nonEmpty(params["fp"]),
             realityPublicKey: realityPubKey,
             realityShortId: nonEmpty(params["sid"]),
             pinnedPeerCertSha256: pin,
-            verifyPeerCertByName: nonEmpty(params["vcn"] ?? params["verifypeercertbyname"]),
+            verifyPeerCertByName: extractVerifyCertName(from: params),
             realitySpiderX: nonEmpty(params["spx"] ?? params["spiderx"]),
             realityMldsa65Verify: nonEmpty(params["pqv"] ?? params["mldsa65verify"])
         ) : nil
@@ -629,7 +639,7 @@ public enum URIProtocolParsers {
         return VPNNode(
             name: name,
             protocol: .trojan,
-            server: cleanIPv6Host(host),
+            server: server,
             port: port,
             password: password,
             useSystemCA: useSystemCA,
@@ -701,7 +711,8 @@ public enum URIProtocolParsers {
             port = p
         }
 
-        guard let finalHost = nonEmpty(host),
+        guard let rawHost = nonEmpty(host),
+              let finalHost = nonEmpty(cleanIPv6Host(rawHost)),
               let finalPort = validatedPort(port),
               let finalMethod = nonEmpty(method),
               let finalPassword = password
@@ -712,7 +723,7 @@ public enum URIProtocolParsers {
         return VPNNode(
             name: fragmentName ?? "SS \(finalHost)",
             protocol: .shadowsocks,
-            server: cleanIPv6Host(finalHost),
+            server: finalHost,
             port: finalPort,
             password: finalPassword,
             method: finalMethod,
@@ -728,7 +739,8 @@ public enum URIProtocolParsers {
             ? "hysteria2://" + uri.dropFirst("hy2://".count)
             : uri
         guard let (components, fragmentName) = splitFragmentAndParseComponents(normalizedURI),
-              let host = nonEmpty(components.host),
+              let rawHost = nonEmpty(components.host),
+              let server = nonEmpty(cleanIPv6Host(rawHost)),
               let port = validatedPort(components.port ?? 443)
         else {
             return nil
@@ -746,17 +758,18 @@ public enum URIProtocolParsers {
         }
 
         let params = queryDictionary(components)
-        let name = fragmentName ?? "Hysteria2 \(host)"
-        let pin = nonEmpty(params["pcs"] ?? params["pinsha256"] ?? params["pinnedpeercertsha256"])
-        let insecure = pin == nil && parseBool(params["insecure"] ?? params["allowinsecure"])
+        let name = fragmentName ?? "Hysteria2 \(server)"
+        let pin = extractCertPin(from: params)
+        let insecure = pin == nil && extractInsecureFlag(from: params)
         let useSystemCA = params["usesystemca"].map { parseBool($0) }
         let tls = VPNTLSConfig(
             enabled: true,
-            serverName: nonEmpty(params["sni"]) ?? cleanIPv6Host(host),
+            serverName: nonEmpty(params["sni"]) ?? server,
             insecure: insecure,
             alpn: parseCSV(params["alpn"]),
+            fingerprint: nonEmpty(params["fp"]),
             pinnedPeerCertSha256: pin,
-            verifyPeerCertByName: nonEmpty(params["vcn"] ?? params["verifypeercertbyname"])
+            verifyPeerCertByName: extractVerifyCertName(from: params)
         )
 
         let obfsType = nonEmpty(params["obfs"])?.lowercased()
@@ -765,7 +778,7 @@ public enum URIProtocolParsers {
         return VPNNode(
             name: name,
             protocol: .hysteria2,
-            server: cleanIPv6Host(host),
+            server: server,
             port: port,
             password: password,
             obfsType: obfsType == "none" ? nil : obfsType,
@@ -783,7 +796,8 @@ public enum URIProtocolParsers {
 
     private static func parseWireGuardURI(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
-              let host = nonEmpty(components.host),
+              let rawHost = nonEmpty(components.host),
+              let server = nonEmpty(cleanIPv6Host(rawHost)),
               let port = validatedPort(components.port),
               let privateKey = nonEmpty(components.user)
         else {
@@ -792,7 +806,7 @@ public enum URIProtocolParsers {
 
         let params = queryDictionary(components)
         guard let publicKey = nonEmpty(params["publickey"]) else { return nil }
-        let name = fragmentName ?? "WireGuard \(host)"
+        let name = fragmentName ?? "WireGuard \(server)"
         let localAddrs = parseCSV(params["address"]).map { normalizeCIDR($0) }
         let mtu = params["mtu"].flatMap(Int.init) ?? 1280
         let reserved = parseReserved(params["reserved"])
@@ -800,7 +814,7 @@ public enum URIProtocolParsers {
         return VPNNode(
             name: name,
             protocol: .wireguard,
-            server: cleanIPv6Host(host),
+            server: server,
             port: port,
             privateKey: privateKey,
             publicKey: publicKey,
@@ -818,7 +832,8 @@ public enum URIProtocolParsers {
 
     private static func parseTUIC(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
-              let host = nonEmpty(components.host),
+              let rawHost = nonEmpty(components.host),
+              let server = nonEmpty(cleanIPv6Host(rawHost)),
               let port = validatedPort(components.port ?? 443),
               let uuid = nonEmpty(components.user)
         else {
@@ -827,19 +842,24 @@ public enum URIProtocolParsers {
 
         let password = components.password ?? ""
         let params = queryDictionary(components)
-        let name = fragmentName ?? "TUIC \(host)"
+        let name = fragmentName ?? "TUIC \(server)"
         let alpn = parseCSV(params["alpn"])
+        let pin = extractCertPin(from: params)
+        let insecure = pin == nil && extractInsecureFlag(from: params)
         let tls = VPNTLSConfig(
             enabled: true,
-            serverName: nonEmpty(params["sni"]) ?? cleanIPv6Host(host),
-            insecure: parseBool(params["allow_insecure"] ?? params["allowinsecure"] ?? params["insecure"]),
-            alpn: alpn.isEmpty ? ["h3"] : alpn
+            serverName: nonEmpty(params["sni"]) ?? server,
+            insecure: insecure,
+            alpn: alpn.isEmpty ? ["h3"] : alpn,
+            fingerprint: nonEmpty(params["fp"]),
+            pinnedPeerCertSha256: pin,
+            verifyPeerCertByName: extractVerifyCertName(from: params)
         )
 
         return VPNNode(
             name: name,
             protocol: .tuic,
-            server: cleanIPv6Host(host),
+            server: server,
             port: port,
             uuid: uuid,
             password: password,
@@ -857,7 +877,8 @@ public enum URIProtocolParsers {
 
     private static func parseAnyTLS(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
-              let host = nonEmpty(components.host),
+              let rawHost = nonEmpty(components.host),
+              let server = nonEmpty(cleanIPv6Host(rawHost)),
               let port = validatedPort(components.port ?? 443),
               let password = nonEmpty(components.user)
         else {
@@ -865,19 +886,22 @@ public enum URIProtocolParsers {
         }
 
         let params = queryDictionary(components)
-        let name = fragmentName ?? "AnyTLS \(host)"
+        let name = fragmentName ?? "AnyTLS \(server)"
+        let pin = extractCertPin(from: params)
         let tls = VPNTLSConfig(
             enabled: true,
-            serverName: nonEmpty(params["sni"]) ?? cleanIPv6Host(host),
-            insecure: parseBool(params["insecure"] ?? params["allowinsecure"]),
+            serverName: nonEmpty(params["sni"]) ?? server,
+            insecure: pin == nil && extractInsecureFlag(from: params),
             alpn: parseCSV(params["alpn"]),
-            fingerprint: nonEmpty(params["fp"])
+            fingerprint: nonEmpty(params["fp"]),
+            pinnedPeerCertSha256: pin,
+            verifyPeerCertByName: extractVerifyCertName(from: params)
         )
 
         return VPNNode(
             name: name,
             protocol: .anytls,
-            server: cleanIPv6Host(host),
+            server: server,
             port: port,
             password: password,
             idleSessionCheckInterval: nonEmpty(params["idle_session_check_interval"]),
@@ -893,7 +917,8 @@ public enum URIProtocolParsers {
 
     private static func parseShadowTLS(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
-              let host = nonEmpty(components.host),
+              let rawHost = nonEmpty(components.host),
+              let server = nonEmpty(cleanIPv6Host(rawHost)),
               let port = validatedPort(components.port ?? 443)
         else {
             return nil
@@ -903,18 +928,21 @@ public enum URIProtocolParsers {
         let rawVersion = params["version"].flatMap(Int.init) ?? 3
         let version = max(1, min(3, rawVersion))
         let password = nonEmpty(components.user) ?? nonEmpty(params["password"])
+        let pin = extractCertPin(from: params)
         let tls = VPNTLSConfig(
             enabled: true,
-            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? cleanIPv6Host(host),
-            insecure: parseBool(params["insecure"] ?? params["allowinsecure"]),
+            serverName: nonEmpty(params["sni"]) ?? nonEmpty(params["peer"]) ?? server,
+            insecure: pin == nil && extractInsecureFlag(from: params),
             alpn: parseCSV(params["alpn"]),
-            fingerprint: nonEmpty(params["fp"])
+            fingerprint: nonEmpty(params["fp"]),
+            pinnedPeerCertSha256: pin,
+            verifyPeerCertByName: extractVerifyCertName(from: params)
         )
 
         return VPNNode(
-            name: fragmentName ?? "ShadowTLS \(host)",
+            name: fragmentName ?? "ShadowTLS \(server)",
             protocol: .shadowtls,
-            server: cleanIPv6Host(host),
+            server: server,
             port: port,
             password: password,
             shadowTLSVersion: version,
@@ -969,13 +997,14 @@ public enum URIProtocolParsers {
         {
             let rebuilt = "socks5://\(decoded)"
             if let (components, _) = splitFragmentAndParseComponents(rebuilt),
-               let host = nonEmpty(components.host),
+               let rawHost = nonEmpty(components.host),
+               let server = nonEmpty(cleanIPv6Host(rawHost)),
                let port = validatedPort(components.port)
             {
                 return VPNNode(
-                    name: legacyFragName ?? "\(defaultPrefix) \(host)",
+                    name: legacyFragName ?? "\(defaultPrefix) \(server)",
                     protocol: .socks,
-                    server: cleanIPv6Host(host),
+                    server: server,
                     port: port,
                     password: components.password,
                     method: socksVersion,
@@ -987,7 +1016,8 @@ public enum URIProtocolParsers {
         }
 
         guard let (components, fragmentName) = splitFragmentAndParseComponents(normalizedURI),
-              let host = nonEmpty(components.host),
+              let rawHost = nonEmpty(components.host),
+              let server = nonEmpty(cleanIPv6Host(rawHost)),
               let port = validatedPort(components.port)
         else {
             return nil
@@ -1009,9 +1039,9 @@ public enum URIProtocolParsers {
         }
 
         return VPNNode(
-            name: fragmentName ?? "\(defaultPrefix) \(host)",
+            name: fragmentName ?? "\(defaultPrefix) \(server)",
             protocol: .socks,
-            server: cleanIPv6Host(host),
+            server: server,
             port: port,
             password: password,
             method: socksVersion,
@@ -1041,7 +1071,8 @@ public enum URIProtocolParsers {
         }
 
         guard let (components, fragmentName) = splitFragmentAndParseComponents(effectiveURI),
-              let host = nonEmpty(components.host),
+              let rawHost = nonEmpty(components.host),
+              let server = nonEmpty(cleanIPv6Host(rawHost)),
               let port = validatedPort(components.port ?? 22)
         else {
             return nil
@@ -1081,9 +1112,9 @@ public enum URIProtocolParsers {
         }
 
         return VPNNode(
-            name: fragmentName ?? rawFragName ?? "SSH \(host)",
+            name: fragmentName ?? rawFragName ?? "SSH \(server)",
             protocol: .ssh,
-            server: cleanIPv6Host(host),
+            server: server,
             port: port,
             password: password,
             privateKey: privateKey,
@@ -1133,16 +1164,24 @@ public enum URIProtocolParsers {
 
     // MARK: - HTTP / HTTPS Proxy
 
+    private static let httpProxyQueryMarkers: Set<String> = [
+        "sni", "fp", "alpn", "pcs", "pinsha256", "pinnedpeercertsha256",
+        "vcn", "verifypeercertbyname", "insecure", "allowinsecure", "allow_insecure",
+        "skip-cert-verify", "usesystemca",
+    ]
+
     private static func parseHTTPProxy(_ uri: String, subscriptionID: UUID?) -> VPNNode? {
         guard let (components, fragmentName) = splitFragmentAndParseComponents(uri),
-              let host = nonEmpty(components.host)
+              let rawHost = nonEmpty(components.host),
+              let server = nonEmpty(cleanIPv6Host(rawHost))
         else {
             return nil
         }
-        // Require explicit credentials or root-path #fragment so subscription/webpage URLs are never misparsed as HTTP proxies.
+        // Require explicit credentials or proxy query markers so subscription/webpage URLs (even root-path #Title) are never misparsed as HTTP proxies.
+        let params = queryDictionary(components)
         let hasUser = nonEmpty(components.user) != nil
-        let hasRootFragment = fragmentName != nil && (components.path.isEmpty || components.path == "/")
-        guard hasUser || hasRootFragment else {
+        let hasProxyQueryMarker = params.keys.contains { httpProxyQueryMarkers.contains($0) }
+        guard hasUser || hasProxyQueryMarker else {
             return nil
         }
         let isTLS = components.scheme?.lowercased() == "https"
@@ -1152,15 +1191,27 @@ public enum URIProtocolParsers {
 
         let username = nonEmpty(components.user)
         let password = components.password
-        let tls = isTLS ? VPNTLSConfig(enabled: true, serverName: cleanIPv6Host(host)) : nil
+        let pin = extractCertPin(from: params)
+        let insecure = pin == nil && extractInsecureFlag(from: params)
+        let useSystemCA = params["usesystemca"].map { parseBool($0) }
+        let tls = isTLS ? VPNTLSConfig(
+            enabled: true,
+            serverName: nonEmpty(params["sni"]) ?? server,
+            insecure: insecure,
+            alpn: parseCSV(params["alpn"]),
+            fingerprint: nonEmpty(params["fp"]),
+            pinnedPeerCertSha256: pin,
+            verifyPeerCertByName: extractVerifyCertName(from: params)
+        ) : nil
 
         return VPNNode(
-            name: fragmentName ?? "HTTP \(host)",
+            name: fragmentName ?? "HTTP \(server)",
             protocol: .http,
-            server: cleanIPv6Host(host),
+            server: server,
             port: port,
             password: password,
             username: username,
+            useSystemCA: useSystemCA,
             tls: tls,
             subscriptionID: subscriptionID,
             originalURI: uri
@@ -1214,6 +1265,50 @@ public enum URIProtocolParsers {
         return (cleanPath, maxEarlyData, maxEarlyData != nil ? "Sec-WebSocket-Protocol" : nil)
     }
 
+    private static func extractCertPin(from params: [String: String]) -> String? {
+        nonEmpty(params["pcs"] ?? params["pinsha256"] ?? params["pinnedpeercertsha256"])
+    }
+
+    private static func extractVerifyCertName(from params: [String: String]) -> String? {
+        nonEmpty(params["vcn"] ?? params["verifypeercertbyname"])
+    }
+
+    private static func extractInsecureFlag(from params: [String: String]) -> Bool {
+        parseBool(params["allowinsecure"] ?? params["insecure"] ?? params["allow_insecure"] ?? params["skip-cert-verify"])
+    }
+
+    private static func ciDictValue(_ dict: [String: Any], keys: [String]) -> Any? {
+        for key in keys {
+            if let val = dict[key] { return val }
+        }
+        var lowerMap: [String: Any] = [:]
+        lowerMap.reserveCapacity(dict.count)
+        for (k, v) in dict {
+            let lk = k.lowercased()
+            if lowerMap[lk] == nil {
+                lowerMap[lk] = v
+            }
+        }
+        for key in keys {
+            if let val = lowerMap[key.lowercased()] { return val }
+        }
+        return nil
+    }
+
+    private static func extractJSONExtraString(_ rawValue: Any?) -> String? {
+        if let s = nonEmpty(stringValue(rawValue)) {
+            return XrayConfigGenerator.sanitizeXHTTPExtraJSON(s)
+        }
+        if let obj = rawValue,
+           JSONSerialization.isValidJSONObject(obj),
+           let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]),
+           let serialized = String(data: data, encoding: .utf8)
+        {
+            return XrayConfigGenerator.sanitizeXHTTPExtraJSON(serialized)
+        }
+        return nil
+    }
+
     private static func parseTransport(
         typeString: String,
         path: String?,
@@ -1224,12 +1319,16 @@ public enum URIProtocolParsers {
         xhttpExtra: String? = nil,
         kcpSeed: String? = nil,
         sniFallback: String? = nil,
-        valuesAlreadyDecoded: Bool = false
+        valuesAlreadyDecoded: Bool = false,
+        xhttpExtraAlreadyDecoded: Bool = false
     ) -> VPNTransportConfig? {
         let lower = typeString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let resolvedHost = nonEmpty(host) ?? nonEmpty(sniFallback)
         let decodedPath = nonEmpty(valuesAlreadyDecoded ? path : (path?.removingPercentEncoding ?? path))
-        let decodedExtra = nonEmpty(valuesAlreadyDecoded ? xhttpExtra : (xhttpExtra?.removingPercentEncoding ?? xhttpExtra))
+        let extraDecoded = (valuesAlreadyDecoded || xhttpExtraAlreadyDecoded)
+            ? xhttpExtra
+            : (xhttpExtra?.removingPercentEncoding ?? xhttpExtra)
+        let decodedExtra = XrayConfigGenerator.sanitizeXHTTPExtraJSON(extraDecoded)
         switch lower {
         case "", "tcp", "raw", "none":
             if headerType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "http" {
@@ -1416,6 +1515,11 @@ public enum URIProtocolParsers {
         case "'": return "'"
         case "<": return ">"
         case "(": return ")"
+        case "“": return "”"
+        case "‘": return "’"
+        case "«": return "»"
+        case "「": return "」"
+        case "『": return "』"
         default: return nil
         }
     }
@@ -1423,10 +1527,20 @@ public enum URIProtocolParsers {
     private static func trimTrailingNoise(_ raw: String, hadOpeningParen: Bool) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while let last = s.last {
-            if last == "`" || last == "\"" || last == "'" || last == ">" || last == "," || last == ";" {
+            if last == "`" || last == "\"" || last == "'" || last == ">" || last == "," || last == ";"
+                || last == "“" || last == "”" || last == "‘" || last == "’"
+                || last == "«" || last == "»" || last == "「" || last == "」"
+                || last == "『" || last == "』"
+            {
                 s.removeLast()
-            } else if last == ")" && (hadOpeningParen || !s.contains("(")) {
-                s.removeLast()
+            } else if last == ")" {
+                let openCount = s.filter { $0 == "(" }.count
+                let closeCount = s.filter { $0 == ")" }.count
+                if hadOpeningParen || closeCount > openCount {
+                    s.removeLast()
+                } else {
+                    break
+                }
             } else if last == "." && !s.contains("#") {
                 s.removeLast()
             } else {
@@ -1437,14 +1551,16 @@ public enum URIProtocolParsers {
     }
 
     private static func looksLikeHTTPProxyURI(_ candidate: String) -> Bool {
-        guard let (components, fragmentName) = splitFragmentAndParseComponents(candidate),
-              nonEmpty(components.host) != nil
+        guard let (components, _) = splitFragmentAndParseComponents(candidate),
+              let rawHost = nonEmpty(components.host),
+              !cleanIPv6Host(rawHost).isEmpty
         else {
             return false
         }
         let hasUser = nonEmpty(components.user) != nil
-        let hasRootFragment = fragmentName != nil && (components.path.isEmpty || components.path == "/")
-        return hasUser || hasRootFragment
+        let params = queryDictionary(components)
+        let hasProxyQueryMarker = params.keys.contains { httpProxyQueryMarkers.contains($0) }
+        return hasUser || hasProxyQueryMarker
     }
 
     private static func extractShadowrocketObfsHost(_ raw: String?) -> String? {
@@ -1459,11 +1575,7 @@ public enum URIProtocolParsers {
     }
 
     private static func stripBOM(_ text: String) -> String {
-        var result = text
-        while result.hasPrefix("\u{FEFF}") {
-            result.removeFirst()
-        }
-        return result
+        UniversalLinkResolver.stripInvisibleCharacters(text)
     }
 
     private static func normalizeCIDR(_ raw: String) -> String {
@@ -1482,20 +1594,21 @@ public enum URIProtocolParsers {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("[") {
             guard let closeIdx = trimmed.firstIndex(of: "]") else { return nil }
-            let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
+            let host = VPNNode.normalizeHost(String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx]))
+            guard !host.isEmpty else { return nil }
             let afterBracket = trimmed[trimmed.index(after: closeIdx)...]
-            guard afterBracket.hasPrefix(":"),
-                  let port = validatedPort(Int(afterBracket.dropFirst()))
-            else {
+            guard afterBracket.hasPrefix(":") else { return nil }
+            let portText = String(afterBracket.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let port = validatedPort(Int(portText)) else {
                 return nil
             }
             return (host, port)
         }
         guard let colonIdx = trimmed.lastIndex(of: ":") else { return nil }
-        let host = String(trimmed[..<colonIdx])
-        guard !host.isEmpty,
-              let port = validatedPort(Int(trimmed[trimmed.index(after: colonIdx)...]))
-        else {
+        let host = VPNNode.normalizeHost(String(trimmed[..<colonIdx]))
+        guard !host.isEmpty, !host.contains(":") else { return nil }
+        let portText = String(trimmed[trimmed.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let port = validatedPort(Int(portText)) else {
             return nil
         }
         return (host, port)
@@ -1507,7 +1620,7 @@ public enum URIProtocolParsers {
     }
 
     private static func cleanIPv6Host(_ host: String) -> String {
-        host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        VPNNode.normalizeHost(host)
     }
 
     private static func parseCSV(_ value: String?) -> [String] {

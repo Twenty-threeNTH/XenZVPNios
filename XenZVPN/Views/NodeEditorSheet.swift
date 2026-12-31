@@ -4,6 +4,7 @@ import XenZCore
 
 struct NodeEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
@@ -163,7 +164,11 @@ struct NodeEditorSheet: View {
     }
 
     private var supportsReality: Bool {
-        selectedProtocol == .vless || selectedProtocol == .trojan
+        selectedProtocol == .vless || selectedProtocol == .trojan || selectedProtocol == .vmess
+    }
+
+    private var supportsVisionFlow: Bool {
+        selectedProtocol == .vless && transportType == .tcp && tlsEnabled
     }
 
     private func transportLabel(_ type: VPNTransportType) -> String {
@@ -282,6 +287,26 @@ struct NodeEditorSheet: View {
             .onDisappear {
                 dismissKeyboard()
             }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase != .active {
+                    dismissKeyboard()
+                }
+            }
+            .onChange(of: transportType) { _ in
+                if !supportsVisionFlow && flow.lowercased().contains("vision") {
+                    flow = ""
+                }
+            }
+            .onChange(of: tlsEnabled) { _ in
+                if !supportsVisionFlow && flow.lowercased().contains("vision") {
+                    flow = ""
+                }
+            }
+            .onChange(of: selectedProtocol) { _ in
+                if !supportsVisionFlow && flow.lowercased().contains("vision") {
+                    flow = ""
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
@@ -299,6 +324,12 @@ struct NodeEditorSheet: View {
                         saveNode()
                     }
                 }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        dismissKeyboard()
+                    }
+                }
             }
             .confirmationDialog(
                 "Discard Unsaved Changes?",
@@ -306,6 +337,7 @@ struct NodeEditorSheet: View {
                 titleVisibility: .visible
             ) {
                 Button("Discard Changes", role: .destructive) {
+                    dismissKeyboard()
                     dismiss()
                 }
                 Button("Keep Editing", role: .cancel) {}
@@ -555,6 +587,9 @@ struct NodeEditorSheet: View {
                     TextField("gRPC Service Name", text: $grpcServiceName)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    TextField("gRPC Authority (Optional)", text: $transportHost)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                 } else if transportType == .kcp {
                     Picker("mKCP Header", selection: $kcpHeaderType) {
                         Text("None").tag("none")
@@ -729,7 +764,7 @@ struct NodeEditorSheet: View {
 
     private func populateIfEditing() {
         guard let node = editingNode else { return }
-        name = node.name
+        name = node.displayName
         selectedProtocol = node.protocol
         server = node.server
         portText = String(node.port)
@@ -787,8 +822,13 @@ struct NodeEditorSheet: View {
         detourNodeID = node.detourNodeID
     }
 
+    private func nonEmpty(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     private func saveNode() {
-        let host = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = VPNNode.normalizeHost(server)
         guard !host.isEmpty else {
             errorMessage = "Enter a server host or IP address."
             return
@@ -807,7 +847,7 @@ struct NodeEditorSheet: View {
         let cleanTransportHost = transportHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanGRPCService = grpcServiceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanXHTTPMode = xhttpMode.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanXHTTPExtra = xhttpExtra.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitizedXHTTPExtra = XrayConfigGenerator.sanitizeXHTTPExtraJSON(xhttpExtra)
         let cleanKCPSeed = kcpSeed.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanKCPHeader = kcpHeaderType.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -816,7 +856,7 @@ struct NodeEditorSheet: View {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        let cleanSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSNI = VPNNode.normalizeHost(sni)
         let cleanFP = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPCS = pinnedPeerCertSha256.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanVCN = verifyPeerCertByName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -832,7 +872,7 @@ struct NodeEditorSheet: View {
             let finalALPN = (selectedProtocol == .tuic && alpnList.isEmpty) ? ["h3"] : alpnList
             var builtTLS = VPNTLSConfig(
                 enabled: true,
-                serverName: cleanSNI.isEmpty ? host : cleanSNI,
+                serverName: cleanSNI.isEmpty ? nil : cleanSNI,
                 insecure: insecure,
                 alpn: finalALPN,
                 fingerprint: cleanFP.isEmpty ? nil : cleanFP,
@@ -864,7 +904,21 @@ struct NodeEditorSheet: View {
         let cleanIdleCheck = idleCheckInterval.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanIdleTimeout = idleTimeout.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSSHPrivateKey = sshPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let keepPassword = selectedProtocol != .wireguard && !(selectedProtocol == .shadowtls && shadowTLSVersion == 1)
+        let keepPassword = selectedProtocol != .wireguard &&
+            selectedProtocol != .vless &&
+            selectedProtocol != .vmess &&
+            !(selectedProtocol == .shadowtls && shadowTLSVersion == 1)
+        let savedFlow = supportsVisionFlow ? nonEmpty(flow) : nil
+        let savedObfsType: String? = {
+            guard selectedProtocol == .hysteria2, !cleanObfsPassword.isEmpty else { return nil }
+            if editingNode?.protocol == .hysteria2,
+               let existingObfs = editingNode?.obfsType?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !existingObfs.isEmpty
+            {
+                return existingObfs
+            }
+            return "salamander"
+        }()
         let preservedHeaders = (editingNode?.transport?.type == transportType) ? editingNode?.transport?.headers : nil
         let preservedEarlyDataHeader: String? = (transportType == .ws && (earlyDataInt ?? 0) > 0)
             ? (editingNode?.transport?.earlyDataHeaderName ?? "Sec-WebSocket-Protocol")
@@ -883,7 +937,7 @@ struct NodeEditorSheet: View {
             }
         } else {
             let needsPath = transportType == .ws || transportType == .http || transportType == .httpupgrade || transportType == .xhttp
-            let needsHost = needsPath
+            let needsHost = needsPath || transportType == .grpc
             var builtTransport = VPNTransportConfig(
                 type: transportType,
                 path: needsPath ? (cleanTransportPath.isEmpty ? "/" : cleanTransportPath) : nil,
@@ -895,7 +949,7 @@ struct NodeEditorSheet: View {
             )
             if transportType == .xhttp {
                 builtTransport.xhttpMode = cleanXHTTPMode.isEmpty ? "auto" : cleanXHTTPMode
-                builtTransport.xhttpExtra = cleanXHTTPExtra.isEmpty ? nil : cleanXHTTPExtra
+                builtTransport.xhttpExtra = sanitizedXHTTPExtra
             } else if transportType == .kcp {
                 builtTransport.kcpSeed = cleanKCPSeed.isEmpty ? nil : cleanKCPSeed
                 builtTransport.kcpHeaderType = (cleanKCPHeader.isEmpty || cleanKCPHeader == "none") ? nil : cleanKCPHeader
@@ -928,20 +982,40 @@ struct NodeEditorSheet: View {
             return nil
         }()
 
+        let resolvedTargetSubID: UUID? = editingNode.flatMap { existing in
+            subscriptionID
+                ?? existing.subscriptionID
+                ?? subscriptionService.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == existing.id }) })?.id
+        }
+
+        let savedName: String
+        let savedCustomDisplayName: String?
+        if let existing = editingNode,
+           let existingCustom = existing.customDisplayName,
+           !existingCustom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           displayName == existing.displayName
+        {
+            savedName = existing.name
+            savedCustomDisplayName = existingCustom
+        } else {
+            savedName = displayName
+            savedCustomDisplayName = nil
+        }
+
         var node = VPNNode(
             id: editingNode?.id ?? UUID(),
-            name: displayName,
+            name: savedName,
             protocol: selectedProtocol,
             server: host,
             port: port,
             uuid: (selectedProtocol == .vless || selectedProtocol == .vmess || selectedProtocol == .tuic) ? cleanUUID : nil,
-            flow: (selectedProtocol == .vless && !flow.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? flow.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            flow: savedFlow,
             security: selectedProtocol == .vmess ? vmessSecurity : nil,
             alterId: selectedProtocol == .vmess ? (Int(vmessAlterId.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) : nil,
             packetEncoding: (editingNode?.protocol == selectedProtocol) ? editingNode?.packetEncoding : nil,
             password: keepPassword ? (password.isEmpty ? nil : password) : nil,
             method: savedMethod,
-            obfsType: (selectedProtocol == .hysteria2 && !cleanObfsPassword.isEmpty) ? "salamander" : nil,
+            obfsType: savedObfsType,
             obfsPassword: (selectedProtocol == .hysteria2 && !cleanObfsPassword.isEmpty) ? cleanObfsPassword : nil,
             upMbps: selectedProtocol == .hysteria2 ? Int(upMbps.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
             downMbps: selectedProtocol == .hysteria2 ? Int(downMbps.trimmingCharacters(in: .whitespacesAndNewlines)) : nil,
@@ -964,12 +1038,12 @@ struct NodeEditorSheet: View {
             detourNodeID: detourNodeID,
             transport: finalTransport,
             tls: tls,
-            subscriptionID: subscriptionID ?? editingNode?.subscriptionID,
+            subscriptionID: resolvedTargetSubID ?? subscriptionID ?? editingNode?.subscriptionID,
             latencyMs: endpointChanged ? nil : editingNode?.latencyMs,
             originalURI: nil,
             isFavorite: editingNode?.isFavorite ?? false,
             quality: endpointChanged ? nil : editingNode?.quality,
-            customDisplayName: (editingNode?.name == displayName) ? editingNode?.customDisplayName : nil
+            customDisplayName: savedCustomDisplayName
         )
         if selectedProtocol == .vless, !cleanVLESSEncryption.isEmpty, cleanVLESSEncryption.lowercased() != "none" {
             node.vlessEncryption = cleanVLESSEncryption
@@ -980,9 +1054,47 @@ struct NodeEditorSheet: View {
         node.wsEarlyData = (supportsTransport && transportType == .ws && (earlyDataInt ?? 0) > 0) ? earlyDataInt : nil
         node.xhttpDisableChromeParrot = (supportsTransport && transportType == .xhttp && xhttpDisableChromeParrot) ? true : nil
 
-        if let existing = editingNode, let targetSubID = subscriptionID ?? existing.subscriptionID {
+        let connectionConfigChanged: Bool = {
+            guard let existing = editingNode else { return false }
+            return existing.server != host ||
+                existing.port != port ||
+                existing.protocol != selectedProtocol ||
+                existing.uuid != node.uuid ||
+                existing.password != node.password ||
+                existing.flow != node.flow ||
+                existing.vlessEncryption != node.vlessEncryption ||
+                existing.security != node.security ||
+                existing.alterId != node.alterId ||
+                existing.method != node.method ||
+                existing.obfsType != node.obfsType ||
+                existing.obfsPassword != node.obfsPassword ||
+                existing.privateKey != node.privateKey ||
+                existing.publicKey != node.publicKey ||
+                existing.preSharedKey != node.preSharedKey ||
+                existing.localAddresses != node.localAddresses ||
+                existing.mtu != node.mtu ||
+                existing.reserved != node.reserved ||
+                existing.username != node.username ||
+                existing.detourNodeID != node.detourNodeID ||
+                existing.transport != node.transport ||
+                existing.tls != node.tls ||
+                existing.useSystemCA != node.useSystemCA ||
+                existing.wsEarlyData != node.wsEarlyData ||
+                existing.xhttpDisableChromeParrot != node.xhttpDisableChromeParrot
+        }()
+
+        if editingNode != nil, let targetSubID = resolvedTargetSubID {
+            let wasInActiveConfig = subscriptionService.activeNodesForConfig.contains(where: { $0.id == node.id })
             subscriptionService.updateNode(node, in: targetSubID)
-            if vpnManager.isConnected && subscriptionService.activeSubscription?.id == targetSubID {
+            if connectionConfigChanged {
+                vpnManager.clearQuarantine(for: [node.id])
+            }
+            let affectsRunningTunnel = subscriptionService.activeSubscription?.id == targetSubID ||
+                subscriptionService.activeNodeID == node.id ||
+                vpnManager.loadedActiveNodeID == node.id ||
+                wasInActiveConfig ||
+                subscriptionService.activeNodesForConfig.contains(where: { $0.id == node.id })
+            if (vpnManager.isConnected || vpnManager.status == .reasserting) && affectsRunningTunnel {
                 Task {
                     await vpnManager.hotReload(
                         nodes: subscriptionService.activeNodesForConfig,
@@ -995,6 +1107,7 @@ struct NodeEditorSheet: View {
         } else {
             subscriptionService.addManualNode(node)
         }
+        dismissKeyboard()
         dismiss()
     }
 

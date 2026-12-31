@@ -434,9 +434,10 @@ extension XrayConfigGenerator {
             if let extraRaw = nonEmpty(transport?.xhttpExtra),
                let extraData = extraRaw.data(using: .utf8),
                let extraObj = (try? JSONSerialization.jsonObject(with: extraData)) as? [String: Any],
-               !extraObj.isEmpty
+               let sanitizedExtra = sanitizeTLSAndTransportTree(extraObj) as? [String: Any],
+               !sanitizedExtra.isEmpty
             {
-                xhttp["extra"] = extraObj
+                xhttp["extra"] = sanitizedExtra
             }
             stream["xhttpSettings"] = xhttp
             if node.xhttpDisableChromeParrot == true {
@@ -489,7 +490,7 @@ extension XrayConfigGenerator {
         case .grpc:
             stream["network"] = "grpc"
             var grpc: [String: Any] = [
-                "serviceName": node.transport?.serviceName ?? "",
+                "serviceName": (node.transport?.serviceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
             ]
             if let authority = nonEmpty(node.transport?.host) {
                 grpc["authority"] = authority
@@ -549,7 +550,7 @@ extension XrayConfigGenerator {
                     "serverName": nonEmpty(tls.serverName) ?? cleanHost(node.server),
                     "fingerprint": normalizeUTLSFingerprint(tls.fingerprint ?? "chrome"),
                     "publicKey": pbk,
-                    "shortId": tls.realityShortId ?? "",
+                    "shortId": (tls.realityShortId ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                 ]
                 if let spx = nonEmpty(tls.realitySpiderX) {
                     reality["spiderX"] = spx

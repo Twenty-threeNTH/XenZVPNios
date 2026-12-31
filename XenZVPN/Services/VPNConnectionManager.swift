@@ -228,15 +228,9 @@ final class VPNConnectionManager: ObservableObject {
 
     static let exitIPCooldownSeconds: TimeInterval = 15.0
     static let exitIPSettleDelayMs: UInt64 = 1500
-    static let quarantineFailureThreshold = 3
-    static let quarantineDurationSeconds: TimeInterval = 30 * 60
+    static let quarantineFailureThreshold = SharedContainerStore.quarantineFailureThreshold
+    static let quarantineDurationSeconds: TimeInterval = SharedContainerStore.quarantineDurationSeconds
     static let failoverSwapCooldownSeconds: TimeInterval = 60.0
-    nonisolated static let quarantineFileName = "quarantine_map.json"
-
-    private struct NodeQuarantineEntry: Codable, Sendable {
-        var consecutiveFailures: Int = 0
-        var quarantinedUntil: Date?
-    }
 
     private enum PendingTunnelUpdate {
         case reload(
@@ -351,9 +345,8 @@ final class VPNConnectionManager: ObservableObject {
     private var scheduledExitIPToken: UInt64 = 0
     private var consecutiveFailures = 0
     private var lastAutoFailoverAt: Date = .distantPast
-    private var quarantineMap: [UUID: NodeQuarantineEntry] = [:]
-    private var loadedSubscriptionID: UUID?
-    private var loadedActiveNodeID: UUID?
+    private(set) var loadedSubscriptionID: UUID?
+    private(set) var loadedActiveNodeID: UUID?
     private var loadedNodeTagMap: [UUID: String] = [:]
     private var loadedAutoSelectFastest: Bool?
     private var lastAppliedIPCSecret: String = ""
@@ -364,11 +357,25 @@ final class VPNConnectionManager: ObservableObject {
     private var tunnelUpdateGeneration: UInt64 = 0
 
     init() {
-        loadQuarantineMap()
+        refreshQuarantinedNodeIDs()
         refreshCrashLoopState()
         refreshPowerSavingState(triggerTrimIfElevated: false)
         bindExitIPDiagnostics()
         let center = NotificationCenter.default
+        center.publisher(for: Notification.Name("XenZVPN.QuarantineDidChange"))
+            .sink { [weak self] _ in
+                guard let strongSelf = self else { return }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        strongSelf.refreshQuarantinedNodeIDs()
+                    }
+                } else {
+                    Task { @MainActor [weak strongSelf] in
+                        strongSelf?.refreshQuarantinedNodeIDs()
+                    }
+                }
+            }
+            .store(in: &exitIPObservationCancellables)
         let names: [Notification.Name] = [
             ProcessInfo.thermalStateDidChangeNotification,
             Notification.Name.NSProcessInfoPowerStateDidChange,
@@ -611,7 +618,8 @@ final class VPNConnectionManager: ObservableObject {
             settings: settings,
             preResolvedHosts: preResolvedHosts,
             geoAssets: store.geoAssetAvailability,
-            networkHasIPv4: networkHasIPv4
+            networkHasIPv4: networkHasIPv4,
+            quarantinedNodeIDs: store.activeQuarantinedNodeIDs()
         )
     }
 
@@ -823,16 +831,23 @@ final class VPNConnectionManager: ObservableObject {
         effectiveSettings.routingMode = mode
 
         let activeNode = activeNodeID.flatMap { id in nodes.first(where: { $0.id == id }) } ?? nodes.first
-        let serverName = effectiveSettings.autoSelectFastest ? "Auto (Fastest)" : (activeNode?.name ?? "XenZVPN")
+        let serverName = effectiveSettings.autoSelectFastest ? "Auto (Fastest)" : (activeNode?.displayName ?? "XenZVPN")
         let protocolTag = effectiveSettings.autoSelectFastest ? "AUTO" : (activeNode?.protocol.shortTag ?? "")
 
+        let resolvedQuota: String? = quotaSummary ?? activeSubscription?.userInfo.map { info in
+            if info.total > 0 {
+                return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
+            }
+            return SubscriptionUserInfo.formatBytes(info.usedBytes)
+        }
         syncWidgetStatus(
             activeServerName: serverName,
             activeProtocol: protocolTag,
             routingMode: mode,
-            quotaSummary: quotaSummary,
+            quotaSummary: resolvedQuota,
             appearanceMode: effectiveSettings.appearanceMode,
-            accentTheme: effectiveSettings.accentTheme
+            accentTheme: effectiveSettings.accentTheme,
+            preserveExistingQuota: activeSubscription == nil && quotaSummary == nil
         )
 
         guard status == .connected else { return true }
@@ -1022,15 +1037,22 @@ final class VPNConnectionManager: ObservableObject {
                             recordNodeSuccess(id)
                         }
                         HapticsManager.nodeSwitched(enabled: settings.hapticFeedbackEnabled)
-                        let name = settings.autoSelectFastest ? "Auto (Fastest)" : (targetNode?.name ?? "XenZVPN")
+                        let name = settings.autoSelectFastest ? "Auto (Fastest)" : (targetNode?.displayName ?? "XenZVPN")
                         let proto = settings.autoSelectFastest ? "AUTO" : (targetNode?.protocol.shortTag ?? "")
+                        let resolvedQuota: String? = quotaSummary ?? activeSubscription?.userInfo.map { info in
+                            if info.total > 0 {
+                                return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
+                            }
+                            return SubscriptionUserInfo.formatBytes(info.usedBytes)
+                        }
                         syncWidgetStatus(
                             activeServerName: name,
                             activeProtocol: proto,
                             routingMode: settings.routingMode,
-                            quotaSummary: quotaSummary,
+                            quotaSummary: resolvedQuota,
                             appearanceMode: settings.appearanceMode,
-                            accentTheme: settings.accentTheme
+                            accentTheme: settings.accentTheme,
+                            preserveExistingQuota: activeSubscription == nil && quotaSummary == nil
                         )
                         scheduleExitIPVerification(waitForTunnelSettle: true, force: true)
                         return true
@@ -1068,12 +1090,19 @@ final class VPNConnectionManager: ObservableObject {
             return false
         }
         do {
-            let preResolvedHosts = await preResolveNodes(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
+            let resolvedActiveNodeID: UUID?
+            if let activeNodeID, nodes.contains(where: { $0.id == activeNodeID }) {
+                resolvedActiveNodeID = activeNodeID
+            } else {
+                resolvedActiveNodeID = nodes.first(where: \.isXraySupported)?.id ?? nodes.first?.id
+            }
+
+            let preResolvedHosts = await preResolveNodes(nodes: nodes, activeNodeID: resolvedActiveNodeID, settings: settings)
             guard tunnelUpdateGeneration == generation, status == .connected else { return false }
 
             let configJSON = try generateConfig(
                 nodes: nodes,
-                activeNodeID: activeNodeID,
+                activeNodeID: resolvedActiveNodeID,
                 activeSubscription: activeSubscription,
                 settings: settings,
                 preResolvedHosts: preResolvedHosts
@@ -1088,11 +1117,11 @@ final class VPNConnectionManager: ObservableObject {
             try? store.saveActiveConfig(configJSON)
             activeConfigJSON = configJSON
             loadedSubscriptionID = activeSubscription?.id
-            loadedActiveNodeID = activeNodeID
+            loadedActiveNodeID = resolvedActiveNodeID
             loadedNodeTagMap = XrayConfigGenerator.outboundTagMap(for: nodes)
             loadedAutoSelectFastest = settings.autoSelectFastest
             connectionGeneration &+= 1
-            updateWARPExitMetadata(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
+            updateWARPExitMetadata(nodes: nodes, activeNodeID: resolvedActiveNodeID, settings: settings)
             if let mgr = manager, mgr.isOnDemandEnabled {
                 await syncPersistedConfigToProfileIfNeeded(mgr: mgr, configJSON: configJSON)
             }
@@ -1511,151 +1540,48 @@ final class VPNConnectionManager: ObservableObject {
 
     // MARK: - Dead-Node Quarantine (30 min after 3 consecutive failures or failover trip)
 
-    private var quarantineFileURL: URL {
-        store.baseDirectory.appendingPathComponent(Self.quarantineFileName)
-    }
-
-    nonisolated static func activeQuarantinedNodeIDs(in baseDirectory: URL, now: Date = Date()) -> Set<UUID> {
-        let url = baseDirectory.appendingPathComponent(quarantineFileName)
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([String: NodeQuarantineEntry].self, from: data)
-        else {
-            return []
-        }
-        var active = Set<UUID>()
-        for (rawID, entry) in decoded {
-            guard let id = UUID(uuidString: rawID),
-                  let until = entry.quarantinedUntil,
-                  now < until
-            else {
-                continue
-            }
-            active.insert(id)
-        }
-        return active
-    }
-
-    private func loadQuarantineMap(now: Date = Date()) {
-        guard let data = try? Data(contentsOf: quarantineFileURL),
-              let decoded = try? JSONDecoder().decode([String: NodeQuarantineEntry].self, from: data)
-        else {
-            quarantineMap = [:]
-            quarantinedNodeIDs = []
-            return
-        }
-        var loaded: [UUID: NodeQuarantineEntry] = [:]
-        var activeIDs = Set<UUID>()
-        var didPrune = false
-        for (rawID, entry) in decoded {
-            guard let id = UUID(uuidString: rawID) else {
-                didPrune = true
-                continue
-            }
-            if let until = entry.quarantinedUntil {
-                if now >= until {
-                    didPrune = true
-                    continue
-                }
-                loaded[id] = entry
-                activeIDs.insert(id)
-            } else if entry.consecutiveFailures > 0 {
-                loaded[id] = entry
-            } else {
-                didPrune = true
-            }
-        }
-        quarantineMap = loaded
-        quarantinedNodeIDs = activeIDs
-        if didPrune {
-            persistQuarantineMap()
-        }
-    }
-
-    private func persistQuarantineMap() {
-        var encodedMap: [String: NodeQuarantineEntry] = [:]
-        encodedMap.reserveCapacity(quarantineMap.count)
-        for (id, entry) in quarantineMap where entry.quarantinedUntil != nil || entry.consecutiveFailures > 0 {
-            encodedMap[id.uuidString] = entry
-        }
-        if encodedMap.isEmpty {
-            try? FileManager.default.removeItem(at: quarantineFileURL)
-            return
-        }
-        store.ensureDirectories()
-        if let data = try? JSONEncoder().encode(encodedMap) {
-            try? data.write(to: quarantineFileURL, options: .atomic)
+    func refreshQuarantinedNodeIDs() {
+        let active = store.activeQuarantinedNodeIDs()
+        if quarantinedNodeIDs != active {
+            quarantinedNodeIDs = active
         }
     }
 
     func isNodeQuarantined(_ nodeID: UUID, now: Date = Date()) -> Bool {
-        guard let entry = quarantineMap[nodeID], let until = entry.quarantinedUntil else {
-            return false
-        }
-        if now >= until {
-            quarantineMap.removeValue(forKey: nodeID)
-            quarantinedNodeIDs.remove(nodeID)
-            persistQuarantineMap()
-            return false
-        }
-        return true
+        store.isNodeQuarantined(nodeID, now: now)
     }
 
     func quarantineNode(_ nodeID: UUID, now: Date = Date()) {
-        var entry = quarantineMap[nodeID] ?? NodeQuarantineEntry()
-        entry.consecutiveFailures = max(entry.consecutiveFailures, Self.quarantineFailureThreshold)
-        entry.quarantinedUntil = now.addingTimeInterval(Self.quarantineDurationSeconds)
-        quarantineMap[nodeID] = entry
-        quarantinedNodeIDs.insert(nodeID)
-        persistQuarantineMap()
+        store.quarantineNode(nodeID, now: now)
+        refreshQuarantinedNodeIDs()
     }
 
     func recordNodeFailure(_ nodeID: UUID) {
-        let now = Date()
-        var entry = quarantineMap[nodeID] ?? NodeQuarantineEntry()
-        entry.consecutiveFailures += 1
-        if entry.consecutiveFailures >= Self.quarantineFailureThreshold {
-            entry.quarantinedUntil = now.addingTimeInterval(Self.quarantineDurationSeconds)
-            quarantinedNodeIDs.insert(nodeID)
-        }
-        quarantineMap[nodeID] = entry
-        persistQuarantineMap()
+        _ = store.recordNodeFailure(nodeID)
+        refreshQuarantinedNodeIDs()
     }
 
     func recordNodeSuccess(_ nodeID: UUID) {
-        let removedEntry = quarantineMap.removeValue(forKey: nodeID) != nil
-        let removedActive = quarantinedNodeIDs.remove(nodeID) != nil
-        if removedEntry || removedActive {
-            persistQuarantineMap()
-        }
+        store.recordNodeSuccess(nodeID)
+        refreshQuarantinedNodeIDs()
     }
 
     func clearQuarantine(for nodeID: UUID? = nil) {
-        let changed: Bool
-        if let nodeID {
-            let removedEntry = quarantineMap.removeValue(forKey: nodeID) != nil
-            let removedActive = quarantinedNodeIDs.remove(nodeID) != nil
-            changed = removedEntry || removedActive
-        } else {
-            changed = !quarantineMap.isEmpty || !quarantinedNodeIDs.isEmpty
-            quarantineMap.removeAll()
-            quarantinedNodeIDs.removeAll()
-        }
-        if changed {
-            persistQuarantineMap()
-        }
+        store.clearQuarantine(for: nodeID)
+        refreshQuarantinedNodeIDs()
+    }
+
+    func clearQuarantine(for nodeIDs: Set<UUID>) {
+        guard !nodeIDs.isEmpty else { return }
+        store.clearQuarantine(for: nodeIDs)
+        refreshQuarantinedNodeIDs()
     }
 
     private func pruneExpiredQuarantines(now: Date = Date()) {
-        let expired = quarantineMap.compactMap { id, entry -> UUID? in
-            guard let until = entry.quarantinedUntil, now >= until else { return nil }
-            return id
+        let active = store.activeQuarantinedNodeIDs(now: now)
+        if quarantinedNodeIDs != active {
+            quarantinedNodeIDs = active
         }
-        guard !expired.isEmpty else { return }
-        for id in expired {
-            quarantineMap.removeValue(forKey: id)
-            quarantinedNodeIDs.remove(id)
-        }
-        persistQuarantineMap()
     }
 
     // MARK: - Wi-Fi <-> Cellular Handoff Monitor
@@ -1879,9 +1805,13 @@ final class VPNConnectionManager: ObservableObject {
                 }
 
                 let now = Date()
+                let activeQuarantined = self.store.activeQuarantinedNodeIDs(now: now)
+                if self.quarantinedNodeIDs != activeQuarantined {
+                    self.quarantinedNodeIDs = activeQuarantined
+                }
                 let best = nodes.compactMap { candidate -> (VPNNode, String, Int, Double)? in
                     guard candidate.id != activeID,
-                          !self.isNodeQuarantined(candidate.id, now: now),
+                          !activeQuarantined.contains(candidate.id),
                           let tag = tagMap[candidate.id],
                           let ms = delays[tag],
                           ms > 0,
@@ -2112,12 +2042,13 @@ final class VPNConnectionManager: ObservableObject {
         routingMode: RoutingMode,
         quotaSummary: String? = nil,
         appearanceMode: AppAppearanceMode? = nil,
-        accentTheme: AppAccentTheme? = nil
+        accentTheme: AppAccentTheme? = nil,
+        preserveExistingQuota: Bool = false
     ) {
         let existing = store.loadWidgetStatus()
         let newIsConnected = (status == .connected)
         let newStatusText = statusText
-        let resolvedQuota = quotaSummary ?? existing?.quotaSummary
+        let resolvedQuota = preserveExistingQuota ? (quotaSummary ?? existing?.quotaSummary) : quotaSummary
         let resolvedAppearance = appearanceMode ?? existing?.appearanceMode ?? .system
         let resolvedAccent = accentTheme ?? existing?.accentTheme ?? .cyan
         if let existing,
@@ -2434,7 +2365,11 @@ final class VPNConnectionManager: ObservableObject {
 
         var priorityRoots: [VPNNode] = []
         if settings.autoSelectFastest {
-            priorityRoots = Array(nodes.filter { !isNodeQuarantined($0.id) }.prefix(5))
+            let activeQuarantined = store.activeQuarantinedNodeIDs()
+            if quarantinedNodeIDs != activeQuarantined {
+                quarantinedNodeIDs = activeQuarantined
+            }
+            priorityRoots = Array(nodes.filter { !activeQuarantined.contains($0.id) }.prefix(5))
             if priorityRoots.isEmpty {
                 priorityRoots = Array(nodes.prefix(5))
             }
@@ -2465,7 +2400,7 @@ final class VPNConnectionManager: ObservableObject {
         for node in orderedTargets {
             if uncachedHosts.count + result.count >= maxHosts { break }
             guard node.isXraySupported else { continue }
-            let trimmed = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = VPNNode.normalizeHost(node.server)
             let key = trimmed.lowercased()
             guard !key.isEmpty,
                   XrayConfigGenerator.extractEmbeddedIP(from: key) == nil,
@@ -2474,9 +2409,7 @@ final class VPNConnectionManager: ObservableObject {
             else {
                 continue
             }
-            var ipv4 = in_addr()
-            var ipv6 = in6_addr()
-            if inet_pton(AF_INET, trimmed, &ipv4) == 1 || inet_pton(AF_INET6, trimmed, &ipv6) == 1 {
+            if VPNNode.isIPLiteral(trimmed) {
                 continue
             }
             if let cached = dnsCache.get(key), !cached.isEmpty {

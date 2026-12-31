@@ -122,15 +122,18 @@ final class ShareViewController: UIViewController {
             return
         }
 
-        guard let extracted = await extractPayload(from: providers),
-              !extracted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
+        guard let extracted = await extractPayload(from: providers) else {
+            showFailure("No VPN link, config text, or readable QR code was found.")
+            return
+        }
+        let sanitized = UniversalLinkResolver.sanitizeInput(extracted)
+        guard !sanitized.isEmpty else {
             showFailure("No VPN link, config text, or readable QR code was found.")
             return
         }
 
         do {
-            try SharedContainerStore.shared.savePendingShareImport(extracted)
+            try SharedContainerStore.shared.savePendingShareImport(sanitized)
         } catch {
             showFailure("Could not stage import: \(error.localizedDescription)")
             return
@@ -211,22 +214,31 @@ final class ShareViewController: UIViewController {
     private func extractPayload(from providers: [NSItemProvider]) async -> String? {
         // 1. Prefer URLs (remote subscription / proxy deep link / config file URL)
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-            if let text = await loadURLText(from: provider), !text.isEmpty {
-                return text
+            if let text = await loadURLText(from: provider) {
+                let sanitized = UniversalLinkResolver.sanitizeInput(text)
+                if !sanitized.isEmpty {
+                    return sanitized
+                }
             }
         }
 
         // 2. Plain text (URI list, base64 subscription, JSON/YAML config, or .txt/.conf file URL)
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-            if let text = await loadPlainText(from: provider), !text.isEmpty {
-                return text
+            if let text = await loadPlainText(from: provider) {
+                let sanitized = UniversalLinkResolver.sanitizeInput(text)
+                if !sanitized.isEmpty {
+                    return sanitized
+                }
             }
         }
 
         // 3. Images (screenshots / saved QR codes)
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-            if let qrPayload = await extractQRCode(from: provider), !qrPayload.isEmpty {
-                return qrPayload
+            if let qrPayload = await extractQRCode(from: provider) {
+                let sanitized = UniversalLinkResolver.sanitizeInput(qrPayload)
+                if !sanitized.isEmpty {
+                    return sanitized
+                }
             }
         }
 
@@ -235,8 +247,11 @@ final class ShareViewController: UIViewController {
             where provider.hasItemConformingToTypeIdentifier(UTType.data.identifier)
             && !provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
         {
-            if let text = await loadUTF8FileData(from: provider), !text.isEmpty {
-                return text
+            if let text = await loadUTF8FileData(from: provider) {
+                let sanitized = UniversalLinkResolver.sanitizeInput(text)
+                if !sanitized.isEmpty {
+                    return sanitized
+                }
             }
         }
 

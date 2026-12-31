@@ -24,6 +24,20 @@ public enum SubscriptionParser {
         }
     }
 
+    /// Order-preserving first-wins deduplication using each node's canonical `deduplicationKey`.
+    public static func deduplicateNodes(_ nodes: [VPNNode]) -> [VPNNode] {
+        var seen = Set<String>()
+        seen.reserveCapacity(nodes.count)
+        var result: [VPNNode] = []
+        result.reserveCapacity(nodes.count)
+        for node in nodes {
+            if seen.insert(node.deduplicationKey).inserted {
+                result.append(node)
+            }
+        }
+        return result
+    }
+
     public static func parse(
         rawPayload: String,
         fallbackName: String = "Imported",
@@ -32,7 +46,7 @@ public enum SubscriptionParser {
         guard rawPayload.utf8.count <= maxPayloadBytes else {
             throw ParserError.payloadTooLarge
         }
-        let initialTrimmed = stripBOM(rawPayload).trimmingCharacters(in: .whitespacesAndNewlines)
+        let initialTrimmed = UniversalLinkResolver.sanitizeInput(rawPayload)
         guard !initialTrimmed.isEmpty else {
             throw ParserError.emptyPayload
         }
@@ -46,7 +60,7 @@ public enum SubscriptionParser {
             guard decoded.utf8.count <= maxPayloadBytes else {
                 throw ParserError.payloadTooLarge
             }
-            let cleanedDecoded = stripBOM(decoded).trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanedDecoded = UniversalLinkResolver.sanitizeInput(decoded)
             trimmed = cleanedDecoded.isEmpty ? initialTrimmed : cleanedDecoded
         } else {
             trimmed = initialTrimmed
@@ -241,7 +255,8 @@ public enum SubscriptionParser {
             case "vless":
                 let vnextList = settings["vnext"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
                 for vnext in vnextList {
-                    guard let server = nonEmpty(stringValue(vnext["address"])),
+                    guard let rawServer = nonEmpty(stringValue(vnext["address"])),
+                          let server = nonEmpty(cleanIPv6Host(rawServer)),
                           let port = validatedPort(intValue(vnext["port"]))
                     else {
                         continue
@@ -255,14 +270,14 @@ public enum SubscriptionParser {
                     let rawEnc = nonEmpty(stringValue(user["encryption"]) ?? stringValue(vnext["encryption"]))
                     let vlessEnc = (rawEnc?.lowercased() == "none") ? nil : rawEnc
                     let transport = parseXrayTransport(stream)
-                let tls = parseXrayTLS(stream, defaultServer: cleanIPv6Host(server), hostFallback: transport?.host, forceTLS: false)
-                let useSystemCA = (stream?["tlsSettings"] as? [String: Any]).flatMap { $0["useSystemCA"] != nil ? boolValue($0["useSystemCA"]) : nil }
-                let disableChromeParrot = ((stream?["finalmask"] as? [String: Any])?["quicParams"] as? [String: Any]).flatMap { boolValue($0["disableChromeParrot"]) ? true : nil }
+                    let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: transport?.host, forceTLS: false)
+                    let useSystemCA = (stream?["tlsSettings"] as? [String: Any]).flatMap { $0["useSystemCA"] != nil ? boolValue($0["useSystemCA"]) : nil }
+                    let disableChromeParrot = ((stream?["finalmask"] as? [String: Any])?["quicParams"] as? [String: Any]).flatMap { boolValue($0["disableChromeParrot"]) ? true : nil }
                     let name = rawTag ?? "VLESS \(server)"
                     appendNode(VPNNode(
                         name: name,
                         protocol: .vless,
-                        server: cleanIPv6Host(server),
+                        server: server,
                         port: port,
                         uuid: uuid,
                         flow: nonEmpty(stringValue(user["flow"]) ?? stringValue(vnext["flow"])),
@@ -279,7 +294,8 @@ public enum SubscriptionParser {
             case "vmess":
                 let vnextList = settings["vnext"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
                 for vnext in vnextList {
-                    guard let server = nonEmpty(stringValue(vnext["address"])),
+                    guard let rawServer = nonEmpty(stringValue(vnext["address"])),
+                          let server = nonEmpty(cleanIPv6Host(rawServer)),
                           let port = validatedPort(intValue(vnext["port"]))
                     else {
                         continue
@@ -291,14 +307,14 @@ public enum SubscriptionParser {
                         continue
                     }
                     let transport = parseXrayTransport(stream)
-                    let tls = parseXrayTLS(stream, defaultServer: cleanIPv6Host(server), hostFallback: transport?.host, forceTLS: false)
+                    let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: transport?.host, forceTLS: false)
                     let useSystemCA = (stream?["tlsSettings"] as? [String: Any]).flatMap { $0["useSystemCA"] != nil ? boolValue($0["useSystemCA"]) : nil }
                     let disableChromeParrot = ((stream?["finalmask"] as? [String: Any])?["quicParams"] as? [String: Any]).flatMap { boolValue($0["disableChromeParrot"]) ? true : nil }
                     let name = rawTag ?? "VMess \(server)"
                     appendNode(VPNNode(
                         name: name,
                         protocol: .vmess,
-                        server: cleanIPv6Host(server),
+                        server: server,
                         port: port,
                         uuid: uuid,
                         security: nonEmpty(stringValue(user["security"])) ?? "auto",
@@ -315,7 +331,8 @@ public enum SubscriptionParser {
             case "trojan":
                 let servers = settings["servers"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
                 for srv in servers {
-                    guard let server = nonEmpty(stringValue(srv["address"])),
+                    guard let rawServer = nonEmpty(stringValue(srv["address"])),
+                          let server = nonEmpty(cleanIPv6Host(rawServer)),
                           let port = validatedPort(intValue(srv["port"])),
                           let password = nonEmpty(stringValue(srv["password"]))
                     else {
@@ -325,7 +342,7 @@ public enum SubscriptionParser {
                     let secExplicit = (stream?["security"] as? String)?.lowercased()
                     let tls = parseXrayTLS(
                         stream,
-                        defaultServer: cleanIPv6Host(server),
+                        defaultServer: server,
                         hostFallback: transport?.host,
                         forceTLS: secExplicit != "none"
                     )
@@ -335,7 +352,7 @@ public enum SubscriptionParser {
                     appendNode(VPNNode(
                         name: name,
                         protocol: .trojan,
-                        server: cleanIPv6Host(server),
+                        server: server,
                         port: port,
                         password: password,
                         useSystemCA: useSystemCA,
@@ -350,7 +367,8 @@ public enum SubscriptionParser {
             case "shadowsocks", "ss":
                 let servers = settings["servers"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
                 for srv in servers {
-                    guard let server = nonEmpty(stringValue(srv["address"])),
+                    guard let rawServer = nonEmpty(stringValue(srv["address"])),
+                          let server = nonEmpty(cleanIPv6Host(rawServer)),
                           let port = validatedPort(intValue(srv["port"])),
                           let method = nonEmpty(stringValue(srv["method"])),
                           let password = stringValue(srv["password"])
@@ -361,7 +379,7 @@ public enum SubscriptionParser {
                     appendNode(VPNNode(
                         name: name,
                         protocol: .shadowsocks,
-                        server: cleanIPv6Host(server),
+                        server: server,
                         port: port,
                         password: password,
                         method: method,
@@ -370,10 +388,19 @@ public enum SubscriptionParser {
                 }
 
             case "hysteria", "hysteria2", "hy2":
-                guard let server = nonEmpty(stringValue(settings["address"])),
-                      let port = validatedPort(intValue(settings["port"]) ?? 443)
+                guard let rawServer = nonEmpty(stringValue(settings["address"])),
+                      let server = nonEmpty(cleanIPv6Host(rawServer))
                 else {
                     continue
+                }
+                let port: Int
+                if let rawPort = settings["port"], !(rawPort is NSNull) {
+                    guard let validated = validatedPort(intValue(rawPort)) else {
+                        continue
+                    }
+                    port = validated
+                } else {
+                    port = 443
                 }
                 let hySettings = stream?["hysteriaSettings"] as? [String: Any]
                 let password = stringValue(hySettings?["auth"]) ?? stringValue(settings["password"]) ?? ""
@@ -392,13 +419,13 @@ public enum SubscriptionParser {
                 let quicParams = finalmask?["quicParams"] as? [String: Any]
                 let upMbps = parseMbps(quicParams?["brutalUp"] ?? quicParams?["up"])
                 let downMbps = parseMbps(quicParams?["brutalDown"] ?? quicParams?["down"])
-                let tls = parseXrayTLS(stream, defaultServer: cleanIPv6Host(server), hostFallback: nil, forceTLS: true)
+                let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: nil, forceTLS: true)
                 let useSystemCA = (stream?["tlsSettings"] as? [String: Any]).flatMap { $0["useSystemCA"] != nil ? boolValue($0["useSystemCA"]) : nil }
                 let name = rawTag ?? "Hysteria2 \(server)"
                 appendNode(VPNNode(
                     name: name,
                     protocol: .hysteria2,
-                    server: cleanIPv6Host(server),
+                    server: server,
                     port: port,
                     password: password,
                     obfsType: obfsType,
@@ -419,7 +446,8 @@ public enum SubscriptionParser {
                 default: socksVersion = nonEmpty(stringValue(settings["version"]))
                 }
                 for srv in servers {
-                    guard let server = nonEmpty(stringValue(srv["address"])),
+                    guard let rawServer = nonEmpty(stringValue(srv["address"])),
+                          let server = nonEmpty(cleanIPv6Host(rawServer)),
                           let port = validatedPort(intValue(srv["port"]))
                     else {
                         continue
@@ -432,7 +460,7 @@ public enum SubscriptionParser {
                     appendNode(VPNNode(
                         name: name,
                         protocol: .socks,
-                        server: cleanIPv6Host(server),
+                        server: server,
                         port: port,
                         password: password,
                         method: socksVersion,
@@ -444,7 +472,8 @@ public enum SubscriptionParser {
             case "http", "https":
                 let servers = settings["servers"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
                 for srv in servers {
-                    guard let server = nonEmpty(stringValue(srv["address"])),
+                    guard let rawServer = nonEmpty(stringValue(srv["address"])),
+                          let server = nonEmpty(cleanIPv6Host(rawServer)),
                           let port = validatedPort(intValue(srv["port"]))
                     else {
                         continue
@@ -453,13 +482,13 @@ public enum SubscriptionParser {
                     let user = users?.first
                     let username = nonEmpty(stringValue(user?["user"]) ?? stringValue(srv["user"]) ?? stringValue(srv["username"]))
                     let password = nonEmpty(stringValue(user?["pass"]) ?? stringValue(srv["pass"]) ?? stringValue(srv["password"]))
-                    let tls = parseXrayTLS(stream, defaultServer: cleanIPv6Host(server), hostFallback: nil, forceTLS: proto == "https")
+                    let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: nil, forceTLS: proto == "https")
                     let useSystemCA = (stream?["tlsSettings"] as? [String: Any]).flatMap { $0["useSystemCA"] != nil ? boolValue($0["useSystemCA"]) : nil }
                     let name = rawTag ?? "HTTP \(server)"
                     appendNode(VPNNode(
                         name: name,
                         protocol: .http,
-                        server: cleanIPv6Host(server),
+                        server: server,
                         port: port,
                         password: password,
                         username: username,
@@ -491,7 +520,8 @@ public enum SubscriptionParser {
                 for peer in peers {
                     guard let publicKey = nonEmpty(stringValue(peer["publicKey"]) ?? stringValue(peer["public_key"])),
                           let endpoint = nonEmpty(stringValue(peer["endpoint"])),
-                          let (server, port) = splitHostPort(endpoint)
+                          let (rawServer, port) = splitHostPort(endpoint),
+                          let server = nonEmpty(cleanIPv6Host(rawServer))
                     else {
                         continue
                     }
@@ -502,7 +532,7 @@ public enum SubscriptionParser {
                     appendNode(VPNNode(
                         name: name,
                         protocol: .wireguard,
-                        server: cleanIPv6Host(server),
+                        server: server,
                         port: port,
                         privateKey: secretKey,
                         publicKey: publicKey,
@@ -594,18 +624,10 @@ public enum SubscriptionParser {
         case "xhttp", "splithttp":
             let xhttp = (stream["xhttpSettings"] as? [String: Any])
                 ?? (stream["splithttpSettings"] as? [String: Any])
-            let extraString: String?
-            if let extraStr = nonEmpty(stringValue(xhttp?["extra"])) {
-                extraString = extraStr
-            } else if let extraObj = xhttp?["extra"],
-                      JSONSerialization.isValidJSONObject(extraObj),
-                      let data = try? JSONSerialization.data(withJSONObject: extraObj, options: [.sortedKeys]),
-                      let serialized = String(data: data, encoding: .utf8)
-            {
-                extraString = serialized
-            } else {
-                extraString = nil
-            }
+            let extraString = XrayConfigGenerator.mergeAndSanitizeXHTTPExtra(
+                extra: xhttp?["extra"],
+                downloadSettings: xhttp?["downloadSettings"] ?? xhttp?["download-settings"]
+            )
             return VPNTransportConfig(
                 type: .xhttp,
                 path: nonEmpty(stringValue(xhttp?["path"])) ?? "/",
@@ -741,7 +763,10 @@ public enum SubscriptionParser {
                 else {
                     continue
                 }
-                let server = cleanIPv6Host(rawServer.trimmingCharacters(in: .whitespacesAndNewlines))
+                let server = cleanIPv6Host(rawServer)
+                guard !server.isEmpty else {
+                    continue
+                }
                 let tag = (outbound["tag"] as? String) ?? "\(type.uppercased()) \(server)"
                 let detourTag = outbound["detour"] as? String
                 let tls = parseSingBoxTLS(outbound["tls"] as? [String: Any])
@@ -900,7 +925,10 @@ public enum SubscriptionParser {
                 else {
                     continue
                 }
-                let server = cleanIPv6Host(rawServer.trimmingCharacters(in: .whitespacesAndNewlines))
+                let server = cleanIPv6Host(rawServer)
+                guard !server.isEmpty else {
+                    continue
+                }
                 let tag = (endpoint["tag"] as? String) ?? "WG \(server)"
                 let detourTag = endpoint["detour"] as? String
                 appendNode(VPNNode(
@@ -936,19 +964,20 @@ public enum SubscriptionParser {
         let reality = dict["reality"] as? [String: Any]
         let utlsEnabled = (utls?["enabled"] as? Bool) != false
         let realityEnabled = (reality?["enabled"] as? Bool) != false
+        let realityPubKey = realityEnabled ? nonEmpty(reality?["public_key"] as? String) : nil
         return VPNTLSConfig(
             enabled: true,
-            serverName: dict["server_name"] as? String,
-            insecure: (dict["insecure"] as? Bool) ?? false,
-            alpn: (dict["alpn"] as? [String]) ?? [],
-            fingerprint: utlsEnabled ? (utls?["fingerprint"] as? String) : nil,
-            realityPublicKey: realityEnabled ? (reality?["public_key"] as? String) : nil,
-            realityShortId: realityEnabled ? (reality?["short_id"] as? String) : nil
+            serverName: nonEmpty(dict["server_name"] as? String),
+            insecure: realityPubKey == nil && ((dict["insecure"] as? Bool) ?? false),
+            alpn: stringArray(dict["alpn"]),
+            fingerprint: utlsEnabled ? nonEmpty(utls?["fingerprint"] as? String) : nil,
+            realityPublicKey: realityPubKey,
+            realityShortId: realityEnabled ? nonEmpty(reality?["short_id"] as? String) : nil
         )
     }
 
     private static func parseSingBoxTransport(_ dict: [String: Any]?) -> VPNTransportConfig? {
-        guard let dict, let rawType = (dict["type"] as? String)?.lowercased() else { return nil }
+        guard let dict, let rawType = (dict["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return nil }
         let type: VPNTransportType?
         switch rawType {
         case "websocket", "ws": type = .ws
@@ -970,23 +999,19 @@ public enum SubscriptionParser {
         }
         return VPNTransportConfig(
             type: type,
-            path: dict["path"] as? String,
-            host: hostVal,
-            serviceName: dict["service_name"] as? String,
+            path: nonEmpty(dict["path"] as? String),
+            host: nonEmpty(hostVal),
+            serviceName: nonEmpty(dict["service_name"] as? String),
             headers: headers,
             maxEarlyData: intValue(dict["max_early_data"]),
-            earlyDataHeaderName: dict["early_data_header_name"] as? String
+            earlyDataHeaderName: nonEmpty(dict["early_data_header_name"] as? String)
         )
     }
 
     // MARK: - Helpers
 
     private static func stripBOM(_ text: String) -> String {
-        var result = text
-        while result.hasPrefix("\u{FEFF}") {
-            result.removeFirst()
-        }
-        return result
+        UniversalLinkResolver.stripInvisibleCharacters(text)
     }
 
     private static func validatedPort(_ port: Int?) -> Int? {
@@ -995,7 +1020,7 @@ public enum SubscriptionParser {
     }
 
     private static func cleanIPv6Host(_ host: String) -> String {
-        host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        VPNNode.normalizeHost(host)
     }
 
     private static func normalizeCIDR(_ raw: String) -> String {
@@ -1008,20 +1033,21 @@ public enum SubscriptionParser {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("[") {
             guard let closeIdx = trimmed.firstIndex(of: "]") else { return nil }
-            let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
+            let host = VPNNode.normalizeHost(String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx]))
+            guard !host.isEmpty else { return nil }
             let afterBracket = trimmed[trimmed.index(after: closeIdx)...]
-            guard afterBracket.hasPrefix(":"),
-                  let port = validatedPort(Int(afterBracket.dropFirst()))
-            else {
+            guard afterBracket.hasPrefix(":") else { return nil }
+            let portText = String(afterBracket.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let port = validatedPort(Int(portText)) else {
                 return nil
             }
             return (host, port)
         }
         guard let colonIdx = trimmed.lastIndex(of: ":") else { return nil }
-        let host = String(trimmed[..<colonIdx])
-        guard !host.isEmpty,
-              let port = validatedPort(Int(trimmed[trimmed.index(after: colonIdx)...]))
-        else {
+        let host = VPNNode.normalizeHost(String(trimmed[..<colonIdx]))
+        guard !host.isEmpty, !host.contains(":") else { return nil }
+        let portText = String(trimmed[trimmed.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let port = validatedPort(Int(portText)) else {
             return nil
         }
         return (host, port)

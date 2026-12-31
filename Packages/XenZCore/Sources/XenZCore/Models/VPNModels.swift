@@ -1,5 +1,10 @@
 import CryptoKit
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public enum VPNProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
     case vless
@@ -518,11 +523,128 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         return name
     }
 
-    public var endpointDescription: String {
-        if server.contains(":") {
-            return "[\(server)]:\(port)"
+    public static func normalizeHost(_ raw: String) -> String {
+        var host = UniversalLinkResolver.stripInvisibleCharacters(raw)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return "\(server):\(port)"
+        return host
+    }
+
+    public static func formatHostForEndpoint(_ host: String) -> String {
+        let normalized = normalizeHost(host)
+        guard !normalized.isEmpty else { return "" }
+        return normalized.contains(":") ? "[\(normalized)]" : normalized
+    }
+
+    public static func isIPLiteral(_ host: String) -> Bool {
+        let normalized = normalizeHost(host)
+        guard !normalized.isEmpty else { return false }
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, normalized, &ipv4) == 1 {
+            return true
+        }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, normalized, &ipv6) == 1 {
+            return true
+        }
+        return false
+    }
+
+    public var deduplicationKey: String {
+        let protoKey = `protocol`.rawValue.lowercased()
+        var hostKey = Self.normalizeHost(server).lowercased()
+        while hostKey.hasSuffix(".") {
+            hostKey.removeLast()
+        }
+
+        let credKey: String = {
+            switch `protocol` {
+            case .vless:
+                let encRaw = (vlessEncryption ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let enc = encRaw.lowercased() == "none" ? "" : encRaw
+                let uid = (uuid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(uid)|\(enc)"
+            case .vmess:
+                return (uuid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            case .trojan, .anytls, .shadowtls:
+                return (password ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            case .shadowsocks:
+                let rawMethod = (method ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let effectiveMethod = rawMethod.isEmpty ? "aes-256-gcm" : rawMethod
+                let pass = (password ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(effectiveMethod)|\(pass)"
+            case .hysteria2:
+                let pass = (password ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawObfs = (obfsType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let obfs = rawObfs == "none" ? "" : rawObfs
+                let obfsPass = (obfsPassword ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(pass)|\(obfs)|\(obfsPass)"
+            case .tuic:
+                let uid = (uuid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let pass = (password ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(uid)|\(pass)"
+            case .socks, .http:
+                let user = (username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let pass = (password ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(user)|\(pass)"
+            case .wireguard:
+                let priv = (privateKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let pub = (publicKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(priv)|\(pub)"
+            case .ssh:
+                let user = (username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let pass = (password ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let priv = (privateKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(user)|\(pass)|\(priv)"
+            }
+        }()
+
+        let effectiveTransport = transport?.type ?? .tcp
+        let transportKey: String
+        if effectiveTransport == .xhttp {
+            let mode = (transport?.xhttpMode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            transportKey = (!mode.isEmpty && mode != "auto") ? "xhttp:\(mode)" : "xhttp"
+        } else {
+            transportKey = effectiveTransport.rawValue.lowercased()
+        }
+
+        let pathKey: String
+        switch effectiveTransport {
+        case .grpc:
+            pathKey = (transport?.serviceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        case .kcp:
+            pathKey = (transport?.kcpSeed ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        case .ws, .xhttp, .httpupgrade, .http:
+            let p = (transport?.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            pathKey = p.isEmpty ? "/" : p
+        case .tcp:
+            let hdr = (transport?.tcpHeaderType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if hdr == "http" {
+                let p = (transport?.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                pathKey = p.isEmpty ? "/" : p
+            } else {
+                pathKey = ""
+            }
+        }
+
+        var sniKey = Self.normalizeHost(tls?.serverName ?? "").lowercased()
+        while sniKey.hasSuffix(".") {
+            sniKey.removeLast()
+        }
+        var transportHostKey = Self.normalizeHost(transport?.host ?? "").lowercased()
+        while transportHostKey.hasSuffix(".") {
+            transportHostKey.removeLast()
+        }
+
+        return [protoKey, hostKey, String(port), credKey, transportKey, pathKey, sniKey, transportHostKey]
+            .joined(separator: "\u{1F}")
+    }
+
+    public var endpointDescription: String {
+        "\(Self.formatHostForEndpoint(server)):\(port)"
     }
 
     public var isWeakOrCleartext: Bool {
@@ -625,6 +747,13 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
     ]
 
     private var xrayBlockingReason: String? {
+        let normalizedServer = Self.normalizeHost(server)
+        guard !normalizedServer.isEmpty else {
+            return "Server address cannot be empty."
+        }
+        guard (1...65535).contains(port) else {
+            return "Server port \(port) is outside the valid range (1-65535)."
+        }
         let hasReality = tls?.enabled == true
             && !(tls?.realityPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let effectiveTransport = transport?.type ?? .tcp
@@ -654,7 +783,7 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
             let hasTLS = tls?.enabled == true
             let enc = vlessEncryption?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
             let hasVLESSEncryption = !enc.isEmpty && enc != "none"
-            if !hasTLS && !hasVLESSEncryption && !Self.isPrivateAddressOrDomain(server) {
+            if !hasTLS && !hasVLESSEncryption && !Self.isPrivateAddressOrDomain(normalizedServer) {
                 return "Plaintext VLESS without TLS, REALITY, or VLESS Encryption to a public server is prohibited by Xray-core v26."
             }
             return nil
@@ -673,7 +802,7 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
             if hasReality && effectiveTransport != .tcp && effectiveTransport != .xhttp && effectiveTransport != .grpc {
                 return "REALITY in Xray-core v26 only supports RAW (TCP), XHTTP, and gRPC transports."
             }
-            if tls?.enabled != true && !Self.isPrivateAddressOrDomain(server) {
+            if tls?.enabled != true && !Self.isPrivateAddressOrDomain(normalizedServer) {
                 return "Plaintext Trojan without TLS or REALITY to a public server is prohibited by Xray-core v26."
             }
             return nil
@@ -715,10 +844,7 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
     }
 
     internal static func isPrivateAddressOrDomain(_ raw: String) -> Bool {
-        var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if host.hasPrefix("[") && host.hasSuffix("]") {
-            host = String(host.dropFirst().dropLast())
-        }
+        var host = normalizeHost(raw).lowercased()
         while host.hasSuffix(".") {
             host.removeLast()
         }

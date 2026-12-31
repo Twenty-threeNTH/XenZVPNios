@@ -2529,3 +2529,289 @@ func TestReloadReplacingOrRemovingFirstOutboundKeepsDefaultHandler(t *testing.T)
 	}
 }
 
+func TestQueuedProbesWaitInHostLimiterWithoutBurningTimeout(t *testing.T) {
+	var (
+		reqCount    atomic.Int32
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+	)
+	bothInFlight := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var closeBothOnce sync.Once
+
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+
+		if n <= urlTestMaxPerHost {
+			if cur == urlTestMaxPerHost {
+				closeBothOnce.Do(func() { close(bothInFlight) })
+			}
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer probeSrv.Close()
+
+	if err := Start(testEngineConfigJSON(), -1); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = Stop() }()
+
+	inst := globalEngine.getActiveInstance()
+	targetURL, err := url.Parse(probeSrv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	const sharedHost = "queued-wait.example.workers.dev"
+
+	slowResCh := make(chan nodeTestResult, urlTestMaxPerHost)
+	for i := 0; i < urlTestMaxPerHost; i++ {
+		go func() {
+			slowResCh <- probeOutboundHTTPDetailedWithHost(context.Background(), inst, "proxy-b", sharedHost, targetURL, 3*time.Second, false)
+		}()
+	}
+
+	select {
+	case <-bothInFlight:
+	case <-time.After(3 * time.Second):
+		close(releaseSlow)
+		t.Fatalf("timed out waiting for %d slow probes to occupy host limiter", urlTestMaxPerHost)
+	}
+
+	const queuedProbeTimeout = 300 * time.Millisecond
+	queuedResCh := make(chan nodeTestResult, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			queuedResCh <- probeOutboundHTTPDetailedWithHost(context.Background(), inst, "proxy-b", sharedHost, targetURL, queuedProbeTimeout, false)
+		}()
+	}
+
+	// Wait longer than queuedProbeTimeout while both host limiter slots remain occupied.
+	time.Sleep(450 * time.Millisecond)
+	select {
+	case res := <-queuedResCh:
+		close(releaseSlow)
+		t.Fatalf("queued probe returned early while slots were occupied: %+v", res)
+	default:
+	}
+
+	close(releaseSlow)
+
+	for i := 0; i < urlTestMaxPerHost; i++ {
+		res := <-slowResCh
+		if res.LatencyMs < 1 || res.Error != "" {
+			t.Fatalf("slow probe %d failed: %+v", i, res)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		res := <-queuedResCh
+		if res.LatencyMs < 1 || res.Error != "" {
+			t.Fatalf("queued probe %d failed after waiting in host limiter: %+v", i, res)
+		}
+	}
+	if got := maxInFlight.Load(); got > urlTestMaxPerHost {
+		t.Fatalf("max concurrent in-flight probes on shared host = %d, want <= %d", got, urlTestMaxPerHost)
+	}
+}
+
+func TestExtractProxyHostGRPCAndAdditionalProtocols(t *testing.T) {
+	cfg := `{
+		"outbounds": [
+			{
+				"tag": "grpc-authority",
+				"protocol": "vless",
+				"settings": {"address": "addr.example.com", "port": 443},
+				"streamSettings": {
+					"grpcSettings": {"authority": "GRPC-Auth.Example.Com:443"}
+				}
+			},
+			{
+				"tag": "grpc-with-tls",
+				"protocol": "vless",
+				"settings": {"address": "addr.example.com", "port": 443},
+				"streamSettings": {
+					"tlsSettings": {"serverName": "TLS-Wins.Example.Com"},
+					"grpcSettings": {"authority": "grpc-fallback.example.com"}
+				}
+			},
+			{
+				"tag": "grpc-with-reality",
+				"protocol": "vless",
+				"settings": {"address": "addr.example.com", "port": 443},
+				"streamSettings": {
+					"realitySettings": {"serverName": "Reality-Wins.Example.Com"},
+					"grpcSettings": {"authority": "grpc-fallback.example.com"}
+				}
+			},
+			{
+				"tag": "hysteria-addr",
+				"protocol": "hysteria",
+				"settings": {"address": "HY2.Example.Com", "port": 8443}
+			},
+			{
+				"tag": "shadowsocks-flat",
+				"protocol": "shadowsocks",
+				"settings": {"address": "SS-Flat.Example.Com", "port": 8388}
+			},
+			{
+				"tag": "shadowsocks-servers",
+				"protocol": "shadowsocks",
+				"settings": {"servers": [{"address": "SS-Servers.Example.Com", "port": 8388}]}
+			},
+			{
+				"tag": "socks-flat",
+				"protocol": "socks",
+				"settings": {"address": "Socks-Flat.Example.Com", "port": 1080}
+			},
+			{
+				"tag": "http-flat",
+				"protocol": "http",
+				"settings": {"address": "HTTP-Flat.Example.Com", "port": 8080}
+			}
+		]
+	}`
+
+	meta, err := parseConfigMetadata(cfg)
+	if err != nil {
+		t.Fatalf("parseConfigMetadata: %v", err)
+	}
+	want := map[string]string{
+		"grpc-authority":      "grpc-auth.example.com",
+		"grpc-with-tls":       "tls-wins.example.com",
+		"grpc-with-reality":   "reality-wins.example.com",
+		"hysteria-addr":       "hy2.example.com",
+		"shadowsocks-flat":    "ss-flat.example.com",
+		"shadowsocks-servers": "ss-servers.example.com",
+		"socks-flat":          "socks-flat.example.com",
+		"http-flat":           "http-flat.example.com",
+	}
+	for tag, wantHost := range want {
+		if got := meta.outboundMeta[tag].proxyHost; got != wantHost {
+			t.Fatalf("proxyHost[%s] = %q, want %q", tag, got, wantHost)
+		}
+	}
+}
+
+func TestNestedXHTTPDownloadSettingsAllowInsecureRejected(t *testing.T) {
+	const insecureCfg = `{
+		"log": {"loglevel": "warning", "access": "none"},
+		"outbounds": [
+			{
+				"tag": "test-proxy",
+				"protocol": "vless",
+				"settings": {
+					"address": "example.com",
+					"port": 443,
+					"id": "11111111-2222-3333-4444-555555555555",
+					"encryption": "none"
+				},
+				"streamSettings": {
+					"network": "xhttp",
+					"security": "tls",
+					"tlsSettings": {"serverName": "example.com"},
+					"xhttpSettings": {
+						"path": "/xhttp",
+						"mode": "auto",
+						"extra": {
+							"downloadSettings": {
+								"address": "example.com",
+								"port": 443,
+								"network": "xhttp",
+								"security": "tls",
+								"tlsSettings": {
+									"serverName": "example.com",
+									"allowInsecure": true
+								},
+								"xhttpSettings": {"path": "/xhttp", "mode": "auto"}
+							}
+						}
+					}
+				}
+			}
+		]
+	}`
+
+	const sanitizedCfg = `{
+		"log": {"loglevel": "warning", "access": "none"},
+		"outbounds": [
+			{
+				"tag": "test-proxy",
+				"protocol": "vless",
+				"settings": {
+					"address": "example.com",
+					"port": 443,
+					"id": "11111111-2222-3333-4444-555555555555",
+					"encryption": "none"
+				},
+				"streamSettings": {
+					"network": "xhttp",
+					"security": "tls",
+					"tlsSettings": {"serverName": "example.com"},
+					"xhttpSettings": {
+						"path": "/xhttp",
+						"mode": "auto",
+						"extra": {
+							"downloadSettings": {
+								"address": "example.com",
+								"port": 443,
+								"network": "xhttp",
+								"security": "tls",
+								"tlsSettings": {
+									"serverName": "example.com"
+								},
+								"xhttpSettings": {"path": "/xhttp", "mode": "auto"}
+							}
+						}
+					}
+				}
+			}
+		]
+	}`
+
+	if err := CheckConfig(insecureCfg); err == nil {
+		t.Fatalf("CheckConfig(insecureCfg) expected error for nested xhttpSettings.extra.downloadSettings.tlsSettings.allowInsecure, got nil")
+	}
+
+	rawInsecure, err := TestNode(insecureCfg, "http://127.0.0.1:1/generate_204", 500)
+	if err != nil {
+		t.Fatalf("TestNode(insecureCfg) marshal error: %v", err)
+	}
+	var insecureRes nodeTestResult
+	if err := json.Unmarshal(rawInsecure, &insecureRes); err != nil {
+		t.Fatalf("unmarshal TestNode(insecureCfg): %v", err)
+	}
+	if insecureRes.LatencyMs != -1 || !strings.Contains(insecureRes.Error, "load config:") {
+		t.Fatalf("TestNode(insecureCfg) = %+v, want LatencyMs=-1 with load config error", insecureRes)
+	}
+
+	if err := CheckConfig(sanitizedCfg); err != nil {
+		t.Fatalf("CheckConfig(sanitizedCfg) failed: %v", err)
+	}
+
+	// TestNode must accept the sanitized config past load/init/start stages (even when offline dial fails).
+	rawSanitized, err := TestNode(sanitizedCfg, "http://127.0.0.1:1/generate_204", 500)
+	if err != nil {
+		t.Fatalf("TestNode(sanitizedCfg) marshal error: %v", err)
+	}
+	var sanitizedRes nodeTestResult
+	if err := json.Unmarshal(rawSanitized, &sanitizedRes); err != nil {
+		t.Fatalf("unmarshal TestNode(sanitizedCfg): %v", err)
+	}
+	if strings.HasPrefix(sanitizedRes.Error, "load config:") ||
+		strings.HasPrefix(sanitizedRes.Error, "init xray instance:") ||
+		strings.HasPrefix(sanitizedRes.Error, "start xray instance:") {
+		t.Fatalf("TestNode(sanitizedCfg) unexpectedly failed config/startup validation: %+v", sanitizedRes)
+	}
+}

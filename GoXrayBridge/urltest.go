@@ -447,15 +447,15 @@ func probeOutboundHTTPDetailed(parentCtx context.Context, inst *core.Instance, o
 }
 
 func probeOutboundHTTPDetailedWithHost(parentCtx context.Context, inst *core.Instance, outboundTag, proxyHost string, target *url.URL, timeout time.Duration, parseTrace bool) nodeTestResult {
-	ctx, cancel := context.WithTimeout(parentCtx, timeout)
-	defer cancel()
-
 	hostKey := resolveProbeHostKey(inst, outboundTag, proxyHost, target)
-	releaseHost, err := globalHostLimiter.acquire(ctx, hostKey)
+	releaseHost, err := globalHostLimiter.acquire(parentCtx, hostKey)
 	if err != nil {
 		return nodeTestResult{LatencyMs: -1, Error: err.Error()}
 	}
 	defer releaseHost()
+
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
+	defer cancel()
 
 	tr := &http.Transport{
 		DisableKeepAlives: true,

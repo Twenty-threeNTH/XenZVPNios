@@ -1367,7 +1367,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 activeNodeID: appState.activeNodeID,
                 settings: appState.settings,
                 geoAssets: store.geoAssetAvailability,
-                networkHasIPv4: true
+                networkHasIPv4: true,
+                quarantinedNodeIDs: store.activeQuarantinedNodeIDs()
             )
             Self.logger.info("Regenerated tunnel config with IPv4 gating restored after cold-start path probe.")
             return ConfigAdaptation(config: regenerated, wasTransientAdaptation: false, wasRegenerated: true)
@@ -1697,46 +1698,46 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
     private func persistWidgetStatus(isConnected: Bool, statusText: String) {
         let settings = store.loadSettings()
-        if let existing = store.loadWidgetStatus() {
-            store.saveWidgetStatus(WidgetVPNStatus(
-                isConnected: isConnected,
-                statusText: statusText,
-                activeServerName: existing.activeServerName,
-                activeProtocol: existing.activeProtocol,
-                routingMode: existing.routingMode,
-                quotaSummary: existing.quotaSummary,
-                updatedAt: Date(),
-                appearanceMode: settings.appearanceMode,
-                accentTheme: settings.accentTheme
-            ))
-            return
-        }
-        let appState = store.loadAppState()
-        let activeNode = appState.activeNodeID.flatMap { id in
-            appState.subscriptions.flatMap(\.nodes).first(where: { $0.id == id })
-        }
-        let activeSub = appState.activeSubscriptionID.flatMap { id in
-            appState.subscriptions.first(where: { $0.id == id })
-        } ?? appState.subscriptions.first
-        let quotaSummary: String? = {
-            guard let info = activeSub?.userInfo else { return nil }
-            if info.total > 0 {
-                return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
+        let state = store.loadAppState()
+        let allNodes = state.subscriptions.flatMap(\.nodes)
+        let serverName: String
+        let protocolTag: String
+        let quotaSummary: String?
+
+        if allNodes.isEmpty {
+            serverName = "No Server Selected"
+            protocolTag = ""
+            quotaSummary = nil
+        } else {
+            let activeNode = state.activeNodeID.flatMap { id in
+                allNodes.first(where: { $0.id == id })
+            } ?? allNodes.first
+            let owningSub = activeNode.flatMap { node in
+                state.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == node.id }) })
+            } ?? state.activeSubscriptionID.flatMap { id in
+                state.subscriptions.first(where: { $0.id == id })
+            } ?? state.subscriptions.first
+            quotaSummary = owningSub?.userInfo.map { info in
+                if info.total > 0 {
+                    return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
+                }
+                return SubscriptionUserInfo.formatBytes(info.usedBytes)
             }
-            return SubscriptionUserInfo.formatBytes(info.usedBytes)
-        }()
-        let serverName = appState.settings.autoSelectFastest
-            ? "Auto (Fastest)"
-            : (activeNode?.displayName ?? "XenZVPN")
-        let protocolTag = appState.settings.autoSelectFastest
-            ? "AUTO"
-            : (activeNode?.protocol.shortTag ?? "")
+            if state.settings.autoSelectFastest {
+                serverName = "Auto (Fastest)"
+                protocolTag = "AUTO"
+            } else {
+                serverName = activeNode?.displayName ?? "No Server Selected"
+                protocolTag = activeNode?.protocol.shortTag ?? ""
+            }
+        }
+
         store.saveWidgetStatus(WidgetVPNStatus(
             isConnected: isConnected,
             statusText: statusText,
             activeServerName: serverName,
             activeProtocol: protocolTag,
-            routingMode: appState.settings.routingMode,
+            routingMode: state.settings.routingMode,
             quotaSummary: quotaSummary,
             updatedAt: Date(),
             appearanceMode: settings.appearanceMode,

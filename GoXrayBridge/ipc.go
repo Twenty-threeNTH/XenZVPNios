@@ -257,7 +257,7 @@ func (s *ipcServer) start() error {
 		MaxHeaderBytes:    ipcMaxHeaderBytes,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      35 * time.Second,
+		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
 

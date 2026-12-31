@@ -164,16 +164,18 @@ enum LatencyTester {
     }
 
     private static func ipLiteralFamily(_ value: String) -> NWProtocolIP.Options.Version? {
+        let normalized = VPNNode.normalizeHost(value)
+        guard !normalized.isEmpty else { return nil }
         var ipv4 = in_addr()
-        if inet_pton(AF_INET, value, &ipv4) == 1 { return .v4 }
+        if inet_pton(AF_INET, normalized, &ipv4) == 1 { return .v4 }
         var ipv6 = in6_addr()
-        if inet_pton(AF_INET6, value, &ipv6) == 1 { return .v6 }
+        if inet_pton(AF_INET6, normalized, &ipv6) == 1 { return .v6 }
         return nil
     }
 
     private static func resolveIPForProbe(_ host: String, ipv4Only: Bool, timeout: TimeInterval) async -> String? {
         if Task.isCancelled { return nil }
-        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = VPNNode.normalizeHost(host)
         guard !trimmed.isEmpty else { return nil }
         if ipLiteralFamily(trimmed) != nil {
             return trimmed
@@ -305,11 +307,26 @@ enum LatencyTester {
 
     static func normalizedHostKey(_ raw: String?) -> String? {
         guard let raw else { return nil }
-        var normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        while normalized.hasSuffix(".") {
-            normalized.removeLast()
+        var candidate = VPNNode.normalizeHost(raw).lowercased()
+        guard !candidate.isEmpty else { return nil }
+        if candidate.hasPrefix("["),
+           let closeIdx = candidate.firstIndex(of: "]")
+        {
+            let inner = String(candidate[candidate.index(after: candidate.startIndex)..<closeIdx])
+            candidate = VPNNode.normalizeHost(inner).lowercased()
+        } else if let colonIdx = candidate.lastIndex(of: ":"),
+                  candidate.firstIndex(of: ":") == colonIdx
+        {
+            let portPart = candidate[candidate.index(after: colonIdx)...]
+            if !portPart.isEmpty && portPart.allSatisfy(\.isNumber) {
+                candidate = String(candidate[..<colonIdx])
+            }
         }
-        return normalized.isEmpty ? nil : normalized
+        while candidate.hasSuffix(".") {
+            candidate.removeLast()
+        }
+        candidate = VPNNode.normalizeHost(candidate).lowercased()
+        return candidate.isEmpty ? nil : candidate
     }
 
     static func hostLimiterKeys(for node: VPNNode, resolvedIP: String? = nil) -> [String] {
@@ -323,12 +340,13 @@ enum LatencyTester {
     }
 
     static func measureTCP(host: String, port: Int, ipv4Only: Bool = true, bypassVPN: Bool = true, timeout: TimeInterval = 2.5) async -> Int? {
+        let normalizedHost = VPNNode.normalizeHost(host)
         guard (1...65535).contains(port),
-              let resolvedIP = await resolveIPForProbe(host, ipv4Only: ipv4Only, timeout: timeout)
+              let resolvedIP = await resolveIPForProbe(normalizedHost, ipv4Only: ipv4Only, timeout: timeout)
         else {
             return nil
         }
-        return await ProbeHostLimiter.shared.withPermit(keys: [host, resolvedIP]) {
+        return await ProbeHostLimiter.shared.withPermit(keys: [normalizedHost, resolvedIP]) {
             await measureTCPResolved(ip: resolvedIP, port: port, bypassVPN: bypassVPN, timeout: timeout)
         }
     }
@@ -439,7 +457,7 @@ enum LatencyTester {
     }
 
     static func resolveHost(_ host: String, ipv4Only: Bool = false, timeout: TimeInterval = 2.0) async -> [String] {
-        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = VPNNode.normalizeHost(host)
         guard !trimmed.isEmpty else { return [] }
 
         var ipv4 = in_addr()
@@ -663,12 +681,13 @@ enum LatencyTester {
     }
 
     static func measureQUICProbe(host: String, port: Int, ipv4Only: Bool = true, bypassVPN: Bool = true, timeout: TimeInterval = 2.0) async -> Int? {
+        let normalizedHost = VPNNode.normalizeHost(host)
         guard (1...65535).contains(port),
-              let resolvedIP = await resolveIPForProbe(host, ipv4Only: ipv4Only, timeout: timeout)
+              let resolvedIP = await resolveIPForProbe(normalizedHost, ipv4Only: ipv4Only, timeout: timeout)
         else {
             return nil
         }
-        return await ProbeHostLimiter.shared.withPermit(keys: [host, resolvedIP]) {
+        return await ProbeHostLimiter.shared.withPermit(keys: [normalizedHost, resolvedIP]) {
             await measureQUICProbeResolved(ip: resolvedIP, port: port, bypassVPN: bypassVPN, timeout: timeout)
         }
     }
@@ -704,6 +723,12 @@ enum LatencyTester {
 
     // MARK: - Ephemeral Zero-TUN Xray Probe for Silent UDP (WARP+ / WireGuard / Obfs HY2 / mKCP)
 
+    private struct SilentUDPProbeOutcome: Sendable {
+        let latencyMs: Int?
+        let warpStatus: String?
+        let error: String?
+    }
+
     /// Probes a node end-to-end through an ephemeral zero-TUN Xray-core instance (`LibXrayTestNode`).
     /// Works offline and across inactive profiles for WireGuard/WARP+, obfs Hysteria2, mKCP, and chained detours.
     static func measureSilentUDP(
@@ -715,6 +740,37 @@ enum LatencyTester {
     ) async -> (latencyMs: Int?, warpStatus: String?, error: String?) {
         guard node.isXraySupported else {
             return (nil, nil, node.xrayCompatibilityWarning ?? "Protocol is not supported by Xray-core.")
+        }
+
+        let limiterKeys = hostLimiterKeys(for: node)
+        let outcome = await ProbeHostLimiter.shared.withPermit(keys: limiterKeys) {
+            await measureSilentUDPWithoutPermit(
+                node: node,
+                allNodes: allNodes,
+                settings: settings,
+                testURL: testURL,
+                timeoutMs: timeoutMs
+            )
+        }
+        if let outcome {
+            return (outcome.latencyMs, outcome.warpStatus, outcome.error)
+        }
+        return (nil, nil, "Cancelled")
+    }
+
+    private static func measureSilentUDPWithoutPermit(
+        node: VPNNode,
+        allNodes: [VPNNode] = [],
+        settings: VPNSettings = VPNSettings(),
+        testURL: String? = nil,
+        timeoutMs: Int = 5500
+    ) async -> SilentUDPProbeOutcome {
+        guard node.isXraySupported else {
+            return SilentUDPProbeOutcome(
+                latencyMs: nil,
+                warpStatus: nil,
+                error: node.xrayCompatibilityWarning ?? "Protocol is not supported by Xray-core."
+            )
         }
 
         let clampedTimeout = max(500, min(15_000, timeoutMs))
@@ -733,8 +789,10 @@ enum LatencyTester {
         }
 
         for hop in chainNodes {
-            if Task.isCancelled { return (nil, nil, "Cancelled") }
-            let host = hop.server.trimmingCharacters(in: .whitespacesAndNewlines)
+            if Task.isCancelled {
+                return SilentUDPProbeOutcome(latencyMs: nil, warpStatus: nil, error: "Cancelled")
+            }
+            let host = VPNNode.normalizeHost(hop.server)
             let key = host.lowercased()
             guard !key.isEmpty, preResolved[key] == nil else { continue }
             if ipLiteralFamily(host) == nil {
@@ -749,7 +807,9 @@ enum LatencyTester {
             }
         }
 
-        if Task.isCancelled { return (nil, nil, "Cancelled") }
+        if Task.isCancelled {
+            return SilentUDPProbeOutcome(latencyMs: nil, warpStatus: nil, error: "Cancelled")
+        }
 
         let configJSON: String
         do {
@@ -762,7 +822,7 @@ enum LatencyTester {
                 networkHasIPv4: networkHasIPv4
             )
         } catch {
-            return (nil, nil, error.localizedDescription)
+            return SilentUDPProbeOutcome(latencyMs: nil, warpStatus: nil, error: error.localizedDescription)
         }
 
         let targetURL = testURL?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -778,19 +838,19 @@ enum LatencyTester {
             await withCheckedContinuation { continuation in
                 xrayTestQueue.async {
                     if cancelledFlag.withLock({ $0 }) {
-                        continuation.resume(returning: (nil, nil, "Cancelled"))
+                        continuation.resume(returning: SilentUDPProbeOutcome(latencyMs: nil, warpStatus: nil, error: "Cancelled"))
                         return
                     }
                     var err: NSError?
                     let data = LibXrayTestNode(configJSON, effectiveURL, Int32(clampedTimeout), &err)
                     if let err {
-                        continuation.resume(returning: (nil, nil, err.localizedDescription))
+                        continuation.resume(returning: SilentUDPProbeOutcome(latencyMs: nil, warpStatus: nil, error: err.localizedDescription))
                         return
                     }
                     guard let data, !data.isEmpty,
                           let dto = try? JSONDecoder().decode(NodeTestResultDTO.self, from: data)
                     else {
-                        continuation.resume(returning: (nil, nil, "Unreadable probe response from Xray-core."))
+                        continuation.resume(returning: SilentUDPProbeOutcome(latencyMs: nil, warpStatus: nil, error: "Unreadable probe response from Xray-core."))
                         return
                     }
                     let warp = dto.warpStatus?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -799,11 +859,11 @@ enum LatencyTester {
                     let cleanErr = (errText?.isEmpty == false) ? errText : nil
 
                     if let code = dto.statusCode, !(200...399).contains(code) {
-                        continuation.resume(returning: (nil, cleanWarp, cleanErr ?? "HTTP \(code)"))
+                        continuation.resume(returning: SilentUDPProbeOutcome(latencyMs: nil, warpStatus: cleanWarp, error: cleanErr ?? "HTTP \(code)"))
                         return
                     }
                     let ms = (dto.latencyMs ?? -1) > 0 ? dto.latencyMs : nil
-                    continuation.resume(returning: (ms, cleanWarp, cleanErr))
+                    continuation.resume(returning: SilentUDPProbeOutcome(latencyMs: ms, warpStatus: cleanWarp, error: cleanErr))
                 }
             }
         } onCancel: {
@@ -836,7 +896,7 @@ enum LatencyTester {
         let kind = offlineProbeKind(for: node)
         let probeCount = kind == .silentUDP ? max(2, min(2, probes)) : max(2, min(4, probes))
         let resolvedHost: String? = (kind == .silentUDP)
-            ? node.server
+            ? VPNNode.normalizeHost(node.server)
             : await resolveIPForProbe(node.server, ipv4Only: ipv4Only, timeout: 1.5)
         if kind != .silentUDP && resolvedHost == nil {
             return computeQualityMetrics(samples: [], totalProbes: probeCount)
@@ -864,7 +924,7 @@ enum LatencyTester {
                         ms = nil
                     }
                 case .silentUDP:
-                    let res = await measureSilentUDP(
+                    let res = await measureSilentUDPWithoutPermit(
                         node: node,
                         allNodes: allNodes,
                         settings: settings,
@@ -952,7 +1012,7 @@ enum LatencyTester {
                 silentUDPNodes.append(node)
                 continue
             }
-            let trimmed = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = VPNNode.normalizeHost(node.server)
             let key = trimmed.lowercased()
             guard !key.isEmpty,
                   ipLiteralFamily(trimmed) == nil,
@@ -1000,7 +1060,7 @@ enum LatencyTester {
             guard node.isXraySupported else { continue }
             let kind = offlineProbeKind(for: node)
             guard kind != .silentUDP else { continue }
-            let trimmed = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = VPNNode.normalizeHost(node.server)
             let key = trimmed.lowercased()
             let resolvedIP: String?
             if ipLiteralFamily(trimmed) != nil {
@@ -1014,7 +1074,7 @@ enum LatencyTester {
 
             let nodeHostKeys = Set(hostLimiterKeys(for: node, resolvedIP: resolvedIP))
             let kindPrefix = (kind == .quic) ? "quic" : "tcp"
-            let groupKey = "\(kindPrefix):\(resolvedIP):\(node.port)"
+            let groupKey = "\(kindPrefix):\(VPNNode.formatHostForEndpoint(resolvedIP)):\(node.port)"
             if var existing = groups[groupKey] {
                 existing.nodeIDs.append(node.id)
                 existing.hostKeys.formUnion(nodeHostKeys)

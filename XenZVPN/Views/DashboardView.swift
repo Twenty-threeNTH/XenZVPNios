@@ -1148,6 +1148,9 @@ struct DashboardView: View {
     }
 
     private var activeServerTitle: String {
+        guard !subscriptionService.activeNodesForConfig.isEmpty else {
+            return String(localized: "Add or Select Server")
+        }
         if subscriptionService.settings.autoSelectFastest {
             if !commandClient.autoSelectedNodeTag.isEmpty && vpnManager.isConnected {
                 return "Auto → \(commandClient.autoSelectedNodeTag)"
@@ -1158,6 +1161,9 @@ struct DashboardView: View {
     }
 
     private var activeServerSubtitle: String {
+        guard !subscriptionService.activeNodesForConfig.isEmpty else {
+            return String(localized: "Tap to import a subscription or add a server")
+        }
         if subscriptionService.settings.autoSelectFastest {
             return "urltest across \(subscriptionService.activeNodesForConfig.count) nodes"
         }
@@ -1631,6 +1637,7 @@ private struct PowerButtonStyle: ButtonStyle {
 
 private struct QuickSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
 
@@ -1644,11 +1651,13 @@ private struct QuickSetupSheet: View {
         NavigationStack {
             List {
                 Section("Quick Import Link or Subscription") {
-                    TextField("https://…, xray://, v2box://, happ://, warp://", text: $subURL)
+                    TextField("https://…, xray://, v2box://, happ://, warp://", text: $subURL, axis: .vertical)
+                        .lineLimit(1...4)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         .focused($isURLFieldFocused)
+                        .disabled(isLoading)
                         .submitLabel(.go)
                         .onSubmit {
                             importURL()
@@ -1663,13 +1672,13 @@ private struct QuickSetupSheet: View {
                             if isLoading { ProgressView() }
                         }
                     }
-                    .disabled(subURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
+                    .disabled(UniversalLinkResolver.sanitizeInput(subURL).isEmpty || isLoading)
                 }
                 .listRowBackground(XenZTheme.card)
 
                 Section("Other Options") {
-                    PasteButton(payloadType: String.self) { strings in
-                        let text = strings.joined(separator: "\n")
+                    PasteButton(payloadType: PasteableClipboardText.self) { items in
+                        let text = items.map(\.text).joined(separator: "\n")
                         Task { @MainActor in
                             importPastedText(text)
                         }
@@ -1700,6 +1709,11 @@ private struct QuickSetupSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .onDisappear {
                 isURLFieldFocused = false
+            }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase != .active {
+                    isURLFieldFocused = false
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1732,40 +1746,48 @@ private struct QuickSetupSheet: View {
 
     @MainActor
     private func importURL() {
-        let trimmed = subURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isLoading else { return }
         isURLFieldFocused = false
-        performImport(trimmed, source: .manualURL, allowInsecureHTTP: false)
+        let sanitized = UniversalLinkResolver.sanitizeInput(subURL)
+        guard !sanitized.isEmpty, !isLoading else { return }
+        performImport(sanitized, source: .manualURL, allowInsecureHTTP: false)
     }
 
     @MainActor
     private func importPastedText(_ raw: String) {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
+        isURLFieldFocused = false
+        let sanitized = UniversalLinkResolver.sanitizeInput(raw)
+        guard !sanitized.isEmpty else {
             errorMessage = String(localized: "Clipboard is empty.")
             return
         }
-        isURLFieldFocused = false
-        performImport(text, source: .clipboard, allowInsecureHTTP: false)
+        subURL = sanitized
+        performImport(sanitized, source: .clipboard, allowInsecureHTTP: false)
     }
 
     @MainActor
     private func performImport(_ raw: String, source: ImportSource, allowInsecureHTTP: Bool) {
+        let sanitized = UniversalLinkResolver.sanitizeInput(raw)
+        guard !sanitized.isEmpty else {
+            errorMessage = String(localized: "Clipboard is empty.")
+            return
+        }
+        isURLFieldFocused = false
         isLoading = true
         errorMessage = nil
         Task {
             do {
                 try await subscriptionService.importUniversalInput(
-                    raw,
+                    sanitized,
                     customName: nil,
                     source: source,
                     allowInsecureHTTP: allowInsecureHTTP
                 )
+                isURLFieldFocused = false
                 dismiss()
             } catch let secErr as SubscriptionSecurityError {
                 switch secErr {
                 case .insecureCleartextHTTP(let detectedURL):
-                    pendingInsecureImport = (raw: raw, source: source, url: detectedURL)
+                    pendingInsecureImport = (raw: sanitized, source: source, url: detectedURL)
                 }
                 isLoading = false
             } catch {
@@ -2071,7 +2093,7 @@ private struct QuickNodePickerSheet: View {
                 }
                 Spacer()
                 latencyBadge(liveMs)
-                if !subscriptionService.settings.autoSelectFastest && subscriptionService.activeNodeID == node.id {
+                if !subscriptionService.settings.autoSelectFastest && subscriptionService.activeNode?.id == node.id {
                     Image(systemName: "checkmark")
                         .foregroundStyle(accent)
                 }

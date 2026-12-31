@@ -459,7 +459,7 @@ struct NodeListView: View {
                 }
                 Spacer()
                 latencyBadge(effectiveLatencyMs(for: node, tagMap: tagMap))
-                if !subscriptionService.settings.autoSelectFastest && subscriptionService.activeNodeID == node.id {
+                if !subscriptionService.settings.autoSelectFastest && subscriptionService.activeNode?.id == node.id {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(accent)
                 }
@@ -485,7 +485,7 @@ struct NodeListView: View {
         }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
-                subscriptionService.deleteNode(node.id, from: subscriptionID)
+                deleteNode(node)
             } label: {
                 Label("Delete", systemImage: "trash")
             }
@@ -555,9 +555,29 @@ struct NodeListView: View {
                 Label("Duplicate", systemImage: "plus.square.on.square")
             }
             Button(role: .destructive) {
-                subscriptionService.deleteNode(node.id, from: subscriptionID)
+                deleteNode(node)
             } label: {
                 Label("Delete", systemImage: "trash")
+            }
+        }
+    }
+
+    private func deleteNode(_ node: VPNNode) {
+        let isRunningOnDeleted = (vpnManager.isConnected || vpnManager.isTransitioning)
+            && (node.id == subscriptionService.activeNodeID || node.id == vpnManager.loadedActiveNodeID)
+        let wasInActiveConfig = subscriptionService.activeNodesForConfig.contains(where: { $0.id == node.id })
+        vpnManager.clearQuarantine(for: [node.id])
+        let affectedActive = subscriptionService.deleteNode(node.id, from: subscriptionID)
+        if isRunningOnDeleted || (subscriptionService.allNodes.isEmpty && (vpnManager.isConnected || vpnManager.isTransitioning)) {
+            vpnManager.disconnect()
+        } else if vpnManager.isConnected && (affectedActive || wasInActiveConfig) {
+            Task {
+                await vpnManager.hotReload(
+                    nodes: subscriptionService.activeNodesForConfig,
+                    activeNodeID: subscriptionService.activeNodeID,
+                    activeSubscription: subscriptionService.activeSubscription,
+                    settings: subscriptionService.settings
+                )
             }
         }
     }

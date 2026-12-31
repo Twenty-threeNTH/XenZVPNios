@@ -13,6 +13,7 @@ private enum OnboardingSheet: String, Identifiable {
 
 struct OnboardingView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
@@ -78,6 +79,11 @@ struct OnboardingView: View {
             .navigationBarTitleDisplayMode(.inline)
             .onDisappear {
                 isImportFieldFocused = false
+            }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase != .active {
+                    isImportFieldFocused = false
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -234,11 +240,13 @@ struct OnboardingView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                TextField("https://…, vless://, happ://, warp://", text: $importLink)
+                TextField("https://…, vless://, happ://, warp://", text: $importLink, axis: .vertical)
+                    .lineLimit(1...4)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
                     .focused($isImportFieldFocused)
+                    .disabled(isWorkingStep1)
                     .submitLabel(.go)
                     .onSubmit {
                         importTypedLink()
@@ -265,10 +273,10 @@ struct OnboardingView: View {
                         .padding(.vertical, 11)
                         .background(accent, in: RoundedRectangle(cornerRadius: 12))
                     }
-                    .disabled(isWorkingStep1 || importLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isWorkingStep1 || UniversalLinkResolver.sanitizeInput(importLink).isEmpty)
 
-                    PasteButton(payloadType: String.self) { strings in
-                        let text = strings.joined(separator: "\n")
+                    PasteButton(payloadType: PasteableClipboardText.self) { items in
+                        let text = items.map(\.text).joined(separator: "\n")
                         Task { @MainActor in
                             importPastedText(text)
                         }
@@ -613,52 +621,63 @@ struct OnboardingView: View {
     // MARK: - Actions
 
     private func completeOnboarding() {
+        isImportFieldFocused = false
         subscriptionService.updateSettings { $0.hasCompletedOnboarding = true }
         dismiss()
     }
 
     private func importTypedLink() {
-        let trimmed = importLink.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isWorkingStep1 else { return }
         isImportFieldFocused = false
-        performOnboardingImport(trimmed, source: .manualURL, allowInsecureHTTP: false)
+        let sanitized = UniversalLinkResolver.sanitizeInput(importLink)
+        guard !sanitized.isEmpty, !isWorkingStep1 else { return }
+        performOnboardingImport(sanitized, source: .manualURL, allowInsecureHTTP: false)
     }
 
     private func importPastedText(_ raw: String) {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
+        isImportFieldFocused = false
+        let sanitized = UniversalLinkResolver.sanitizeInput(raw)
+        guard !sanitized.isEmpty else {
             step1Error = String(localized: "Clipboard is empty.")
             return
         }
-        isImportFieldFocused = false
-        performOnboardingImport(text, source: .clipboard, allowInsecureHTTP: false)
+        importLink = sanitized
+        performOnboardingImport(sanitized, source: .clipboard, allowInsecureHTTP: false)
     }
 
     private func importScannedCode(_ code: String) {
         isImportFieldFocused = false
-        performOnboardingImport(code, source: .qrCode, allowInsecureHTTP: false)
+        let sanitized = UniversalLinkResolver.sanitizeInput(code)
+        guard !sanitized.isEmpty else { return }
+        performOnboardingImport(sanitized, source: .qrCode, allowInsecureHTTP: false)
     }
 
     private func performOnboardingImport(_ raw: String, source: ImportSource, allowInsecureHTTP: Bool) {
+        let sanitized = UniversalLinkResolver.sanitizeInput(raw)
+        guard !sanitized.isEmpty else {
+            step1Error = String(localized: "Clipboard is empty.")
+            return
+        }
+        isImportFieldFocused = false
         isWorkingStep1 = true
         step1Error = nil
         Task {
             defer { isWorkingStep1 = false }
             do {
                 try await subscriptionService.importUniversalInput(
-                    raw,
+                    sanitized,
                     customName: nil,
                     source: source,
                     allowInsecureHTTP: allowInsecureHTTP
                 )
-                if source == .manualURL {
+                if source == .manualURL || source == .clipboard {
                     importLink = ""
                 }
+                isImportFieldFocused = false
                 withAnimation { currentStep = 1 }
             } catch let secErr as SubscriptionSecurityError {
                 switch secErr {
                 case .insecureCleartextHTTP(let detectedURL):
-                    pendingInsecureImport = (raw: raw, source: source, url: detectedURL)
+                    pendingInsecureImport = (raw: sanitized, source: source, url: detectedURL)
                 }
             } catch {
                 step1Error = error.localizedDescription

@@ -125,9 +125,6 @@ struct XenZVPNApp: App {
                     return await manager.resyncIPCSecretFromProfile()
                 }
                 authManager.lockIfNeeded(appLockEnabled: subscriptionService.settings.appLockEnabled)
-                if !authManager.isLocked {
-                    await consumePendingShareImportIfPresent()
-                }
                 if subscriptionService.settings.usageAlertsEnabled {
                     _ = await SubscriptionAlertService.shared.requestPermissionIfNeeded()
                 }
@@ -208,25 +205,9 @@ struct XenZVPNApp: App {
     @MainActor
     private func drainDeferredImportsAndLinks() async {
         guard !authManager.isLocked else { return }
-        await consumePendingShareImportIfPresent()
         if let deferred = pendingDeepLinkURL {
             pendingDeepLinkURL = nil
             await handleIncomingURL(deferred)
-        }
-    }
-
-    @MainActor
-    private func consumePendingShareImportIfPresent() async {
-        guard !authManager.isLocked else { return }
-        guard let pending = SharedContainerStore.shared.consumePendingShareImport() else {
-            return
-        }
-        let text = pending.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        do {
-            try await subscriptionService.importUniversalInput(text, source: .shareExtension)
-        } catch {
-            subscriptionService.showToast(error.localizedDescription)
         }
     }
 
@@ -241,7 +222,7 @@ struct XenZVPNApp: App {
             let action = (url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))).lowercased()
             switch action {
             case "import-pending":
-                await consumePendingShareImportIfPresent()
+                subscriptionService.pendingShareImportTrigger += 1
                 return
             case "toggle":
                 if !vpnManager.hasInstalledProfile {
@@ -338,8 +319,15 @@ struct XenZVPNApp: App {
             return
         }
 
+        let sanitized = UniversalLinkResolver.sanitizeInput(url.absoluteString)
+        guard !sanitized.isEmpty else { return }
         do {
-            try await subscriptionService.importUniversalInput(url.absoluteString, source: .deepLink)
+            try await subscriptionService.importUniversalInput(sanitized, source: .deepLink)
+        } catch let secErr as SubscriptionSecurityError {
+            switch secErr {
+            case .insecureCleartextHTTP(let detectedURL):
+                subscriptionService.pendingInsecureImport = (raw: sanitized, url: detectedURL, source: .deepLink)
+            }
         } catch {
             subscriptionService.showToast(error.localizedDescription)
         }

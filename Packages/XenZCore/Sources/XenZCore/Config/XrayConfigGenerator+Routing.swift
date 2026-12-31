@@ -12,7 +12,8 @@ extension XrayConfigGenerator {
         speedtestDomains: [String],
         geoAssets: GeoAssetAvailability,
         networkHasIPv4: Bool = true,
-        warpNodeTag: String? = nil
+        warpNodeTag: String? = nil,
+        balancerFallbackTag: String? = nil
     ) -> [String: Any] {
         func applyProxyTarget(to rule: inout [String: Any]) {
             if useBalancer {
@@ -372,7 +373,7 @@ extension XrayConfigGenerator {
                     "strategy": [
                         "type": "leastPing",
                     ],
-                    "fallbackTag": activeNodeTag,
+                    "fallbackTag": balancerFallbackTag ?? activeNodeTag,
                 ] as [String: Any],
             ]
         }

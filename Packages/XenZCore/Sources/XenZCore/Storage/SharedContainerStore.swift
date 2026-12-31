@@ -57,6 +57,16 @@ public struct PendingShareImport: Codable, Equatable, Sendable {
     }
 }
 
+public struct NodeQuarantineEntry: Codable, Sendable, Equatable {
+    public var consecutiveFailures: Int
+    public var quarantinedUntil: Date?
+
+    public init(consecutiveFailures: Int = 0, quarantinedUntil: Date? = nil) {
+        self.consecutiveFailures = consecutiveFailures
+        self.quarantinedUntil = quarantinedUntil
+    }
+}
+
 private struct AtRestEncryptedEnvelope: Codable, Sendable {
     let xenz_enc_v1: String
 }
@@ -65,6 +75,8 @@ public final class SharedContainerStore: Sendable {
     public static let defaultBaseBundleIdentifier = "com.xenzvpn.ios"
     public static let defaultAppGroupIdentifier = "group.com.xenzvpn.ios"
     public static let loopbackCommandPort: Int32 = 18976
+    public static let quarantineFailureThreshold = 3
+    public static let quarantineDurationSeconds: TimeInterval = 1800
 
     public static let shared = SharedContainerStore()
 
@@ -280,6 +292,10 @@ public final class SharedContainerStore: Sendable {
 
     public var trafficHistoryURL: URL {
         baseDirectory.appendingPathComponent("traffic_history.json")
+    }
+
+    public var quarantineMapURL: URL {
+        baseDirectory.appendingPathComponent("quarantine_map.json")
     }
 
     private var atRestKeyURL: URL {
@@ -930,17 +946,159 @@ public final class SharedContainerStore: Sendable {
     // MARK: - Share Extension Handoff
 
     public func savePendingShareImport(_ text: String) throws {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        let sanitized = UniversalLinkResolver.sanitizeInput(text)
+        guard !sanitized.isEmpty else {
             throw NSError(domain: "SharedContainerStore", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "Share import payload is empty.",
             ])
         }
         try lock.withLock {
             try ensureDirectoryLocked(baseDirectory)
-            let payload = PendingShareImport(text: trimmed, createdAt: Date())
+            let payload = PendingShareImport(text: sanitized, createdAt: Date())
             let data = try Self.makeEncoder().encode(payload)
             try coordinatedWrite(data, to: pendingShareImportURL)
+        }
+    }
+
+    // MARK: - Dead-Node Quarantine Store (`quarantine_map.json`)
+
+    public func activeQuarantinedNodeIDs(now: Date = Date()) -> Set<UUID> {
+        lock.withLock {
+            let map = loadQuarantineMapLocked(now: now, pruneExpired: true)
+            var active = Set<UUID>()
+            for (id, entry) in map {
+                if let until = entry.quarantinedUntil, now < until {
+                    active.insert(id)
+                }
+            }
+            return active
+        }
+    }
+
+    public func isNodeQuarantined(_ nodeID: UUID, now: Date = Date()) -> Bool {
+        lock.withLock {
+            let map = loadQuarantineMapLocked(now: now, pruneExpired: true)
+            guard let entry = map[nodeID], let until = entry.quarantinedUntil else {
+                return false
+            }
+            return now < until
+        }
+    }
+
+    public func quarantineNode(_ nodeID: UUID, now: Date = Date()) {
+        lock.withLock {
+            var map = loadQuarantineMapLocked(now: now, pruneExpired: true)
+            var entry = map[nodeID] ?? NodeQuarantineEntry()
+            entry.consecutiveFailures = max(entry.consecutiveFailures, Self.quarantineFailureThreshold)
+            entry.quarantinedUntil = now.addingTimeInterval(Self.quarantineDurationSeconds)
+            map[nodeID] = entry
+            saveQuarantineMapLocked(map)
+        }
+    }
+
+    @discardableResult
+    public func recordNodeFailure(_ nodeID: UUID, now: Date = Date()) -> Bool {
+        lock.withLock {
+            var map = loadQuarantineMapLocked(now: now, pruneExpired: true)
+            var entry = map[nodeID] ?? NodeQuarantineEntry()
+            entry.consecutiveFailures += 1
+            let quarantined: Bool
+            if entry.consecutiveFailures >= Self.quarantineFailureThreshold {
+                entry.quarantinedUntil = now.addingTimeInterval(Self.quarantineDurationSeconds)
+                quarantined = true
+            } else {
+                quarantined = false
+            }
+            map[nodeID] = entry
+            saveQuarantineMapLocked(map)
+            return quarantined
+        }
+    }
+
+    public func recordNodeSuccess(_ nodeID: UUID) {
+        lock.withLock {
+            var map = loadQuarantineMapLocked(now: Date(), pruneExpired: true)
+            if map.removeValue(forKey: nodeID) != nil {
+                saveQuarantineMapLocked(map)
+            }
+        }
+    }
+
+    public func clearQuarantine(for nodeID: UUID? = nil) {
+        lock.withLock {
+            if let nodeID {
+                var map = loadQuarantineMapLocked(now: Date(), pruneExpired: false)
+                if map.removeValue(forKey: nodeID) != nil {
+                    saveQuarantineMapLocked(map)
+                }
+            } else {
+                coordinatedRemove(at: quarantineMapURL)
+            }
+        }
+    }
+
+    public func clearQuarantine(for nodeIDs: Set<UUID>) {
+        guard !nodeIDs.isEmpty else { return }
+        lock.withLock {
+            var map = loadQuarantineMapLocked(now: Date(), pruneExpired: false)
+            var changed = false
+            for id in nodeIDs {
+                if map.removeValue(forKey: id) != nil {
+                    changed = true
+                }
+            }
+            if changed {
+                saveQuarantineMapLocked(map)
+            }
+        }
+    }
+
+    private func loadQuarantineMapLocked(now: Date, pruneExpired: Bool) -> [UUID: NodeQuarantineEntry] {
+        guard let data = coordinatedRead(from: quarantineMapURL),
+              let decoded = try? JSONDecoder().decode([String: NodeQuarantineEntry].self, from: data)
+        else {
+            return [:]
+        }
+        var loaded: [UUID: NodeQuarantineEntry] = [:]
+        var didPrune = false
+        for (rawID, entry) in decoded {
+            guard let id = UUID(uuidString: rawID) else {
+                didPrune = true
+                continue
+            }
+            if let until = entry.quarantinedUntil {
+                if now >= until {
+                    didPrune = true
+                    continue
+                }
+                loaded[id] = entry
+            } else if entry.consecutiveFailures > 0 {
+                loaded[id] = entry
+            } else {
+                didPrune = true
+            }
+        }
+        if didPrune && pruneExpired {
+            saveQuarantineMapLocked(loaded)
+        }
+        return loaded
+    }
+
+    private func saveQuarantineMapLocked(_ map: [UUID: NodeQuarantineEntry]) {
+        var encodedMap: [String: NodeQuarantineEntry] = [:]
+        encodedMap.reserveCapacity(map.count)
+        for (id, entry) in map where entry.quarantinedUntil != nil || entry.consecutiveFailures > 0 {
+            encodedMap[id.uuidString] = entry
+        }
+        if encodedMap.isEmpty {
+            coordinatedRemove(at: quarantineMapURL)
+            return
+        }
+        try? ensureDirectoryLocked(baseDirectory)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(encodedMap) {
+            try? coordinatedWrite(data, to: quarantineMapURL)
         }
     }
 

@@ -70,6 +70,7 @@ public enum VPNIntentController {
     }
 
     private static func buildFreshConfig(from state: PersistedAppState, store: SharedContainerStore) throws -> String {
+        let allNodes = state.subscriptions.flatMap(\.nodes)
         let activeSub = state.activeSubscriptionID.flatMap { id in
             state.subscriptions.first(where: { $0.id == id })
         } ?? state.subscriptions.first
@@ -82,6 +83,9 @@ public enum VPNIntentController {
                 networkHasIPv4: networkHasIPv4
             )
         }
+        guard !allNodes.isEmpty else {
+            throw XrayConfigGenerator.GeneratorError.noNodes
+        }
         let nodes = state.activeNodesForConfig
         if !nodes.isEmpty {
             return try XrayConfigGenerator.generate(
@@ -89,11 +93,9 @@ public enum VPNIntentController {
                 activeNodeID: state.activeNodeID,
                 settings: state.settings,
                 geoAssets: store.geoAssetAvailability,
-                networkHasIPv4: networkHasIPv4
+                networkHasIPv4: networkHasIPv4,
+                quarantinedNodeIDs: store.activeQuarantinedNodeIDs()
             )
-        }
-        if let saved = store.loadActiveConfig(), !saved.isEmpty {
-            return saved
         }
         throw XrayConfigGenerator.GeneratorError.noNodes
     }
@@ -581,24 +583,47 @@ public enum VPNIntentController {
 
     private static func persistStatus(isConnected: Bool, statusText: String) {
         let store = SharedContainerStore.shared
-        let existing = store.loadWidgetStatus()
         let state = store.loadAppState()
-        let activeNode = state.activeNodeID.flatMap { id in
-            state.subscriptions.flatMap(\.nodes).first(where: { $0.id == id })
+        let allNodes = state.subscriptions.flatMap(\.nodes)
+        let serverName: String
+        let protocolTag: String
+        let quotaSummary: String?
+
+        if allNodes.isEmpty {
+            serverName = "No Server Selected"
+            protocolTag = ""
+            quotaSummary = nil
+        } else {
+            let activeNode = state.activeNodeID.flatMap { id in
+                allNodes.first(where: { $0.id == id })
+            } ?? allNodes.first
+            let owningSub = activeNode.flatMap { node in
+                state.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == node.id }) })
+            } ?? state.activeSubscriptionID.flatMap { id in
+                state.subscriptions.first(where: { $0.id == id })
+            } ?? state.subscriptions.first
+            quotaSummary = owningSub?.userInfo.map { info in
+                if info.total > 0 {
+                    return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
+                }
+                return SubscriptionUserInfo.formatBytes(info.usedBytes)
+            }
+            if state.settings.autoSelectFastest {
+                serverName = "Auto (Fastest)"
+                protocolTag = "AUTO"
+            } else {
+                serverName = activeNode?.displayName ?? "No Server Selected"
+                protocolTag = activeNode?.protocol.shortTag ?? ""
+            }
         }
-        let serverName = state.settings.autoSelectFastest
-            ? "Auto (Fastest)"
-            : (activeNode?.displayName ?? existing?.activeServerName ?? "XenZVPN")
-        let protocolTag = state.settings.autoSelectFastest
-            ? "AUTO"
-            : (activeNode?.protocol.shortTag ?? existing?.activeProtocol ?? "")
+
         store.saveWidgetStatus(WidgetVPNStatus(
             isConnected: isConnected,
             statusText: statusText,
             activeServerName: serverName,
             activeProtocol: protocolTag,
             routingMode: state.settings.routingMode,
-            quotaSummary: existing?.quotaSummary,
+            quotaSummary: quotaSummary,
             updatedAt: Date(),
             appearanceMode: state.settings.appearanceMode,
             accentTheme: state.settings.accentTheme

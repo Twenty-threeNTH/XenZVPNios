@@ -134,6 +134,9 @@ type outboundRawSpec struct {
 		HTTPUpgradeSettings *struct {
 			Host string `json:"host"`
 		} `json:"httpupgradeSettings"`
+		GRPCSettings *struct {
+			Authority string `json:"authority"`
+		} `json:"grpcSettings"`
 		TLSSettings *struct {
 			ServerName string `json:"serverName"`
 		} `json:"tlsSettings"`
@@ -195,6 +198,11 @@ func extractProxyHost(ob outboundRawSpec) string {
 		}
 		if ss.RealitySettings != nil {
 			if h := normalizeHostKey(ss.RealitySettings.ServerName); h != "" {
+				return h
+			}
+		}
+		if ss.GRPCSettings != nil {
+			if h := normalizeHostKey(ss.GRPCSettings.Authority); h != "" {
 				return h
 			}
 		}
