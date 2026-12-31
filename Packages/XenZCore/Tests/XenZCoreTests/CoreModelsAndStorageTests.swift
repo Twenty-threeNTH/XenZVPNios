@@ -670,7 +670,7 @@ final class CoreModelsAndStorageTests: XCTestCase {
         XCTAssertEqual(v6Hosts["freedns.controld.com"], ["2606:1a40::", "2606:1a40:1::"])
         let v6Outbounds = try XCTUnwrap(v6Root["outbounds"] as? [[String: Any]])
         let v6WG = try XCTUnwrap(v6Outbounds.first(where: { $0["tag"] as? String == "WG-V6" }))
-        XCTAssertEqual(((v6WG["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])?["domainStrategy"] as? String, "UseIP")
+        XCTAssertEqual(((v6WG["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])?["domainStrategy"] as? String, "ForceIPv4v6")
         XCTAssertEqual((v6WG["settings"] as? [String: Any])?["remoteDNS"] as? [String], ["2606:4700:4700::1111", "2001:4860:4860::8888"])
         let v6Rules = try XCTUnwrap((v6Root["routing"] as? [String: Any])?["rules"] as? [[String: Any]])
         XCTAssertNil(v6Rules.first(where: { $0["ruleTag"] as? String == "block-ipv6-leak" }))
@@ -693,7 +693,7 @@ final class CoreModelsAndStorageTests: XCTestCase {
         let v6TestDNSServers = try XCTUnwrap(v6TestDNS["servers"] as? [[String: Any]])
         XCTAssertEqual(v6TestDNSServers.first?["address"] as? String, XrayConfigGenerator.defaultDirectIPv6UDPAddress)
         let v6TestOutbounds = try XCTUnwrap(v6TestRoot["outbounds"] as? [[String: Any]])
-        XCTAssertEqual(((v6TestOutbounds[0]["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])?["domainStrategy"] as? String, "UseIP")
+        XCTAssertEqual(((v6TestOutbounds[0]["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])?["domainStrategy"] as? String, "ForceIPv4v6")
         XCTAssertEqual(((v6TestOutbounds[1]["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])?["domainStrategy"] as? String, "UseIP")
 
         // normalizeRawXrayConfig comprehensive regressions (both dual-stack and IPv6-only)
