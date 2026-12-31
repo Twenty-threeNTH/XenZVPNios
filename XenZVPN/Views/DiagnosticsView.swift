@@ -208,7 +208,7 @@ struct DiagnosticsView: View {
             Button {
                 activeSheet = .networkTools
             } label: {
-                Label("Network Quality, Unlock & MTU Tools", systemImage: "gauge.with.dots.needle.67percent")
+                Label("Network Quality, Unlock & MTU Tools", systemImage: qualityGaugeSymbolName)
                     .foregroundStyle(XenZTheme.emerald)
             }
         }
@@ -706,6 +706,13 @@ struct DiagnosticsView: View {
         )
     }
 
+    private var qualityGaugeSymbolName: String {
+        if #available(iOS 17.0, *) {
+            return "gauge.with.dots.needle.67percent"
+        }
+        return "gauge.medium"
+    }
+
     private func buildDiagnosticReport() -> String {
         let mtuText = subscriptionService.settings.tunMTU == 0
             ? "Auto (1400/1380/1280)"
@@ -713,6 +720,8 @@ struct DiagnosticsView: View {
         let memText = commandClient.memoryBytes > 0
             ? String(format: "%.1f MB / 50 MB", Double(commandClient.memoryBytes) / (1024.0 * 1024.0))
             : "Idle"
+        let lastMemoryExceptionText = metricKitService.lastMemoryExceptionDate
+            .map { " | Last Memory Exception: \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""
         let lines: [String] = [
             "XenZVPN Diagnostic Report",
             "App: \(appVersion) (\(buildNumber))",
@@ -729,6 +738,7 @@ struct DiagnosticsView: View {
             "Display: \(hardware.displaySummary) | Secure Enclave: \(hardware.biometryLabel)",
             "Thermal: \(hardware.thermalLabel) | Low Power Mode: \(hardware.isLowPowerMode)",
             "Network Path: \(networkHardwareText)",
+            "MetricKit: \(metricKitService.isSubscribed ? "Subscribed" : "Inactive") | Payloads: \(metricKitService.pastDiagnosticCount) | Memory Exceptions: \(metricKitService.memoryExceptionCount)\(lastMemoryExceptionText)",
             "Core: Xray-core \(LibXrayVersion()) | Go: \(LibXrayGoVersion()) | Goroutines: \(commandClient.goroutines)",
             "Stack: xray-lightweight | MTU: \(mtuText) | Direct DNS: \(subscriptionService.settings.directDNS)",
             "Tunnel Memory: \(memText)",

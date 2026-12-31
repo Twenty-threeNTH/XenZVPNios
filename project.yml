@@ -83,6 +83,7 @@ targets:
       - sdk: BackgroundTasks.framework
       - sdk: MapKit.framework
       - sdk: Charts.framework
+      - sdk: MetricKit.framework
       - sdk: libresolv.tbd
 
   XenZVPNTunnel:

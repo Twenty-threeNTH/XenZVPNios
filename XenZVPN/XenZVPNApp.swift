@@ -244,6 +244,9 @@ struct XenZVPNApp: App {
                 await consumePendingShareImportIfPresent()
                 return
             case "toggle":
+                if !vpnManager.hasInstalledProfile {
+                    await vpnManager.loadManager()
+                }
                 if vpnManager.isConnected || vpnManager.isTransitioning {
                     vpnManager.disconnect()
                 } else if !vpnManager.hasInstalledProfile && !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
@@ -259,6 +262,9 @@ struct XenZVPNApp: App {
                 }
                 return
             case "connect":
+                if !vpnManager.hasInstalledProfile {
+                    await vpnManager.loadManager()
+                }
                 if !vpnManager.hasInstalledProfile && !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
                     vpnManager.shouldPresentPrivacyConsent = true
                     subscriptionService.showToast("Review and accept the VPN privacy notice to connect.")
@@ -275,6 +281,9 @@ struct XenZVPNApp: App {
                 vpnManager.disconnect()
                 return
             case "restart":
+                if !vpnManager.hasInstalledProfile {
+                    await vpnManager.loadManager()
+                }
                 if !vpnManager.hasInstalledProfile && !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
                     vpnManager.shouldPresentPrivacyConsent = true
                     subscriptionService.showToast("Review and accept the VPN privacy notice to connect.")

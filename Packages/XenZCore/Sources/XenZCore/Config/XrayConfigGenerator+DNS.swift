@@ -271,7 +271,8 @@ extension XrayConfigGenerator {
                 domain,
                 settings: settings,
                 bypassDomains: bypassDomains,
-                enabledCustomRules: enabledCustomRules
+                enabledCustomRules: enabledCustomRules,
+                geoAssets: geoAssets
             ) {
                 directAllowlistDomains.append(domain)
             } else {
@@ -289,7 +290,7 @@ extension XrayConfigGenerator {
         }
         if !directAllowlistDomains.isEmpty {
             servers.append([
-                "address": defaultDirectDoHAddress,
+                "address": networkHasIPv4 ? defaultDirectDoHAddress : defaultDirectIPv6UDPAddress,
                 "tag": "dns-allowlist-direct",
                 "domains": directAllowlistDomains.map { "domain:\($0)" },
                 "skipFallback": true,
@@ -304,7 +305,7 @@ extension XrayConfigGenerator {
         if let directHost = directDNS.host {
             bootstrapDomains.append("full:\(directHost)")
         }
-        if !directAllowlistDomains.isEmpty {
+        if !proxyAllowlistDomains.isEmpty || (!directAllowlistDomains.isEmpty && networkHasIPv4) {
             bootstrapDomains.append("full:\(defaultDirectDoHHost)")
         }
         if useGoogleForSpeedtest {

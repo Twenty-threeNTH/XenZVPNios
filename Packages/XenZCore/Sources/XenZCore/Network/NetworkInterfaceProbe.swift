@@ -27,47 +27,73 @@ public enum NetworkInterfaceProbe {
             let interface = current.pointee
             cursor = interface.ifa_next
 
-            let flags = interface.ifa_flags
-            guard (flags & UInt32(IFF_UP)) != 0,
-                  (flags & UInt32(IFF_LOOPBACK)) == 0,
-                  let namePtr = interface.ifa_name,
-                  let addr = interface.ifa_addr
+            guard let namePtr = interface.ifa_name,
+                  let addr = interface.ifa_addr,
+                  Int32(addr.pointee.sa_family) == AF_INET
             else {
                 continue
             }
 
-            let name = String(cString: namePtr).lowercased()
-            if name.hasPrefix("utun")
-                || name.hasPrefix("lo")
-                || name.hasPrefix("awdl")
-                || name.hasPrefix("llw")
-            {
+            #if canImport(Darwin)
+            guard Int(addr.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size else {
                 continue
             }
+            #endif
 
-            guard Int32(addr.pointee.sa_family) == AF_INET else {
-                continue
+            let sin = UnsafeRawPointer(addr).loadUnaligned(as: sockaddr_in.self)
+            let hostOrderIP = UInt32(bigEndian: sin.sin_addr.s_addr)
+            if isRoutableIPv4Candidate(
+                interfaceName: String(cString: namePtr),
+                flags: UInt32(interface.ifa_flags),
+                ipv4HostOrder: hostOrderIP
+            ) {
+                return true
             }
-
-            let hostOrderIP = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sinPtr in
-                UInt32(bigEndian: sinPtr.pointee.sin_addr.s_addr)
-            }
-
-            // Ignore unspecified (0.0.0.0), loopback (127.0.0.0/8),
-            // link-local (169.254.0.0/16), and tunnel subnet (172.19.0.0/30).
-            if hostOrderIP == 0
-                || (hostOrderIP & 0xFF00_0000) == 0x7F00_0000
-                || (hostOrderIP & 0xFFFF_0000) == 0xA9FE_0000
-                || (hostOrderIP & 0xFFFF_FFFC) == 0xAC13_0000
-            {
-                continue
-            }
-
-            return true
         }
         return false
         #else
         return true
         #endif
+    }
+
+    internal static func isRoutableIPv4Candidate(
+        interfaceName: String,
+        flags: UInt32,
+        ipv4HostOrder: UInt32
+    ) -> Bool {
+        #if canImport(Darwin) || canImport(Glibc)
+        let requiredFlags = UInt32(IFF_UP) | UInt32(IFF_RUNNING)
+        guard (flags & requiredFlags) == requiredFlags,
+              (flags & UInt32(IFF_LOOPBACK)) == 0
+        else {
+            return false
+        }
+        #endif
+
+        let name = interfaceName.lowercased()
+        if name.hasPrefix("utun")
+            || name.hasPrefix("lo")
+            || name.hasPrefix("awdl")
+            || name.hasPrefix("llw")
+            || name.hasPrefix("ipsec")
+            || name.hasPrefix("bridge")
+            || name.hasPrefix("ap")
+            || name.hasPrefix("anpi")
+            || name.hasPrefix("ppp")
+        {
+            return false
+        }
+
+        // Ignore unspecified (0.0.0.0), loopback (127.0.0.0/8),
+        // link-local (169.254.0.0/16), and tunnel subnet (172.19.0.0/30).
+        if ipv4HostOrder == 0
+            || (ipv4HostOrder & 0xFF00_0000) == 0x7F00_0000
+            || (ipv4HostOrder & 0xFFFF_0000) == 0xA9FE_0000
+            || (ipv4HostOrder & 0xFFFF_FFFC) == 0xAC13_0000
+        {
+            return false
+        }
+
+        return true
     }
 }

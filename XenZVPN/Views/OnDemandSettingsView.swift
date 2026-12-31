@@ -34,7 +34,9 @@ struct OnDemandSettingsView: View {
                             return
                         }
                         subscriptionService.updateSettings { $0.killSwitchEnabled = value }
-                        applyOnDemand()
+                        if value || vpnManager.hasInstalledProfile {
+                            applyOnDemand()
+                        }
                     }
                 ))
                 VStack(alignment: .leading, spacing: 6) {
@@ -61,7 +63,9 @@ struct OnDemandSettingsView: View {
                             return
                         }
                         subscriptionService.updateSettings { $0.onDemandEnabled = value }
-                        applyOnDemand()
+                        if value || vpnManager.hasInstalledProfile {
+                            applyOnDemand()
+                        }
                     }
                 ))
 
@@ -70,7 +74,9 @@ struct OnDemandSettingsView: View {
                         get: { subscriptionService.settings.onDemandPolicy },
                         set: { value in
                             subscriptionService.updateSettings { $0.onDemandPolicy = value }
-                            applyOnDemand()
+                            if vpnManager.hasInstalledProfile {
+                                applyOnDemand()
+                            }
                         }
                     )) {
                         ForEach(OnDemandPolicy.allCases) { policy in
@@ -86,7 +92,9 @@ struct OnDemandSettingsView: View {
                         get: { subscriptionService.settings.captivePortalBypassEnabled },
                         set: { value in
                             subscriptionService.updateSettings { $0.captivePortalBypassEnabled = value }
-                            applyOnDemand()
+                            if value || vpnManager.hasInstalledProfile {
+                                applyOnDemand()
+                            }
                         }
                     ))
                 }
@@ -197,14 +205,18 @@ struct OnDemandSettingsView: View {
         guard !trimmed.isEmpty else { return }
         if !subscriptionService.settings.trustedWiFiSSIDs.contains(trimmed) {
             subscriptionService.updateSettings { $0.trustedWiFiSSIDs.append(trimmed) }
-            applyOnDemand()
+            if vpnManager.hasInstalledProfile {
+                applyOnDemand()
+            }
         }
         newSSID = ""
     }
 
     private func removeSSID(_ ssid: String) {
         subscriptionService.updateSettings { $0.trustedWiFiSSIDs.removeAll { $0 == ssid } }
-        applyOnDemand()
+        if vpnManager.hasInstalledProfile {
+            applyOnDemand()
+        }
     }
 
     private func addCurrentWiFi() {

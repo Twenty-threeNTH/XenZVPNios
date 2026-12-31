@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import XenZCore
 
 struct NodeEditorSheet: View {
@@ -82,7 +83,6 @@ struct NodeEditorSheet: View {
     @State private var didPopulate = false
     @State private var initialSnapshot = ""
     @State private var showDiscardConfirm = false
-    @FocusState private var focusedField: Bool
 
     @State private var errorMessage: String?
 
@@ -206,7 +206,6 @@ struct NodeEditorSheet: View {
 
                 Section("Server") {
                     TextField("Name (e.g. Singapore 01)", text: $name)
-                        .focused($focusedField)
                     Picker("Protocol", selection: $selectedProtocol) {
                         ForEach(VPNProtocol.allCases) { proto in
                             let legacy = proto == .tuic || proto == .anytls || proto == .shadowtls || proto == .ssh
@@ -216,10 +215,8 @@ struct NodeEditorSheet: View {
                     TextField("Server Host / IP", text: $server)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($focusedField)
                     TextField("Port", text: $portText)
                         .keyboardType(.numberPad)
-                        .focused($focusedField)
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -228,26 +225,20 @@ struct NodeEditorSheet: View {
                         TextField("Private Key", text: $wgPrivateKey)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .focused($focusedField)
                         TextField("Peer Public Key", text: $wgPublicKey)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .focused($focusedField)
                         TextField("Pre-Shared Key (optional)", text: $wgPSK)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .focused($focusedField)
                         TextField("Local Address (10.0.0.2/32)", text: $wgAddress)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .focused($focusedField)
                         TextField("MTU (1280)", text: $wgMTU)
                             .keyboardType(.numberPad)
-                            .focused($focusedField)
                         TextField("Reserved (optional, e.g. 1,2,3 or Base64)", text: $wgReserved)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .focused($focusedField)
                     }
                     .listRowBackground(XenZTheme.card)
                 } else {
@@ -288,10 +279,13 @@ struct NodeEditorSheet: View {
                     initialSnapshot = currentFormSnapshot
                 }
             }
+            .onDisappear {
+                dismissKeyboard()
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        focusedField = false
+                        dismissKeyboard()
                         if isDirty {
                             showDiscardConfirm = true
                         } else {
@@ -301,7 +295,7 @@ struct NodeEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        focusedField = false
+                        dismissKeyboard()
                         saveNode()
                     }
                 }
@@ -317,6 +311,10 @@ struct NodeEditorSheet: View {
                 Button("Keep Editing", role: .cancel) {}
             }
         }
+    }
+
+    private func dismissKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
     private var isDirty: Bool {
@@ -346,24 +344,20 @@ struct NodeEditorSheet: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.subheadline.monospaced())
-                    .focused($focusedField)
             }
             if selectedProtocol == .socks || selectedProtocol == .http || selectedProtocol == .ssh {
                 TextField(selectedProtocol == .ssh ? "Username" : "Username (optional)", text: $username)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .focused($focusedField)
             }
             if selectedProtocol == .vless {
                 TextField("Flow (optional, e.g. xtls-rprx-vision)", text: $flow)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .focused($focusedField)
                 TextField("VLESS Encryption (optional, default none)", text: $vlessEncryption)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.caption.monospaced())
-                    .focused($focusedField)
                 Text("Leave VLESS Encryption blank for \"none\", or paste Xray PQ encryption string (e.g. mlkem768x25519plus.*).")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -376,7 +370,6 @@ struct NodeEditorSheet: View {
                 }
                 TextField("Alter ID (0)", text: $vmessAlterId)
                     .keyboardType(.numberPad)
-                    .focused($focusedField)
             }
             if selectedProtocol == .trojan || selectedProtocol == .shadowsocks ||
                 selectedProtocol == .hysteria2 || selectedProtocol == .tuic ||
@@ -391,32 +384,26 @@ struct NodeEditorSheet: View {
                 )
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .focused($focusedField)
             }
             if selectedProtocol == .ssh {
                 TextField("Private Key (optional, PEM)", text: $sshPrivateKey)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.caption.monospaced())
-                    .focused($focusedField)
             }
             if selectedProtocol == .shadowsocks {
                 TextField("Cipher Method (aes-256-gcm or 2022-blake3-*)", text: $method)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .focused($focusedField)
             }
             if selectedProtocol == .hysteria2 {
                 TextField("Salamander Obfs Password (optional)", text: $obfsPassword)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .focused($focusedField)
                 TextField("Upload Bandwidth Mbps (optional)", text: $upMbps)
                     .keyboardType(.numberPad)
-                    .focused($focusedField)
                 TextField("Download Bandwidth Mbps (optional)", text: $downMbps)
                     .keyboardType(.numberPad)
-                    .focused($focusedField)
             }
             if selectedProtocol == .tuic {
                 Picker("Congestion Control", selection: $congestionControl) {
@@ -432,20 +419,16 @@ struct NodeEditorSheet: View {
                 TextField("Heartbeat (optional, e.g. 10s)", text: $heartbeat)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .focused($focusedField)
             }
             if selectedProtocol == .anytls {
                 TextField("Idle Check Interval (optional, e.g. 30s)", text: $idleCheckInterval)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .focused($focusedField)
                 TextField("Idle Session Timeout (optional, e.g. 30s)", text: $idleTimeout)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .focused($focusedField)
                 TextField("Min Idle Sessions (optional)", text: $minIdleSession)
                     .keyboardType(.numberPad)
-                    .focused($focusedField)
             }
             if selectedProtocol == .shadowtls {
                 Picker("ShadowTLS Version", selection: $shadowTLSVersion) {
@@ -468,22 +451,18 @@ struct NodeEditorSheet: View {
                     TextField("SNI (defaults to server)", text: $sni)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($focusedField)
                     TextField("ALPN (comma-separated, e.g. h2,http/1.1)", text: $alpnText)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($focusedField)
                     Toggle("Use System Root CAs", isOn: $useSystemCA)
                     TextField("Pinned Cert SHA-256 (pcs, optional)", text: $pinnedPeerCertSha256)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.caption.monospaced())
-                        .focused($focusedField)
                     TextField("Verify Cert Name (vcn, optional)", text: $verifyPeerCertByName)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.caption.monospaced())
-                        .focused($focusedField)
                     if insecure {
                         Toggle("Legacy Allow Insecure (Removed in Xray v26)", isOn: $insecure)
                         if pinnedPeerCertSha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -499,29 +478,24 @@ struct NodeEditorSheet: View {
                         TextField("uTLS Fingerprint (chrome)", text: $fingerprint)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .focused($focusedField)
                     }
                     if supportsReality {
                         TextField("REALITY Public Key (pbk, optional)", text: $realityPublicKey)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .font(.caption.monospaced())
-                            .focused($focusedField)
                         TextField("REALITY Short ID (sid, optional)", text: $realityShortId)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .font(.caption.monospaced())
-                            .focused($focusedField)
                         TextField("REALITY SpiderX (spx, optional, e.g. /)", text: $realitySpiderX)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .font(.caption.monospaced())
-                            .focused($focusedField)
                         TextField("REALITY ML-DSA-65 Verify (pqv, optional)", text: $realityMldsa65Verify)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .font(.caption.monospaced())
-                            .focused($focusedField)
                     }
                 }
             } label: {
@@ -559,35 +533,28 @@ struct NodeEditorSheet: View {
                     TextField("Path (/)", text: $transportPath)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($focusedField)
                     TextField("Host Header (optional)", text: $transportHost)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($focusedField)
                     TextField("XHTTP Extra JSON (optional)", text: $xhttpExtra)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.caption.monospaced())
-                        .focused($focusedField)
                 } else if transportType == .ws || transportType == .http || transportType == .httpupgrade {
                     TextField("Path (/)", text: $transportPath)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($focusedField)
                     TextField("Host Header (optional)", text: $transportHost)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($focusedField)
                     if transportType == .ws {
                         TextField("Max Early Data bytes (optional, e.g. 2048)", text: $wsEarlyData)
                             .keyboardType(.numberPad)
-                            .focused($focusedField)
                     }
                 } else if transportType == .grpc {
                     TextField("gRPC Service Name", text: $grpcServiceName)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($focusedField)
                 } else if transportType == .kcp {
                     Picker("mKCP Header", selection: $kcpHeaderType) {
                         Text("None").tag("none")
@@ -601,7 +568,6 @@ struct NodeEditorSheet: View {
                     TextField("mKCP Seed (optional)", text: $kcpSeed)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($focusedField)
                 }
             } label: {
                 HStack {

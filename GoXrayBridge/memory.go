@@ -3,7 +3,6 @@ package xray
 import (
 	"context"
 	"os"
-	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
 	"sync"
@@ -158,7 +157,6 @@ func startMemoryScavenger(parent context.Context, memoryLimitMB int32) context.C
 					if lastNoProgressPhysical > 0 && physical <= lastNoProgressPhysical+scavengeMinProgress {
 						continue
 					}
-					runtime.GC()
 					debug.FreeOSMemory()
 				} else {
 					lastNoProgressPhysical = 0

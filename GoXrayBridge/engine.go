@@ -246,7 +246,7 @@ func computeStructuralSignature(configJSON string) (string, error) {
 		}
 		lk := strings.ToLower(k)
 		switch lk {
-		case "inbounds", "dns", "fakedns", "policy", "observatory", "burstobservatory", "log", "api", "stats":
+		case "inbounds", "dns", "fakedns", "policy", "observatory", "burstobservatory", "log", "api", "stats", "env", "metrics", "geodata", "version", "reverse":
 			structural[lk] = v
 		case "routing":
 			rm, ok := v.(map[string]any)
@@ -428,18 +428,99 @@ func (e *xrayEngine) reload(configJSON string, tunFD int32) error {
 }
 
 func (e *xrayEngine) canReloadInPlaceLocked(meta parsedConfigMeta, tunFD int32, newSig string) bool {
-	return e.instance != nil &&
-		e.instance.IsRunning() &&
-		e.instance.Router != nil &&
-		e.instance.Router.Enabled() &&
-		e.instance.Outbound != nil &&
-		tunFD == e.lastTunFD &&
-		e.lastStructuralSig != "" &&
-		newSig != "" &&
-		newSig == e.lastStructuralSig &&
-		!e.meta.hasUntaggedOutbound &&
-		!meta.hasUntaggedOutbound &&
-		meta.baseRouterConfig != nil
+	if e.instance == nil ||
+		!e.instance.IsRunning() ||
+		e.instance.Router == nil ||
+		!e.instance.Router.Enabled() ||
+		e.instance.Outbound == nil ||
+		tunFD != e.lastTunFD ||
+		e.lastStructuralSig == "" ||
+		newSig == "" ||
+		newSig != e.lastStructuralSig ||
+		e.meta.hasUntaggedOutbound ||
+		meta.hasUntaggedOutbound ||
+		meta.baseRouterConfig == nil {
+		return false
+	}
+	if def := e.instance.Outbound.GetDefaultHandler(); def != nil && def.Tag() != "" {
+		if _, keepsDefault := meta.outboundJSON[def.Tag()]; !keepsDefault && !hasCatchAllRoutingRule(meta) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasCatchAllRoutingRule(meta parsedConfigMeta) bool {
+	rc := meta.baseRouterConfig
+	if rc == nil {
+		return false
+	}
+	balancers := make(map[string]bool, len(rc.Balancers))
+	for _, b := range rc.Balancers {
+		if b != nil && strings.TrimSpace(b.Tag) != "" {
+			balancers[b.Tag] = true
+		}
+	}
+	for _, rawRule := range rc.RuleList {
+		var m map[string]any
+		if err := json.Unmarshal(rawRule, &m); err != nil {
+			continue
+		}
+		isCatchAll := true
+		hasTarget := false
+		for k, v := range m {
+			switch strings.ToLower(k) {
+			case "ruletag":
+			case "type":
+				if s, ok := v.(string); !ok || !strings.EqualFold(strings.TrimSpace(s), "field") {
+					isCatchAll = false
+				}
+			case "network":
+				s, ok := v.(string)
+				if !ok {
+					isCatchAll = false
+					break
+				}
+				var hasTCP, hasUDP bool
+				for _, tok := range strings.Split(s, ",") {
+					switch strings.ToLower(strings.TrimSpace(tok)) {
+					case "tcp":
+						hasTCP = true
+					case "udp":
+						hasUDP = true
+					}
+				}
+				if !hasTCP || !hasUDP {
+					isCatchAll = false
+				}
+			case "outboundtag":
+				if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+					if _, exists := meta.outboundJSON[s]; exists {
+						hasTarget = true
+					}
+				} else {
+					isCatchAll = false
+				}
+			case "balancertag":
+				if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+					if balancers[s] {
+						hasTarget = true
+					}
+				} else {
+					isCatchAll = false
+				}
+			default:
+				isCatchAll = false
+			}
+			if !isCatchAll {
+				break
+			}
+		}
+		if isCatchAll && hasTarget {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *xrayEngine) reloadInPlaceLocked(trimmed string, tunFD int32, pbConfig *core.Config, meta parsedConfigMeta, newSig string) (bool, error) {
@@ -516,6 +597,9 @@ func (e *xrayEngine) reloadInPlaceLocked(trimmed string, tunFD int32, pbConfig *
 			return mutated, fmt.Errorf("xray reload: remove obsolete outbound %q: %w", oldTag, err)
 		}
 	}
+	if len(pbConfig.Outbound) > 0 && e.instance.Outbound.GetDefaultHandler() == nil && !hasCatchAllRoutingRule(meta) {
+		return mutated, fmt.Errorf("xray reload: default outbound became nil without catch-all routing rule")
+	}
 
 	if e.dispatcher != nil {
 		e.dispatcher.setOutboundMeta(meta.outboundMeta)
@@ -580,8 +664,12 @@ func (e *xrayEngine) startPreparedLocked(trimmed string, tunFD int32, pbConfig *
 	}
 
 	if prevConfigJSON != "" {
+		rollbackTunFD := prevTunFD
+		if tunFD >= 0 && prevTunFD >= 0 && tunFD != prevTunFD {
+			rollbackTunFD = tunFD
+		}
 		globalLogBuffer.Append(logLevelWarning, fmt.Sprintf("(XenZVPN) start/reload failed (%v); rolling back to previous config", origErr))
-		if rbErr := e.restoreConfigLocked(prevConfigJSON, prevTunFD); rbErr != nil {
+		if rbErr := e.restoreConfigLocked(prevConfigJSON, rollbackTunFD); rbErr != nil {
 			globalLogBuffer.Append(logLevelError, fmt.Sprintf("(XenZVPN) rollback failed: %v", rbErr))
 			return fmt.Errorf("%w (rollback failed: %v)", origErr, rbErr)
 		}

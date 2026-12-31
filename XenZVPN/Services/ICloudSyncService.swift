@@ -130,8 +130,8 @@ final class ICloudSyncService: ObservableObject {
         }
     }
 
-    /// Strips ephemeral caches, raw configs, volatile metrics, and device-local consent/onboarding flags
-    /// so iCloud KVS snapshots remain compact and never propagate device-local acknowledgments.
+    /// Strips ephemeral caches, raw configs, volatile metrics, raw-only profiles, and device-local consent/onboarding flags
+    /// so iCloud KVS snapshots remain compact, never restore broken 0-node profiles, and never propagate device-local acknowledgments.
     nonisolated private static func sanitizeForCloudSync(_ state: PersistedAppState) -> PersistedAppState {
         var sanitized = state
         sanitized.settings.hasAcceptedVPNPrivacyConsent = false
@@ -144,7 +144,10 @@ final class ICloudSyncService: ObservableObject {
             copy.lastUpdated = nil
             return copy
         }
-        sanitized.subscriptions = sanitized.subscriptions.map { sub in
+        sanitized.subscriptions = sanitized.subscriptions.compactMap { sub in
+            if sub.nodes.isEmpty && sub.rawXrayConfig != nil {
+                return nil
+            }
             var copy = sub
             copy.rawXrayConfig = nil
             copy.useRawConfig = false
@@ -158,6 +161,12 @@ final class ICloudSyncService: ObservableObject {
                 return nodeCopy
             }
             return copy
+        }
+        if let activeSubID = sanitized.activeSubscriptionID,
+           !sanitized.subscriptions.contains(where: { $0.id == activeSubID })
+        {
+            sanitized.activeSubscriptionID = sanitized.subscriptions.first?.id
+            sanitized.activeNodeID = sanitized.subscriptions.first?.nodes.first?.id
         }
         return sanitized
     }
@@ -214,9 +223,21 @@ final class ICloudSyncService: ObservableObject {
 
             let now = Date()
             let kvStore = NSUbiquitousKeyValueStore.default
+            let previousSnapshot = kvStore.data(forKey: Self.snapshotKey)
+            let previousUpdatedAt = kvStore.object(forKey: Self.updatedAtKey) as? Double
             kvStore.set(encrypted, forKey: Self.snapshotKey)
             kvStore.set(now.timeIntervalSince1970, forKey: Self.updatedAtKey)
             guard kvStore.synchronize() else {
+                if let previousSnapshot {
+                    kvStore.set(previousSnapshot, forKey: Self.snapshotKey)
+                } else {
+                    kvStore.removeObject(forKey: Self.snapshotKey)
+                }
+                if let previousUpdatedAt {
+                    kvStore.set(previousUpdatedAt, forKey: Self.updatedAtKey)
+                } else {
+                    kvStore.removeObject(forKey: Self.updatedAtKey)
+                }
                 throw SyncError.synchronizeFailed
             }
 

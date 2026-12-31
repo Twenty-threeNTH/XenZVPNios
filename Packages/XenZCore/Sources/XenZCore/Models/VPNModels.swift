@@ -2197,7 +2197,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         groupNodesByCountry = try c.decodeIfPresent(Bool.self, forKey: .groupNodesByCountry) ?? false
         iCloudSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .iCloudSyncEnabled) ?? false
         antiDPI = try c.decodeIfPresent(AntiDPIConfig.self, forKey: .antiDPI) ?? AntiDPIConfig()
-        dnsPreset = c.decodeLossyEnum(forKey: .dnsPreset, default: .cloudflare)
+        var decodedDNSPreset = c.decodeLossyEnum(forKey: .dnsPreset, default: .cloudflare)
         nextDNSProfileID = try c.decodeIfPresent(String.self, forKey: .nextDNSProfileID) ?? ""
         adGuardProfileID = try c.decodeIfPresent(String.self, forKey: .adGuardProfileID) ?? ""
         if let rawOverrides = try? c.decodeIfPresent([String: String].self, forKey: .serviceRoutingOverrides) {
@@ -2236,12 +2236,13 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         let lowerDecodedRemoteDNS = decodedRemoteDNS.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lowerDecodedRemoteDNS == "tcp://8.8.8.8" || lowerDecodedRemoteDNS == "tcp://8.8.8.8:53" {
             decodedRemoteDNS = Self.defaultRemoteDNS
-            if dnsPreset == .custom {
-                dnsPreset = .google
+            if decodedDNSPreset == .custom {
+                decodedDNSPreset = .google
             }
         }
         remoteDNS = decodedRemoteDNS
         urlTestURL = decodedURLTestURL
+        dnsPreset = decodedDNSPreset
         settingsSchemaVersion = Self.currentSchemaVersion
     }
 
@@ -2405,6 +2406,45 @@ public struct PersistedAppState: Codable, Sendable {
         self.activeNodeID = activeNodeID
         self.activeSubscriptionID = activeSubscriptionID
         self.settings = settings
+    }
+
+    /// Resolves the canonical node list for Xray config generation and outbound tag mapping:
+    /// active subscription nodes, plus the first Xray-supported WARP node across all
+    /// subscriptions/manual profiles when `settings.warpSelectiveMode` is enabled,
+    /// plus the transitive `detourNodeID` closure.
+    public var activeNodesForConfig: [VPNNode] {
+        let allNodes = subscriptions.flatMap(\.nodes)
+        let activeSubscription: SubscriptionProfile? = {
+            guard let activeSubscriptionID else {
+                return subscriptions.first
+            }
+            return subscriptions.first(where: { $0.id == activeSubscriptionID }) ?? subscriptions.first
+        }()
+        guard let sub = activeSubscription, !sub.nodes.isEmpty else {
+            return allNodes
+        }
+        var result = sub.nodes
+        var includedIDs = Set(result.map(\.id))
+        let allByID = Dictionary(allNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if settings.warpSelectiveMode,
+           !result.contains(where: { $0.isXraySupported && NodeCountryResolver.resolve(for: $0) == NodeCountryResolver.warpGroup }),
+           let warpNode = allNodes.first(where: { $0.isXraySupported && NodeCountryResolver.resolve(for: $0) == NodeCountryResolver.warpGroup }),
+           includedIDs.insert(warpNode.id).inserted
+        {
+            result.append(warpNode)
+        }
+        var pendingDetours = result.compactMap(\.detourNodeID)
+        while let targetID = pendingDetours.popLast() {
+            guard !includedIDs.contains(targetID), let targetNode = allByID[targetID] else {
+                continue
+            }
+            includedIDs.insert(targetID)
+            result.append(targetNode)
+            if let chainedID = targetNode.detourNodeID {
+                pendingDetours.append(chainedID)
+            }
+        }
+        return result
     }
 }
 

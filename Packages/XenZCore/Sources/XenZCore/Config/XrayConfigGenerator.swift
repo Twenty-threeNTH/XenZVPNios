@@ -278,6 +278,9 @@ public enum XrayConfigGenerator {
 
         let isIP = isIPAddress(candidate)
         let isAllowlisted = !isIP && AdBlockRules.isDomainAllowlisted(candidate, allowlist: settings.adBlockAllowlist)
+        let enabledCustomRules = settings.customRules.filter {
+            $0.enabled && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
 
         if isIP {
             if settings.bypassLAN && isIPInCIDRs(candidate, cidrs: privateNetworkCIDRs) {
@@ -291,16 +294,44 @@ public enum XrayConfigGenerator {
                     return RouteMatchResult(input: candidate, ruleTag: "apns-ip", outboundTarget: "direct", dnsLayer: "direct-ip", isAllowlisted: false, reason: "Matches Apple APNs Push Fast-Lane CIDR.")
                 }
             }
-            for (index, rule) in settings.customRules.enumerated() where rule.enabled && rule.matchType == .ipCIDR {
-                if let cidr = validatedCIDR(rule.value), isIPInCIDRs(candidate, cidrs: [cidr]) {
-                    let target = rule.action.rawValue
-                    return RouteMatchResult(input: candidate, ruleTag: "custom-\(target)-\(index)", outboundTarget: target, dnsLayer: "direct-ip", isAllowlisted: false, reason: "Matches custom CIDR rule \(cidr).")
+            if settings.routingMode == .rule {
+                for (index, rule) in enabledCustomRules.enumerated() where rule.action == .direct && rule.matchType == .ipCIDR {
+                    if let cidr = validatedCIDR(rule.value), isIPInCIDRs(candidate, cidrs: [cidr]) {
+                        return RouteMatchResult(input: candidate, ruleTag: "custom-direct-\(index)", outboundTarget: "direct", dnsLayer: "direct-ip", isAllowlisted: false, reason: "Matches custom CIDR rule \(cidr).")
+                    }
                 }
             }
-            if settings.routingMode == .rule && settings.regionalBypass != .none {
-                let staticCIDRs = settings.regionalBypass.staticRegionalIPv4CIDRs
-                if !staticCIDRs.isEmpty && isIPInCIDRs(candidate, cidrs: staticCIDRs) {
-                    return RouteMatchResult(input: candidate, ruleTag: "regional-\(settings.regionalBypass.rawValue)-geoip", outboundTarget: "direct", dnsLayer: "direct-ip", isAllowlisted: false, reason: "Matches static \(settings.regionalBypass.rawValue.uppercased()) IPv4 CIDR block.")
+            for (index, rule) in enabledCustomRules.enumerated() where rule.action == .block && rule.matchType == .ipCIDR {
+                if let cidr = validatedCIDR(rule.value), isIPInCIDRs(candidate, cidrs: [cidr]) {
+                    return RouteMatchResult(input: candidate, ruleTag: "custom-block-\(index)", outboundTarget: "block", dnsLayer: "direct-ip", isAllowlisted: false, reason: "Matches custom CIDR rule \(cidr).")
+                }
+            }
+            for (index, ruleSet) in settings.remoteRuleSets.enumerated() where ruleSet.enabled && ruleSet.action == .block {
+                if let matchedTag = ruleSetMatchingCIDRTag(ruleSet, index: index, ip: candidate, geoAssets: geoAssets) {
+                    return RouteMatchResult(input: candidate, ruleTag: matchedTag, outboundTarget: "block", dnsLayer: "direct-ip", isAllowlisted: false, reason: "Blocked by rule-set '\(ruleSet.name)' CIDR.")
+                }
+            }
+            if settings.routingMode == .rule {
+                for (index, ruleSet) in settings.remoteRuleSets.enumerated() where ruleSet.enabled && ruleSet.action == .direct {
+                    if let matchedTag = ruleSetMatchingCIDRTag(ruleSet, index: index, ip: candidate, geoAssets: geoAssets) {
+                        return RouteMatchResult(input: candidate, ruleTag: matchedTag, outboundTarget: "direct", dnsLayer: "direct-ip", isAllowlisted: false, reason: "Matches rule-set '\(ruleSet.name)' CIDR.")
+                    }
+                }
+                for (index, rule) in enabledCustomRules.enumerated() where rule.action == .proxy && rule.matchType == .ipCIDR {
+                    if let cidr = validatedCIDR(rule.value), isIPInCIDRs(candidate, cidrs: [cidr]) {
+                        return RouteMatchResult(input: candidate, ruleTag: "custom-proxy-\(index)", outboundTarget: "proxy", dnsLayer: "direct-ip", isAllowlisted: false, reason: "Matches custom CIDR rule \(cidr).")
+                    }
+                }
+                for (index, ruleSet) in settings.remoteRuleSets.enumerated() where ruleSet.enabled && ruleSet.action == .proxy {
+                    if let matchedTag = ruleSetMatchingCIDRTag(ruleSet, index: index, ip: candidate, geoAssets: geoAssets) {
+                        return RouteMatchResult(input: candidate, ruleTag: matchedTag, outboundTarget: "proxy", dnsLayer: "direct-ip", isAllowlisted: false, reason: "Matches rule-set '\(ruleSet.name)' CIDR.")
+                    }
+                }
+                if settings.regionalBypass != .none {
+                    let staticCIDRs = settings.regionalBypass.staticRegionalIPv4CIDRs
+                    if !staticCIDRs.isEmpty && isIPInCIDRs(candidate, cidrs: staticCIDRs) {
+                        return RouteMatchResult(input: candidate, ruleTag: "regional-\(settings.regionalBypass.rawValue)-geoip", outboundTarget: "direct", dnsLayer: "direct-ip", isAllowlisted: false, reason: "Matches static \(settings.regionalBypass.rawValue.uppercased()) IPv4 CIDR block.")
+                    }
                 }
             }
             if !settings.enableIPv6 && settings.blockIPv6Leaks && networkHasIPv4 && candidate.contains(":") {
@@ -319,13 +350,13 @@ public enum XrayConfigGenerator {
         }
 
         let bypassDomains = settings.customBypassDomains.compactMap { AdBlockRules.normalizeDomain($0) }
-        let enabledCustomRules = settings.customRules.filter { $0.enabled && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if isAllowlisted {
             if settings.routingMode == .rule && shouldRouteDomainDirect(
                 candidate,
                 settings: settings,
                 bypassDomains: bypassDomains,
-                enabledCustomRules: enabledCustomRules
+                enabledCustomRules: enabledCustomRules,
+                geoAssets: geoAssets
             ) {
                 return RouteMatchResult(input: candidate, ruleTag: "allowlist-bypass-direct", outboundTarget: "direct", dnsLayer: "dns-allowlist-direct", isAllowlisted: true, reason: "Allowlisted by user; bypasses AdBlock & AdGuard DoH and routes direct.")
             }
@@ -343,12 +374,17 @@ public enum XrayConfigGenerator {
             return RouteMatchResult(input: candidate, ruleTag: "speedtest-allow", outboundTarget: "proxy", dnsLayer: "dns-speedtest", isAllowlisted: false, reason: "Protected speedtest or exit-IP verification endpoint.")
         }
 
-        for (index, rule) in enabledCustomRules.enumerated() where rule.matchType != .ipCIDR {
-            if settings.routingMode != .rule && rule.action != .block { continue }
+        if settings.routingMode == .rule {
+            for (index, rule) in enabledCustomRules.enumerated() where rule.action == .direct && rule.matchType != .ipCIDR {
+                if customRuleMatchesDomain(rule, domain: candidate) {
+                    return RouteMatchResult(input: candidate, ruleTag: "custom-direct-\(index)", outboundTarget: "direct", dnsLayer: "dns-direct", isAllowlisted: false, reason: "Matches custom \(rule.matchType.rawValue) rule '\(rule.value)'.")
+                }
+            }
+        }
+
+        for (index, rule) in enabledCustomRules.enumerated() where rule.action == .block && rule.matchType != .ipCIDR {
             if customRuleMatchesDomain(rule, domain: candidate) {
-                let target = rule.action.rawValue
-                let dns = rule.action == .block ? "dns-out (NXDOMAIN)" : (rule.action == .direct ? "dns-direct" : "dns-remote")
-                return RouteMatchResult(input: candidate, ruleTag: "custom-\(target)-\(index)", outboundTarget: target, dnsLayer: dns, isAllowlisted: false, reason: "Matches custom \(rule.matchType.rawValue) rule '\(rule.value)'.")
+                return RouteMatchResult(input: candidate, ruleTag: "custom-block-\(index)", outboundTarget: "block", dnsLayer: "dns-out (NXDOMAIN)", isAllowlisted: false, reason: "Matches custom \(rule.matchType.rawValue) rule '\(rule.value)'.")
             }
         }
 
@@ -369,27 +405,18 @@ public enum XrayConfigGenerator {
         }
 
         if settings.routingMode == .rule {
-            for group in ServiceRoutingGroup.allCases {
-                guard let action = settings.serviceRoutingOverrides[group.rawValue], action == .direct || action == .proxy else { continue }
+            for group in ServiceRoutingGroup.allCases where settings.serviceRoutingOverrides[group.rawValue] == .direct {
                 if AdBlockRules.isDomainAllowlisted(candidate, allowlist: group.domains) {
-                    let dns = action == .direct ? "dns-direct" : "dns-remote"
-                    return RouteMatchResult(input: candidate, ruleTag: "service-\(group.rawValue)-\(action.rawValue)", outboundTarget: action.rawValue, dnsLayer: dns, isAllowlisted: false, reason: "Matches \(group.displayName) service override.")
+                    return RouteMatchResult(input: candidate, ruleTag: "service-\(group.rawValue)-direct", outboundTarget: "direct", dnsLayer: "dns-direct", isAllowlisted: false, reason: "Matches \(group.displayName) service override.")
                 }
             }
-            for (index, ruleSet) in settings.remoteRuleSets.enumerated() where ruleSet.enabled && ruleSet.action != .block {
+            for (index, ruleSet) in settings.remoteRuleSets.enumerated() where ruleSet.enabled && ruleSet.action == .direct {
                 if ruleSetMatchesDomain(ruleSet, domain: candidate, geoAssets: geoAssets) {
-                    let dns = ruleSet.action == .direct ? "dns-direct" : "dns-remote"
-                    return RouteMatchResult(input: candidate, ruleTag: "ruleset-\(index)-\(ruleSet.action.rawValue)", outboundTarget: ruleSet.action.rawValue, dnsLayer: dns, isAllowlisted: false, reason: "Matches rule-set '\(ruleSet.name)'.")
+                    return RouteMatchResult(input: candidate, ruleTag: "ruleset-\(index)-direct", outboundTarget: "direct", dnsLayer: "dns-direct", isAllowlisted: false, reason: "Matches rule-set '\(ruleSet.name)'.")
                 }
             }
             if AdBlockRules.isDomainAllowlisted(candidate, allowlist: bypassDomains) {
                 return RouteMatchResult(input: candidate, ruleTag: "custom-bypass", outboundTarget: "direct", dnsLayer: "dns-direct", isAllowlisted: false, reason: "Matches user custom bypass domain.")
-            }
-            if settings.regionalBypass != .none {
-                let regional = settings.regionalBypass.curatedBypassDomains + (settings.regionalBypass.countryTLDSuffix.map { [$0] } ?? [])
-                if AdBlockRules.isDomainAllowlisted(candidate, allowlist: regional) {
-                    return RouteMatchResult(input: candidate, ruleTag: "regional-\(settings.regionalBypass.rawValue)-domain", outboundTarget: "direct", dnsLayer: "dns-direct", isAllowlisted: false, reason: "Matches \(settings.regionalBypass.rawValue.uppercased()) regional direct bypass.")
-                }
             }
         }
 
@@ -399,9 +426,48 @@ public enum XrayConfigGenerator {
             return RouteMatchResult(input: candidate, ruleTag: "selective-warp", outboundTarget: "warp", dnsLayer: "dns-remote", isAllowlisted: false, reason: "Matches Selective WARP AI/CAPTCHA rule (via \(warpNodeTag)).")
         }
 
+        if settings.routingMode == .rule {
+            for (index, rule) in enabledCustomRules.enumerated() where rule.action == .proxy && rule.matchType != .ipCIDR {
+                if customRuleMatchesDomain(rule, domain: candidate) {
+                    return RouteMatchResult(input: candidate, ruleTag: "custom-proxy-\(index)", outboundTarget: "proxy", dnsLayer: "dns-remote", isAllowlisted: false, reason: "Matches custom \(rule.matchType.rawValue) rule '\(rule.value)'.")
+                }
+            }
+            for group in ServiceRoutingGroup.allCases where settings.serviceRoutingOverrides[group.rawValue] == .proxy {
+                if AdBlockRules.isDomainAllowlisted(candidate, allowlist: group.domains) {
+                    return RouteMatchResult(input: candidate, ruleTag: "service-\(group.rawValue)-proxy", outboundTarget: "proxy", dnsLayer: "dns-remote", isAllowlisted: false, reason: "Matches \(group.displayName) service override.")
+                }
+            }
+            for (index, ruleSet) in settings.remoteRuleSets.enumerated() where ruleSet.enabled && ruleSet.action == .proxy {
+                if ruleSetMatchesDomain(ruleSet, domain: candidate, geoAssets: geoAssets) {
+                    return RouteMatchResult(input: candidate, ruleTag: "ruleset-\(index)-proxy", outboundTarget: "proxy", dnsLayer: "dns-remote", isAllowlisted: false, reason: "Matches rule-set '\(ruleSet.name)'.")
+                }
+            }
+            if settings.regionalBypass != .none {
+                let regional = settings.regionalBypass.curatedBypassDomains + (settings.regionalBypass.countryTLDSuffix.map { [$0] } ?? [])
+                if AdBlockRules.isDomainAllowlisted(candidate, allowlist: regional) {
+                    return RouteMatchResult(input: candidate, ruleTag: "regional-\(settings.regionalBypass.rawValue)-domain", outboundTarget: "direct", dnsLayer: "dns-direct", isAllowlisted: false, reason: "Matches \(settings.regionalBypass.rawValue.uppercased()) regional direct bypass.")
+                }
+            }
+        }
+
         let catchAll = settings.routingMode == .global ? "global-proxy" : "default-proxy"
         let dnsLabel = settings.enableFakeIP ? "fakedns -> dns-remote" : (filteringRemote ? "dns-remote (filtering)" : "dns-remote")
         return RouteMatchResult(input: candidate, ruleTag: catchAll, outboundTarget: "proxy", dnsLayer: dnsLabel, isAllowlisted: false, reason: "Routes through active proxy outbound (\(activeNodeTag)).")
+    }
+
+    private static func ruleSetMatchingCIDRTag(
+        _ ruleSet: RemoteRuleSet,
+        index: Int,
+        ip: String,
+        geoAssets: GeoAssetAvailability
+    ) -> String? {
+        let cidrs = deduplicated(ruleSet.cachedCIDRs.compactMap { validatedCIDR($0) })
+        guard !cidrs.isEmpty, isIPInCIDRs(ip, cidrs: cidrs) else { return nil }
+        let domains = deduplicated(ruleSet.cachedDomains.compactMap {
+            formatCachedRuleDomain($0, geoAssets: geoAssets)
+        })
+        let baseTag = "ruleset-\(index)-\(ruleSet.action.rawValue)"
+        return domains.isEmpty ? baseTag : "\(baseTag)-ip"
     }
 
     private static func customRuleMatchesDomain(_ rule: CustomRoutingRule, domain: String) -> Bool {
@@ -419,7 +485,7 @@ public enum XrayConfigGenerator {
         }
     }
 
-    private static func ruleSetMatchesDomain(_ ruleSet: RemoteRuleSet, domain: String, geoAssets: GeoAssetAvailability) -> Bool {
+    internal static func ruleSetMatchesDomain(_ ruleSet: RemoteRuleSet, domain: String, geoAssets: GeoAssetAvailability) -> Bool {
         for raw in ruleSet.cachedDomains {
             guard let formatted = formatCachedRuleDomain(raw, geoAssets: geoAssets) else { continue }
             if formatted.hasPrefix("full:") {
@@ -812,15 +878,17 @@ public enum XrayConfigGenerator {
         }
 
         let handshakeTimeout = max(4, timeoutSeconds)
+        let levelPolicy: [String: Any] = [
+            "handshake": handshakeTimeout,
+            "connIdle": 30,
+            "uplinkOnly": 1,
+            "downlinkOnly": 2,
+        ]
         let root: [String: Any] = [
             "policy": [
                 "levels": [
-                    "0": [
-                        "handshake": handshakeTimeout,
-                        "connIdle": 30,
-                        "uplinkOnly": 1,
-                        "downlinkOnly": 2,
-                    ] as [String: Any],
+                    "0": levelPolicy,
+                    "1": levelPolicy,
                 ],
             ] as [String: Any],
             "dns": dns,
@@ -859,7 +927,8 @@ public enum XrayConfigGenerator {
         _ rawJSON: String,
         settings: VPNSettings,
         geoAssets: GeoAssetAvailability = .none,
-        networkHasIPv4: Bool = true
+        networkHasIPv4: Bool = true,
+        highMemoryProfile: Bool = false
     ) throws -> String {
         guard let data = rawJSON.data(using: .utf8),
               var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -881,26 +950,52 @@ public enum XrayConfigGenerator {
         }
 
         let activeLevel = settings.gamingModeEnabled ? 1 : 0
+        let maxBufferSize = highMemoryProfile ? 256 : 64
+        func normalizePolicyLevel(
+            _ existing: [String: Any]?,
+            defaultConnIdle: Int,
+            defaultUplinkOnly: Int,
+            defaultDownlinkOnly: Int
+        ) -> [String: Any] {
+            var level = existing ?? [
+                "handshake": 4,
+                "connIdle": defaultConnIdle,
+                "uplinkOnly": defaultUplinkOnly,
+                "downlinkOnly": defaultDownlinkOnly,
+                "bufferSize": maxBufferSize,
+            ]
+            if let raw = level["bufferSize"], !(raw is Bool) {
+                if let intVal = raw as? Int {
+                    if intVal <= 0 || intVal > maxBufferSize {
+                        level["bufferSize"] = maxBufferSize
+                    }
+                } else if let doubleVal = raw as? Double {
+                    if !doubleVal.isFinite || doubleVal <= 0 || doubleVal > Double(maxBufferSize) {
+                        level["bufferSize"] = maxBufferSize
+                    }
+                } else {
+                    level["bufferSize"] = maxBufferSize
+                }
+            } else {
+                level["bufferSize"] = maxBufferSize
+            }
+            return level
+        }
+
         var policy = (root["policy"] as? [String: Any]) ?? [:]
         var levels = (policy["levels"] as? [String: Any]) ?? [:]
-        if (levels["0"] as? [String: Any]) == nil {
-            levels["0"] = [
-                "handshake": 4,
-                "connIdle": 90,
-                "uplinkOnly": 1,
-                "downlinkOnly": 2,
-                "bufferSize": 64,
-            ] as [String: Any]
-        }
-        if (levels["1"] as? [String: Any]) == nil {
-            levels["1"] = [
-                "handshake": 4,
-                "connIdle": 180,
-                "uplinkOnly": 2,
-                "downlinkOnly": 5,
-                "bufferSize": 64,
-            ] as [String: Any]
-        }
+        levels["0"] = normalizePolicyLevel(
+            levels["0"] as? [String: Any],
+            defaultConnIdle: 90,
+            defaultUplinkOnly: 1,
+            defaultDownlinkOnly: 2
+        )
+        levels["1"] = normalizePolicyLevel(
+            levels["1"] as? [String: Any],
+            defaultConnIdle: 180,
+            defaultUplinkOnly: 2,
+            defaultDownlinkOnly: 5
+        )
         policy["levels"] = levels
         var systemPolicy = (policy["system"] as? [String: Any]) ?? [:]
         systemPolicy["statsInboundUplink"] = false
@@ -910,8 +1005,25 @@ public enum XrayConfigGenerator {
         policy["system"] = systemPolicy
         root["policy"] = policy
 
-        // 2. TUN inbound normalization for iOS
-        let hasFakeDNS = root["fakeDns"] != nil || root["fakedns"] != nil
+        // 2. Detect explicit (case-insensitive) or implicit DNS-server FakeDNS, then normalize TUN inbound for iOS
+        let existingFakeDNSKeys = root.keys.filter { $0.caseInsensitiveCompare("fakeDns") == .orderedSame }
+        let dnsUsesFakeDNS: Bool = {
+            guard let dns = root["dns"] as? [String: Any],
+                  let rawServers = dns["servers"] as? [Any]
+            else {
+                return false
+            }
+            return rawServers.contains { entry in
+                if let str = entry as? String {
+                    return str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "fakedns"
+                }
+                if let dict = entry as? [String: Any], let addr = dict["address"] as? String {
+                    return addr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "fakedns"
+                }
+                return false
+            }
+        }()
+        let hasFakeDNS = !existingFakeDNSKeys.isEmpty || dnsUsesFakeDNS
         var inbounds = (root["inbounds"] as? [[String: Any]]) ?? []
         if let tunIndex = inbounds.firstIndex(where: { ($0["protocol"] as? String)?.lowercased() == "tun" }) {
             var tun = inbounds[tunIndex]
@@ -948,27 +1060,34 @@ public enum XrayConfigGenerator {
         }
         root["inbounds"] = inbounds
 
-        // 3. Clamp fakeDns / fakedns poolSize to <= 4096 to protect iOS NEPacketTunnelProvider memory budget
-        for fakeKey in ["fakeDns", "fakedns"] {
-            if var pools = root[fakeKey] as? [[String: Any]] {
-                for idx in pools.indices {
-                    clampFakeDNSPoolSize(&pools[idx])
+        // 3. Synthesize fakeDns when implied by dns.servers, or clamp existing fakeDns poolSize to 1...4096
+        if existingFakeDNSKeys.isEmpty,
+           dnsUsesFakeDNS,
+           let synthesized = buildFakeDNS(settings: settings, useFakeIP: true)
+        {
+            root["fakeDns"] = synthesized
+        } else {
+            for fakeKey in existingFakeDNSKeys {
+                if var pools = root[fakeKey] as? [[String: Any]] {
+                    for idx in pools.indices {
+                        clampFakeDNSPoolSize(&pools[idx])
+                    }
+                    root[fakeKey] = pools
+                } else if var singlePool = root[fakeKey] as? [String: Any] {
+                    clampFakeDNSPoolSize(&singlePool)
+                    root[fakeKey] = singlePool
                 }
-                root[fakeKey] = pools
-            } else if var singlePool = root[fakeKey] as? [String: Any] {
-                clampFakeDNSPoolSize(&singlePool)
-                root[fakeKey] = singlePool
             }
         }
 
         // 4. Upgrade legacy Xray outbounds to v26.12.22 schema
         if let rawOutbounds = root["outbounds"] as? [[String: Any]] {
             root["outbounds"] = rawOutbounds.map {
-                normalizeRawOutbound($0, networkHasIPv4: networkHasIPv4, activeLevel: activeLevel)
+                normalizeRawOutbound($0, geoAssets: geoAssets, networkHasIPv4: networkHasIPv4, activeLevel: activeLevel)
             }
         }
 
-        // 5. Normalize DNS config (relax UseIPv4 when !networkHasIPv4, strip localhost & geosite:category-ads-all, deduplicate tags, pin DoH hosts)
+        // 5. Normalize DNS config (relax UseIPv4 when !networkHasIPv4, strip localhost & unavailable geo references, deduplicate tags, pin DoH hosts)
         if var dns = root["dns"] as? [String: Any] {
             if !networkHasIPv4,
                let qs = dns["queryStrategy"] as? String,
@@ -994,13 +1113,30 @@ public enum XrayConfigGenerator {
                         }
                     } else if var serverDict = entry as? [String: Any] {
                         if let domains = serverDict["domains"] as? [String] {
-                            let filteredDomains = domains.filter {
-                                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "geosite:category-ads-all"
+                            let filteredDomains = domains.filter { entry in
+                                let lower = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                if lower == "geosite:category-ads-all" { return false }
+                                if lower.hasPrefix("geosite:") && !geoAssets.hasGeoSite { return false }
+                                return true
                             }
-                            if filteredDomains.isEmpty {
+                            if !domains.isEmpty && filteredDomains.isEmpty {
                                 continue
                             }
                             serverDict["domains"] = filteredDomains
+                        }
+                        if !geoAssets.hasGeoIP {
+                            for ipKey in ["expectIPs", "expectedIPs", "unexpectedIPs"] {
+                                if let ips = serverDict[ipKey] as? [String] {
+                                    let filteredIPs = ips.filter {
+                                        !$0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("geoip:")
+                                    }
+                                    if !ips.isEmpty && filteredIPs.isEmpty {
+                                        serverDict.removeValue(forKey: ipKey)
+                                    } else {
+                                        serverDict[ipKey] = filteredIPs
+                                    }
+                                }
+                            }
                         }
                         if let addr = serverDict["address"] as? String {
                             let lower = addr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1070,11 +1206,19 @@ public enum XrayConfigGenerator {
                     return nil
                 }()
 
-                if !networkHasIPv4 {
-                    let trimmedIPs = (rule["ip"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? []
-                    if (ruleTag == "block-ipv6-leak" && outboundTag == "block")
-                        || (outboundTag == "block" && trimmedIPs == ["::/0"])
-                    {
+                if !networkHasIPv4 && outboundTag == "block" {
+                    if let rawIPs = rule["ip"] as? [String] {
+                        let remainingIPs = rawIPs.filter { entry in
+                            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return trimmed != "::/0" && trimmed != "0::/0"
+                        }
+                        if !rawIPs.isEmpty && remainingIPs.isEmpty {
+                            continue
+                        }
+                        if remainingIPs.count != rawIPs.count {
+                            rule["ip"] = remainingIPs
+                        }
+                    } else if ruleTag == "block-ipv6-leak" {
                         continue
                     }
                 }
@@ -1097,7 +1241,7 @@ public enum XrayConfigGenerator {
                             expanded.append(entry)
                         }
                     }
-                    if expanded.isEmpty { continue }
+                    if !ipList.isEmpty && expanded.isEmpty { continue }
                     rule["ip"] = deduplicated(expanded)
                 }
                 if let domainList = rule["domain"] as? [String] {
@@ -1107,7 +1251,7 @@ public enum XrayConfigGenerator {
                         if lower.hasPrefix("geosite:") && !geoAssets.hasGeoSite { return false }
                         return true
                     }
-                    if filtered.isEmpty { continue }
+                    if !domainList.isEmpty && filtered.isEmpty { continue }
                     rule["domain"] = filtered
                 }
                 cleanedRules.append(rule)
@@ -1120,12 +1264,19 @@ public enum XrayConfigGenerator {
     }
 
     private static func clampFakeDNSPoolSize(_ pool: inout [String: Any]) {
-        guard let raw = pool["poolSize"], !(raw is Bool) else { return }
+        guard let raw = pool["poolSize"], !(raw is Bool) else {
+            pool["poolSize"] = 4096
+            return
+        }
         if let size = raw as? Int {
-            if size > 4096 {
+            if size <= 0 || size > 4096 {
                 pool["poolSize"] = 4096
             }
-        } else if let size = raw as? Double, size > 4096 {
+        } else if let size = raw as? Double {
+            if !size.isFinite || size <= 0 || size > 4096 {
+                pool["poolSize"] = 4096
+            }
+        } else {
             pool["poolSize"] = 4096
         }
     }
@@ -1163,18 +1314,32 @@ public enum XrayConfigGenerator {
         return "0"
     }
 
-    private static func isQType28Only(_ raw: Any?) -> Bool {
-        guard let raw, !(raw is Bool) else { return false }
-        if let str = raw as? String {
-            return str.trimmingCharacters(in: .whitespacesAndNewlines) == "28"
-        }
+    private static func stripQType28(from raw: Any?) -> (value: Any?, isEmpty: Bool) {
+        guard let raw, !(raw is Bool) else { return (raw, false) }
         if let num = raw as? Int {
-            return num == 28
+            return num == 28 ? (nil, true) : (num, false)
         }
-        return false
+        if let str = raw as? String {
+            let parts = str.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard !parts.isEmpty else { return (str, false) }
+            let filtered = parts.filter { $0 != "28" && !$0.isEmpty }
+            if filtered.isEmpty {
+                return (nil, true)
+            }
+            if filtered.count == parts.count {
+                return (str, false)
+            }
+            return (filtered.joined(separator: ","), false)
+        }
+        return (raw, false)
     }
 
-    private static func normalizeRawOutbound(_ outbound: [String: Any], networkHasIPv4: Bool = true, activeLevel: Int = 0) -> [String: Any] {
+    private static func normalizeRawOutbound(
+        _ outbound: [String: Any],
+        geoAssets: GeoAssetAvailability = .none,
+        networkHasIPv4: Bool = true,
+        activeLevel: Int = 0
+    ) -> [String: Any] {
         var copy = outbound
         let proto = (copy["protocol"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 
@@ -1283,14 +1448,23 @@ public enum XrayConfigGenerator {
                 var cleanedDNSRules: [[String: Any]] = []
                 for var dnsRule in dnsRules {
                     let action = (dnsRule["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-                    if !networkHasIPv4 && action == "return" && isQType28Only(dnsRule["qType"]) {
-                        continue
+                    if !networkHasIPv4 && (action == "return" || action == "drop") {
+                        let stripped = stripQType28(from: dnsRule["qType"])
+                        if stripped.isEmpty {
+                            continue
+                        }
+                        if let updated = stripped.value {
+                            dnsRule["qType"] = updated
+                        }
                     }
                     if let domains = dnsRule["domain"] as? [String] {
-                        let filtered = domains.filter {
-                            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "geosite:category-ads-all"
+                        let filtered = domains.filter { entry in
+                            let lower = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if lower == "geosite:category-ads-all" { return false }
+                            if lower.hasPrefix("geosite:") && !geoAssets.hasGeoSite { return false }
+                            return true
                         }
-                        if filtered.isEmpty {
+                        if !domains.isEmpty && filtered.isEmpty {
                             continue
                         }
                         dnsRule["domain"] = filtered

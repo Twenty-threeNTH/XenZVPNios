@@ -85,7 +85,7 @@ public final class SharedContainerStore: Sendable {
     }
 
     private let usesOverrideDirectory: Bool
-    private let lock = OSAllocatedUnfairLock()
+    private let lock = NSLock()
     private let geoCacheLock = OSAllocatedUnfairLock<GeoCacheState>(initialState: GeoCacheState())
 
     public init(
@@ -468,25 +468,30 @@ public final class SharedContainerStore: Sendable {
                         try? coordinatedWrite(stripped, to: settingsURL)
                     }
                 } else {
-                    let kcResult = readSharedKeychainItemLocked(service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount)
-                    switch kcResult {
+                    let existingResult = readLANSharingPasswordLocked()
+                    switch existingResult {
                     case .found:
+                        // Never overwrite a newer Keychain or `.lan_sharing.key` password with stale `settings.json`.
                         settings.lanSharingPassword = ""
                         if let stripped = try? Self.makeEncoder().encode(settings) {
                             try? coordinatedWrite(stripped, to: settingsURL)
                         }
                     case .notFound:
-                        if let utf8 = legacyPassword.data(using: .utf8),
-                           writeSharedKeychainItemLocked(utf8, service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount)
-                        {
-                            coordinatedRemove(at: lanPasswordFallbackURL)
-                            migratedAny = true
-                        } else if let utf8 = legacyPassword.data(using: .utf8) {
-                            saveLANPasswordFallbackLocked(utf8)
+                        var persisted = false
+                        if let utf8 = legacyPassword.data(using: .utf8) {
+                            if writeSharedKeychainItemLocked(utf8, service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount) {
+                                coordinatedRemove(at: lanPasswordFallbackURL)
+                                migratedAny = true
+                                persisted = true
+                            } else {
+                                persisted = saveLANPasswordFallbackLocked(utf8)
+                            }
                         }
-                        settings.lanSharingPassword = ""
-                        if let stripped = try? Self.makeEncoder().encode(settings) {
-                            try? coordinatedWrite(stripped, to: settingsURL)
+                        if persisted {
+                            settings.lanSharingPassword = ""
+                            if let stripped = try? Self.makeEncoder().encode(settings) {
+                                try? coordinatedWrite(stripped, to: settingsURL)
+                            }
                         }
                     case .unavailable:
                         break
@@ -509,10 +514,10 @@ public final class SharedContainerStore: Sendable {
                 return PersistedAppState(settings: loadSettingsLocked())
             }
             let legacySubPassword = state.settings.lanSharingPassword
-            let settingsFromFile = loadSettingsLocked()
+            let (settingsFromFile, settingsFileExists) = loadSettingsWithStatusLocked()
             if !settingsFromFile.lanSharingPassword.isEmpty {
                 state.settings.lanSharingPassword = settingsFromFile.lanSharingPassword
-            } else if !legacySubPassword.isEmpty {
+            } else if !settingsFileExists && !legacySubPassword.isEmpty {
                 hydrateLANSharingPasswordLocked(in: &state.settings, rewriteSettingsFile: false)
             } else {
                 state.settings.lanSharingPassword = ""
@@ -524,9 +529,11 @@ public final class SharedContainerStore: Sendable {
     public func saveAppState(_ state: PersistedAppState) throws {
         try lock.withLock {
             try ensureDirectoryLocked(baseDirectory)
-            persistLANSharingPasswordLocked(state.settings.lanSharingPassword)
+            let persistedPassword = persistLANSharingPasswordLocked(state.settings.lanSharingPassword)
             var diskState = state
-            diskState.settings.lanSharingPassword = ""
+            if persistedPassword {
+                diskState.settings.lanSharingPassword = ""
+            }
             let encoder = Self.makeEncoder()
             let plaintext = try encoder.encode(diskState)
             let encrypted = try encryptAtRestLocked(plaintext)
@@ -542,50 +549,60 @@ public final class SharedContainerStore: Sendable {
         }
     }
 
-    private func loadSettingsLocked() -> VPNSettings {
+    private func loadSettingsWithStatusLocked() -> (settings: VPNSettings, existed: Bool) {
         let decoder = Self.makeDecoder()
         guard let data = coordinatedRead(from: settingsURL),
               var settings = try? decoder.decode(VPNSettings.self, from: data)
         else {
             var empty = VPNSettings()
             hydrateLANSharingPasswordLocked(in: &empty, rewriteSettingsFile: false)
-            return empty
+            return (empty, false)
         }
         hydrateLANSharingPasswordLocked(in: &settings, rewriteSettingsFile: true)
-        return settings
+        return (settings, true)
+    }
+
+    private func loadSettingsLocked() -> VPNSettings {
+        loadSettingsWithStatusLocked().settings
     }
 
     public func saveSettings(_ settings: VPNSettings) throws {
         try lock.withLock {
             try ensureDirectoryLocked(baseDirectory)
-            persistLANSharingPasswordLocked(settings.lanSharingPassword)
+            let persistedPassword = persistLANSharingPasswordLocked(settings.lanSharingPassword)
             var diskSettings = settings
-            diskSettings.lanSharingPassword = ""
+            if persistedPassword {
+                diskSettings.lanSharingPassword = ""
+            }
             let data = try Self.makeEncoder().encode(diskSettings)
             try coordinatedWrite(data, to: settingsURL)
         }
     }
 
-    private func persistLANSharingPasswordLocked(_ password: String) {
+    @discardableResult
+    private func persistLANSharingPasswordLocked(_ password: String) -> Bool {
         if password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             _ = deleteSharedKeychainItemLocked(service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount)
             coordinatedRemove(at: lanPasswordFallbackURL)
-            return
+            return true
         }
-        guard let data = password.data(using: .utf8) else { return }
+        guard let data = password.data(using: .utf8) else { return false }
         if writeSharedKeychainItemLocked(data, service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount) {
             coordinatedRemove(at: lanPasswordFallbackURL)
-        } else {
-            saveLANPasswordFallbackLocked(data)
+            return true
         }
+        return saveLANPasswordFallbackLocked(data)
     }
 
-    private func saveLANPasswordFallbackLocked(_ data: Data) {
-        try? ensureDirectoryLocked(baseDirectory)
-        if let encrypted = try? encryptAtRestLocked(data) {
-            try? coordinatedWrite(encrypted, to: lanPasswordFallbackURL)
-        } else {
-            try? coordinatedWrite(data, to: lanPasswordFallbackURL)
+    @discardableResult
+    private func saveLANPasswordFallbackLocked(_ data: Data) -> Bool {
+        do {
+            try ensureDirectoryLocked(baseDirectory)
+            let encrypted = try encryptAtRestLocked(data)
+            try coordinatedWrite(encrypted, to: lanPasswordFallbackURL)
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -630,12 +647,14 @@ public final class SharedContainerStore: Sendable {
                 settings.lanSharingPassword = ""
                 return
             }
+            let persisted: Bool
             if writeSharedKeychainItemLocked(data, service: lanPasswordKeychainService, account: Self.lanPasswordKeychainAccount) {
                 coordinatedRemove(at: lanPasswordFallbackURL)
+                persisted = true
             } else {
-                saveLANPasswordFallbackLocked(data)
+                persisted = saveLANPasswordFallbackLocked(data)
             }
-            if rewriteSettingsFile {
+            if persisted && rewriteSettingsFile {
                 var stripped = settings
                 stripped.lanSharingPassword = ""
                 if let encoded = try? Self.makeEncoder().encode(stripped) {
@@ -770,11 +789,19 @@ public final class SharedContainerStore: Sendable {
 
     /// Timestamp when the active crash-loop cooldown tripped, or `nil` when not currently locked out.
     public var crashLoopTrippedAt: Date? {
+        crashLoopTrippedAt(now: Date())
+    }
+
+    /// Timestamp when the active crash-loop cooldown tripped relative to `now`,
+    /// or `nil` when not currently locked out or when the stored cooldown is skewed backward.
+    public func crashLoopTrippedAt(now: Date = Date()) -> Date? {
         lock.withLock {
             let history = loadTunnelStartupHistoryLocked()
             guard let trippedAt = history.crashLoopTrippedAt,
                   let cooldownUntil = history.cooldownUntil,
-                  Date() < cooldownUntil
+                  cooldownUntil >= trippedAt,
+                  now < cooldownUntil,
+                  cooldownUntil <= now.addingTimeInterval(max(1, cooldownUntil.timeIntervalSince(trippedAt)) + 5)
             else {
                 return nil
             }
@@ -803,7 +830,7 @@ public final class SharedContainerStore: Sendable {
             var history = loadTunnelStartupHistoryLocked()
 
             if let cooldownUntil = history.cooldownUntil {
-                if now < cooldownUntil {
+                if now < cooldownUntil && cooldownUntil <= now.addingTimeInterval(effectiveWindow + 5) {
                     return true
                 }
                 history.cooldownUntil = nil

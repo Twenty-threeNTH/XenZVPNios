@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct TunnelTimeoutError: LocalizedError, Sendable {
     let timeout: TimeInterval
@@ -61,8 +62,17 @@ actor AsyncSerialGate {
     }
 }
 
+private struct TimeoutRaceState<T: Sendable>: Sendable {
+    var resumed = false
+    var cancelledBeforeAttach = false
+    var continuation: CheckedContinuation<T, Error>?
+    var opTask: Task<Void, Never>?
+    var timerTask: Task<Void, Never>?
+}
+
 /// Runs `operation` with a bounded cooperative timeout, cancelling the losing task
-/// and throwing `TunnelTimeoutError` if the deadline elapses first.
+/// and immediately resuming the caller with `TunnelTimeoutError` if the deadline elapses first
+/// (even when `operation` is blocked in an uncancellable OS callback).
 func withAsyncTimeout<T: Sendable>(
     seconds: TimeInterval,
     operation: @escaping @Sendable () async throws -> T
@@ -72,18 +82,90 @@ func withAsyncTimeout<T: Sendable>(
     let rawNanoseconds = (clampedTimeout * 1_000_000_000.0).rounded(.up)
     let nanoseconds = UInt64(min(rawNanoseconds, maxNanoseconds))
 
-    return try await withThrowingTaskGroup(of: T.self) { group in
-        group.addTask {
-            try await operation()
+    let lock = OSAllocatedUnfairLock(initialState: TimeoutRaceState<T>())
+    let finish: @Sendable (Result<T, Error>) -> Void = { result in
+        let snapshot: (
+            continuation: CheckedContinuation<T, Error>?,
+            opTask: Task<Void, Never>?,
+            timerTask: Task<Void, Never>?
+        ) = lock.withLock { state in
+            guard !state.resumed else {
+                return (nil, nil, nil)
+            }
+            state.resumed = true
+            let cont = state.continuation
+            state.continuation = nil
+            let op = state.opTask
+            state.opTask = nil
+            let timer = state.timerTask
+            state.timerTask = nil
+            return (cont, op, timer)
         }
-        group.addTask {
-            try await Task.sleep(nanoseconds: nanoseconds)
-            throw TunnelTimeoutError(timeout: clampedTimeout)
+        snapshot.opTask?.cancel()
+        snapshot.timerTask?.cancel()
+        snapshot.continuation?.resume(with: result)
+    }
+
+    return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
+            let alreadyCancelled = lock.withLock { state -> Bool in
+                if state.resumed || state.cancelledBeforeAttach {
+                    state.resumed = true
+                    state.cancelledBeforeAttach = true
+                    return true
+                }
+                state.continuation = continuation
+                return false
+            }
+            if alreadyCancelled {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+
+            let opTask = Task {
+                do {
+                    let value = try await operation()
+                    finish(.success(value))
+                } catch {
+                    finish(.failure(error))
+                }
+            }
+
+            let timerTask = Task {
+                do {
+                    try await Task.sleep(nanoseconds: nanoseconds)
+                } catch {
+                    return
+                }
+                finish(.failure(TunnelTimeoutError(timeout: clampedTimeout)))
+            }
+
+            let shouldCancelImmediately = lock.withLock { state -> Bool in
+                if state.resumed || state.cancelledBeforeAttach {
+                    return true
+                }
+                state.opTask = opTask
+                state.timerTask = timerTask
+                return false
+            }
+            if shouldCancelImmediately {
+                opTask.cancel()
+                timerTask.cancel()
+            }
         }
-        defer { group.cancelAll() }
-        guard let first = try await group.next() else {
-            throw TunnelTimeoutError(timeout: clampedTimeout)
+    } onCancel: {
+        let shouldFinish = lock.withLock { state -> Bool in
+            if state.resumed {
+                return false
+            }
+            if state.continuation == nil {
+                state.cancelledBeforeAttach = true
+                return false
+            }
+            return true
         }
-        return first
+        if shouldFinish {
+            finish(.failure(CancellationError()))
+        }
     }
 }

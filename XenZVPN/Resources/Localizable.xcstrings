@@ -1,6 +1,50 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "%lld curated domains": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld curated domains"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ដែនដែលបានជ្រើសរើស %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个精选域名"
+          }
+        }
+      }
+    },
+    "%lld rules": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld rules"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "វិធាន %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 条规则"
+          }
+        }
+      }
+    },
     "30 Days": {
       "localizations": {
         "en": {
@@ -239,6 +283,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "广告与追踪器拦截 (geosite:category-ads-all)"
+          }
+        }
+      }
+    },
+    "Ad & Tracker Blocker disabled": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ad & Tracker Blocker disabled"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បានបិទកម្មវិធីទប់ស្កាត់ការផ្សាយពាណិជ្ជកម្ម និងអ្នកតាមដាន"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已关闭广告与追踪拦截"
+          }
+        }
+      }
+    },
+    "Ad & Tracker Blocker enabled": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ad & Tracker Blocker enabled"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បានបើកកម្មវិធីទប់ស្កាត់ការផ្សាយពាណិជ្ជកម្ម និងអ្នកតាមដាន"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已开启广告与追踪拦截"
           }
         }
       }
@@ -771,6 +859,50 @@
         }
       }
     },
+    "Applied %@ (+%lld rules)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Applied %@ (+%lld rules)"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បានអនុវត្ត %@ (+%lld វិធាន)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已应用 %@（新增 %lld 条规则）"
+          }
+        }
+      }
+    },
+    "Applied %@ (+%lld, updated %lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Applied %@ (+%lld, updated %lld)"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បានអនុវត្ត %@ (+%lld, បានធ្វើបច្ចុប្បន្នភាព %lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已应用 %@（新增 %lld，更新 %lld）"
+          }
+        }
+      }
+    },
     "Apply Changes to Active Tunnel": {
       "localizations": {
         "en": {
@@ -1053,6 +1185,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "启动时自动更新订阅"
+          }
+        }
+      }
+    },
+    "Auto-reconnecting in %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-reconnecting in %@"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ភ្ជាប់ឡើងវិញដោយស្វ័យប្រវត្តិក្នុង %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 后自动重连"
+          }
+        }
+      }
+    },
+    "Automatic Reconnect Paused": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic Reconnect Paused"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បានផ្អាកការភ្ជាប់ឡើងវិញដោយស្វ័យប្រវត្តិ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动重连已暂停"
           }
         }
       }
@@ -1541,6 +1717,28 @@
         }
       }
     },
+    "Clear Quarantine": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Quarantine"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ដកចេញពីការដាក់ដាច់ដោយឡែក"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解除隔离"
+          }
+        }
+      }
+    },
     "Clear iCloud Snapshot": {
       "localizations": {
         "en": {
@@ -1625,6 +1823,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "关闭"
+          }
+        }
+      }
+    },
+    "Close All": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close All"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បិទទាំងអស់"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部关闭"
           }
         }
       }
@@ -1915,6 +2135,50 @@
         }
       }
     },
+    "Connections (%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connections (%lld)"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ការតភ្ជាប់ (%lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接 (%lld)"
+          }
+        }
+      }
+    },
+    "Conns (%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conns (%lld)"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ការតភ្ជាប់ (%lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接 (%lld)"
+          }
+        }
+      }
+    },
     "Continue": {
       "localizations": {
         "en": {
@@ -2021,6 +2285,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "自定义"
+          }
+        }
+      }
+    },
+    "Custom Rules (%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom Rules (%lld)"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "វិធានផ្ទាល់ខ្លួន (%lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自定义规则 (%lld)"
+          }
+        }
+      }
+    },
+    "Custom Rules (%lld/%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom Rules (%lld/%lld)"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "វិធានផ្ទាល់ខ្លួន (%lld/%lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自定义规则 (%lld/%lld)"
           }
         }
       }
@@ -2157,6 +2465,28 @@
         }
       }
     },
+    "DNS, IP & ASN Leak Test": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DNS, IP & ASN Leak Test"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "តេស្តការលេចធ្លាយ DNS, IP និង ASN"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DNS、IP 与 ASN 泄漏检测"
+          }
+        }
+      }
+    },
     "Dark": {
       "localizations": {
         "en": {
@@ -2285,6 +2615,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "设备 Wi-Fi IP"
+          }
+        }
+      }
+    },
+    "Diagnostic Payloads": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diagnostic Payloads"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ទិន្នន័យវិនិច្ឆ័យ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "诊断负载"
           }
         }
       }
@@ -3543,6 +3895,28 @@
         }
       }
     },
+    "Fetching \"%@\" over cleartext http:// exposes your subscription URL, server list, and credentials to MITM interception or tampering. Switch to https:// if possible, or tap Proceed Over HTTP to continue anyway.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fetching \"%@\" over cleartext http:// exposes your subscription URL, server list, and credentials to MITM interception or tampering. Switch to https:// if possible, or tap Proceed Over HTTP to continue anyway."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ការទាញយក \"%@\" តាមរយៈ http:// មិនបានអ៊ិនគ្រីប ធ្វើឱ្យតំណការជាវ បញ្ជីម៉ាស៊ីនមេ និងព័ត៌មានសម្ងាត់អាចត្រូវបានស្ទាក់ចាប់ ឬកែប្រែ (MITM)។ សូមប្តូរទៅ https:// ប្រសិនបើអាច ឬចុច បន្តតាម HTTP ដើម្បីបន្ត។"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过明文 http:// 获取“%@”会导致订阅链接、服务器列表和凭据暴露给中间人拦截或篡改。如条件允许请改用 https://，或点击“继续使用 HTTP”。"
+          }
+        }
+      }
+    },
     "Finish Setup": {
       "localizations": {
         "en": {
@@ -4049,6 +4423,28 @@
         }
       }
     },
+    "Import Error": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import Error"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "កំហុសក្នុងការនាំចូល"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入错误"
+          }
+        }
+      }
+    },
     "Import Link / Subscription": {
       "localizations": {
         "en": {
@@ -4067,6 +4463,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "导入链接 / 订阅"
+          }
+        }
+      }
+    },
+    "Import Over HTTP Anyway": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import Over HTTP Anyway"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "នាំចូលតាម HTTP ទោះបីយ៉ាងណាក៏ដោយ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍通过 HTTP 导入"
           }
         }
       }
@@ -4133,6 +4551,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "从剪贴板导入"
+          }
+        }
+      }
+    },
+    "Inactive": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inactive"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មិនសកម្ម"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未启用"
           }
         }
       }
@@ -4445,6 +4885,28 @@
         }
       }
     },
+    "Last Memory Exception": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last Memory Exception"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បញ្ហាអង្គចងចាំចុងក្រោយ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近内存异常"
+          }
+        }
+      }
+    },
     "Last Synced": {
       "localizations": {
         "en": {
@@ -4709,6 +5171,28 @@
         }
       }
     },
+    "Low Latency uses FakeIP (0ms DNS), MTU 1360, Block QUIC, and Google DoH without TFO/Mux. Balanced uses Auto MTU (1400/1380/1280), Block QUIC, and Google DoH. Compat uses MTU 1280, Google DoH, and allows QUIC for restrictive networks.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Low Latency uses FakeIP (0ms DNS), MTU 1360, Block QUIC, and Google DoH without TFO/Mux. Balanced uses Auto MTU (1400/1380/1280), Block QUIC, and Google DoH. Compat uses MTU 1280, Google DoH, and allows QUIC for restrictive networks."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Low Latency ប្រើ FakeIP (0ms DNS), MTU 1360, បិទ QUIC និង Google DoH ដោយគ្មាន TFO/Mux។ Balanced ប្រើ Auto MTU (1400/1380/1280), បិទ QUIC និង Google DoH។ Compat ប្រើ MTU 1280, Google DoH និងអនុញ្ញាត QUIC សម្រាប់បណ្តាញដែលមានការរឹតត្បិត។"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "低延迟模式使用 FakeIP（0ms DNS）、MTU 1360、阻止 QUIC 和 Google DoH（禁用 TFO/多路复用）。均衡模式使用自动 MTU（1400/1380/1280）、阻止 QUIC 和 Google DoH。兼容模式使用 MTU 1280、Google DoH 并允许 QUIC 以适配受限网络。"
+          }
+        }
+      }
+    },
     "MTU Preset": {
       "localizations": {
         "en": {
@@ -4819,6 +5303,28 @@
         }
       }
     },
+    "Memory Exceptions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memory Exceptions"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ករណីលើកលែងអង្គចងចាំ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内存异常次数"
+          }
+        }
+      }
+    },
     "MetricKit": {
       "localizations": {
         "en": {
@@ -4925,6 +5431,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "网络质量与泄漏检测"
+          }
+        }
+      }
+    },
+    "Network Quality, Unlock & MTU Tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Network Quality, Unlock & MTU Tools"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ឧបករណ៍គុណភាពបណ្តាញ ដោះសោ និង MTU"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网络质量、解锁与 MTU 工具"
           }
         }
       }
@@ -5057,6 +5585,94 @@
           "stringUnit": {
             "state": "translated",
             "value": "在 iCloud 中未找到加密快照。"
+          }
+        }
+      }
+    },
+    "No matching custom rules.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching custom rules."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មិនមានវិធានផ្ទាល់ខ្លួនដែលត្រូវគ្នាទេ។"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无匹配的自定义规则。"
+          }
+        }
+      }
+    },
+    "No matching remote rule-sets.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching remote rule-sets."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មិនមានសំណុំវិធានពីចម្ងាយដែលត្រូវគ្នាទេ។"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无匹配的远程规则集。"
+          }
+        }
+      }
+    },
+    "No matching service groups.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching service groups."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មិនមានក្រុមសេវាកម្មដែលត្រូវគ្នាទេ។"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无匹配的服务分组。"
+          }
+        }
+      }
+    },
+    "No matching service presets.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching service presets."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មិនមានការកំណត់ជាមុនសម្រាប់សេវាកម្មដែលត្រូវគ្នាទេ។"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无匹配的服务预设。"
           }
         }
       }
@@ -5963,6 +6579,28 @@
         }
       }
     },
+    "Proceed Over HTTP": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Proceed Over HTTP"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បន្តតាម HTTP"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续使用 HTTP"
+          }
+        }
+      }
+    },
     "Profiles and active configs are protected on-device with AES-256-GCM and iOS Data Protection. Diagnostic exports automatically redact secrets.": {
       "localizations": {
         "en": {
@@ -6179,6 +6817,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "网络质量"
+          }
+        }
+      }
+    },
+    "Quarantine cleared for %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quarantine cleared for %@"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បានដក %@ ចេញពីការដាក់ដាច់ដោយឡែក"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已解除 %@ 的隔离"
           }
         }
       }
@@ -6535,6 +7195,28 @@
         }
       }
     },
+    "Removes the encrypted snapshot stored in iCloud Key-Value Store. Local profiles on this device are not affected.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removes the encrypted snapshot stored in iCloud Key-Value Store. Local profiles on this device are not affected."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "លុបទិន្នន័យដែលបានអ៊ិនគ្រីបចេញពី iCloud Key-Value Store។ ប្រវត្តិរូបនៅលើឧបករណ៍នេះមិនរងផលប៉ះពាល់ទេ។"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除存储在 iCloud 键值存储中的加密快照。本机上的本地配置不受影响。"
+          }
+        }
+      }
+    },
     "Renewal": {
       "localizations": {
         "en": {
@@ -6575,6 +7257,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "重新查看新手引导"
+          }
+        }
+      }
+    },
+    "Reset & Disable On-Demand": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset & Disable On-Demand"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "កំណត់ឡើងវិញ និងបិទការភ្ជាប់តាមតម្រូវការ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重置并关闭按需连接"
           }
         }
       }
@@ -6667,6 +7371,28 @@
         }
       }
     },
+    "Resets Auto MTU (1400/1380/1280), DNS, Anti-DPI, Speed Tuning, and URLTest defaults. Keeps subscriptions, Kill Switch, On-Demand, custom rules, App Lock, and HWID preference intact.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resets Auto MTU (1400/1380/1280), DNS, Anti-DPI, Speed Tuning, and URLTest defaults. Keeps subscriptions, Kill Switch, On-Demand, custom rules, App Lock, and HWID preference intact."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "កំណត់ Auto MTU (1400/1380/1280), DNS, Anti-DPI, ការកែល្បឿន និង URLTest ទៅលំនាំដើមវិញ។ ការជាវ, Kill Switch, ការភ្ជាប់តាមតម្រូវការ, វិធានផ្ទាល់ខ្លួន, ការចាក់សោកម្មវិធី និង HWID នៅរក្សាដដែល។"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将自动 MTU（1400/1380/1280）、DNS、抗 DPI、速度调优和 URLTest 重置为默认值。保留订阅、断网保护、按需连接、自定义规则、应用锁及 HWID 偏好。"
+          }
+        }
+      }
+    },
     "Resolved": {
       "localizations": {
         "en": {
@@ -6685,6 +7411,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "已解析"
+          }
+        }
+      }
+    },
+    "Responsiveness Test (RPM)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Responsiveness Test (RPM)"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "តេស្តការឆ្លើយតប (RPM)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "响应性测试 (RPM)"
           }
         }
       }
@@ -7481,6 +8229,50 @@
         }
       }
     },
+    "Selective WARP Routing disabled": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selective WARP Routing disabled"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បានបិទការបញ្ជូនផ្លូវ WARP ជ្រើសរើស"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已关闭选择性 WARP 分流"
+          }
+        }
+      }
+    },
+    "Selective WARP Routing enabled": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selective WARP Routing enabled"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បានបើកការបញ្ជូនផ្លូវ WARP ជ្រើសរើស"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已开启选择性 WARP 分流"
+          }
+        }
+      }
+    },
     "Send Device HWID to Subscription Panels": {
       "localizations": {
         "en": {
@@ -7543,6 +8335,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "节点已就绪"
+          }
+        }
+      }
+    },
+    "Server rejected tunnel (WebSocket 1008: Unavailable). Check UUID, server quota/status, or switch node.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Server rejected tunnel (WebSocket 1008: Unavailable). Check UUID, server quota/status, or switch node."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ម៉ាស៊ីនមេបានបដិសេធការតភ្ជាប់ (WebSocket 1008: មិនអាចប្រើបាន)។ សូមពិនិត្យ UUID កូតា/ស្ថានភាពម៉ាស៊ីនមេ ឬប្តូរណូដ។"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器拒绝了隧道连接（WebSocket 1008：不可用）。请检查 UUID、服务器配额/状态，或切换节点。"
           }
         }
       }
@@ -8009,6 +8823,28 @@
         }
       }
     },
+    "Subscribed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subscribed"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បានជាវ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已订阅"
+          }
+        }
+      }
+    },
     "Subscription Fetch": {
       "localizations": {
         "en": {
@@ -8317,6 +9153,28 @@
         }
       }
     },
+    "Tap Verify IP to check your public exit address.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap Verify IP to check your public exit address."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ចុច ផ្ទៀងផ្ទាត់ IP ដើម្បីពិនិត្យអាសយដ្ឋាន IP ចេញសាធារណៈរបស់អ្នក។"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点击“验证 IP”以检测您的公网出口地址。"
+          }
+        }
+      }
+    },
     "Tap above to import a subscription or add a server": {
       "localizations": {
         "en": {
@@ -8493,6 +9351,50 @@
         }
       }
     },
+    "The VPN tunnel exited repeatedly and crash-loop protection tripped. Reset protection and disable On-Demand to recover safely.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The VPN tunnel exited repeatedly and crash-loop protection tripped. Reset protection and disable On-Demand to recover safely."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ផ្លូវរូង VPN បានបិទម្តងហើយម្តងទៀត ហើយការការពារការគាំងជាប់ៗគ្នាបានដំណើរការ។ សូមកំណត់ការការពារឡើងវិញ និងបិទការភ្ជាប់តាមតម្រូវការដើម្បីស្តារឡើងវិញដោយសុវត្ថិភាព។"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VPN 隧道反复退出并触发防崩溃循环保护。请重置保护并关闭按需连接以安全恢复。"
+          }
+        }
+      }
+    },
+    "This input points to a cleartext http:// URL (%@), which is vulnerable to MITM interception. Proceed anyway?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This input points to a cleartext http:// URL (%@), which is vulnerable to MITM interception. Proceed anyway?"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ទិន្នន័យនេះចង្អុលទៅតំណ http:// មិនបានអ៊ិនគ្រីប (%@) ដែលងាយរងការស្ទាក់ចាប់ (MITM)។ បន្តទោះបីយ៉ាងណាក៏ដោយឬ?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此输入指向明文 http:// 链接（%@），容易遭受中间人拦截。仍要继续吗？"
+          }
+        }
+      }
+    },
     "This shared subscription uses cleartext http:// (%@), which could be intercepted or modified in transit. Continue anyway?": {
       "localizations": {
         "en": {
@@ -8533,6 +9435,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "此订阅使用明文 http://（%@），可能在传输过程中被拦截或篡改。仍要继续吗？"
+          }
+        }
+      }
+    },
+    "This subscription uses cleartext http:// (%@). Credentials and server lists could be intercepted or modified via MITM on untrusted networks. Use https:// whenever possible.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This subscription uses cleartext http:// (%@). Credentials and server lists could be intercepted or modified via MITM on untrusted networks. Use https:// whenever possible."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ការជាវនេះប្រើ http:// មិនបានអ៊ិនគ្រីប (%@)។ ព័ត៌មានសម្ងាត់ និងបញ្ជីម៉ាស៊ីនមេអាចត្រូវបានស្ទាក់ចាប់ ឬកែប្រែ (MITM) លើបណ្តាញមិនទុកចិត្ត។ សូមប្រើ https:// គ្រប់ពេលដែលអាចធ្វើបាន។"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此订阅使用明文 http://（%@）。在不受信网络上，凭据和服务器列表可能被中间人拦截或篡改。请尽量使用 https://。"
           }
         }
       }
@@ -8845,6 +9769,28 @@
         }
       }
     },
+    "Unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unavailable"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មិនអាចប្រើបាន"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不可用"
+          }
+        }
+      }
+    },
     "Unavailable on Unsigned / TrollStore Builds": {
       "localizations": {
         "en": {
@@ -8863,6 +9809,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "未签名 / TrollStore 版本不可用"
+          }
+        }
+      }
+    },
+    "Unencrypted HTTP Subscription": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unencrypted HTTP Subscription"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ការជាវ HTTP មិនបានអ៊ិនគ្រីប"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未加密的 HTTP 订阅"
           }
         }
       }
@@ -9263,6 +10231,28 @@
         }
       }
     },
+    "Verify Exit IP": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify Exit IP"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ផ្ទៀងផ្ទាត់ IP ចេញ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "验证出口 IP"
+          }
+        }
+      }
+    },
     "Verify IP": {
       "localizations": {
         "en": {
@@ -9303,6 +10293,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "验证出口 IP 或运行 DNS 泄漏与响应度测试"
+          }
+        }
+      }
+    },
+    "Verifying Exit IP": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifying Exit IP"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "កំពុងផ្ទៀងផ្ទាត់ IP ចេញ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在验证出口 IP"
           }
         }
       }
@@ -9435,6 +10447,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "WARP 端点扫描器"
+          }
+        }
+      }
+    },
+    "WARP Exit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WARP Exit"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ច្រកចេញ WARP"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WARP 出口"
           }
         }
       }

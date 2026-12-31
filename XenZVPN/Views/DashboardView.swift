@@ -29,6 +29,7 @@ struct DashboardView: View {
 
     @State private var activeSheet: DashboardSheet?
     @State private var isClearingCrashLoop = false
+    @State private var detectedWS1008Failure = false
     @State private var pulseExpanded = false
     @State private var spinDegrees: Double = 0
 
@@ -253,7 +254,24 @@ struct DashboardView: View {
                 updateAnimations(for: vpnManager.status)
             }
             .onChange(of: vpnManager.shouldPresentPrivacyConsent) { _ in
-                consumePrivacyConsentRequestIfNeeded()
+                Task { @MainActor in
+                    await Task.yield()
+                    consumePrivacyConsentRequestIfNeeded()
+                }
+            }
+            .task(id: vpnManager.exitIPState) {
+                guard case .failed = vpnManager.exitIPState else {
+                    detectedWS1008Failure = false
+                    return
+                }
+                let logs = await commandClient.fetchRecentLogs()
+                guard !Task.isCancelled else { return }
+                detectedWS1008Failure = logs.suffix(60).contains { entry in
+                    let lowered = entry.message.lowercased()
+                    return lowered.contains("websocket: close 1008")
+                        || lowered.contains("policy violation")
+                        || lowered.contains("failed to read response version")
+                }
             }
         }
     }
@@ -468,6 +486,7 @@ struct DashboardView: View {
                     Task {
                         defer { isClearingCrashLoop = false }
                         await vpnManager.clearCrashLoopAndDisableOnDemand()
+                        subscriptionService.updateSettings { $0.onDemandEnabled = false }
                     }
                 } label: {
                     HStack(spacing: 6) {
@@ -663,8 +682,7 @@ struct DashboardView: View {
                     cycleRoutingMode()
                 }
                 QuickConnsToolButton(
-                    connectionsStore: commandClient.connectionsStore,
-                    telemetryStore: commandClient.telemetryStore
+                    connectionsStore: commandClient.connectionsStore
                 ) {
                     activeSheet = .connections
                 }
@@ -788,14 +806,7 @@ struct DashboardView: View {
         }()
 
         let ws1008FailureMessage: String? = {
-            guard isFailed else { return nil }
-            let matched = commandClient.logStore.logs.suffix(60).contains { entry in
-                let lowered = entry.message.lowercased()
-                return lowered.contains("websocket: close 1008")
-                    || lowered.contains("policy violation")
-                    || lowered.contains("failed to read response version")
-            }
-            guard matched else { return nil }
+            guard isFailed, detectedWS1008Failure else { return nil }
             return String(localized: "Server rejected tunnel (WebSocket 1008: Unavailable). Check UUID, server quota/status, or switch node.")
         }()
 
@@ -1577,23 +1588,17 @@ private struct CaptivePauseCountdownView: View {
 
     var body: some View {
         let now = Date()
-        HStack(spacing: 3) {
-            Text("Auto-reconnecting in")
-            Text(timerInterval: now...max(now, endDate), countsDown: true, showsHours: false)
-                .monospacedDigit()
-        }
-        .font(.caption.monospacedDigit())
-        .foregroundStyle(.secondary)
+        Text("Auto-reconnecting in \(Text(timerInterval: now...max(now, endDate), countsDown: true, showsHours: false).monospacedDigit())")
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
     }
 }
 
 private struct QuickConnsToolButton: View {
     @ObservedObject var connectionsStore: TunnelConnectionsStore
-    @ObservedObject var telemetryStore: TunnelTelemetryStore
     let action: () -> Void
 
     var body: some View {
-        let _ = telemetryStore.connectionsOut
         Button(action: action) {
             HStack(spacing: 6) {
                 Image(systemName: "network")
@@ -1644,6 +1649,10 @@ private struct QuickSetupSheet: View {
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         .focused($isURLFieldFocused)
+                        .submitLabel(.go)
+                        .onSubmit {
+                            importURL()
+                        }
                     Button {
                         importURL()
                     } label: {
@@ -1660,7 +1669,7 @@ private struct QuickSetupSheet: View {
 
                 Section("Other Options") {
                     PasteButton(payloadType: String.self) { strings in
-                        let text = strings.first ?? ""
+                        let text = strings.joined(separator: "\n")
                         Task { @MainActor in
                             importPastedText(text)
                         }
@@ -1689,6 +1698,9 @@ private struct QuickSetupSheet: View {
             .background(XenZTheme.background)
             .navigationTitle("Quick Setup")
             .navigationBarTitleDisplayMode(.inline)
+            .onDisappear {
+                isURLFieldFocused = false
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") {
@@ -1720,8 +1732,10 @@ private struct QuickSetupSheet: View {
 
     @MainActor
     private func importURL() {
+        let trimmed = subURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isLoading else { return }
         isURLFieldFocused = false
-        performImport(subURL, source: .manualURL, allowInsecureHTTP: false)
+        performImport(trimmed, source: .manualURL, allowInsecureHTTP: false)
     }
 
     @MainActor

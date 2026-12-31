@@ -64,8 +64,26 @@ struct SettingsView: View {
         var id: String { rawValue }
     }
 
+    private enum SettingsField: Hashable {
+        case adGuardProfileID
+        case nextDNSProfileID
+        case remoteDNS
+        case directDNS
+        case newAllowlistDomain
+        case fragmentPackets
+        case fragmentLength
+        case fragmentDelay
+        case udpNoiseRand
+        case udpNoiseDelay
+        case lanSharingUsername
+        case lanSharingPassword
+        case urlTestURL
+        case iCloudSyncPassword
+    }
+
     @State private var activeSheet: SettingsSheet?
     @State private var activeDialog: SettingsDialog?
+    @State private var lastDialog: SettingsDialog = .resetDefaults
     @State private var showOnboarding = false
     @State private var isApplyingChanges = false
     @State private var isOptimizingHardware = false
@@ -83,7 +101,7 @@ struct SettingsView: View {
     @State private var iCloudStatusIsError = false
     @State private var isAuthenticatingSetting = false
     @State private var newAllowlistDomain = ""
-    @FocusState private var isTextFieldFocused: Bool
+    @FocusState private var focusedField: SettingsField?
 
     private var activeSpeedPreset: SpeedPreset? {
         let s = subscriptionService.settings
@@ -179,7 +197,7 @@ struct SettingsView: View {
                 }
             }
             .onDisappear {
-                isTextFieldFocused = false
+                focusedField = nil
                 subscriptionService.save()
                 if !vpnManager.isConnected && hasUnsyncedDNSSettings {
                     _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
@@ -204,7 +222,7 @@ struct SettingsView: View {
                 OnboardingView()
             }
             .confirmationDialog(
-                activeDialog == .resetDefaults
+                (activeDialog ?? lastDialog) == .resetDefaults
                     ? Text("Reset Network Settings?")
                     : Text("Clear iCloud Snapshot?"),
                 isPresented: Binding(
@@ -626,7 +644,7 @@ struct SettingsView: View {
                     .multilineTextAlignment(.trailing)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .focused($isTextFieldFocused)
+                    .focused($focusedField, equals: .adGuardProfileID)
                     .font(.subheadline.monospaced())
                 }
             }
@@ -647,7 +665,7 @@ struct SettingsView: View {
                     .multilineTextAlignment(.trailing)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .focused($isTextFieldFocused)
+                    .focused($focusedField, equals: .nextDNSProfileID)
                     .font(.subheadline.monospaced())
                 }
             }
@@ -669,7 +687,7 @@ struct SettingsView: View {
                 .multilineTextAlignment(.trailing)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .focused($isTextFieldFocused)
+                .focused($focusedField, equals: .remoteDNS)
                 .font(.subheadline.monospaced())
             }
 
@@ -680,7 +698,7 @@ struct SettingsView: View {
                     .multilineTextAlignment(.trailing)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .focused($isTextFieldFocused)
+                    .focused($focusedField, equals: .directDNS)
                     .font(.subheadline.monospaced())
             }
 
@@ -702,7 +720,7 @@ struct SettingsView: View {
                     TextField("example.com", text: $newAllowlistDomain)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($isTextFieldFocused)
+                        .focused($focusedField, equals: .newAllowlistDomain)
                         .font(.subheadline.monospaced())
                     Button("Add") {
                         addAllowlistDomain()
@@ -810,9 +828,9 @@ struct SettingsView: View {
                 ))
 
                 if antiDPI.preset == .custom && antiDPI.fragmentEnabled {
-                    antiDPITextRow("Fragment Packets", placeholder: "tlshello", keyPath: \.fragmentPackets)
-                    antiDPITextRow("Fragment Length", placeholder: "50-100", keyPath: \.fragmentLength)
-                    antiDPITextRow("Fragment Delay (ms)", placeholder: "10-20", keyPath: \.fragmentDelay)
+                    antiDPITextRow("Fragment Packets", placeholder: "tlshello", keyPath: \.fragmentPackets, field: .fragmentPackets)
+                    antiDPITextRow("Fragment Length", placeholder: "50-100", keyPath: \.fragmentLength, field: .fragmentLength)
+                    antiDPITextRow("Fragment Delay (ms)", placeholder: "10-20", keyPath: \.fragmentDelay, field: .fragmentDelay)
                 }
 
                 Toggle("UDP Noise", isOn: Binding(
@@ -826,8 +844,8 @@ struct SettingsView: View {
                 ))
 
                 if antiDPI.preset == .custom && antiDPI.udpNoiseEnabled {
-                    antiDPITextRow("UDP Noise Size", placeholder: "10-20", keyPath: \.udpNoiseRand)
-                    antiDPITextRow("UDP Noise Delay (ms)", placeholder: "10-16", keyPath: \.udpNoiseDelay)
+                    antiDPITextRow("UDP Noise Size", placeholder: "10-20", keyPath: \.udpNoiseRand, field: .udpNoiseRand)
+                    antiDPITextRow("UDP Noise Delay (ms)", placeholder: "10-16", keyPath: \.udpNoiseDelay, field: .udpNoiseDelay)
                 }
             }
         } header: {
@@ -841,7 +859,8 @@ struct SettingsView: View {
     private func antiDPITextRow(
         _ title: LocalizedStringKey,
         placeholder: String,
-        keyPath: WritableKeyPath<AntiDPIConfig, String>
+        keyPath: WritableKeyPath<AntiDPIConfig, String>,
+        field: SettingsField
     ) -> some View {
         HStack {
             Text(title)
@@ -858,7 +877,7 @@ struct SettingsView: View {
             .multilineTextAlignment(.trailing)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
-            .focused($isTextFieldFocused)
+            .focused($focusedField, equals: field)
             .font(.subheadline.monospaced())
         }
     }
@@ -913,7 +932,7 @@ struct SettingsView: View {
                         .multilineTextAlignment(.trailing)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($isTextFieldFocused)
+                        .focused($focusedField, equals: .lanSharingUsername)
                         .font(.subheadline.monospaced())
                 }
 
@@ -924,7 +943,7 @@ struct SettingsView: View {
                         .multilineTextAlignment(.trailing)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($isTextFieldFocused)
+                        .focused($focusedField, equals: .lanSharingPassword)
                         .font(.subheadline.monospaced())
                 }
             }
@@ -956,7 +975,7 @@ struct SettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                    .focused($isTextFieldFocused)
+                    .focused($focusedField, equals: .urlTestURL)
                     .font(.caption.monospaced())
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -977,7 +996,7 @@ struct SettingsView: View {
                     String(localized: "Sync Password (min \(BackupCrypto.minimumPasswordLength) chars)"),
                     text: $iCloudSyncPassword
                 )
-                .focused($isTextFieldFocused)
+                .focused($focusedField, equals: .iCloudSyncPassword)
 
                 Button {
                     pushICloudSnapshot()
@@ -1020,8 +1039,8 @@ struct SettingsView: View {
                     }
 
                     Button(role: .destructive) {
-                        isTextFieldFocused = false
-                        activeDialog = .clearICloud
+                        focusedField = nil
+                        presentDialog(.clearICloud)
                     } label: {
                         Label("Clear iCloud Snapshot", systemImage: "trash")
                     }
@@ -1055,7 +1074,7 @@ struct SettingsView: View {
                 .padding(.vertical, 2)
 
                 Button {
-                    isTextFieldFocused = false
+                    focusedField = nil
                     activeSheet = .backup
                 } label: {
                     Label("Open Encrypted Backup (.xenzbackup)", systemImage: "externaldrive.badge.icloud")
@@ -1161,7 +1180,7 @@ struct SettingsView: View {
                 }
             }
             Button {
-                isTextFieldFocused = false
+                focusedField = nil
                 activeSheet = .backup
             } label: {
                 HStack {
@@ -1209,8 +1228,8 @@ struct SettingsView: View {
                 }
             }
             Button(role: .destructive) {
-                isTextFieldFocused = false
-                activeDialog = .resetDefaults
+                focusedField = nil
+                presentDialog(.resetDefaults)
             } label: {
                 Label("Reset Network Settings to Defaults", systemImage: "arrow.counterclockwise")
             }
@@ -1227,8 +1246,13 @@ struct SettingsView: View {
 
     // MARK: - Helpers
 
+    private func presentDialog(_ dialog: SettingsDialog) {
+        lastDialog = dialog
+        activeDialog = dialog
+    }
+
     private func pushICloudSnapshot() {
-        isTextFieldFocused = false
+        focusedField = nil
         let password = iCloudSyncPassword
         let snapshot = subscriptionService.currentAppStateSnapshot()
         iCloudStatusMessage = nil
@@ -1248,7 +1272,7 @@ struct SettingsView: View {
     }
 
     private func pullICloudSnapshot() {
-        isTextFieldFocused = false
+        focusedField = nil
         let password = iCloudSyncPassword
         iCloudStatusMessage = nil
         iCloudStatusIsError = false
@@ -1281,7 +1305,7 @@ struct SettingsView: View {
     }
 
     private func addAllowlistDomain() {
-        isTextFieldFocused = false
+        focusedField = nil
         let cleaned = newAllowlistDomain
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()

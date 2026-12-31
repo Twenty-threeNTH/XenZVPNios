@@ -231,6 +231,7 @@ enum LatencyTester {
                 return nil
             }
             defer { release(keys: keys) }
+            guard !Task.isCancelled else { return nil }
             return await operation()
         }
 
@@ -273,7 +274,6 @@ enum LatencyTester {
             guard let idx = waiters.firstIndex(where: { $0.id == id }) else { return }
             let waiter = waiters.remove(at: idx)
             waiter.continuation.resume(returning: false)
-            drainWaiters()
         }
 
         private func release(keys: [String]) {
@@ -838,6 +838,9 @@ enum LatencyTester {
         let resolvedHost: String? = (kind == .silentUDP)
             ? node.server
             : await resolveIPForProbe(node.server, ipv4Only: ipv4Only, timeout: 1.5)
+        if kind != .silentUDP && resolvedHost == nil {
+            return computeQualityMetrics(samples: [], totalProbes: probeCount)
+        }
         let hostKeys = hostLimiterKeys(for: node, resolvedIP: kind == .silentUDP ? nil : resolvedHost)
 
         return await ProbeHostLimiter.shared.withPermit(keys: hostKeys) {

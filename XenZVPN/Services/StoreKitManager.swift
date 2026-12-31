@@ -52,8 +52,17 @@ final class StoreKitManager: ObservableObject {
             isPro = true
         }
         updatesTask = Task { [weak self] in
-            guard let self else { return }
-            await self.listenForTransactions()
+            for await result in Transaction.updates {
+                if Task.isCancelled { break }
+                if case .verified(let transaction) = result {
+                    await transaction.finish()
+                    guard !Task.isCancelled, let self else { break }
+                    if Self.productIDs.contains(transaction.productID) {
+                        await self.refreshEntitlements()
+                    }
+                }
+                if self == nil { break }
+            }
         }
         startupTask = Task { [weak self] in
             guard let self else { return }
@@ -142,7 +151,8 @@ final class StoreKitManager: ObservableObject {
         for await result in Transaction.currentEntitlements {
             if case .verified(let transaction) = result,
                Self.productIDs.contains(transaction.productID),
-               transaction.revocationDate == nil
+               transaction.revocationDate == nil,
+               transaction.expirationDate.map({ $0 > now }) ?? true
             {
                 let candidate = CachedEntitlement(
                     productID: transaction.productID,
@@ -166,18 +176,6 @@ final class StoreKitManager: ObservableObject {
         } else {
             Self.clearCachedEntitlement()
             isPro = Self.proUnlockedByDefault
-        }
-    }
-
-    private func listenForTransactions() async {
-        for await result in Transaction.updates {
-            if Task.isCancelled { break }
-            if case .verified(let transaction) = result {
-                await transaction.finish()
-                if Self.productIDs.contains(transaction.productID) {
-                    await refreshEntitlements()
-                }
-            }
         }
     }
 

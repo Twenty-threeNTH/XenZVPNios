@@ -172,6 +172,11 @@ enum ExitIPState: Equatable, Sendable {
     case verifying
     case verified(ExitIPResult)
     case failed(String)
+
+    var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
 }
 
 enum LeakVerdict: String, Sendable {
@@ -471,7 +476,11 @@ final class NetworkDiagnosticsService: ObservableObject {
             }
         }
         warpScanTask = task
-        await task.value
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     @discardableResult
@@ -1051,7 +1060,11 @@ final class NetworkDiagnosticsService: ObservableObject {
             )
         }
         leakTask = task
-        await task.value
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private func describeDNSProtocol(_ remoteDNS: String) -> String {
@@ -1392,7 +1405,11 @@ final class NetworkDiagnosticsService: ObservableObject {
             self.reachabilityResults = items
         }
         reachabilityTask = task
-        await task.value
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     nonisolated private static func probeService(name: String, urlString: String) async -> ReachabilityCheckItem {
@@ -2779,7 +2796,11 @@ final class NetworkDiagnosticsService: ObservableObject {
             self.unlockResults = results
         }
         unlockTask = task
-        await task.value
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     nonisolated private static func makeUnlockSession(timeout: TimeInterval = 7) -> URLSession {
@@ -3268,7 +3289,11 @@ final class NetworkDiagnosticsService: ObservableObject {
             return probeResult
         }
         mtuTask = task
-        return await task.value
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     nonisolated private static func executeMTUPathProbe(isCellular: Bool) async -> (recommendedMTU: Int, summary: String) {

@@ -2,7 +2,7 @@ import Combine
 import Foundation
 @preconcurrency import MetricKit
 
-private struct MetricKitPayloadSummary: Sendable {
+fileprivate struct MetricKitPayloadSummary: Sendable {
     let key: String
     let memoryExceptionCount: Int
     let timeStampEnd: Date
@@ -16,9 +16,9 @@ private final class MetricKitSubscriberShim: NSObject, MXMetricManagerSubscriber
         super.init()
     }
 
-    nonisolated func didReceive(_ payloads: [MXMetricPayload]) {}
+    @objc nonisolated func didReceive(_ payloads: [MXMetricPayload]) {}
 
-    nonisolated func didReceive(_ payloads: [MXDiagnosticPayload]) {
+    @objc nonisolated func didReceive(_ payloads: [MXDiagnosticPayload]) {
         let summaries = MetricKitDiagnosticsService.summarize(payloads)
         guard !summaries.isEmpty else { return }
         onDiagnosticsReceived(summaries)

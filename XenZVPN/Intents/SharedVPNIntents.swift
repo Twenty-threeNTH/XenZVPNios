@@ -82,23 +82,7 @@ public enum VPNIntentController {
                 networkHasIPv4: networkHasIPv4
             )
         }
-        let allNodes = state.subscriptions.flatMap(\.nodes)
-        var nodes = (activeSub?.nodes.isEmpty == false) ? activeSub!.nodes : allNodes
-        if activeSub?.nodes.isEmpty == false {
-            var includedIDs = Set(nodes.map(\.id))
-            let allByID = Dictionary(allNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            var pendingDetours = nodes.compactMap(\.detourNodeID)
-            while let targetID = pendingDetours.popLast() {
-                guard !includedIDs.contains(targetID), let targetNode = allByID[targetID] else {
-                    continue
-                }
-                includedIDs.insert(targetID)
-                nodes.append(targetNode)
-                if let chainedID = targetNode.detourNodeID {
-                    pendingDetours.append(chainedID)
-                }
-            }
-        }
+        let nodes = state.activeNodesForConfig
         if !nodes.isEmpty {
             return try XrayConfigGenerator.generate(
                 nodes: nodes,
@@ -127,6 +111,7 @@ public enum VPNIntentController {
         let state = store.loadAppState()
         let configJSON = try buildFreshConfig(from: state, store: store)
 
+        store.clearCrashLoopState()
         let options: [String: NSObject] = [
             "configContent": configJSON as NSString,
             "ipcSecret": store.loadOrCreateIPCSecret() as NSString,
@@ -177,23 +162,54 @@ public enum VPNIntentController {
     private final class OneShotIntentGuard: Sendable {
         private struct State: Sendable {
             var resumed = false
+            var cancelledBeforeAttach = false
             var continuation: CheckedContinuation<Void, Error>?
+            var timeoutTask: Task<Void, Never>?
         }
 
-        private let state: OSAllocatedUnfairLock<State>
+        private let state = OSAllocatedUnfairLock(initialState: State())
 
-        init(_ continuation: CheckedContinuation<Void, Error>) {
-            self.state = OSAllocatedUnfairLock(initialState: State(resumed: false, continuation: continuation))
+        func attach(_ continuation: CheckedContinuation<Void, Error>) -> Bool {
+            state.withLock { s in
+                if s.resumed || s.cancelledBeforeAttach || Task.isCancelled {
+                    s.resumed = true
+                    return false
+                }
+                s.continuation = continuation
+                return true
+            }
+        }
+
+        func setTimeoutTask(_ task: Task<Void, Never>) {
+            let cancelImmediately: Bool = state.withLock { s in
+                if s.resumed || s.cancelledBeforeAttach {
+                    return true
+                }
+                s.timeoutTask = task
+                return false
+            }
+            if cancelImmediately {
+                task.cancel()
+            }
+        }
+
+        func cancel() {
+            state.withLock { s in s.cancelledBeforeAttach = true }
+            resume(throwing: CancellationError())
         }
 
         func resume(throwing error: Error? = nil) {
-            let cont: CheckedContinuation<Void, Error>? = state.withLock { s in
-                guard !s.resumed, let existing = s.continuation else { return nil }
+            let pending: (CheckedContinuation<Void, Error>?, Task<Void, Never>?) = state.withLock { s in
+                guard !s.resumed else { return (nil, nil) }
                 s.resumed = true
+                let cont = s.continuation
                 s.continuation = nil
-                return existing
+                let timer = s.timeoutTask
+                s.timeoutTask = nil
+                return (cont, timer)
             }
-            guard let cont else { return }
+            pending.1?.cancel()
+            guard let cont = pending.0 else { return }
             if let error {
                 cont.resume(throwing: error)
             } else {
@@ -207,32 +223,39 @@ public enum VPNIntentController {
         data: Data,
         timeoutSeconds: TimeInterval
     ) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let guardBox = OneShotIntentGuard(continuation)
-            let timeoutTask = Task.detached {
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * Double(NSEC_PER_SEC)))
-                guard !Task.isCancelled else { return }
-                guardBox.resume(throwing: NSError(domain: "XenZVPNIntent", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "Tunnel update timed out.",
-                ]))
-            }
-            do {
-                try session.sendProviderMessage(data) { response in
-                    timeoutTask.cancel()
-                    if let response, !response.isEmpty {
-                        let errText = String(data: response, encoding: .utf8)
-                            ?? "Tunnel returned an unreadable error response."
-                        guardBox.resume(throwing: NSError(domain: "XenZVPNIntent", code: 1, userInfo: [
-                            NSLocalizedDescriptionKey: errText,
-                        ]))
-                    } else {
-                        guardBox.resume()
-                    }
+        let guardBox = OneShotIntentGuard()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard guardBox.attach(continuation) else {
+                    continuation.resume(throwing: CancellationError())
+                    return
                 }
-            } catch {
-                timeoutTask.cancel()
-                guardBox.resume(throwing: error)
+                let timeoutTask = Task.detached {
+                    try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * Double(NSEC_PER_SEC)))
+                    guard !Task.isCancelled else { return }
+                    guardBox.resume(throwing: NSError(domain: "XenZVPNIntent", code: 2, userInfo: [
+                        NSLocalizedDescriptionKey: "Tunnel update timed out.",
+                    ]))
+                }
+                guardBox.setTimeoutTask(timeoutTask)
+                do {
+                    try session.sendProviderMessage(data) { response in
+                        if let response, !response.isEmpty {
+                            let errText = String(data: response, encoding: .utf8)
+                                ?? "Tunnel returned an unreadable error response."
+                            guardBox.resume(throwing: NSError(domain: "XenZVPNIntent", code: 1, userInfo: [
+                                NSLocalizedDescriptionKey: errText,
+                            ]))
+                        } else {
+                            guardBox.resume()
+                        }
+                    }
+                } catch {
+                    guardBox.resume(throwing: error)
+                }
             }
+        } onCancel: {
+            guardBox.cancel()
         }
     }
 

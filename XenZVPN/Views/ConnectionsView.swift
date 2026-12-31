@@ -37,8 +37,7 @@ struct ConnectionsView: View {
                     ToolbarItem(placement: .primaryAction) {
                         ConnectionsCloseAllButton(
                             commandClient: commandClient,
-                            connectionsStore: commandClient.connectionsStore,
-                            telemetryStore: commandClient.telemetryStore
+                            connectionsStore: commandClient.connectionsStore
                         )
                     }
                 }
@@ -49,10 +48,8 @@ struct ConnectionsView: View {
 private struct ConnectionsCloseAllButton: View {
     let commandClient: TunnelCommandClient
     @ObservedObject var connectionsStore: TunnelConnectionsStore
-    @ObservedObject var telemetryStore: TunnelTelemetryStore
 
     var body: some View {
-        let _ = telemetryStore.connectionsOut
         Button(role: .destructive) {
             commandClient.closeAllConnections()
         } label: {

@@ -27,6 +27,7 @@ struct OnboardingView: View {
     @State private var profileStatusMessage: String?
     @State private var profileError: String?
     @State private var pendingInsecureImport: (raw: String, source: ImportSource, url: String)?
+    @State private var pendingScannedCode: String?
     @FocusState private var isImportFieldFocused: Bool
 
     private var hasAnyServer: Bool {
@@ -75,6 +76,9 @@ struct OnboardingView: View {
                 .ignoresSafeArea()
             )
             .navigationBarTitleDisplayMode(.inline)
+            .onDisappear {
+                isImportFieldFocused = false
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Text(stepCounterLabel)
@@ -91,11 +95,16 @@ struct OnboardingView: View {
                     .accessibilityLabel(String(localized: "Skip"))
                 }
             }
-            .sheet(item: $activeSheet) { sheet in
+            .sheet(item: $activeSheet, onDismiss: {
+                if let code = pendingScannedCode {
+                    pendingScannedCode = nil
+                    importScannedCode(code)
+                }
+            }) { sheet in
                 switch sheet {
                 case .qrScanner:
                     QRScannerSheet { code in
-                        importScannedCode(code)
+                        pendingScannedCode = code
                     }
                 case .vpnPrivacyConsentForInstall:
                     VPNPrivacyConsentSheet {
@@ -230,6 +239,10 @@ struct OnboardingView: View {
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
                     .focused($isImportFieldFocused)
+                    .submitLabel(.go)
+                    .onSubmit {
+                        importTypedLink()
+                    }
                     .padding(12)
                     .background(XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(XenZTheme.cardBorder, lineWidth: 1))
@@ -255,7 +268,7 @@ struct OnboardingView: View {
                     .disabled(isWorkingStep1 || importLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     PasteButton(payloadType: String.self) { strings in
-                        let text = strings.first ?? ""
+                        let text = strings.joined(separator: "\n")
                         Task { @MainActor in
                             importPastedText(text)
                         }

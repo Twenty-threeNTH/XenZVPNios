@@ -1,5 +1,6 @@
 import Foundation
 @preconcurrency import LibXray
+import os
 import UIKit
 import XenZCore
 
@@ -628,7 +629,7 @@ final class TunnelCommandClient: ObservableObject {
                         self.connectionToken == token,
                         self.isPausedForBackground,
                         self.isPowerSavingActive,
-                        UIApplication.shared.applicationState == .active
+                        UIApplication.shared.applicationState != .background
                     )
                 }
                 if !stillValid || paused || !isForeground {
@@ -643,7 +644,7 @@ final class TunnelCommandClient: ObservableObject {
                 if Task.isCancelled { break }
 
                 let snapshot = await MainActor.run {
-                    let fg = UIApplication.shared.applicationState == .active
+                    let fg = UIApplication.shared.applicationState != .background
                     let shouldLogs = fg && self.logObserversCount > 0 && !self.isClearingLogs
                     let epoch: UInt64
                     if shouldLogs {
@@ -682,6 +683,12 @@ final class TunnelCommandClient: ObservableObject {
                         }
                     } else {
                         consecutiveFailures += 1
+                        if consecutiveFailures >= Self.maxConsecutivePollFailures {
+                            await MainActor.run {
+                                self.handleDisconnected(token: token)
+                            }
+                            return
+                        }
                     }
                 } catch {
                     if Self.isUnauthorizedError(error) && !didAttemptSteadyAuthResync {
@@ -1015,10 +1022,13 @@ final class TunnelCommandClient: ObservableObject {
 
     @discardableResult
     func selectOutbound(groupTag: String = "proxy", outboundTag: String) async -> Bool {
+        let startToken = connectionToken
         let body = Self.encodeJSONBody(["tag": outboundTag])
         guard let data = await performIPCWithAuthRetry(method: "POST", path: "/v1/select", bodyJSON: body),
               let resp = try? JSONDecoder().decode(IPCSelectResponse.self, from: data),
-              resp.ok != false
+              resp.ok != false,
+              isConnected,
+              connectionToken == startToken
         else {
             return false
         }
@@ -1037,6 +1047,7 @@ final class TunnelCommandClient: ObservableObject {
         tags: [String]? = nil
     ) async -> [String: Int] {
         guard isConnected else { return groupItemDelays }
+        let startToken = connectionToken
         urlTestActiveCount += 1
         isRunningURLTest = true
         defer {
@@ -1056,6 +1067,8 @@ final class TunnelCommandClient: ObservableObject {
         let body = Self.encodeJSONBody(payload)
 
         guard let data = await performIPCWithAuthRetry(method: "POST", path: "/v1/urltest", bodyJSON: body),
+              isConnected,
+              connectionToken == startToken,
               let resp = try? JSONDecoder().decode(IPCURLTestResponse.self, from: data),
               let measured = resp.delays, !measured.isEmpty
         else {
@@ -1127,6 +1140,19 @@ final class TunnelCommandClient: ObservableObject {
 
     func endLogsObserving() {
         endObservingLogs()
+    }
+
+    /// Performs a one-shot `GET /v1/logs?since=0` fetch while connected without requiring active log observers.
+    @MainActor
+    func fetchRecentLogs() async -> [TunnelLogItem] {
+        guard isConnected else { return [] }
+        let token = connectionToken
+        let result = await Task.detached(priority: .utility) {
+            let decoder = JSONDecoder()
+            return Self.fetchLogsSync(since: 0, decoder: decoder)
+        }.value
+        guard isConnected, connectionToken == token, let result else { return [] }
+        return result.items
     }
 
     private func triggerImmediateLogsRefresh() {
@@ -1243,7 +1269,25 @@ final class TunnelCommandClient: ObservableObject {
         lastPersistedTrafficAt = now
 
         let store = SharedContainerStore.shared
+        let idBox = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
+        let endTaskIfNeeded: @Sendable () -> Void = {
+            let idToEnd = idBox.withLock { current -> UIBackgroundTaskIdentifier in
+                let old = current
+                current = .invalid
+                return old
+            }
+            if idToEnd != .invalid {
+                Task { @MainActor in
+                    UIApplication.shared.endBackgroundTask(idToEnd)
+                }
+            }
+        }
+        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "com.xenzvpn.ios.persistTrafficDelta") {
+            endTaskIfNeeded()
+        }
+        idBox.withLock { $0 = bgTaskID }
         trafficPersistQueue.async {
+            defer { endTaskIfNeeded() }
             store.recordTrafficDelta(
                 uplinkDelta: upDelta,
                 downlinkDelta: downDelta,

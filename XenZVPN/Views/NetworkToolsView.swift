@@ -10,6 +10,20 @@ struct NetworkToolsView: View {
     @StateObject private var diagnostics = NetworkDiagnosticsService()
     @State private var showRouteTester = false
 
+    private var qualityGaugeSymbolName: String {
+        if #available(iOS 17.0, *) {
+            return "gauge.with.dots.needle.67percent"
+        }
+        return "gauge.medium"
+    }
+
+    private var leakTestShieldSymbolName: String {
+        if #available(iOS 17.0, *) {
+            return "shield.lefthalf.filled.badge.checkmark"
+        }
+        return "checkmark.shield.fill"
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -343,7 +357,7 @@ struct NetworkToolsView: View {
     private var networkQualityCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Responsiveness Test (RPM)", systemImage: "gauge.with.dots.needle.67percent")
+                Label("Responsiveness Test (RPM)", systemImage: qualityGaugeSymbolName)
                     .font(.headline)
                     .foregroundStyle(XenZTheme.textPrimary)
                 Spacer()
@@ -484,7 +498,7 @@ struct NetworkToolsView: View {
     private var leakTestCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("DNS, IP & ASN Leak Test", systemImage: "shield.lefthalf.filled.badge.checkmark")
+                Label("DNS, IP & ASN Leak Test", systemImage: leakTestShieldSymbolName)
                     .font(.headline)
                     .foregroundStyle(XenZTheme.textPrimary)
                 Spacer()

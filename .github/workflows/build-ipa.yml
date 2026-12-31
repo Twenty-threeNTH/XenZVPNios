@@ -147,29 +147,41 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_STYLE=Manual
 
-          BUILD_SETTINGS="$(xcodebuild -showBuildSettings \
-            -project XenZVPN.xcodeproj \
-            -scheme XenZVPN \
-            -configuration AppStore \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "${APPSTORE_DERIVED_DATA}")"
-          CONDITIONS_LINES="$(echo "${BUILD_SETTINGS}" | grep -E '^[[:space:]]*SWIFT_ACTIVE_COMPILATION_CONDITIONS = ' || true)"
-          if [ -z "${CONDITIONS_LINES}" ]; then
-            echo "ERROR: No SWIFT_ACTIVE_COMPILATION_CONDITIONS found in AppStore build settings" >&2
-            exit 1
-          fi
-          echo "${CONDITIONS_LINES}"
-          while IFS= read -r line; do
-            if ! echo "${line}" | grep -qw "APP_STORE"; then
-              echo "ERROR: Missing APP_STORE flag in build setting line: ${line}" >&2
+          audit_target_settings() {
+            local target="$1"
+            local expected_ent="$2"
+            local settings conditions_lines line
+            settings="$(xcodebuild -showBuildSettings \
+              -project XenZVPN.xcodeproj \
+              -target "${target}" \
+              -configuration AppStore \
+              -sdk iphoneos \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_STYLE=Manual)"
+            conditions_lines="$(grep -E '^[[:space:]]*SWIFT_ACTIVE_COMPILATION_CONDITIONS = ' <<< "${settings}" || true)"
+            if [ -z "${conditions_lines}" ]; then
+              echo "ERROR: No SWIFT_ACTIVE_COMPILATION_CONDITIONS found for target ${target}" >&2
               exit 1
             fi
-            if echo "${line}" | grep -qw "PRO_UNLOCKED_BY_DEFAULT"; then
-              echo "ERROR: AppStore build setting unexpectedly inherited PRO_UNLOCKED_BY_DEFAULT: ${line}" >&2
-              exit 1
-            fi
-          done <<< "${CONDITIONS_LINES}"
-          echo "${BUILD_SETTINGS}" | grep -Eq '^[[:space:]]*CODE_SIGN_ENTITLEMENTS = XenZVPN/XenZVPN-AppStore\.entitlements$'
+            echo "--- ${target} ---"
+            echo "${conditions_lines}"
+            while IFS= read -r line; do
+              if ! grep -qw "APP_STORE" <<< "${line}"; then
+                echo "ERROR: Missing APP_STORE flag in ${target} build setting line: ${line}" >&2
+                exit 1
+              fi
+              if grep -qw "PRO_UNLOCKED_BY_DEFAULT" <<< "${line}"; then
+                echo "ERROR: ${target} build setting unexpectedly inherited PRO_UNLOCKED_BY_DEFAULT: ${line}" >&2
+                exit 1
+              fi
+            done <<< "${conditions_lines}"
+            grep -Eq "^[[:space:]]*CODE_SIGN_ENTITLEMENTS = ${expected_ent//./\\.}$" <<< "${settings}"
+          }
+
+          audit_target_settings "XenZVPN" "XenZVPN/XenZVPN-AppStore.entitlements"
+          audit_target_settings "XenZVPNTunnel" "XenZVPNTunnel/XenZVPNTunnel.entitlements"
 
           APPSTORE_TUNNEL_BIN="${APPSTORE_DERIVED_DATA}/Build/Products/AppStore-iphoneos/XenZVPN.app/PlugIns/XenZVPNTunnel.appex/XenZVPNTunnel"
           if [ ! -f "${APPSTORE_TUNNEL_BIN}" ]; then

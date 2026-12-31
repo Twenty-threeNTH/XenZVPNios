@@ -346,9 +346,25 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
         return settings
     }
 
-    /// Returns `true` when `fd` is non-negative and refers to an open descriptor in this process.
+    /// Returns `true` when `fd` is non-negative and refers to an open `utun[0-9]+` control socket.
     static func isValidFileDescriptor(_ fd: Int32) -> Bool {
-        fd >= 0 && fcntl(fd, F_GETFD, 0) != -1
+        guard fd >= 0 else { return false }
+        var nameBuffer = [UInt8](repeating: 0, count: 32)
+        var nameLength = socklen_t(nameBuffer.count)
+        let result = nameBuffer.withUnsafeMutableBytes { rawBuffer -> Int32 in
+            guard let baseAddress = rawBuffer.baseAddress else { return -1 }
+            return getsockopt(fd, 2 /* SYSPROTO_CONTROL */, 2 /* UTUN_OPT_IFNAME */, baseAddress, &nameLength)
+        }
+        guard result == 0, nameLength > 0, Int(nameLength) <= nameBuffer.count else { return false }
+        let prefixBytes = nameBuffer.prefix(Int(nameLength))
+        guard let nulIndex = prefixBytes.firstIndex(of: 0) else { return false }
+        let ifNameBytes = prefixBytes[..<nulIndex]
+        guard ifNameBytes.count > 4, ifNameBytes.starts(with: "utun".utf8) else {
+            return false
+        }
+        return ifNameBytes.dropFirst(4).allSatisfy { byte in
+            byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9")
+        }
     }
 
     /// Applies `NEPacketTunnelNetworkSettings` to the tunnel provider and resolves the `utun` file descriptor.

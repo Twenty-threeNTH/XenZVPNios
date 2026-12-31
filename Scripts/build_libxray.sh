@@ -56,17 +56,17 @@ stage_goroot() {
     exit 1
   fi
 
+  source_real="$(cd "${source_goroot}" && pwd -P)"
   STAGED_BUILD_ROOT="$(mktemp -d)"
   STAGED_GOROOT="${STAGED_BUILD_ROOT}/goroot"
-  echo "==> Cloning Go toolchain from ${source_goroot} to ${STAGED_GOROOT}"
-  cp -R "${source_goroot%/}" "${STAGED_GOROOT}"
+  echo "==> Cloning Go toolchain from ${source_real} to ${STAGED_GOROOT}"
+  cp -RpL "${source_real}" "${STAGED_GOROOT}"
   chmod -R u+w "${STAGED_GOROOT}"
 
   export GOROOT="${STAGED_GOROOT}"
   export PATH="${STAGED_GOROOT}/bin:${PATH}"
   export GOTOOLCHAIN=local
 
-  source_real="$(cd "${source_goroot}" && pwd -P)"
   staged_real="$(cd "${STAGED_GOROOT}" && pwd -P)"
   active_real="$(cd "$(go env GOROOT)" && pwd -P)"
   if [[ "${active_real}" != "${staged_real}" || "${active_real}" == "${source_real}" ]]; then
@@ -347,7 +347,7 @@ prepare_staged_http2_bridge() {
   # Note: xray-core/common/http2/transport.go already clamps streaming scratch
   # buffers to minMaxFrameSize - frameHeaderLen (~16 KiB) and known-length to 128 KiB.
   python3 - "${xnet_dst}/http2/http2.go" "${xnet_dst}/http2/transport.go" "${xray_dst}/common/http2/http2.go" "${bridge_dst}/go.mod" "${xnet_dst}" "${xray_dst}" <<'PYEOF'
-import pathlib, re, sys
+import json, pathlib, re, sys
 
 xnet_h2 = pathlib.Path(sys.argv[1])
 xnet_tr = pathlib.Path(sys.argv[2])
@@ -369,7 +369,10 @@ clamp_exact(xnet_tr, r'\bconst\s+max\s*=\s*512\s*<<\s*10\b', 'const max = 64 << 
 clamp_exact(xray_h2, r'\bdefaultMaxReadFrameSize\s*=\s*1\s*<<\s*20\b', 'defaultMaxReadFrameSize = 16 << 10', 'xray-core/common/http2/http2.go')
 
 gomod_text = gomod.read_text(encoding="utf-8")
-gomod_text += f"\nreplace golang.org/x/net => {xnet_dst}\nreplace github.com/xtls/xray-core => {xray_dst}\n"
+gomod_text += (
+    f"\nreplace golang.org/x/net => {json.dumps(xnet_dst)}\n"
+    f"replace github.com/xtls/xray-core => {json.dumps(xray_dst)}\n"
+)
 gomod.write_text(gomod_text, encoding="utf-8")
 print("==> Clamped staged x/net/http2 (16 KiB frame, 64 KiB scratch) and xray-core/common/http2 (16 KiB frame)")
 PYEOF

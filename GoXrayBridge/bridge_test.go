@@ -2306,3 +2306,226 @@ func TestFakeDNSPriorityWithSkipFallbackSpeedtest(t *testing.T) {
 		t.Fatalf("dns-remote was unexpectedly queried %d time(s) for ipwho.is (disableFallbackIfMatch=true)", got)
 	}
 }
+
+func TestConcurrentTestNodeAndReloadNoDeadlock(t *testing.T) {
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer probeSrv.Close()
+
+	cfg := testEngineConfigJSON()
+	if err := Start(cfg, -1); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = Stop() }()
+
+	// Verify resolveProbeHostKey skips globalEngine.getProxyHost for non-active instances.
+	active := globalEngine.getActiveInstance()
+	targetURL, _ := url.Parse("http://cp.cloudflare.com/generate_204")
+	if got := resolveProbeHostKey(active, "proxy-a", "", targetURL); got != "127.0.0.1" {
+		t.Fatalf("resolveProbeHostKey(active) = %q, want 127.0.0.1", got)
+	}
+	if got := resolveProbeHostKey(&core.Instance{}, "proxy-a", "", targetURL); got != "cp.cloudflare.com" {
+		t.Fatalf("resolveProbeHostKey(ephemeral) = %q, want cp.cloudflare.com", got)
+	}
+
+	// Freedom outbound has empty proxyHost so it exercises resolveProbeHostKey under ephemeralTestMu.
+	ephemeralCfg := `{
+		"log": {"loglevel": "warning", "access": "none"},
+		"outbounds": [{"tag": "test-proxy", "protocol": "freedom", "settings": {}}]
+	}`
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 15; i++ {
+			raw, err := TestNode(ephemeralCfg, probeSrv.URL, 2000)
+			if err != nil {
+				errCh <- fmt.Errorf("TestNode iter %d: %w", i, err)
+				return
+			}
+			var res nodeTestResult
+			if err := json.Unmarshal(raw, &res); err != nil {
+				errCh <- fmt.Errorf("unmarshal TestNode iter %d: %w", i, err)
+				return
+			}
+			if res.LatencyMs < 1 || res.Error != "" {
+				errCh <- fmt.Errorf("TestNode iter %d unexpected result: %+v", i, res)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 15; i++ {
+			var err error
+			if i%2 == 0 {
+				err = Reload(cfg, -1)
+			} else {
+				err = Start(cfg, -1)
+			}
+			if err != nil {
+				errCh <- fmt.Errorf("Reload/Start iter %d: %w", i, err)
+				return
+			}
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("timed out waiting for concurrent TestNode and Reload/Start (possible AB-BA deadlock)")
+	}
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent error: %v", err)
+	}
+}
+
+func TestComputeStructuralSignatureIncludesExtendedKeys(t *testing.T) {
+	base := testEngineConfigJSON()
+	baseSig, err := computeStructuralSignature(base)
+	if err != nil {
+		t.Fatalf("computeStructuralSignature(base): %v", err)
+	}
+
+	cases := map[string]any{
+		"env":     map[string]any{"XRAY_TEST_ENV": "1"},
+		"metrics": map[string]any{"tag": "metrics-out"},
+		"geodata": map[string]any{"autoUpdate": true},
+		"version": map[string]any{"min": "26.0.0"},
+		"reverse": map[string]any{"bridges": []any{map[string]any{"tag": "bridge", "domain": "full:example.com"}}},
+	}
+
+	for key, val := range cases {
+		t.Run(key, func(t *testing.T) {
+			var root map[string]any
+			if err := json.Unmarshal([]byte(base), &root); err != nil {
+				t.Fatalf("unmarshal base: %v", err)
+			}
+			root[key] = val
+			modified, err := json.Marshal(root)
+			if err != nil {
+				t.Fatalf("marshal modified: %v", err)
+			}
+			sig, err := computeStructuralSignature(string(modified))
+			if err != nil {
+				t.Fatalf("computeStructuralSignature(%s): %v", key, err)
+			}
+			if sig == baseSig {
+				t.Fatalf("expected structural signature to change when %q is added (both %s)", key, sig)
+			}
+		})
+	}
+}
+
+func TestReloadReplacingOrRemovingFirstOutboundKeepsDefaultHandler(t *testing.T) {
+	cfgInitial := testEngineConfigJSON()
+	if err := Start(cfgInitial, -1); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = Stop() }()
+
+	instInitial := globalEngine.getActiveInstance()
+	if def := instInitial.Outbound.GetDefaultHandler(); def == nil || def.Tag() != "proxy-a" {
+		t.Fatalf("initial default outbound = %v, want proxy-a", def)
+	}
+
+	// 1. Replace (modify) the original first outbound in place; instance stays alive with non-nil default.
+	cfgReplaced := strings.Replace(cfgInitial, `"port": 1`, `"port": 2`, 1)
+	if err := Reload(cfgReplaced, -1); err != nil {
+		t.Fatalf("Reload(replaced first outbound): %v", err)
+	}
+	instReplaced := globalEngine.getActiveInstance()
+	if instReplaced != instInitial {
+		t.Fatalf("expected in-place reload when updating proxy-a settings")
+	}
+	if def := instReplaced.Outbound.GetDefaultHandler(); def == nil || def.Tag() != "proxy-a" {
+		t.Fatalf("default outbound after in-place replace = %v, want proxy-a", def)
+	}
+
+	// 2. Remove the original first outbound with NO catch-all rule via Reload;
+	// must trigger full reload with non-nil default.
+	cfgRemovedNoCatchAll := `{
+		"log": {"loglevel": "warning", "access": "none"},
+		"stats": {},
+		"policy": {
+			"levels": {"0": {"handshake": 5, "connIdle": 60, "uplinkOnly": 2, "downlinkOnly": 5, "bufferSize": 64}},
+			"system": {"statsInboundUplink": true, "statsInboundDownlink": true, "statsOutboundUplink": true, "statsOutboundDownlink": true}
+		},
+		"inbounds": [],
+		"outbounds": [
+			{"tag": "proxy-b", "protocol": "freedom", "settings": {}},
+			{"tag": "direct", "protocol": "freedom", "settings": {}},
+			{"tag": "block", "protocol": "freedom", "settings": {"firewall": [{"action": "block"}]}}
+		],
+		"routing": {
+			"domainStrategy": "AsIs",
+			"rules": [
+				{"port": "123", "ruleTag": "ntp-direct", "outboundTag": "direct"},
+				{"domain": ["full:example.com"], "ruleTag": "example-proxy", "outboundTag": "proxy-b"}
+			]
+		}
+	}`
+	if err := Reload(cfgRemovedNoCatchAll, -1); err != nil {
+		t.Fatalf("Reload(removed first outbound without catch-all): %v", err)
+	}
+	instRemoved := globalEngine.getActiveInstance()
+	if instRemoved == instInitial {
+		t.Fatalf("expected full reload when original default outbound proxy-a was removed without catch-all rule")
+	}
+	if def := instRemoved.Outbound.GetDefaultHandler(); def == nil || def.Tag() != "proxy-b" {
+		t.Fatalf("default outbound after removing proxy-a = %v, want proxy-b", def)
+	}
+
+	// 3. Direct guard check: reloadInPlaceLocked returns mutated=true + error if toRemove leaves default nil without catch-all.
+	cfgDropProxyB := `{
+		"log": {"loglevel": "warning", "access": "none"},
+		"stats": {},
+		"policy": {
+			"levels": {"0": {"handshake": 5, "connIdle": 60, "uplinkOnly": 2, "downlinkOnly": 5, "bufferSize": 64}},
+			"system": {"statsInboundUplink": true, "statsInboundDownlink": true, "statsOutboundUplink": true, "statsOutboundDownlink": true}
+		},
+		"inbounds": [],
+		"outbounds": [
+			{"tag": "proxy-c", "protocol": "freedom", "settings": {}},
+			{"tag": "direct", "protocol": "freedom", "settings": {}},
+			{"tag": "block", "protocol": "freedom", "settings": {"firewall": [{"action": "block"}]}}
+		],
+		"routing": {
+			"domainStrategy": "AsIs",
+			"rules": [
+				{"port": "123", "ruleTag": "ntp-direct", "outboundTag": "direct"},
+				{"domain": ["full:example.com"], "ruleTag": "example-proxy", "outboundTag": "proxy-c"}
+			]
+		}
+	}`
+	pbDrop, err := confserial.LoadJSONConfig(strings.NewReader(cfgDropProxyB))
+	if err != nil {
+		t.Fatalf("LoadJSONConfig(cfgDropProxyB): %v", err)
+	}
+	metaDrop, err := parseConfigMetadata(cfgDropProxyB)
+	if err != nil {
+		t.Fatalf("parseConfigMetadata(cfgDropProxyB): %v", err)
+	}
+	sigDrop, err := computeStructuralSignature(cfgDropProxyB)
+	if err != nil {
+		t.Fatalf("computeStructuralSignature(cfgDropProxyB): %v", err)
+	}
+	globalEngine.mu.Lock()
+	mutated, guardErr := globalEngine.reloadInPlaceLocked(cfgDropProxyB, -1, pbDrop, metaDrop, sigDrop)
+	globalEngine.mu.Unlock()
+	if !mutated || guardErr == nil || !strings.Contains(guardErr.Error(), "default outbound became nil") {
+		t.Fatalf("reloadInPlaceLocked(drop default) = (mutated=%v, err=%v), want (true, default outbound became nil)", mutated, guardErr)
+	}
+}
+

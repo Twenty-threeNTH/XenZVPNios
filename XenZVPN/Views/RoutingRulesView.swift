@@ -32,8 +32,13 @@ struct RoutingRulesView: View {
     @State private var showRulePackExporter = false
     @State private var showRulePackImporter = false
     @State private var rulePackStatus: String?
+    private enum RouteField: Hashable {
+        case routeTest
+        case allowlist
+    }
+
     @State private var rulePackIsError = false
-    @FocusState private var isInputFocused: Bool
+    @FocusState private var focusedField: RouteField?
 
     private var normalizedQuery: String {
         debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -172,9 +177,11 @@ struct RoutingRulesView: View {
                                     .lineLimit(1)
                                 HStack(spacing: 6) {
                                     Text("\(ruleSet.ruleCount) rules")
+                                        .monospacedDigit()
                                     if let updated = ruleSet.lastUpdated {
                                         Text("•")
                                         Text(updated, style: .relative)
+                                            .monospacedDigit()
                                     }
                                 }
                                 .font(.caption2)
@@ -218,7 +225,7 @@ struct RoutingRulesView: View {
 
                 HStack {
                     Button {
-                        isInputFocused = false
+                        focusedField = nil
                         activeSheet = .addRuleSet
                     } label: {
                         Label("Add Remote Rule-Set", systemImage: "plus.circle.fill")
@@ -351,7 +358,7 @@ struct RoutingRulesView: View {
                 }
 
                 Button {
-                    isInputFocused = false
+                    focusedField = nil
                     activeSheet = .addRule
                 } label: {
                     Label("Add Custom Rule", systemImage: "plus.circle.fill")
@@ -370,7 +377,7 @@ struct RoutingRulesView: View {
                 TextField("example.com, internal.local", text: $bypassDomainsText)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .focused($isInputFocused)
+                    .focused($focusedField, equals: .allowlist)
                     .font(.subheadline.monospaced())
                     .onChange(of: bypassDomainsText) { newValue in
                         let domains = newValue
@@ -457,7 +464,7 @@ struct RoutingRulesView: View {
             refreshGeoAssetInfo()
         }
         .onDisappear {
-            isInputFocused = false
+            focusedField = nil
             subscriptionService.save()
         }
         .sheet(item: $activeSheet) { sheet in
@@ -548,12 +555,12 @@ struct RoutingRulesView: View {
                 TextField("ababank.com or youtube.com", text: $routeTestQuery)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .focused($isInputFocused)
+                    .focused($focusedField, equals: .routeTest)
                     .submitLabel(.go)
                     .onSubmit { runRouteMatchTest() }
                     .font(.subheadline.monospaced())
                 Button("Test") {
-                    isInputFocused = false
+                    focusedField = nil
                     runRouteMatchTest()
                 }
                 .foregroundStyle(accent)
@@ -877,7 +884,10 @@ struct RoutingRulesView: View {
         guard enabled != subscriptionService.settings.adBlockEnabled else { return }
         subscriptionService.updateSettings { $0.adBlockEnabled = enabled }
         HapticsManager.selection()
-        guard vpnManager.isConnected else { return }
+        guard vpnManager.isConnected else {
+            _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+            return
+        }
         let settings = subscriptionService.settings
         let nodes = subscriptionService.activeNodesForConfig
         let activeNodeID = subscriptionService.activeNodeID
@@ -924,6 +934,11 @@ struct RoutingRulesView: View {
 }
 
 private struct AddRemoteRuleSetSheet: View {
+    private enum Field: Hashable {
+        case name
+        case url
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
@@ -934,7 +949,7 @@ private struct AddRemoteRuleSetSheet: View {
     @State private var isSubmitting = false
     @State private var errorMessage: String?
     @State private var showInsecureHTTPConfirm = false
-    @FocusState private var isFieldFocused: Bool
+    @FocusState private var focusedField: Field?
 
     private var trimmedURL: String {
         url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -949,12 +964,12 @@ private struct AddRemoteRuleSetSheet: View {
             Form {
                 Section("Remote Rule-Set Subscriptions") {
                     TextField("Rule-Set Name", text: $name)
-                        .focused($isFieldFocused)
+                        .focused($focusedField, equals: .name)
                     TextField("https://example.com/rules.txt", text: $url)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
-                        .focused($isFieldFocused)
+                        .focused($focusedField, equals: .url)
                         .submitLabel(.done)
                         .onSubmit {
                             submit(allowInsecureHTTP: false)
@@ -988,12 +1003,12 @@ private struct AddRemoteRuleSetSheet: View {
             .navigationTitle("Add Remote Rule-Set")
             .navigationBarTitleDisplayMode(.inline)
             .onDisappear {
-                isFieldFocused = false
+                focusedField = nil
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        isFieldFocused = false
+                        focusedField = nil
                         dismiss()
                     }
                     .disabled(isSubmitting)
@@ -1023,7 +1038,7 @@ private struct AddRemoteRuleSetSheet: View {
     }
 
     private func submit(allowInsecureHTTP: Bool) {
-        isFieldFocused = false
+        focusedField = nil
         guard !trimmedURL.isEmpty, !isSubmitting else { return }
         if !allowInsecureHTTP && SubscriptionService.isCleartextHTTP(trimmedURL) {
             showInsecureHTTPConfirm = true

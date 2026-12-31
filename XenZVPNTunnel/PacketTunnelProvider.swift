@@ -76,6 +76,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         var platformInterface: TunnelPlatformInterface?
         var sessionGeneration: UInt64 = 0
         var isServiceStopped = false
+        var hasStartedSession = false
         var ipcStarted = false
         var activeTunFD: Int32 = -1
         var activeMTU: Int = 0
@@ -190,9 +191,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         }
 
         let crashLoopMessage = "XenZVPN paused automatic startup after repeated crashes (3 in 60s). Open XenZVPN to check diagnostics before reconnecting."
-        var configContent = primaryConfigContent
-        var shouldPersistConfig = initialShouldPersistConfig
-        var isCrashLoopFallbackAttempt = false
+        let configContent: String
+        let shouldPersistConfig: Bool
+        let isCrashLoopFallbackAttempt: Bool
 
         if store.recordTunnelStartupAndCheckCrashLoop() {
             let tripStamp = store.crashLoopTrippedAt?.timeIntervalSince1970
@@ -214,6 +215,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 postCrashLoopNotification(message: crashLoopMessage)
                 throw makeError(crashLoopMessage)
             }
+        } else {
+            configContent = primaryConfigContent
+            shouldPersistConfig = initialShouldPersistConfig
+            isCrashLoopFallbackAttempt = false
         }
 
         let useLoopback = store.usesLoopbackIPC || protoUseLoopback
@@ -240,6 +245,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             let generation = state.withLock { state -> UInt64 in
                 state.sessionGeneration &+= 1
                 state.isServiceStopped = false
+                state.hasStartedSession = false
                 state.activeMemoryProfile = memoryProfile
                 state.lastProactiveFreeAt = 0
                 state.lastWarningPressureAt = 0
@@ -430,6 +436,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             store.saveLastKnownGoodConfig(baseSelectedConfig)
 
             state.withLock { state in
+                state.hasStartedSession = true
                 state.activeConfigContent = baseSelectedConfig
                 state.activeTunFD = tunFD
                 state.activeMTU = desired.mtu
@@ -463,6 +470,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 store.markTunnelCleanShutdown()
                 let generation = state.withLock { state -> UInt64 in
                     state.isServiceStopped = true
+                    state.hasStartedSession = false
                     return state.sessionGeneration
                 }
                 cancelMemoryMonitors()
@@ -517,7 +525,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
                 if matchesControlCommand(trimmed, expected: Self.resetNetworkCommand) {
                     let generation = state.withLock { state -> UInt64? in
-                        guard !state.isServiceStopped else { return nil }
+                        guard state.hasStartedSession, !state.isServiceStopped else { return nil }
                         return state.sessionGeneration
                     }
                     guard let generation else {
@@ -544,7 +552,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     private func clearDNSCacheSerialized() async throws {
         try await serviceGate.withLock { [self] () -> Void in
             let generation = state.withLock { state -> UInt64? in
-                guard !state.isServiceStopped else { return nil }
+                guard state.hasStartedSession, !state.isServiceStopped else { return nil }
                 return state.sessionGeneration
             }
             guard let generation else {
@@ -596,10 +604,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         }
     }
 
-    func reloadService(newConfig: String? = nil, onlyIfNetworkParamsChanged: Bool = false) async throws {
-        try await serviceGate.withLock { [self] () -> Void in
+    @discardableResult
+    func reloadService(newConfig: String? = nil, onlyIfNetworkParamsChanged: Bool = false) async throws -> Bool {
+        return try await serviceGate.withLock { [self] () -> Bool in
             let generation = state.withLock { state -> UInt64? in
-                guard !state.isServiceStopped else { return nil }
+                guard state.hasStartedSession, !state.isServiceStopped else { return nil }
                 return state.sessionGeneration
             }
             guard let generation else {
@@ -648,7 +657,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 || current.networkHasIPv4 != desired.networkHasIPv4
 
             if onlyIfNetworkParamsChanged && !needsNetworkSettingsUpdate {
-                return
+                return false
             }
 
             let targetTunFD: Int32
@@ -684,6 +693,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                         state.withLock { state in
                             guard state.sessionGeneration == generation else { return }
                             state.isServiceStopped = true
+                            state.hasStartedSession = false
                             state.activeTunFD = -1
                         }
                         cancelMemoryMonitors()
@@ -725,6 +735,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     state.withLock { state in
                         guard state.sessionGeneration == generation else { return }
                         state.isServiceStopped = true
+                        state.hasStartedSession = false
                         state.activeTunFD = -1
                     }
                     cancelMemoryMonitors()
@@ -804,6 +815,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             writeMessage(
                 "(XenZVPN) Xray-core reloaded [mode: \(needsNetworkSettingsUpdate ? "network-reconfigure" : "fast-hot-reload"), MTU: \(desired.mtu), IPv6: \(ipv6Summary), IPv4: \(desired.networkHasIPv4 ? "yes" : "no"), APNs bypass: \(desired.bypassAPNs ? "on" : "off")]"
             )
+            return true
         }
     }
 
@@ -820,6 +832,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             }
         }
         state.withLock { state in
+            state.hasStartedSession = false
             state.activeTunFD = -1
             state.activeMTU = 0
             state.activeIPv6 = false
@@ -865,7 +878,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
     func handleNetworkPathChange(reason: String) {
         let snapshot = state.withLock { state -> (stopped: Bool, sleeping: Bool, generation: UInt64, activeConfig: String?, activeMTU: Int, activeNetworkHasIPv4: Bool) in
-            guard !state.isServiceStopped else {
+            guard state.hasStartedSession, !state.isServiceStopped else {
                 return (true, false, state.sessionGeneration, nil, 0, true)
             }
             if state.isSleeping {
@@ -898,9 +911,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                         "Network path changed (\(reason, privacy: .public)); reloading tunnel (MTU \(previousMTU) -> \(desired.mtu), IPv4 \(previousIPv4Label, privacy: .public) -> \(nextIPv4Label, privacy: .public))."
                     )
                     do {
-                        try await self.reloadService(newConfig: nil, onlyIfNetworkParamsChanged: true)
+                        let reloaded = try await self.reloadService(newConfig: nil, onlyIfNetworkParamsChanged: true)
+                        if !reloaded, self.isSessionActive(generation) {
+                            self.resetNetworkDebounced(reason: reason)
+                        }
                     } catch {
                         Self.logger.warning("Dynamic network parameter reload failed: \(error.localizedDescription, privacy: .public)")
+                        if self.isSessionActive(generation) {
+                            self.resetNetworkDebounced(reason: reason)
+                        }
                     }
                 }
                 return
@@ -1419,15 +1438,27 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         return strategy == "useip"
     }
 
+    private static func fakeDNSEntries(in root: [String: Any]) -> [[String: Any]] {
+        root.compactMap { key, value -> [[String: Any]]? in
+            guard key.lowercased() == "fakedns" else { return nil }
+            if let list = value as? [[String: Any]] {
+                return list
+            }
+            if let object = value as? [String: Any] {
+                return [object]
+            }
+            return nil
+        }
+        .flatMap { $0 }
+    }
+
     private static func configUsesFakeIP(_ configJSON: String) -> Bool {
         guard let data = configJSON.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
             return false
         }
-        if let fakeDns = (root["fakeDns"] as? [[String: Any]]) ?? (root["fakedns"] as? [[String: Any]]),
-           !fakeDns.isEmpty
-        {
+        if !fakeDNSEntries(in: root).isEmpty {
             return true
         }
         if let dns = root["dns"] as? [String: Any],
@@ -1454,9 +1485,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         else {
             return nil
         }
+        let fakeDNSValue = root["fakeDns"]
+            ?? root["fakedns"]
+            ?? root.first(where: { $0.key.lowercased() == "fakedns" })?.value
+            ?? NSNull()
         let payload: [String: Any] = [
             "dns": root["dns"] ?? NSNull(),
-            "fakeDns": (root["fakeDns"] ?? root["fakedns"]) ?? NSNull(),
+            "fakeDns": fakeDNSValue,
         ]
         return try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
     }
@@ -1553,8 +1588,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         }
 
         if let inbounds = root["inbounds"] as? [[String: Any]] {
-            let tunInbound = inbounds.first(where: { ($0["protocol"] as? String)?.lowercased() == "tun" })
-                ?? inbounds.first(where: { ($0["tag"] as? String) == "tun-in" })
+            let tunInbound = inbounds.first(where: { ($0["tag"] as? String) == "tun-in" })
+                ?? inbounds.first(where: { ($0["protocol"] as? String)?.lowercased() == "tun" })
             if let tunSettings = tunInbound?["settings"] as? [String: Any],
                let rawMTUKey = tunSettings.keys.first(where: { $0.lowercased() == "mtu" }),
                let rawMTU = (tunSettings[rawMTUKey] as? NSNumber)?.intValue,
@@ -1586,8 +1621,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             default:
                 break
             }
-        } else if let fakeDnsList = (root["fakeDns"] as? [[String: Any]]) ?? (root["fakedns"] as? [[String: Any]]) {
-            if fakeDnsList.contains(where: { ($0["ipPool"] as? String)?.contains(":") == true }) {
+        } else {
+            let fakeDnsList = Self.fakeDNSEntries(in: root)
+            if fakeDnsList.contains(where: { entry in
+                entry.contains { key, value in
+                    key.lowercased() == "ippool" && (value as? String)?.contains(":") == true
+                }
+            }) {
                 resolvedIPv6 = true
             }
         }

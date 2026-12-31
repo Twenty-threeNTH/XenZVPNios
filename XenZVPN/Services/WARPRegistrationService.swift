@@ -162,51 +162,59 @@ final class WARPRegistrationService: Sendable {
         return updateStatus
     }
 
-    func loadSavedCredentials() -> WARPCredentials? {
-        let data: Data? = keychainLock.withLock { _ in
-            let accessGroup = Self.sharedAccessGroup
-            if let accessGroup {
-                var groupQuery = baseKeychainQuery(accessGroup: accessGroup)
-                groupQuery[kSecReturnData as String] = true
-                groupQuery[kSecMatchLimit as String] = kSecMatchLimitOne
-                var item: CFTypeRef?
-                let groupStatus = SecItemCopyMatching(groupQuery as CFDictionary, &item)
-                if groupStatus == errSecSuccess, let found = item as? Data {
-                    return found
-                }
-                if groupStatus != errSecItemNotFound && !isAccessGroupFallbackStatus(groupStatus) {
-                    return nil
-                }
+    private func readCredentialsDataLocked() -> Data? {
+        let accessGroup = Self.sharedAccessGroup
+        if let accessGroup {
+            var groupQuery = baseKeychainQuery(accessGroup: accessGroup)
+            groupQuery[kSecReturnData as String] = true
+            groupQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+            var item: CFTypeRef?
+            let groupStatus = SecItemCopyMatching(groupQuery as CFDictionary, &item)
+            if groupStatus == errSecSuccess, let found = item as? Data {
+                return found
             }
-
-            // Fallback lookup for ungrouped / legacy items (TrollStore, unsigned, or pre-migration installs).
-            var legacyQuery = baseKeychainQuery(accessGroup: nil)
-            legacyQuery[kSecReturnData as String] = true
-            legacyQuery[kSecReturnAttributes as String] = true
-            legacyQuery[kSecMatchLimit as String] = kSecMatchLimitOne
-            var legacyItem: CFTypeRef?
-            let legacyStatus = SecItemCopyMatching(legacyQuery as CFDictionary, &legacyItem)
-            guard legacyStatus == errSecSuccess,
-                  let dict = legacyItem as? [String: Any],
-                  let found = dict[kSecValueData as String] as? Data
-            else {
+            if groupStatus != errSecItemNotFound && !isAccessGroupFallbackStatus(groupStatus) {
                 return nil
             }
+        }
 
-            if let accessGroup {
-                let legacyGroup = dict[kSecAttrAccessGroup as String] as? String
-                if legacyGroup != accessGroup, upsertCredentialsDataLocked(found, accessGroup: accessGroup) == errSecSuccess {
-                    if let legacyGroup, !legacyGroup.isEmpty {
-                        SecItemDelete(baseKeychainQuery(accessGroup: legacyGroup) as CFDictionary)
-                    }
+        // Fallback lookup for ungrouped / legacy items (TrollStore, unsigned, or pre-migration installs).
+        var legacyQuery = baseKeychainQuery(accessGroup: nil)
+        legacyQuery[kSecReturnData as String] = true
+        legacyQuery[kSecReturnAttributes as String] = true
+        legacyQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+        var legacyItem: CFTypeRef?
+        let legacyStatus = SecItemCopyMatching(legacyQuery as CFDictionary, &legacyItem)
+        guard legacyStatus == errSecSuccess,
+              let dict = legacyItem as? [String: Any],
+              let found = dict[kSecValueData as String] as? Data
+        else {
+            return nil
+        }
+
+        if let accessGroup {
+            let legacyGroup = dict[kSecAttrAccessGroup as String] as? String
+            if legacyGroup != accessGroup, upsertCredentialsDataLocked(found, accessGroup: accessGroup) == errSecSuccess {
+                if let legacyGroup, !legacyGroup.isEmpty {
+                    SecItemDelete(baseKeychainQuery(accessGroup: legacyGroup) as CFDictionary)
                 }
             }
-            return found
         }
+        return found
+    }
+
+    private func decodeCredentials(from data: Data?) -> WARPCredentials? {
         guard let data else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try? decoder.decode(WARPCredentials.self, from: data)
+    }
+
+    func loadSavedCredentials() -> WARPCredentials? {
+        let data: Data? = keychainLock.withLock { _ in
+            readCredentialsDataLocked()
+        }
+        return decodeCredentials(from: data)
     }
 
     func saveCredentials(_ credentials: WARPCredentials) throws {
@@ -229,14 +237,15 @@ final class WARPRegistrationService: Sendable {
     }
 
     private func deleteLocalKeychainCredentials() -> WARPCredentials? {
-        let existing = loadSavedCredentials()
-        keychainLock.withLock { _ in
+        let data: Data? = keychainLock.withLock { _ in
+            let existing = readCredentialsDataLocked()
             if let accessGroup = Self.sharedAccessGroup {
                 SecItemDelete(baseKeychainQuery(accessGroup: accessGroup) as CFDictionary)
             }
             SecItemDelete(baseKeychainQuery(accessGroup: nil) as CFDictionary)
+            return existing
         }
-        return existing
+        return decodeCredentials(from: data)
     }
 
     /// Clears saved credentials locally and fires a best-effort remote `DELETE /reg/{id}`

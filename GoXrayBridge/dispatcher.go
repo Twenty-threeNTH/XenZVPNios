@@ -639,7 +639,7 @@ func (d *trackingDispatcher) Dispatch(ctx context.Context, dest xnet.Destination
 		syncOnce   atomic.Bool
 		upClosed   atomic.Bool
 		downClosed atomic.Bool
-		stopAfter  func() bool
+		stopAfter  atomic.Pointer[func() bool]
 		closeOnce  sync.Once
 	)
 	doSync := func() {
@@ -649,8 +649,8 @@ func (d *trackingDispatcher) Dispatch(ctx context.Context, dest xnet.Destination
 	}
 	finalizeFlow := func() {
 		closeOnce.Do(func() {
-			if stopAfter != nil {
-				stopAfter()
+			if p := stopAfter.Load(); p != nil {
+				(*p)()
 			}
 			cancel()
 			doSync()
@@ -699,9 +699,10 @@ func (d *trackingDispatcher) Dispatch(ctx context.Context, dest xnet.Destination
 	entry.mu.Unlock()
 
 	d.table.add(entry)
-	stopAfter = context.AfterFunc(flowCtx, finalizeFlow)
+	stopFn := context.AfterFunc(flowCtx, finalizeFlow)
+	stopAfter.Store(&stopFn)
 	if downClosed.Load() {
-		stopAfter()
+		stopFn()
 	}
 
 	return &buf.Link{

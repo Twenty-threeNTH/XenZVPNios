@@ -345,7 +345,9 @@ final class VPNConnectionManager: ObservableObject {
     nonisolated(unsafe) private var scheduledExitIPTask: Task<Void, Never>?
     nonisolated(unsafe) private var exitIPObservationCancellables: Set<AnyCancellable> = []
     nonisolated(unsafe) private var captivePauseTask: Task<Void, Never>?
+    nonisolated(unsafe) private var captiveOnDemandTask: Task<Void, Never>?
     private var captiveReconnectContext: CaptiveReconnectContext?
+    private var restoreOnDemandAfterCaptivePause = false
     private var scheduledExitIPToken: UInt64 = 0
     private var consecutiveFailures = 0
     private var lastAutoFailoverAt: Date = .distantPast
@@ -385,6 +387,7 @@ final class VPNConnectionManager: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.pruneExpiredQuarantines()
                 self?.refreshCaptiveCountdownOnForeground()
                 self?.reverifyIPOnForegroundIfNeeded()
             }
@@ -405,6 +408,7 @@ final class VPNConnectionManager: ObservableObject {
         }
         exitIPObservationCancellables.removeAll()
         captivePauseTask?.cancel()
+        captiveOnDemandTask?.cancel()
         pathHandoffDebounceTask?.cancel()
         pathMonitor?.pathUpdateHandler = nil
         pathMonitor?.cancel()
@@ -477,8 +481,8 @@ final class VPNConnectionManager: ObservableObject {
             setupOptions.tempPath = tempPath
             setupOptions.assetPath = workingPath
             setupOptions.logMaxLines = 350
-            setupOptions.memoryLimitMB = 0
-            setupOptions.gcPercent = 50
+            setupOptions.memoryLimitMB = 28
+            setupOptions.gcPercent = 25
             setupOptions.crashReportSource = "app"
             setupOptions.ipcSocketPath = socketPath
             setupOptions.ipcListenPort = listenPort
@@ -575,6 +579,11 @@ final class VPNConnectionManager: ObservableObject {
             } catch {
                 lastError = describeError(error, context: "Failed to disable On-Demand")
             }
+        }
+        var persistedSettings = store.loadSettings()
+        if persistedSettings.onDemandEnabled {
+            persistedSettings.onDemandEnabled = false
+            try? store.saveSettings(persistedSettings)
         }
         store.clearCrashLoopState()
         isCrashLoopTripped = false
@@ -1002,7 +1011,7 @@ final class VPNConnectionManager: ObservableObject {
                         ) {
                             try? store.saveActiveConfig(updatedConfig)
                             activeConfigJSON = updatedConfig
-                            if let mgr = manager {
+                            if let mgr = manager, mgr.isOnDemandEnabled {
                                 await syncPersistedConfigToProfileIfNeeded(mgr: mgr, configJSON: updatedConfig)
                             }
                         }
@@ -1131,7 +1140,7 @@ final class VPNConnectionManager: ObservableObject {
 
         func attach(_ continuation: CheckedContinuation<Void, Error>) -> Bool {
             state.withLock { s in
-                if s.resumed || s.cancelledBeforeAttach {
+                if s.resumed || s.cancelledBeforeAttach || Task.isCancelled {
                     s.resumed = true
                     return false
                 }
@@ -1186,7 +1195,7 @@ final class VPNConnectionManager: ObservableObject {
         let guardBox = OneShotContinuationGuard()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                guard guardBox.attach(continuation), !Task.isCancelled else {
+                guard guardBox.attach(continuation) else {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
@@ -1348,7 +1357,39 @@ final class VPNConnectionManager: ObservableObject {
             settings: settings
         )
         captivePortalDetected = true
-        if isConnected || isTransitioning {
+        let previousOnDemand = manager?.isOnDemandEnabled == true
+        if previousOnDemand {
+            restoreOnDemandAfterCaptivePause = true
+        }
+        if previousOnDemand, let mgr = manager {
+            captiveOnDemandTask?.cancel()
+            captiveOnDemandTask = Task { @MainActor [weak self] in
+                defer {
+                    if let self, self.captivePauseEndDate == endDate {
+                        self.captiveOnDemandTask = nil
+                    }
+                }
+                guard let self, self.captivePauseEndDate == endDate, !Task.isCancelled else { return }
+                var didMutate = false
+                do {
+                    try await mgr.loadFromPreferences()
+                    guard self.captivePauseEndDate == endDate, !Task.isCancelled else { return }
+                    if mgr.isOnDemandEnabled {
+                        mgr.isOnDemandEnabled = false
+                        didMutate = true
+                        try await mgr.saveToPreferences()
+                    }
+                } catch {
+                    if didMutate {
+                        mgr.isOnDemandEnabled = true
+                    }
+                }
+                guard self.captivePauseEndDate == endDate, !Task.isCancelled else { return }
+                if self.isConnected || self.isTransitioning {
+                    self.disconnect()
+                }
+            }
+        } else if isConnected || isTransitioning {
             disconnect()
         }
         HapticsManager.selection(enabled: settings.hapticFeedbackEnabled)
@@ -1386,7 +1427,21 @@ final class VPNConnectionManager: ObservableObject {
     /// Immediately ends the captive portal pause countdown and reconnects the VPN.
     func resumeFromCaptivePause() async {
         let context = captiveReconnectContext
+        let shouldRestoreOnDemand = restoreOnDemandAfterCaptivePause
+        let pendingOnDemandTask = captiveOnDemandTask
         cancelCaptivePauseTimer(clearBanner: true)
+        await pendingOnDemandTask?.value
+        if shouldRestoreOnDemand, let mgr = manager {
+            do {
+                try await mgr.loadFromPreferences()
+                if !mgr.isOnDemandEnabled {
+                    mgr.isOnDemandEnabled = true
+                    try await mgr.saveToPreferences()
+                }
+            } catch {
+                lastError = describeError(error, context: "Failed to restore On-Demand")
+            }
+        }
         guard let context else { return }
         if status == .connected && userInitiatedStop {
             for _ in 0..<15 {
@@ -1405,8 +1460,11 @@ final class VPNConnectionManager: ObservableObject {
     private func cancelCaptivePauseTimer(clearBanner: Bool) {
         captivePauseTask?.cancel()
         captivePauseTask = nil
+        captiveOnDemandTask?.cancel()
+        captiveOnDemandTask = nil
         captivePauseEndDate = nil
         captiveReconnectContext = nil
+        restoreOnDemandAfterCaptivePause = false
         if clearBanner {
             captivePortalDetected = false
         }
@@ -2030,7 +2088,7 @@ final class VPNConnectionManager: ObservableObject {
                 exitIPDiagnostics.resetExitIPCooldown()
                 scheduleExitIPVerification(waitForTunnelSettle: false, force: true)
             } else if exitIPState != .verifying {
-                scheduleExitIPVerification(waitForTunnelSettle: false, force: exitIPState == .failed)
+                scheduleExitIPVerification(waitForTunnelSettle: false, force: exitIPState.isFailed)
             }
         } else if liveStatus == .reasserting || liveStatus == .disconnecting || liveStatus == .connecting {
             lastObservedConnectedDate = nil
@@ -2309,7 +2367,7 @@ final class VPNConnectionManager: ObservableObject {
             return
         }
         guard exitIPState != .verifying else { return }
-        scheduleExitIPVerification(waitForTunnelSettle: false, force: exitIPState == .failed)
+        scheduleExitIPVerification(waitForTunnelSettle: false, force: exitIPState.isFailed)
     }
 
     func clearIPInfo() {
@@ -2357,9 +2415,7 @@ final class VPNConnectionManager: ObservableObject {
         let activeSub = appState.activeSubscriptionID.flatMap { id in
             appState.subscriptions.first(where: { $0.id == id })
         } ?? appState.subscriptions.first
-        let activeNodes = (activeSub?.nodes.isEmpty == false)
-            ? activeSub!.nodes
-            : appState.subscriptions.flatMap(\.nodes)
+        let activeNodes = appState.activeNodesForConfig
         loadedSubscriptionID = activeSub?.id
         loadedActiveNodeID = appState.activeNodeID
         loadedNodeTagMap = XrayConfigGenerator.outboundTagMap(for: activeNodes)

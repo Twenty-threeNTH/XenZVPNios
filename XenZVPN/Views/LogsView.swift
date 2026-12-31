@@ -19,7 +19,6 @@ struct LogsView: View {
             VStack(spacing: 0) {
                 LogsSectionPicker(
                     connectionsStore: commandClient.connectionsStore,
-                    telemetryStore: commandClient.telemetryStore,
                     selectedSection: $selectedSection
                 )
 
@@ -61,8 +60,7 @@ struct LogsView: View {
                     if selectedSection == 1 {
                         LogsCloseAllButton(
                             commandClient: commandClient,
-                            connectionsStore: commandClient.connectionsStore,
-                            telemetryStore: commandClient.telemetryStore
+                            connectionsStore: commandClient.connectionsStore
                         )
                     } else {
                         LogsToolbarActions(
@@ -279,10 +277,8 @@ private struct LogsStreamContentView: View {
 private struct LogsCloseAllButton: View {
     let commandClient: TunnelCommandClient
     @ObservedObject var connectionsStore: TunnelConnectionsStore
-    @ObservedObject var telemetryStore: TunnelTelemetryStore
 
     var body: some View {
-        let _ = telemetryStore.connectionsOut
         Button(role: .destructive) {
             commandClient.closeAllConnections()
         } label: {
@@ -295,14 +291,14 @@ private struct LogsCloseAllButton: View {
 
 private struct LogsSectionPicker: View {
     @ObservedObject var connectionsStore: TunnelConnectionsStore
-    @ObservedObject var telemetryStore: TunnelTelemetryStore
     @Binding var selectedSection: Int
 
     var body: some View {
-        let _ = telemetryStore.connectionsOut
         Picker("View", selection: $selectedSection) {
             Text("Logs").tag(0)
-            Text("Connections (\(connectionsStore.displayedConnectionCount))").tag(1)
+            Text("Connections (\(connectionsStore.displayedConnectionCount))")
+                .monospacedDigit()
+                .tag(1)
         }
         .pickerStyle(.segmented)
         .padding(.horizontal, 16)

@@ -43,6 +43,8 @@ struct SubscriptionsView: View {
 
     @State private var activeSheet: SubscriptionsSheet?
     @State private var activeAlert: SubscriptionsAlert?
+    @State private var activeAlertTitle: LocalizedStringKey = ""
+    @State private var pendingScannedCode: String?
     @State private var showFileImporter = false
 
     var body: some View {
@@ -149,7 +151,7 @@ struct SubscriptionsView: View {
                             Label("Create Server Manually", systemImage: "server.rack")
                         }
                         PasteButton(payloadType: String.self) { strings in
-                            let text = strings.first ?? ""
+                            let text = strings.joined(separator: "\n")
                             Task { @MainActor in
                                 importPastedText(text)
                             }
@@ -176,7 +178,12 @@ struct SubscriptionsView: View {
                     }
                 }
             }
-            .sheet(item: $activeSheet) { sheet in
+            .sheet(item: $activeSheet, onDismiss: {
+                if let code = pendingScannedCode {
+                    pendingScannedCode = nil
+                    handleScannedCode(code)
+                }
+            }) { sheet in
                 switch sheet {
                 case .addSubscription:
                     AddSubscriptionSheet()
@@ -190,7 +197,7 @@ struct SubscriptionsView: View {
                     ManualImportSheet()
                 case .qrScanner:
                     QRScannerSheet { code in
-                        handleScannedCode(code)
+                        pendingScannedCode = code
                     }
                 }
             }
@@ -205,41 +212,47 @@ struct SubscriptionsView: View {
                         do {
                             try subscriptionService.importFromFile(url: url)
                         } catch {
-                            activeAlert = .importError(error.localizedDescription)
+                            presentAlert(.importError(error.localizedDescription))
                         }
                     }
                 case .failure(let error):
-                    activeAlert = .importError(error.localizedDescription)
+                    presentAlert(.importError(error.localizedDescription))
                 }
             }
-            .alert(item: $activeAlert) { alert in
+            .alert(
+                activeAlertTitle,
+                isPresented: Binding(
+                    get: { activeAlert != nil },
+                    set: { if !$0 { activeAlert = nil } }
+                ),
+                presenting: activeAlert
+            ) { alert in
+                switch alert {
+                case .importError:
+                    Button("OK", role: .cancel) {}
+                case .insecureHTTP(let raw, let source, _):
+                    Button("Import Over HTTP Anyway", role: .destructive) {
+                        Task {
+                            do {
+                                try await subscriptionService.importUniversalInput(
+                                    raw,
+                                    customName: nil,
+                                    source: source,
+                                    allowInsecureHTTP: true
+                                )
+                            } catch {
+                                presentAlert(.importError(error.localizedDescription))
+                            }
+                        }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                }
+            } message: { alert in
                 switch alert {
                 case .importError(let message):
-                    return Alert(
-                        title: Text("Import Error"),
-                        message: Text(message),
-                        dismissButton: .cancel(Text("OK"))
-                    )
-                case .insecureHTTP(let raw, let source, let url):
-                    return Alert(
-                        title: Text("Unencrypted HTTP Subscription"),
-                        message: Text("This subscription uses cleartext http:// (\(url)). Credentials and server lists could be intercepted or modified via MITM on untrusted networks. Use https:// whenever possible."),
-                        primaryButton: .destructive(Text("Import Over HTTP Anyway")) {
-                            Task {
-                                do {
-                                    try await subscriptionService.importUniversalInput(
-                                        raw,
-                                        customName: nil,
-                                        source: source,
-                                        allowInsecureHTTP: true
-                                    )
-                                } catch {
-                                    activeAlert = .importError(error.localizedDescription)
-                                }
-                            }
-                        },
-                        secondaryButton: .cancel()
-                    )
+                    Text(message)
+                case .insecureHTTP(_, _, let url):
+                    Text("This subscription uses cleartext http:// (\(url)). Credentials and server lists could be intercepted or modified via MITM on untrusted networks. Use https:// whenever possible.")
                 }
             }
         }
@@ -357,10 +370,21 @@ struct SubscriptionsView: View {
     }
 
     @MainActor
+    private func presentAlert(_ alert: SubscriptionsAlert) {
+        switch alert {
+        case .importError:
+            activeAlertTitle = "Import Error"
+        case .insecureHTTP:
+            activeAlertTitle = "Unencrypted HTTP Subscription"
+        }
+        activeAlert = alert
+    }
+
+    @MainActor
     private func importPastedText(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
-            activeAlert = .importError(String(localized: "Clipboard is empty."))
+            presentAlert(.importError(String(localized: "Clipboard is empty.")))
             return
         }
         Task {
@@ -369,10 +393,10 @@ struct SubscriptionsView: View {
             } catch let secErr as SubscriptionSecurityError {
                 switch secErr {
                 case .insecureCleartextHTTP(let url):
-                    activeAlert = .insecureHTTP(raw: text, source: .clipboard, url: url)
+                    presentAlert(.insecureHTTP(raw: text, source: .clipboard, url: url))
                 }
             } catch {
-                activeAlert = .importError(error.localizedDescription)
+                presentAlert(.importError(error.localizedDescription))
             }
         }
     }
@@ -387,16 +411,22 @@ struct SubscriptionsView: View {
             } catch let secErr as SubscriptionSecurityError {
                 switch secErr {
                 case .insecureCleartextHTTP(let url):
-                    activeAlert = .insecureHTTP(raw: trimmed, source: .qrCode, url: url)
+                    presentAlert(.insecureHTTP(raw: trimmed, source: .qrCode, url: url))
                 }
             } catch {
-                activeAlert = .importError(error.localizedDescription)
+                presentAlert(.importError(error.localizedDescription))
             }
         }
     }
 }
 
 struct WARPGeneratorSheet: View {
+    private enum Field: Hashable {
+        case customEndpoint
+        case nodeName
+        case licenseKey
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
@@ -418,7 +448,7 @@ struct WARPGeneratorSheet: View {
     @State private var isDeregistering = false
     @State private var warpTestResult: WARPTestResult?
     @State private var errorMessage: String?
-    @FocusState private var isFieldFocused: Bool
+    @FocusState private var focusedField: Field?
 
     private var effectiveEndpointInput: String {
         let custom = customEndpointText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -499,7 +529,7 @@ struct WARPGeneratorSheet: View {
                     TextField("Custom Endpoint (optional, host or ip:port)", text: $customEndpointText)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($isFieldFocused)
+                        .focused($focusedField, equals: .customEndpoint)
                         .font(.subheadline.monospaced())
 
                     Picker("UDP Port", selection: $selectedPort) {
@@ -510,7 +540,7 @@ struct WARPGeneratorSheet: View {
                     .pickerStyle(.segmented)
 
                     TextField("Server Name (optional)", text: $nodeName)
-                        .focused($isFieldFocused)
+                        .focused($focusedField, equals: .nodeName)
                 } header: {
                     Text("Endpoint & Port")
                 } footer: {
@@ -522,7 +552,7 @@ struct WARPGeneratorSheet: View {
                     TextField("WARP+ License Key (optional)", text: $licenseKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($isFieldFocused)
+                        .focused($focusedField, equals: .licenseKey)
                         .font(.subheadline.monospaced())
                 } header: {
                     Text("WARP+ License Upgrade")
@@ -692,12 +722,12 @@ struct WARPGeneratorSheet: View {
                 }
             }
             .onDisappear {
-                isFieldFocused = false
+                focusedField = nil
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        isFieldFocused = false
+                        focusedField = nil
                         dismiss()
                     }
                     .disabled(isGenerating || isDeregistering)
@@ -721,7 +751,7 @@ struct WARPGeneratorSheet: View {
 
     @MainActor
     private func testWARPConnection() {
-        isFieldFocused = false
+        focusedField = nil
         guard !isTestingConnection else { return }
         isTestingConnection = true
         errorMessage = nil
@@ -771,7 +801,7 @@ struct WARPGeneratorSheet: View {
 
     @MainActor
     private func clearAndDeregisterWARP() {
-        isFieldFocused = false
+        focusedField = nil
         guard !isDeregistering else { return }
         isDeregistering = true
         errorMessage = nil
@@ -789,7 +819,7 @@ struct WARPGeneratorSheet: View {
 
     @MainActor
     private func generateAndAddWARP() {
-        isFieldFocused = false
+        focusedField = nil
         guard !isGenerating else { return }
         isGenerating = true
         errorMessage = nil
@@ -865,6 +895,11 @@ struct WARPGeneratorSheet: View {
 }
 
 private struct AddSubscriptionSheet: View {
+    private enum Field: Hashable {
+        case name
+        case url
+    }
+
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var subscriptionService: SubscriptionService
 
@@ -874,19 +909,19 @@ private struct AddSubscriptionSheet: View {
     @State private var errorMessage: String?
     @State private var showInsecureHTTPConfirm = false
     @State private var pendingInsecureURL = ""
-    @FocusState private var isFieldFocused: Bool
+    @FocusState private var focusedField: Field?
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Subscription or Universal Link") {
                     TextField("Name (optional)", text: $name)
-                        .focused($isFieldFocused)
+                        .focused($focusedField, equals: .name)
                     TextField("https://…, xray://, v2box://, happ://, warp://", text: $url)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
-                        .focused($isFieldFocused)
+                        .focused($focusedField, equals: .url)
                         .submitLabel(.done)
                         .onSubmit {
                             attemptSubmit()
@@ -928,12 +963,12 @@ private struct AddSubscriptionSheet: View {
             .navigationTitle("Add Subscription")
             .navigationBarTitleDisplayMode(.inline)
             .onDisappear {
-                isFieldFocused = false
+                focusedField = nil
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        isFieldFocused = false
+                        focusedField = nil
                         dismiss()
                     }
                 }
@@ -961,7 +996,7 @@ private struct AddSubscriptionSheet: View {
 
     @MainActor
     private func attemptSubmit() {
-        isFieldFocused = false
+        focusedField = nil
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isSubmitting else { return }
         if SubscriptionService.isCleartextHTTP(trimmed) {
@@ -974,7 +1009,7 @@ private struct AddSubscriptionSheet: View {
 
     @MainActor
     private func submit(allowInsecureHTTP: Bool) {
-        isFieldFocused = false
+        focusedField = nil
         isSubmitting = true
         errorMessage = nil
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1003,6 +1038,11 @@ private struct AddSubscriptionSheet: View {
 }
 
 private struct ManualImportSheet: View {
+    private enum Field: Hashable {
+        case name
+        case text
+    }
+
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var subscriptionService: SubscriptionService
 
@@ -1012,14 +1052,14 @@ private struct ManualImportSheet: View {
     @State private var errorMessage: String?
     @State private var showInsecureHTTPConfirm = false
     @State private var pendingInsecureURL = ""
-    @FocusState private var isFieldFocused: Bool
+    @FocusState private var focusedField: Field?
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Profile Name") {
                     TextField("Name", text: $name)
-                        .focused($isFieldFocused)
+                        .focused($focusedField, equals: .name)
                 }
                 .listRowBackground(XenZTheme.card)
                 Section("Configuration, Universal Link, or URIs") {
@@ -1028,7 +1068,7 @@ private struct ManualImportSheet: View {
                         .frame(minHeight: 180)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($isFieldFocused)
+                        .focused($focusedField, equals: .text)
                 }
                 .listRowBackground(XenZTheme.card)
                 if let errorMessage {
@@ -1046,12 +1086,12 @@ private struct ManualImportSheet: View {
             .navigationTitle("Import Config")
             .navigationBarTitleDisplayMode(.inline)
             .onDisappear {
-                isFieldFocused = false
+                focusedField = nil
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        isFieldFocused = false
+                        focusedField = nil
                         dismiss()
                     }
                     .disabled(isSubmitting)
@@ -1080,7 +1120,7 @@ private struct ManualImportSheet: View {
 
     @MainActor
     private func submit(allowInsecureHTTP: Bool) {
-        isFieldFocused = false
+        focusedField = nil
         isSubmitting = true
         errorMessage = nil
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1109,6 +1149,11 @@ private struct ManualImportSheet: View {
 }
 
 private struct EditSubscriptionSheet: View {
+    private enum Field: Hashable {
+        case name
+        case url
+    }
+
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var subscriptionService: SubscriptionService
     let subscription: SubscriptionProfile
@@ -1118,7 +1163,7 @@ private struct EditSubscriptionSheet: View {
     @State private var intervalHours: Int = 24
     @State private var useRawConfig: Bool = false
     @State private var errorMessage: String?
-    @FocusState private var isFieldFocused: Bool
+    @FocusState private var focusedField: Field?
 
     private var hasRawXrayConfig: Bool {
         guard let raw = subscription.rawXrayConfig else { return false }
@@ -1143,13 +1188,13 @@ private struct EditSubscriptionSheet: View {
             Form {
                 Section("Profile") {
                     TextField("Name", text: $name)
-                        .focused($isFieldFocused)
+                        .focused($focusedField, equals: .name)
                     if subscription.isRemote {
                         TextField("Subscription URL", text: $url)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
-                            .focused($isFieldFocused)
+                            .focused($focusedField, equals: .url)
                         if SubscriptionService.isCleartextHTTP(url) {
                             Label("Cleartext http:// URL is vulnerable to MITM interception.", systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption2)
@@ -1184,18 +1229,18 @@ private struct EditSubscriptionSheet: View {
                 useRawConfig = subscription.useRawConfig
             }
             .onDisappear {
-                isFieldFocused = false
+                focusedField = nil
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        isFieldFocused = false
+                        focusedField = nil
                         dismiss()
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        isFieldFocused = false
+                        focusedField = nil
                         errorMessage = nil
                         var validURL: String?
                         if subscription.isRemote {

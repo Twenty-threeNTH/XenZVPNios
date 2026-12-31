@@ -66,7 +66,8 @@ extension XrayConfigGenerator {
                 domain,
                 settings: settings,
                 bypassDomains: bypassDomains,
-                enabledCustomRules: enabledCustomRules
+                enabledCustomRules: enabledCustomRules,
+                geoAssets: geoAssets
             ) {
                 directAllowlist.append("domain:\(domain)")
             } else {
@@ -212,8 +213,42 @@ extension XrayConfigGenerator {
             }
         }
 
-        // (11) Selective WARP routing (AI + Cloudflare CAPTCHA domains -> WARP outbound when enabled).
-        // Positioned below custom-direct-* and block rules, and strictly above custom-proxy-* and service-ai-proxy.
+        // (11) Rule-mode explicit direct overrides (`service-*-direct`, `ruleset-*-direct`, `custom-bypass`)
+        // sit above `selective-warp` to eliminate DNS-vs-routing splits when a user forces direct routing.
+        if settings.routingMode == .rule {
+            for group in ServiceRoutingGroup.allCases {
+                guard settings.serviceRoutingOverrides[group.rawValue] == .direct else { continue }
+                let domains = deduplicated(group.domains.compactMap { formatXrayDomainSuffix($0) })
+                guard !domains.isEmpty else { continue }
+                rules.append([
+                    "ruleTag": "service-\(group.rawValue)-direct",
+                    "domain": domains,
+                    "outboundTag": "direct",
+                ])
+            }
+
+            for (index, ruleSet) in settings.remoteRuleSets.enumerated() where ruleSet.enabled && ruleSet.action == .direct {
+                rules.append(contentsOf: buildRemoteRuleSetRules(
+                    ruleSet,
+                    index: index,
+                    activeNodeTag: activeNodeTag,
+                    useBalancer: useBalancer,
+                    geoAssets: geoAssets
+                ))
+            }
+
+            let formattedBypass = deduplicated(bypassDomains.compactMap { formatXrayDomainSuffix($0) })
+            if !formattedBypass.isEmpty {
+                rules.append([
+                    "ruleTag": "custom-bypass",
+                    "domain": formattedBypass,
+                    "outboundTag": "direct",
+                ])
+            }
+        }
+
+        // (12) Selective WARP routing (AI + Cloudflare CAPTCHA domains -> WARP outbound when enabled).
+        // Positioned below direct/block rules and strictly above custom-proxy-*, service-ai-proxy, and ruleset-*-proxy.
         if settings.warpSelectiveMode, let warpNodeTag, !warpNodeTag.isEmpty {
             rules.append([
                 "ruleTag": "selective-warp",
@@ -235,26 +270,18 @@ extension XrayConfigGenerator {
             }
 
             for group in ServiceRoutingGroup.allCases {
-                guard let action = settings.serviceRoutingOverrides[group.rawValue],
-                      action == .direct || action == .proxy
-                else {
-                    continue
-                }
+                guard settings.serviceRoutingOverrides[group.rawValue] == .proxy else { continue }
                 let domains = deduplicated(group.domains.compactMap { formatXrayDomainSuffix($0) })
                 guard !domains.isEmpty else { continue }
                 var entry: [String: Any] = [
-                    "ruleTag": "service-\(group.rawValue)-\(action.rawValue)",
+                    "ruleTag": "service-\(group.rawValue)-proxy",
                     "domain": domains,
                 ]
-                if action == .direct {
-                    entry["outboundTag"] = "direct"
-                } else {
-                    applyProxyTarget(to: &entry)
-                }
+                applyProxyTarget(to: &entry)
                 rules.append(entry)
             }
 
-            for (index, ruleSet) in settings.remoteRuleSets.enumerated() where ruleSet.enabled && ruleSet.action != .block {
+            for (index, ruleSet) in settings.remoteRuleSets.enumerated() where ruleSet.enabled && ruleSet.action == .proxy {
                 rules.append(contentsOf: buildRemoteRuleSetRules(
                     ruleSet,
                     index: index,
@@ -264,16 +291,7 @@ extension XrayConfigGenerator {
                 ))
             }
 
-            let formattedBypass = deduplicated(bypassDomains.compactMap { formatXrayDomainSuffix($0) })
-            if !formattedBypass.isEmpty {
-                rules.append([
-                    "ruleTag": "custom-bypass",
-                    "domain": formattedBypass,
-                    "outboundTag": "direct",
-                ])
-            }
-
-            // (12) Regional domain & static CIDR / geoip bypass (above block-ipv6-leak so dual-stack .kh works)
+            // (13) Regional domain & static CIDR / geoip bypass (above block-ipv6-leak so dual-stack .kh works)
             if settings.regionalBypass != .none {
                 let code = settings.regionalBypass.rawValue
                 var regionalDomains: [String] = []
@@ -315,7 +333,7 @@ extension XrayConfigGenerator {
             }
         }
 
-        // (13) IPv6 leak block when IPv6 tunnel is disabled AND the active network has IPv4
+        // (14) IPv6 leak block when IPv6 tunnel is disabled AND the active network has IPv4
         if !settings.enableIPv6 && settings.blockIPv6Leaks && networkHasIPv4 {
             rules.append([
                 "ruleTag": "block-ipv6-leak",
@@ -324,7 +342,7 @@ extension XrayConfigGenerator {
             ])
         }
 
-        // (14) Optional QUIC block (placed AFTER LAN & Apple bypasses)
+        // (15) Optional QUIC block (placed AFTER LAN & Apple bypasses)
         if settings.blockQUIC {
             rules.append([
                 "ruleTag": "block-quic",
@@ -333,7 +351,7 @@ extension XrayConfigGenerator {
             ])
         }
 
-        // (15) Default proxy rule ("global-proxy" in Global mode so GoXrayBridge detects initialMode == "global")
+        // (16) Default proxy rule ("global-proxy" in Global mode so GoXrayBridge detects initialMode == "global")
         var defaultRule: [String: Any] = [
             "ruleTag": settings.routingMode == .global ? "global-proxy" : "default-proxy",
             "network": "tcp,udp",
@@ -366,12 +384,16 @@ extension XrayConfigGenerator {
         _ domain: String,
         settings: VPNSettings,
         bypassDomains: [String],
-        enabledCustomRules: [CustomRoutingRule] = []
+        enabledCustomRules: [CustomRoutingRule] = [],
+        geoAssets: GeoAssetAvailability = .none
     ) -> Bool {
         if AdBlockRules.isDomainAllowlisted(domain, allowlist: bypassDomains) {
             return true
         }
-        let normalizedDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedDomain = domain
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
         if enabledCustomRules.contains(where: { rule in
             guard rule.action == .direct, rule.matchType != .ipCIDR else { return false }
             let val = rule.value
@@ -391,6 +413,11 @@ extension XrayConfigGenerator {
             }
         }) {
             return true
+        }
+        for ruleSet in settings.remoteRuleSets where ruleSet.enabled && ruleSet.action == .direct {
+            if ruleSetMatchesDomain(ruleSet, domain: normalizedDomain, geoAssets: geoAssets) {
+                return true
+            }
         }
         if settings.regionalBypass != .none {
             if let tld = settings.regionalBypass.countryTLDSuffix,

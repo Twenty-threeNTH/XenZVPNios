@@ -331,8 +331,10 @@ func resolveProbeHostKey(inst *core.Instance, outboundTag, proxyHost string, tar
 	if h := normalizeHostKey(proxyHost); h != "" {
 		return h
 	}
-	if h := normalizeHostKey(globalEngine.getProxyHost(inst, outboundTag)); h != "" {
-		return h
+	if inst != nil && globalEngine.activeInst.Load() == inst {
+		if h := normalizeHostKey(globalEngine.getProxyHost(inst, outboundTag)); h != "" {
+			return h
+		}
 	}
 	if target != nil {
 		return normalizeHostKey(target.Hostname())

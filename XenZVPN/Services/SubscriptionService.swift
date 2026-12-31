@@ -513,31 +513,7 @@ final class SubscriptionService: ObservableObject {
     }
 
     var activeNodesForConfig: [VPNNode] {
-        guard let sub = activeSubscription, !sub.nodes.isEmpty else {
-            return allNodes
-        }
-        var result = sub.nodes
-        var includedIDs = Set(result.map(\.id))
-        let allByID = Dictionary(allNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        if settings.warpSelectiveMode,
-           !result.contains(where: { $0.isXraySupported && NodeCountryResolver.resolve(for: $0) == NodeCountryResolver.warpGroup }),
-           let warpNode = allNodes.first(where: { $0.isXraySupported && NodeCountryResolver.resolve(for: $0) == NodeCountryResolver.warpGroup }),
-           includedIDs.insert(warpNode.id).inserted
-        {
-            result.append(warpNode)
-        }
-        var pendingDetours = result.compactMap(\.detourNodeID)
-        while let targetID = pendingDetours.popLast() {
-            guard !includedIDs.contains(targetID), let targetNode = allByID[targetID] else {
-                continue
-            }
-            includedIDs.insert(targetID)
-            result.append(targetNode)
-            if let chainedID = targetNode.detourNodeID {
-                pendingDetours.append(chainedID)
-            }
-        }
-        return result
+        currentAppStateSnapshot().activeNodesForConfig
     }
 
     private func recomputeActiveTagMap() {
@@ -1233,7 +1209,7 @@ final class SubscriptionService: ObservableObject {
             return nil
         }
 
-        let ipv4Only = !settings.enableIPv6
+        let ipv4Only = !settings.enableIPv6 && NetworkInterfaceProbe.hasActiveIPv4()
         let kind = LatencyTester.offlineProbeKind(for: node)
         let measured: Int?
         switch kind {
@@ -1275,7 +1251,7 @@ final class SubscriptionService: ObservableObject {
             allNodes: allNodes,
             settings: settings,
             probes: 4,
-            ipv4Only: !settings.enableIPv6,
+            ipv4Only: !settings.enableIPv6 && NetworkInterfaceProbe.hasActiveIPv4(),
             bypassVPN: true
         )
         var updated = subscriptions
@@ -1382,7 +1358,7 @@ final class SubscriptionService: ObservableObject {
             nodes: probeNodes,
             allNodes: allNodes,
             settings: settings,
-            ipv4Only: !settings.enableIPv6,
+            ipv4Only: !settings.enableIPv6 && NetworkInterfaceProbe.hasActiveIPv4(),
             bypassVPN: true
         )
         guard !probedIDs.isEmpty else { return }
@@ -2094,7 +2070,7 @@ final class SubscriptionService: ObservableObject {
             request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
             request.setValue("*/*", forHTTPHeaderField: "Accept")
-            if let hwidValue {
+            if let hwidValue, !hwidValue.isEmpty {
                 request.setValue(hwidValue, forHTTPHeaderField: "x-hwid")
                 request.setValue("iOS", forHTTPHeaderField: "x-device-os")
                 request.setValue(osVersion, forHTTPHeaderField: "x-ver-os")
@@ -2321,7 +2297,7 @@ final class SubscriptionService: ObservableObject {
         SecItemDelete(baseKeychainQuery(service: service, account: account, accessGroup: nil) as CFDictionary)
     }
 
-    private func loadOrCreateDeviceHWID() -> String {
+    private func loadOrCreateDeviceHWID() -> String? {
         if let data = Self.readKeychainDataWithMigration(
             service: Self.hwidKeychainService,
             account: Self.hwidKeychainAccount
@@ -2333,15 +2309,16 @@ final class SubscriptionService: ObservableObject {
         }
 
         let generated = UUID().uuidString.lowercased()
-        if let data = generated.data(using: .utf8) {
-            let status = Self.writeKeychainData(
-                data,
-                service: Self.hwidKeychainService,
-                account: Self.hwidKeychainAccount
-            )
-            if status != errSecSuccess {
-                return ""
-            }
+        guard let data = generated.data(using: .utf8) else {
+            return nil
+        }
+        let status = Self.writeKeychainData(
+            data,
+            service: Self.hwidKeychainService,
+            account: Self.hwidKeychainAccount
+        )
+        guard status == errSecSuccess else {
+            return nil
         }
         return generated
     }

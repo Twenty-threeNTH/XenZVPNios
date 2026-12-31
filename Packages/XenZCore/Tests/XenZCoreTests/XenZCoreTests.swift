@@ -1,5 +1,10 @@
 import CommonCrypto
 import CryptoKit
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import XCTest
 @testable import XenZCore
 
@@ -1369,7 +1374,7 @@ final class XenZCoreTests: XCTestCase {
 
     // MARK: - v2.1.0 Features & Hardening Tests
 
-    func testAPNsPushFastLaneAndConnIdle600AcrossRuleAndGlobalModes() throws {
+    func testAPNsPushFastLaneAndConnIdle90AcrossRuleAndGlobalModes() throws {
         let node = VPNNode(
             name: "SG-Main",
             protocol: .vless,
@@ -3240,5 +3245,282 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertLessThan(selectiveIdx, try XCTUnwrap(warpIdxByTag["custom-proxy-0"]))
         XCTAssertLessThan(selectiveIdx, try XCTUnwrap(warpIdxByTag["service-ai-proxy"]))
         XCTAssertLessThan(selectiveIdx, try XCTUnwrap(warpIdxByTag["block-ipv6-leak"]))
+    }
+
+    func testHardeningRegressionsNetworkProbeStorageTestConfigSimulatorNormalizerAndActiveNodes() throws {
+        // 1. NetworkInterfaceProbe.isRoutableIPv4Candidate + hasActiveIPv4 smoke test
+        #if canImport(Darwin) || canImport(Glibc)
+        let upAndRunning = UInt32(IFF_UP) | UInt32(IFF_RUNNING)
+        let upOnly = UInt32(IFF_UP)
+        let upRunningLoopback = upAndRunning | UInt32(IFF_LOOPBACK)
+        XCTAssertTrue(NetworkInterfaceProbe.isRoutableIPv4Candidate(interfaceName: "en0", flags: upAndRunning, ipv4HostOrder: 0xC0A8_010A))
+        XCTAssertTrue(NetworkInterfaceProbe.isRoutableIPv4Candidate(interfaceName: "pdp_ip0", flags: upAndRunning, ipv4HostOrder: 0x0A00_0002))
+        XCTAssertTrue(NetworkInterfaceProbe.isRoutableIPv4Candidate(interfaceName: "en0", flags: upAndRunning, ipv4HostOrder: 0xAC13_0004))
+        XCTAssertFalse(NetworkInterfaceProbe.isRoutableIPv4Candidate(interfaceName: "en0", flags: upOnly, ipv4HostOrder: 0xC0A8_010A))
+        XCTAssertFalse(NetworkInterfaceProbe.isRoutableIPv4Candidate(interfaceName: "en0", flags: upRunningLoopback, ipv4HostOrder: 0xC0A8_010A))
+        for excluded in ["utun0", "lo0", "awdl0", "llw0", "ipsec0", "bridge100", "ap1", "anpi0", "ppp0"] {
+            XCTAssertFalse(
+                NetworkInterfaceProbe.isRoutableIPv4Candidate(interfaceName: excluded, flags: upAndRunning, ipv4HostOrder: 0xC0A8_010A),
+                "Expected excluded interface \(excluded)"
+            )
+        }
+        for invalidIP: UInt32 in [0x0000_0000, 0x7F00_0001, 0xA9FE_0101, 0xAC13_0001] {
+            XCTAssertFalse(NetworkInterfaceProbe.isRoutableIPv4Candidate(interfaceName: "en0", flags: upAndRunning, ipv4HostOrder: invalidIP))
+        }
+        #endif
+        _ = NetworkInterfaceProbe.hasActiveIPv4()
+
+        // 2. SharedContainerStore: migrateSecretsToKeychainIfNeeded preserves newer .lan_sharing.key,
+        //    loadAppState does not resurrect cleared lanSharingPassword when settings.json exists,
+        //    and crash-loop cooldown clears on backward clock skew.
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("xenz-hardening-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = SharedContainerStore(overrideBaseDirectory: tempDir)
+
+        var newerSettings = VPNSettings()
+        newerSettings.lanSharingPassword = "newer-password"
+        try store.saveSettings(newerSettings)
+        let staleSettingsData = Data(#"{"lanSharingPassword":"stale-password"}"#.utf8)
+        try staleSettingsData.write(to: store.settingsURL)
+        _ = store.migrateSecretsToKeychainIfNeeded()
+        XCTAssertEqual(store.loadSettings().lanSharingPassword, "newer-password")
+        let strippedAfterMigrate = try String(contentsOf: store.settingsURL, encoding: .utf8)
+        XCTAssertFalse(strippedAfterMigrate.contains("stale-password"))
+
+        // Non-resurrection when settings.json exists with cleared password while legacy subscriptions.json still holds one.
+        let legacyNode = VPNNode(name: "SG", protocol: .vless, server: "sg.example.com", port: 443, uuid: "11111111-1111-4111-8111-111111111111", tls: VPNTLSConfig(enabled: true))
+        let legacyState = PersistedAppState(
+            subscriptions: [SubscriptionProfile(name: "Main", nodes: [legacyNode])],
+            activeNodeID: legacyNode.id,
+            settings: VPNSettings(lanSharingPassword: "deleted-legacy-password")
+        )
+        let legacyEncoder = JSONEncoder()
+        legacyEncoder.dateEncodingStrategy = .iso8601
+        try legacyEncoder.encode(legacyState).write(to: store.subscriptionsURL)
+        var clearedSettings = VPNSettings()
+        clearedSettings.lanSharingPassword = ""
+        try store.saveSettings(clearedSettings)
+        XCTAssertEqual(store.loadAppState().settings.lanSharingPassword, "")
+
+        // Backward clock skew clears crash-loop cooldown
+        let tripBase = Date(timeIntervalSince1970: 1_767_100_000)
+        XCTAssertFalse(store.recordTunnelStartupAndCheckCrashLoop(now: tripBase, windowSeconds: 60, maxCrashes: 3))
+        XCTAssertFalse(store.recordTunnelStartupAndCheckCrashLoop(now: tripBase.addingTimeInterval(1), windowSeconds: 60, maxCrashes: 3))
+        let tripAt = tripBase.addingTimeInterval(2)
+        XCTAssertTrue(store.recordTunnelStartupAndCheckCrashLoop(now: tripAt, windowSeconds: 60, maxCrashes: 3))
+        XCTAssertEqual(store.crashLoopTrippedAt(now: tripAt.addingTimeInterval(10)), tripAt)
+        let skewedBack = tripAt.addingTimeInterval(-10)
+        XCTAssertNil(store.crashLoopTrippedAt(now: skewedBack))
+        XCTAssertFalse(store.recordTunnelStartupAndCheckCrashLoop(now: skewedBack, windowSeconds: 60, maxCrashes: 3))
+        XCTAssertNil(store.crashLoopTrippedAt(now: skewedBack))
+
+        // 3. generateSingleNodeTestConfig with gamingModeEnabled = true populates both levels "0" and "1"
+        var gmSettings = VPNSettings()
+        gmSettings.gamingModeEnabled = true
+        let gmTestJSON = try XrayConfigGenerator.generateSingleNodeTestConfig(node: legacyNode, settings: gmSettings, timeoutSeconds: 7)
+        let gmTestRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(gmTestJSON.utf8)) as? [String: Any])
+        let gmLevels = try XCTUnwrap((gmTestRoot["policy"] as? [String: Any])?["levels"] as? [String: Any])
+        for levelKey in ["0", "1"] {
+            let level = try XCTUnwrap(gmLevels[levelKey] as? [String: Any])
+            XCTAssertEqual(level["handshake"] as? Int, 7)
+            XCTAssertEqual(level["connIdle"] as? Int, 30)
+            XCTAssertEqual(level["uplinkOnly"] as? Int, 1)
+            XCTAssertEqual(level["downlinkOnly"] as? Int, 2)
+        }
+
+        // 4. simulateRouteMatch exact parity with buildRoutingConfig (direct > selective-warp > proxy + IP path)
+        var routeSettings = VPNSettings()
+        routeSettings.routingMode = .rule
+        routeSettings.warpSelectiveMode = true
+        routeSettings.serviceRoutingOverrides = [ServiceRoutingGroup.ai.rawValue: .proxy]
+        routeSettings.customBypassDomains = ["claude.ai"]
+        routeSettings.customRules = [
+            CustomRoutingRule(matchType: .domainSuffix, value: "disabled.example.com", action: .block, enabled: false),
+            CustomRoutingRule(matchType: .domainSuffix, value: "openai.com", action: .proxy, enabled: true),
+            CustomRoutingRule(matchType: .domainSuffix, value: "anthropic.com", action: .direct, enabled: true),
+            CustomRoutingRule(matchType: .ipCIDR, value: "203.0.113.10/32", action: .proxy, enabled: true),
+            CustomRoutingRule(matchType: .ipCIDR, value: "203.0.113.10/32", action: .block, enabled: true),
+            CustomRoutingRule(matchType: .ipCIDR, value: "203.0.113.10/32", action: .direct, enabled: true),
+            CustomRoutingRule(matchType: .ipCIDR, value: "198.51.100.0/24", action: .proxy, enabled: true),
+        ]
+        routeSettings.remoteRuleSets = [
+            RemoteRuleSet(
+                name: "DirectRS",
+                url: "https://example.com/direct.txt",
+                action: .direct,
+                enabled: true,
+                ruleCount: 2,
+                cachedDomains: ["perplexity.ai"],
+                cachedCIDRs: ["198.51.100.0/24"]
+            ),
+            RemoteRuleSet(
+                name: "BlockRS",
+                url: "https://example.com/block.txt",
+                action: .block,
+                enabled: true,
+                ruleCount: 1,
+                cachedDomains: [],
+                cachedCIDRs: ["198.51.100.128/25"]
+            ),
+            RemoteRuleSet(
+                name: "ProxyRS",
+                url: "https://example.com/proxy.txt",
+                action: .proxy,
+                enabled: true,
+                ruleCount: 1,
+                cachedDomains: [],
+                cachedCIDRs: ["192.0.2.0/24"]
+            ),
+        ]
+
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "anthropic.com", settings: routeSettings, warpNodeTag: "WARP+").ruleTag, "custom-direct-1")
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "perplexity.ai", settings: routeSettings, warpNodeTag: "WARP+").ruleTag, "ruleset-0-direct")
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "claude.ai", settings: routeSettings, warpNodeTag: "WARP+").ruleTag, "custom-bypass")
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "openai.com", settings: routeSettings, warpNodeTag: "WARP+").ruleTag, "selective-warp")
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "chatgpt.com", settings: routeSettings, warpNodeTag: "WARP+").outboundTarget, "warp")
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "203.0.113.10", settings: routeSettings).ruleTag, "custom-direct-4")
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "198.51.100.200", settings: routeSettings).ruleTag, "ruleset-1-block")
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "198.51.100.10", settings: routeSettings).ruleTag, "ruleset-0-direct-ip")
+        XCTAssertEqual(XrayConfigGenerator.simulateRouteMatch(input: "192.0.2.5", settings: routeSettings).ruleTag, "ruleset-2-proxy")
+
+        // Verify service-ai-direct beats selective-warp and matches DNS split
+        var aiDirectSettings = VPNSettings()
+        aiDirectSettings.routingMode = .rule
+        aiDirectSettings.warpSelectiveMode = true
+        aiDirectSettings.serviceRoutingOverrides = [ServiceRoutingGroup.ai.rawValue: .direct]
+        aiDirectSettings.adBlockAllowlist = ["openai.com"]
+        let aiDirectMatch = XrayConfigGenerator.simulateRouteMatch(input: "chatgpt.com", settings: aiDirectSettings, warpNodeTag: "WARP+")
+        XCTAssertEqual(aiDirectMatch.ruleTag, "service-ai-direct")
+        XCTAssertEqual(aiDirectMatch.outboundTarget, "direct")
+        XCTAssertEqual(aiDirectMatch.dnsLayer, "dns-direct")
+        let aiAllowMatch = XrayConfigGenerator.simulateRouteMatch(input: "openai.com", settings: aiDirectSettings, warpNodeTag: "WARP+")
+        XCTAssertEqual(aiAllowMatch.ruleTag, "allowlist-bypass-direct")
+        XCTAssertEqual(aiAllowMatch.dnsLayer, "dns-allowlist-direct")
+
+        // IPv6-only dns-allowlist-direct switches to UDP+local IPv6 literal and skips defaultDirectDoHHost bootstrap pin
+        let v6AllowJSON = try XrayConfigGenerator.generate(nodes: [legacyNode], activeNodeID: legacyNode.id, settings: aiDirectSettings, geoAssets: .none, networkHasIPv4: false)
+        let v6AllowRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(v6AllowJSON.utf8)) as? [String: Any])
+        let v6AllowServers = try XCTUnwrap((v6AllowRoot["dns"] as? [String: Any])?["servers"] as? [[String: Any]])
+        let v6AllowDirect = try XCTUnwrap(v6AllowServers.first(where: { $0["tag"] as? String == "dns-allowlist-direct" }))
+        XCTAssertEqual(v6AllowDirect["address"] as? String, XrayConfigGenerator.defaultDirectIPv6UDPAddress)
+        let v6Bootstrap = try XCTUnwrap(v6AllowServers.first(where: { $0["tag"] as? String == "dns-bootstrap" }))
+        let v6BootstrapDomains = try XCTUnwrap(v6Bootstrap["domains"] as? [String])
+        XCTAssertFalse(v6BootstrapDomains.contains("full:\(XrayConfigGenerator.defaultDirectDoHHost)"))
+
+        // Verify generated routing rules match direct-before-selective-warp order
+        let warpDirectJSON = try XrayConfigGenerator.generate(
+            nodes: [
+                legacyNode,
+                VPNNode(name: "CF WARP", protocol: .wireguard, server: "162.159.192.1", port: 2408, privateKey: "priv", publicKey: "pub"),
+            ],
+            activeNodeID: legacyNode.id,
+            settings: routeSettings
+        )
+        let warpDirectRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(warpDirectJSON.utf8)) as? [String: Any])
+        let warpDirectRules = try XCTUnwrap((warpDirectRoot["routing"] as? [String: Any])?["rules"] as? [[String: Any]])
+        let warpDirectIdx = Dictionary(uniqueKeysWithValues: warpDirectRules.enumerated().compactMap { i, r in
+            (r["ruleTag"] as? String).map { ($0, i) }
+        })
+        let swIdx = try XCTUnwrap(warpDirectIdx["selective-warp"])
+        XCTAssertLessThan(try XCTUnwrap(warpDirectIdx["ruleset-0-direct"]), swIdx)
+        XCTAssertLessThan(try XCTUnwrap(warpDirectIdx["custom-bypass"]), swIdx)
+        XCTAssertLessThan(swIdx, try XCTUnwrap(warpDirectIdx["custom-proxy-0"]))
+        XCTAssertLessThan(swIdx, try XCTUnwrap(warpDirectIdx["service-ai-proxy"]))
+
+        // 5. normalizeRawXrayConfig: empty domains fallback, missing geosite/geoip stripping,
+        //    implicit fakedns synthesis, bufferSize cap, multi-IP ::/0 filtering, and qType "28,65" drop.
+        let rawEdgeCases = """
+        {
+          "policy": {
+            "levels": {
+              "0": { "handshake": 6, "bufferSize": 512 },
+              "1": { "handshake": 5, "bufferSize": 32 }
+            }
+          },
+          "dns": {
+            "servers": [
+              "fakedns",
+              { "tag": "dns-fallback", "address": "https://dns.google/dns-query", "domains": [], "expectIPs": ["geoip:us"], "unexpectedIPs": ["geoip:cn"] },
+              { "tag": "dns-gs-only", "address": "https://cloudflare-dns.com/dns-query", "domains": ["geosite:cn"] }
+            ]
+          },
+          "outbounds": [
+            {
+              "tag": "dns-out",
+              "protocol": "dns",
+              "settings": {
+                "rules": [
+                  { "action": "drop", "qType": "28,65" },
+                  { "action": "return", "qType": "28", "rCode": 0 },
+                  { "action": "return", "domain": ["geosite:geolocation-!cn"], "rCode": 3 },
+                  { "action": "hijack", "qType": "1,28" }
+                ]
+              }
+            }
+          ],
+          "routing": {
+            "rules": [
+              { "ruleTag": "multi-blk", "ip": ["::/0", "0::/0", "198.51.100.0/24"], "outboundTag": "block" },
+              { "ruleTag": "v6-only-blk", "ip": ["0::/0"], "outboundTag": "block" }
+            ]
+          }
+        }
+        """
+        let edgeLowMem = try XrayConfigGenerator.normalizeRawXrayConfig(rawEdgeCases, settings: VPNSettings(), geoAssets: .none, networkHasIPv4: false, highMemoryProfile: false)
+        let edgeRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(edgeLowMem.utf8)) as? [String: Any])
+        let edgeLevels = try XCTUnwrap((edgeRoot["policy"] as? [String: Any])?["levels"] as? [String: Any])
+        XCTAssertEqual((edgeLevels["0"] as? [String: Any])?["bufferSize"] as? Int, 64)
+        XCTAssertEqual((edgeLevels["1"] as? [String: Any])?["bufferSize"] as? Int, 32)
+        let edgeFake = try XCTUnwrap(edgeRoot["fakeDns"] as? [[String: Any]])
+        XCTAssertEqual(edgeFake.first?["poolSize"] as? Int, 4096)
+        let edgeTun = try XCTUnwrap((edgeRoot["inbounds"] as? [[String: Any]])?.first)
+        XCTAssertEqual((edgeTun["sniffing"] as? [String: Any])?["destOverride"] as? [String], ["fakedns", "http", "tls", "quic"])
+        let edgeServers = try XCTUnwrap((edgeRoot["dns"] as? [String: Any])?["servers"] as? [Any])
+        let fallbackServer = try XCTUnwrap(edgeServers.compactMap { $0 as? [String: Any] }.first(where: { $0["tag"] as? String == "dns-fallback" }))
+        XCTAssertEqual(fallbackServer["domains"] as? [String], [])
+        XCTAssertNil(fallbackServer["expectIPs"])
+        XCTAssertNil(fallbackServer["unexpectedIPs"])
+        XCTAssertNil(edgeServers.compactMap { $0 as? [String: Any] }.first(where: { $0["tag"] as? String == "dns-gs-only" }))
+        let edgeDNSOut = try XCTUnwrap((edgeRoot["outbounds"] as? [[String: Any]])?.first(where: { $0["tag"] as? String == "dns-out" }))
+        let edgeDNSOutRules = try XCTUnwrap((edgeDNSOut["settings"] as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertEqual(edgeDNSOutRules.count, 2)
+        XCTAssertEqual(edgeDNSOutRules[0]["action"] as? String, "drop")
+        XCTAssertEqual(edgeDNSOutRules[0]["qType"] as? String, "65")
+        XCTAssertEqual(edgeDNSOutRules[1]["qType"] as? String, "1,28")
+        let edgeRules = try XCTUnwrap((edgeRoot["routing"] as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertEqual(edgeRules.count, 1)
+        XCTAssertEqual(edgeRules[0]["ip"] as? [String], ["198.51.100.0/24"])
+
+        let edgeHighMem = try XrayConfigGenerator.normalizeRawXrayConfig(rawEdgeCases, settings: VPNSettings(), geoAssets: .none, networkHasIPv4: false, highMemoryProfile: true)
+        let edgeHighRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(edgeHighMem.utf8)) as? [String: Any])
+        let edgeHighLevels = try XCTUnwrap((edgeHighRoot["policy"] as? [String: Any])?["levels"] as? [String: Any])
+        XCTAssertEqual((edgeHighLevels["0"] as? [String: Any])?["bufferSize"] as? Int, 256)
+
+        // Dict-form implicit fakedns + case-insensitive FakeDNS poolSize missing/0 clamping
+        let dictFakeJSON = #"{"dns":{"servers":[{"address":"fakedns"}]},"routing":{"rules":[]}}"#
+        let dictFakeOut = try XrayConfigGenerator.normalizeRawXrayConfig(dictFakeJSON, settings: VPNSettings(), geoAssets: .none)
+        let dictFakeRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(dictFakeOut.utf8)) as? [String: Any])
+        XCTAssertEqual((dictFakeRoot["fakeDns"] as? [[String: Any]])?.first?["poolSize"] as? Int, 4096)
+        let mixedCaseFakeJSON = #"{"FakeDNS":[{"ipPool":"198.18.0.0/15"},{"ipPool":"fc00::/18","poolSize":0}]}"#
+        let mixedCaseOut = try XrayConfigGenerator.normalizeRawXrayConfig(mixedCaseFakeJSON, settings: VPNSettings(), geoAssets: .none)
+        let mixedCaseRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(mixedCaseOut.utf8)) as? [String: Any])
+        XCTAssertNil(mixedCaseRoot["fakeDns"])
+        let clampedPools = try XCTUnwrap(mixedCaseRoot["FakeDNS"] as? [[String: Any]])
+        XCTAssertEqual(clampedPools.map { $0["poolSize"] as? Int }, [4096, 4096])
+
+        // 6. PersistedAppState.activeNodesForConfig
+        let hop2 = VPNNode(name: "Hop2", protocol: .trojan, server: "hop2.example.com", port: 443, password: "p", tls: VPNTLSConfig(enabled: true))
+        let hop1 = VPNNode(name: "Hop1", protocol: .trojan, server: "hop1.example.com", port: 443, password: "p", detourNodeID: hop2.id, tls: VPNTLSConfig(enabled: true))
+        let mainNode = VPNNode(name: "Main", protocol: .vless, server: "main.example.com", port: 443, uuid: "11111111-1111-4111-8111-111111111111", detourNodeID: hop1.id, tls: VPNTLSConfig(enabled: true))
+        let warpNode = VPNNode(name: "CF WARP", protocol: .wireguard, server: "162.159.192.1", port: 2408, privateKey: "priv", publicKey: "pub")
+        let subA = SubscriptionProfile(name: "SubA", nodes: [mainNode])
+        let subB = SubscriptionProfile(name: "SubB", nodes: [hop1, hop2, warpNode])
+        var persisted = PersistedAppState(subscriptions: [subA, subB], activeNodeID: mainNode.id, activeSubscriptionID: subA.id, settings: VPNSettings(warpSelectiveMode: false))
+        XCTAssertEqual(persisted.activeNodesForConfig.map(\.id), [mainNode.id, hop1.id, hop2.id])
+        persisted.settings.warpSelectiveMode = true
+        XCTAssertEqual(persisted.activeNodesForConfig.map(\.id), [mainNode.id, warpNode.id, hop1.id, hop2.id])
+        let emptySub = SubscriptionProfile(name: "Empty", nodes: [])
+        let emptyState = PersistedAppState(subscriptions: [emptySub, subB], activeSubscriptionID: emptySub.id)
+        XCTAssertEqual(emptyState.activeNodesForConfig.map(\.id), [hop1.id, hop2.id, warpNode.id])
     }
 }
