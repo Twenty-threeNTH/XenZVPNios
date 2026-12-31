@@ -2197,7 +2197,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         groupNodesByCountry = try c.decodeIfPresent(Bool.self, forKey: .groupNodesByCountry) ?? false
         iCloudSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .iCloudSyncEnabled) ?? false
         antiDPI = try c.decodeIfPresent(AntiDPIConfig.self, forKey: .antiDPI) ?? AntiDPIConfig()
-        var decodedDNSPreset = c.decodeLossyEnum(forKey: .dnsPreset, default: .cloudflare)
+        var decodedDNSPreset: DNSPreset = c.decodeLossyEnum(forKey: .dnsPreset, default: .cloudflare)
         nextDNSProfileID = try c.decodeIfPresent(String.self, forKey: .nextDNSProfileID) ?? ""
         adGuardProfileID = try c.decodeIfPresent(String.self, forKey: .adGuardProfileID) ?? ""
         if let rawOverrides = try? c.decodeIfPresent([String: String].self, forKey: .serviceRoutingOverrides) {
