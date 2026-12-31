@@ -3102,13 +3102,14 @@ final class XenZCoreTests: XCTestCase {
         XCTAssertFalse(store.isCrashLoopTripped)
 
         // clearCrashLoopState() clears an active trip immediately.
-        let t2 = tripTime.addingTimeInterval(100)
+        let t2 = tripTime.addingTimeInterval(125)
         XCTAssertFalse(store.recordTunnelStartupAndCheckCrashLoop(now: t2, windowSeconds: 60, maxCrashes: 3))
         XCTAssertFalse(store.recordTunnelStartupAndCheckCrashLoop(now: t2.addingTimeInterval(1), windowSeconds: 60, maxCrashes: 3))
-        XCTAssertTrue(store.recordTunnelStartupAndCheckCrashLoop(now: t2.addingTimeInterval(2), windowSeconds: 60, maxCrashes: 3))
-        XCTAssertTrue(store.isCrashLoopTripped)
+        let t2Trip = t2.addingTimeInterval(2)
+        XCTAssertTrue(store.recordTunnelStartupAndCheckCrashLoop(now: t2Trip, windowSeconds: 60, maxCrashes: 3))
+        XCTAssertEqual(store.crashLoopTrippedAt(now: t2Trip), t2Trip)
         store.clearCrashLoopState()
-        XCTAssertNil(store.crashLoopTrippedAt)
+        XCTAssertNil(store.crashLoopTrippedAt(now: t2Trip))
         XCTAssertFalse(store.isCrashLoopTripped)
         XCTAssertFalse(store.recordTunnelStartupAndCheckCrashLoop(now: t2.addingTimeInterval(5), windowSeconds: 60, maxCrashes: 3))
 
