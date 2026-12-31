@@ -246,7 +246,7 @@ final class NetworkDiagnosticsService: ObservableObject {
     private static let stunPhaseDone: Int32 = 3
 
     // MARK: - Exit IP Verification State
-    @Published internal(set) var exitIPState: ExitIPState = .idle
+    @Published var exitIPState: ExitIPState = .idle
     nonisolated(unsafe) var activeExitIPTask: Task<Void, Never>?
     var exitIPGeneration: UInt64 = 0
     var exitIPCooldownUntil: Date = .distantPast
@@ -257,8 +257,8 @@ final class NetworkDiagnosticsService: ObservableObject {
     @Published private(set) var leakResult: LeakTestResult?
     @Published private(set) var isCheckingReachability = false
     @Published private(set) var reachabilityResults: [ReachabilityCheckItem] = []
-    @Published internal(set) var isCheckingUnlocks = false
-    @Published internal(set) var unlockResults: [UnlockCheckItem] = []
+    @Published var isCheckingUnlocks = false
+    @Published var unlockResults: [UnlockCheckItem] = []
     @Published private(set) var isProbingMTU = false
     @Published private(set) var lastRecommendedMTU: Int?
     @Published private(set) var lastMTUProbeSummary: String?
@@ -322,11 +322,11 @@ final class NetworkDiagnosticsService: ObservableObject {
     private var quickSpeedToken: UInt64 = 0
 
     // MARK: - Loaded Bufferbloat Test
-    @Published internal(set) var isRunningBufferbloat = false
-    @Published internal(set) var bufferbloatProgress: Double = 0
-    @Published internal(set) var bufferbloatPhaseLabel = "Measures latency jump under a 5-second loaded download burst."
-    @Published internal(set) var bufferbloatResult: BufferbloatResult?
-    @Published internal(set) var bufferbloatError: String?
+    @Published var isRunningBufferbloat = false
+    @Published var bufferbloatProgress: Double = 0
+    @Published var bufferbloatPhaseLabel = "Measures latency jump under a 5-second loaded download burst."
+    @Published var bufferbloatResult: BufferbloatResult?
+    @Published var bufferbloatError: String?
     nonisolated(unsafe) var bufferbloatTask: Task<Void, Never>?
     var bufferbloatGeneration: UInt64 = 0
 

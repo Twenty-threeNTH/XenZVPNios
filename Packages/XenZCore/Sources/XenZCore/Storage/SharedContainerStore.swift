@@ -67,6 +67,63 @@ public struct NodeQuarantineEntry: Codable, Sendable, Equatable {
     }
 }
 
+public struct CachedExitIPSession: Codable, Equatable, Sendable {
+    public var ip: String
+    public var country: String?
+    public var countryCode: String?
+    public var city: String?
+    public var isp: String?
+    public var latitude: Double?
+    public var longitude: Double?
+    public var isWARPExit: Bool
+    public var checkedAt: Date
+    public var connectedDate: Date?
+    public var activeNodeID: UUID?
+    public var isWARPChained: Bool
+
+    public init(
+        ip: String,
+        country: String? = nil,
+        countryCode: String? = nil,
+        city: String? = nil,
+        isp: String? = nil,
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        isWARPExit: Bool = false,
+        checkedAt: Date = Date(),
+        connectedDate: Date? = nil,
+        activeNodeID: UUID? = nil,
+        isWARPChained: Bool = false
+    ) {
+        self.ip = ip
+        self.country = country
+        self.countryCode = countryCode
+        self.city = city
+        self.isp = isp
+        self.latitude = latitude
+        self.longitude = longitude
+        self.isWARPExit = isWARPExit
+        self.checkedAt = checkedAt
+        self.connectedDate = connectedDate
+        self.activeNodeID = activeNodeID
+        self.isWARPChained = isWARPChained
+    }
+
+    public func matches(
+        connectedDate: Date?,
+        activeNodeID: UUID?,
+        isWARPChained: Bool,
+        toleranceSeconds: TimeInterval = 2.0
+    ) -> Bool {
+        guard let cached = self.connectedDate, let live = connectedDate else {
+            return false
+        }
+        return abs(cached.timeIntervalSince(live)) < toleranceSeconds
+            && self.activeNodeID == activeNodeID
+            && self.isWARPChained == isWARPChained
+    }
+}
+
 private struct AtRestEncryptedEnvelope: Codable, Sendable {
     let xenz_enc_v1: String
 }
@@ -296,6 +353,10 @@ public final class SharedContainerStore: Sendable {
 
     public var quarantineMapURL: URL {
         baseDirectory.appendingPathComponent("quarantine_map.json")
+    }
+
+    public var exitIPCacheURL: URL {
+        baseDirectory.appendingPathComponent("exit_ip_cache.json")
     }
 
     private var atRestKeyURL: URL {
@@ -940,6 +1001,33 @@ public final class SharedContainerStore: Sendable {
                 return nil
             }
             return status
+        }
+    }
+
+    // MARK: - Exit IP Session Cache
+
+    public func saveCachedExitIPSession(_ session: CachedExitIPSession) {
+        lock.withLock {
+            try? ensureDirectoryLocked(baseDirectory)
+            guard let data = try? Self.makeEncoder(pretty: false).encode(session) else { return }
+            try? coordinatedWrite(data, to: exitIPCacheURL)
+        }
+    }
+
+    public func loadCachedExitIPSession() -> CachedExitIPSession? {
+        lock.withLock {
+            guard let data = coordinatedRead(from: exitIPCacheURL),
+                  let session = try? Self.makeDecoder().decode(CachedExitIPSession.self, from: data)
+            else {
+                return nil
+            }
+            return session
+        }
+    }
+
+    public func clearCachedExitIPSession() {
+        lock.withLock {
+            coordinatedRemove(at: exitIPCacheURL)
         }
     }
 

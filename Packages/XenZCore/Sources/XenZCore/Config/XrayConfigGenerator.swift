@@ -257,7 +257,8 @@ public enum XrayConfigGenerator {
         activeNodeTag: String = "proxy",
         warpNodeTag: String? = nil,
         geoAssets: GeoAssetAvailability = .none,
-        networkHasIPv4: Bool = true
+        networkHasIPv4: Bool = true,
+        serviceNodeTags: [String: String] = [:]
     ) -> RouteMatchResult {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -418,6 +419,20 @@ public enum XrayConfigGenerator {
             if AdBlockRules.isDomainAllowlisted(candidate, allowlist: bypassDomains) {
                 return RouteMatchResult(input: candidate, ruleTag: "custom-bypass", outboundTarget: "direct", dnsLayer: "dns-direct", isAllowlisted: false, reason: "Matches user custom bypass domain.")
             }
+            // Explicit per-service node pins take precedence over selective WARP so user-selected exits are honored.
+            for group in ServiceRoutingGroup.allCases {
+                let overrideAction = settings.serviceRoutingOverrides[group.rawValue]
+                guard overrideAction != .block,
+                      overrideAction != .direct,
+                      let pinnedTag = serviceNodeTags[group.rawValue],
+                      !pinnedTag.isEmpty
+                else {
+                    continue
+                }
+                if AdBlockRules.isDomainAllowlisted(candidate, allowlist: group.domains) {
+                    return RouteMatchResult(input: candidate, ruleTag: "service-\(group.rawValue)-node", outboundTarget: pinnedTag, dnsLayer: "dns-remote", isAllowlisted: false, reason: "Pinned \(group.displayName) service to node '\(pinnedTag)'.")
+                }
+            }
         }
 
         if settings.warpSelectiveMode, let warpNodeTag, !warpNodeTag.isEmpty,
@@ -433,6 +448,9 @@ public enum XrayConfigGenerator {
                 }
             }
             for group in ServiceRoutingGroup.allCases where settings.serviceRoutingOverrides[group.rawValue] == .proxy {
+                if let pinnedTag = serviceNodeTags[group.rawValue], !pinnedTag.isEmpty {
+                    continue
+                }
                 if AdBlockRules.isDomainAllowlisted(candidate, allowlist: group.domains) {
                     return RouteMatchResult(input: candidate, ruleTag: "service-\(group.rawValue)-proxy", outboundTarget: "proxy", dnsLayer: "dns-remote", isAllowlisted: false, reason: "Matches \(group.displayName) service override.")
                 }
@@ -599,7 +617,8 @@ public enum XrayConfigGenerator {
         geoAssets: GeoAssetAvailability = .none,
         networkHasIPv4: Bool = true,
         highMemoryProfile: Bool = false,
-        quarantinedNodeIDs: Set<UUID> = []
+        quarantinedNodeIDs: Set<UUID> = [],
+        lanBindAddress: String? = nil
     ) throws -> String {
         guard !nodes.isEmpty else {
             throw GeneratorError.noNodes
@@ -686,6 +705,19 @@ public enum XrayConfigGenerator {
         let balancerNodeTags = nonQuarantinedNodeTags.isEmpty ? supportedNodeTags : nonQuarantinedNodeTags
         let balancerFallbackTag = balancerNodeTags.contains(activeNodeTag) ? activeNodeTag : balancerNodeTags[0]
 
+        let supportedNodeTagSet = Set(supportedNodeTags)
+        var serviceNodeTags: [String: String] = [:]
+        for group in ServiceRoutingGroup.allCases {
+            let overrideAction = settings.serviceRoutingOverrides[group.rawValue]
+            guard overrideAction != .direct && overrideAction != .block else { continue }
+            if let targetNodeID = settings.serviceRoutingNodeIDs[group.rawValue],
+               let targetTag = nodeTagsByID[targetNodeID],
+               supportedNodeTagSet.contains(targetTag)
+            {
+                serviceNodeTags[group.rawValue] = targetTag
+            }
+        }
+
         let bypassDomains = settings.customBypassDomains
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -723,7 +755,7 @@ public enum XrayConfigGenerator {
 
         let tunInbound = buildTUNInbound(settings: settings, useFakeIP: useFakeIP)
         var inbounds: [[String: Any]] = [tunInbound]
-        if settings.lanSharingEnabled, let lanInbound = buildLANInbound(settings: settings) {
+        if settings.lanSharingEnabled, let lanInbound = buildLANInbound(settings: settings, bindAddress: lanBindAddress) {
             inbounds.append(lanInbound)
         }
 
@@ -739,7 +771,8 @@ public enum XrayConfigGenerator {
             geoAssets: geoAssets,
             networkHasIPv4: networkHasIPv4,
             warpNodeTag: warpNodeTag,
-            balancerFallbackTag: balancerFallbackTag
+            balancerFallbackTag: balancerFallbackTag,
+            serviceNodeTags: serviceNodeTags
         )
 
         let logLevel = normalizeXrayLogLevel(settings.logLevel)
@@ -1980,6 +2013,12 @@ public enum XrayConfigGenerator {
                     if let vcn = nonEmptyTrimmed(tls.verifyPeerCertByName) {
                         items.append(URLQueryItem(name: "vcn", value: vcn))
                     }
+                    if let ech = nonEmptyTrimmed(tls.echConfigList) {
+                        items.append(URLQueryItem(name: "ech", value: ech))
+                    }
+                    if let echForce = nonEmptyTrimmed(tls.echForceQuery) {
+                        items.append(URLQueryItem(name: "echForceQuery", value: echForce))
+                    }
                 }
                 if let sni = nonEmptyTrimmed(tls.serverName) {
                     items.append(URLQueryItem(name: "sni", value: sni))
@@ -2024,6 +2063,8 @@ public enum XrayConfigGenerator {
             if !alpn.isEmpty { dict["alpn"] = alpn.joined(separator: ",") }
             if let pcs = nonEmptyTrimmed(node.tls?.pinnedPeerCertSha256) { dict["pcs"] = pcs }
             if let vcn = nonEmptyTrimmed(node.tls?.verifyPeerCertByName) { dict["vcn"] = vcn }
+            if let ech = nonEmptyTrimmed(node.tls?.echConfigList) { dict["ech"] = ech }
+            if let echForce = nonEmptyTrimmed(node.tls?.echForceQuery) { dict["echForceQuery"] = echForce }
             if node.useSystemCA == true { dict["useSystemCA"] = "1" }
             if let hostHeader = nonEmptyTrimmed(node.transport?.host) { dict["host"] = hostHeader }
             if let path = nonEmptyTrimmed(node.transport?.path) ?? nonEmptyTrimmed(node.transport?.serviceName) {
@@ -2086,6 +2127,12 @@ public enum XrayConfigGenerator {
                     if let vcn = nonEmptyTrimmed(tls.verifyPeerCertByName) {
                         items.append(URLQueryItem(name: "vcn", value: vcn))
                     }
+                    if let ech = nonEmptyTrimmed(tls.echConfigList) {
+                        items.append(URLQueryItem(name: "ech", value: ech))
+                    }
+                    if let echForce = nonEmptyTrimmed(tls.echForceQuery) {
+                        items.append(URLQueryItem(name: "echForceQuery", value: echForce))
+                    }
                 }
                 if let sni = nonEmptyTrimmed(tls.serverName) {
                     items.append(URLQueryItem(name: "sni", value: sni))
@@ -2145,6 +2192,12 @@ public enum XrayConfigGenerator {
             }
             if let vcn = nonEmptyTrimmed(node.tls?.verifyPeerCertByName) {
                 items.append(URLQueryItem(name: "vcn", value: vcn))
+            }
+            if let ech = nonEmptyTrimmed(node.tls?.echConfigList) {
+                items.append(URLQueryItem(name: "ech", value: ech))
+            }
+            if let echForce = nonEmptyTrimmed(node.tls?.echForceQuery) {
+                items.append(URLQueryItem(name: "echForceQuery", value: echForce))
             }
             if node.useSystemCA == true {
                 items.append(URLQueryItem(name: "useSystemCA", value: "1"))

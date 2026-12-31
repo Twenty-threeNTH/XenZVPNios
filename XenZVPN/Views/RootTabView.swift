@@ -25,7 +25,6 @@ struct RootTabView: View {
     @State private var showOnboarding = false
     @State private var didOfferOnboardingThisLaunch = false
     @State private var previousVPNStatus: NEVPNStatus = .disconnected
-    @State private var lastAutoSelectedNodeTag = ""
 
     private var currentAccent: Color {
         XenZTheme.accentColor(for: subscriptionService.settings.accentTheme)
@@ -200,19 +199,9 @@ struct RootTabView: View {
         .onChange(of: subscriptionService.settings.appearanceMode) { _ in
             syncWidget()
         }
-        .onChange(of: commandClient.autoSelectedNodeTag) { newTag in
+        .onChange(of: commandClient.autoSelectedNodeTag) { _ in
             syncWidget()
             pushLiveActivityMetadataIfConnected()
-            let trimmed = newTag.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed != lastAutoSelectedNodeTag else { return }
-            lastAutoSelectedNodeTag = trimmed
-            guard !trimmed.isEmpty,
-                  vpnManager.status == .connected,
-                  subscriptionService.settings.autoSelectFastest
-            else {
-                return
-            }
-            vpnManager.onAutoSelectedNodeChanged()
         }
         .onChange(of: authManager.isLocked) { locked in
             if locked {
@@ -286,7 +275,6 @@ struct RootTabView: View {
         }
         .onAppear {
             previousVPNStatus = vpnManager.status
-            lastAutoSelectedNodeTag = commandClient.autoSelectedNodeTag.trimmingCharacters(in: .whitespacesAndNewlines)
             HapticsManager.isEnabled = subscriptionService.settings.hapticFeedbackEnabled
             let managerRef = vpnManager
             commandClient.onAuthFailure = { [weak managerRef] in

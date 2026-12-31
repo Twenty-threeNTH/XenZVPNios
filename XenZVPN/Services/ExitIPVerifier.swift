@@ -1,4 +1,21 @@
 import Foundation
+import os
+
+private let exitIPLogger = Logger(subsystem: "com.xenzvpn.ios", category: "ExitIP")
+
+enum ExitIPTrigger: String, Sendable {
+    case freshTunnelConnect
+    case liveNodeOrWarpSwitch
+    case manualRefresh
+
+    var settleDelayNs: UInt64 {
+        switch self {
+        case .freshTunnelConnect: return 350 * NSEC_PER_MSEC
+        case .liveNodeOrWarpSwitch: return 200 * NSEC_PER_MSEC
+        case .manualRefresh: return 0
+        }
+    }
+}
 
 struct ExitIPResult: Equatable, Sendable {
     let ip: String
@@ -25,17 +42,20 @@ enum ExitIPState: Equatable, Sendable {
 }
 
 extension NetworkDiagnosticsService {
-    // MARK: - Sequential Auto-Verify Exit IP Engine ([0.1])
+    // MARK: - Sequential Exit IP Verification Engine
 
     /// Verifies the active tunnel's public Exit IP through a single-flight state machine.
+    /// Requires an explicit `ExitIPTrigger` and logs caller coordinates for auditability.
     /// Guarantees `exitIPState` can never remain stuck on `.verifying` across cancellations,
     /// generation changes, or tunnel status bounces.
     func verifyExitIP(
+        trigger: ExitIPTrigger,
         force: Bool = false,
-        waitForTunnelSettle: Bool = true,
         nodeID: UUID? = nil,
         isWARPExit: Bool = false,
-        isTunnelConnected: @MainActor @escaping () -> Bool
+        isTunnelConnected: @MainActor @escaping () -> Bool,
+        fileID: String = #fileID,
+        line: Int = #line
     ) async {
         guard isTunnelConnected() else {
             cancelAndReset()
@@ -59,6 +79,8 @@ extension NetworkDiagnosticsService {
             return
         }
 
+        exitIPLogger.info("[ExitIP] trigger=\(trigger.rawValue, privacy: .public) caller=\(fileID, privacy: .public):\(line, privacy: .public)")
+
         exitIPGeneration &+= 1
         let expectedGeneration = exitIPGeneration
         exitIPState = .verifying
@@ -74,8 +96,9 @@ extension NetworkDiagnosticsService {
                 }
             }
 
-            if waitForTunnelSettle {
-                try? await Task.sleep(nanoseconds: Self.exitIPSettleDelayNs)
+            let delayNs = trigger.settleDelayNs
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
             }
             guard !Task.isCancelled, self.exitIPGeneration == expectedGeneration, isTunnelConnected() else {
                 return
@@ -103,6 +126,12 @@ extension NetworkDiagnosticsService {
         }
     }
 
+    func restoreVerifiedExitIP(_ result: ExitIPResult, nodeID: UUID?) {
+        exitIPState = .verified(result)
+        lastVerifiedNodeID = nodeID
+        exitIPCooldownUntil = Date().addingTimeInterval(Self.exitIPCooldownSeconds)
+    }
+
     func cancelAndReset() {
         exitIPGeneration &+= 1
         activeExitIPTask?.cancel()
@@ -117,33 +146,34 @@ extension NetworkDiagnosticsService {
         lastVerifiedNodeID = nil
     }
 
-    /// Strictly sequential multi-cloud Exit IP probe:
-    /// `ipwho.is` -> `api.ip.sb/geoip` -> `api4.ipify.org` (primary, clears location/ISP metadata),
+    /// Strictly sequential edge-first multi-cloud Exit IP probe:
+    /// `speed.cloudflare.com/meta` -> `api.ip.sb/geoip` -> `ipwho.is` -> `api4.ipify.org` (primary, clears location/ISP metadata),
     /// followed by non-Cloudflare safety-net fallbacks `ipinfo.io/json` and `checkip.amazonaws.com`
     /// (clears location/ISP metadata).
     /// Uses fresh ephemeral delegate-backed URLSessions (`TLS 1.2+`, HTTP/3 off, `waitsForConnectivity = false`),
-    /// always invalidating sessions in `defer`, under a hard monotonic budget with immediate skip on
-    /// HTTP 403/429 and across distinct fallback hosts so dead nodes fail cleanly.
+    /// always invalidating sessions in `defer`, under a hard monotonic budget with 0ms switch between distinct
+    /// providers and a 500ms pause only on transport reset / Cloudflare Worker close 1013 errors.
     nonisolated static func probeExitIPSequential(
         isWARPExit: Bool = false,
-        totalBudgetSeconds: TimeInterval = 18.5
+        totalBudgetSeconds: TimeInterval = 11.5
     ) async -> ExitIPResult? {
         let deadline = ProcessInfo.processInfo.systemUptime + max(3.0, totalBudgetSeconds)
         let providers: [(url: String, kind: ExitIPProviderKind, accept: String)] = [
-            ("https://ipwho.is/", .ipWhois, "application/json"),
+            ("https://speed.cloudflare.com/meta", .cloudflareMeta, "application/json"),
             ("https://api.ip.sb/geoip", .ipSB, "application/json"),
+            ("https://ipwho.is/", .ipWhois, "application/json"),
             ("https://api4.ipify.org?format=json", .ipify, "application/json"),
             ("https://ipinfo.io/json", .ipInfo, "application/json"),
             ("https://checkip.amazonaws.com/", .plainTextIP, "text/plain, */*;q=0.8"),
         ]
 
-        for provider in providers {
+        for (index, provider) in providers.enumerated() {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             if Task.isCancelled || remaining < 1.0 { return nil }
             guard let url = URL(string: provider.url) else { continue }
 
-            let reqTimeout = min(5.0, remaining)
-            let resTimeout = min(6.0, remaining)
+            let reqTimeout = min(2.5, remaining)
+            let resTimeout = min(3.5, remaining)
             let request = makeExitIPRequest(url: url, timeout: reqTimeout, accept: provider.accept)
 
             do {
@@ -165,14 +195,34 @@ extension NetworkDiagnosticsService {
                 if Task.isCancelled {
                     return nil
                 }
+                if index + 1 < providers.count && shouldDelayAfterTransportReset(error) {
+                    let postCheckRemaining = deadline - ProcessInfo.processInfo.systemUptime
+                    if postCheckRemaining > 1.0 {
+                        try? await Task.sleep(nanoseconds: 500 * NSEC_PER_MSEC)
+                    }
+                }
             }
         }
         return nil
     }
 
+    nonisolated private static func shouldDelayAfterTransportReset(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorNetworkConnectionLost {
+            return true
+        }
+        let lower = error.localizedDescription.lowercased()
+        return lower.contains("1013")
+            || lower.contains("connection reset")
+            || lower.contains("reset by peer")
+            || lower.contains("try again later")
+            || lower.contains("network connection was lost")
+    }
+
     private enum ExitIPProviderKind: Sendable {
-        case ipWhois
+        case cloudflareMeta
         case ipSB
+        case ipWhois
         case ipify
         case ipInfo
         case plainTextIP
@@ -226,13 +276,35 @@ extension NetworkDiagnosticsService {
             return nil
         }
 
-        guard let ip = trimmedNonEmpty(json["ip"]),
+        let rawIP: Any? = (kind == .cloudflareMeta) ? json["clientIp"] : json["ip"]
+        guard let ip = trimmedNonEmpty(rawIP),
               isValidExitIP(ip)
         else {
             return nil
         }
 
         switch kind {
+        case .cloudflareMeta:
+            let rawCountry = trimmedNonEmpty(json["country"])
+            let countryCode: String? = rawCountry.flatMap { code in
+                code.count == 2 ? code.uppercased() : nil
+            }
+            let resolved = resolvedCountry(rawCountry: rawCountry, countryCode: countryCode)
+            let country: String? = resolved.isEmpty ? nil : resolved
+            let isp = trimmedNonEmpty(json["asOrganization"])
+            let city = trimmedNonEmpty(json["city"])
+            return ExitIPResult(
+                ip: ip,
+                country: country,
+                countryCode: countryCode,
+                city: city,
+                isp: isp,
+                latitude: validLatitude(numericDouble(json["latitude"])),
+                longitude: validLongitude(numericDouble(json["longitude"])),
+                isWARPExit: isWARPExit,
+                checkedAt: Date()
+            )
+
         case .ipInfo:
             let rawCountry = trimmedNonEmpty(json["country"])
             let countryCode: String? = rawCountry.flatMap { code in

@@ -1082,4 +1082,175 @@ final class CoreModelsAndStorageTests: XCTestCase {
         store.clearQuarantine()
         XCTAssertTrue(store.activeQuarantinedNodeIDs(now: t0).isEmpty)
     }
+
+    func testCachedExitIPSessionPersistenceAndTimestampTolerance() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("xenz-exitip-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = SharedContainerStore(overrideBaseDirectory: tempDir)
+
+        XCTAssertNil(store.loadCachedExitIPSession())
+
+        let nodeID = UUID()
+        let otherNodeID = UUID()
+        let baseDate = Date(timeIntervalSince1970: 1_767_100_000)
+        let session = CachedExitIPSession(
+            ip: "198.51.100.42",
+            country: "Singapore",
+            countryCode: "SG",
+            city: "Singapore",
+            isp: "Example ISP",
+            latitude: 1.3521,
+            longitude: 103.8198,
+            isWARPExit: true,
+            checkedAt: baseDate.addingTimeInterval(5),
+            connectedDate: baseDate,
+            activeNodeID: nodeID,
+            isWARPChained: true
+        )
+
+        store.saveCachedExitIPSession(session)
+        let loaded = try XCTUnwrap(store.loadCachedExitIPSession())
+        XCTAssertEqual(loaded, session)
+
+        // Sub-second truncation matches within 2.0s tolerance
+        XCTAssertTrue(
+            loaded.matches(
+                connectedDate: baseDate.addingTimeInterval(0.75),
+                activeNodeID: nodeID,
+                isWARPChained: true,
+                toleranceSeconds: 2.0
+            )
+        )
+        // Boundary and >= 2.0s drift do not match
+        XCTAssertFalse(
+            loaded.matches(
+                connectedDate: baseDate.addingTimeInterval(2.0),
+                activeNodeID: nodeID,
+                isWARPChained: true,
+                toleranceSeconds: 2.0
+            )
+        )
+        XCTAssertFalse(
+            loaded.matches(
+                connectedDate: baseDate.addingTimeInterval(2.5),
+                activeNodeID: nodeID,
+                isWARPChained: true,
+                toleranceSeconds: 2.0
+            )
+        )
+        // Mismatched node ID, WARP chain flag, or nil connectedDate do not match
+        XCTAssertFalse(
+            loaded.matches(
+                connectedDate: baseDate,
+                activeNodeID: otherNodeID,
+                isWARPChained: true,
+                toleranceSeconds: 2.0
+            )
+        )
+        XCTAssertFalse(
+            loaded.matches(
+                connectedDate: baseDate,
+                activeNodeID: nodeID,
+                isWARPChained: false,
+                toleranceSeconds: 2.0
+            )
+        )
+        XCTAssertFalse(
+            loaded.matches(
+                connectedDate: nil,
+                activeNodeID: nodeID,
+                isWARPChained: true,
+                toleranceSeconds: 2.0
+            )
+        )
+        var nilCachedDate = session
+        nilCachedDate.connectedDate = nil
+        XCTAssertFalse(
+            nilCachedDate.matches(
+                connectedDate: baseDate,
+                activeNodeID: nodeID,
+                isWARPChained: true,
+                toleranceSeconds: 2.0
+            )
+        )
+        XCTAssertFalse(
+            nilCachedDate.matches(
+                connectedDate: nil,
+                activeNodeID: nodeID,
+                isWARPChained: true,
+                toleranceSeconds: 2.0
+            )
+        )
+
+        store.clearCachedExitIPSession()
+        XCTAssertNil(store.loadCachedExitIPSession())
+    }
+
+    func testVPNNodeStealthHealthBadgesAndPreConnectWarning() throws {
+        let fullNode = VPNNode(
+            name: "Stealth-Full",
+            protocol: .vless,
+            server: "cdn.example.com",
+            port: 443,
+            uuid: "11111111-2222-3333-4444-555555555555",
+            vlessEncryption: "mlkem768x25519plus.native.0rtt.TESTKEY123",
+            transport: VPNTransportConfig(
+                type: .xhttp,
+                path: "/xhttp",
+                host: "cdn.example.com",
+                xhttpMode: "packet-up",
+                xhttpExtra: #"{"downloadSettings":{"address":"cdn.example.com","port":443}}"#
+            ),
+            tls: VPNTLSConfig(
+                enabled: true,
+                serverName: "cdn.example.com",
+                pinnedPeerCertSha256: "0123456789abcdef",
+                echConfigList: "BASE64ECH",
+                echForceQuery: "full"
+            )
+        )
+        let fullLabels = fullNode.stealthHealthBadges.map(\.label)
+        for expected in ["ML-KEM-768", "0-RTT", "XHTTP packet-up", "Split DL", "ECH full", "Cert Pin"] {
+            XCTAssertTrue(fullLabels.contains(expected), "Expected badge '\(expected)' in \(fullLabels)")
+        }
+        XCTAssertNil(fullNode.preConnectStealthWarning)
+
+        let realityOK = makeSampleVLESSNode(
+            name: "REALITY-OK",
+            server: "203.0.113.10",
+            tls: VPNTLSConfig(
+                enabled: true,
+                serverName: "www.apple.com",
+                fingerprint: "chrome",
+                realityPublicKey: "pbk123456"
+            )
+        )
+        XCTAssertTrue(realityOK.stealthHealthBadges.map(\.label).contains("REALITY OK"))
+        XCTAssertNil(realityOK.preConnectStealthWarning)
+
+        let realityBad = makeSampleVLESSNode(
+            name: "REALITY-Bad",
+            server: "203.0.113.10",
+            tls: VPNTLSConfig(
+                enabled: true,
+                serverName: "",
+                fingerprint: "chrome",
+                realityPublicKey: "pbk123456"
+            )
+        )
+        XCTAssertNotNil(realityBad.preConnectStealthWarning)
+        XCTAssertFalse(realityBad.stealthHealthBadges.map(\.label).contains("REALITY OK"))
+
+        let legacyInsecure = makeSampleVLESSNode(
+            name: "Legacy-Insecure",
+            server: "edge.example.com",
+            tls: VPNTLSConfig(
+                enabled: true,
+                serverName: "edge.example.com",
+                insecure: true
+            )
+        )
+        XCTAssertNotNil(legacyInsecure.preConnectStealthWarning)
+        XCTAssertTrue(legacyInsecure.preConnectStealthWarning?.contains("allowInsecure") == true)
+    }
 }

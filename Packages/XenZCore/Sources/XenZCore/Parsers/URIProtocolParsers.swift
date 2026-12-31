@@ -329,7 +329,9 @@ public enum URIProtocolParsers {
             pinnedPeerCertSha256: pin,
             verifyPeerCertByName: extractVerifyCertName(from: params),
             realitySpiderX: nonEmpty(params["spx"] ?? params["spiderx"]),
-            realityMldsa65Verify: nonEmpty(params["pqv"] ?? params["mldsa65verify"])
+            realityMldsa65Verify: nonEmpty(params["pqv"] ?? params["mldsa65verify"]),
+            echConfigList: extractECHConfigList(from: params),
+            echForceQuery: extractECHForceQuery(from: params)
         ) : nil
 
         let rawEncryption = nonEmpty(params["encryption"])
@@ -397,7 +399,9 @@ public enum URIProtocolParsers {
                 alpn: parseCSV(stringValue(ciDictValue(dict, keys: ["alpn"]))),
                 fingerprint: nonEmpty(stringValue(ciDictValue(dict, keys: ["fp"]))),
                 pinnedPeerCertSha256: pin,
-                verifyPeerCertByName: nonEmpty(stringValue(ciDictValue(dict, keys: ["vcn", "verifyPeerCertByName"])))
+                verifyPeerCertByName: nonEmpty(stringValue(ciDictValue(dict, keys: ["vcn", "verifyPeerCertByName"]))),
+                echConfigList: nonEmpty(stringValue(ciDictValue(dict, keys: ["ech", "echConfigList"]))),
+                echForceQuery: nonEmpty(stringValue(ciDictValue(dict, keys: ["echForceQuery", "echforcequery"])))
             ) : nil
 
             let net = stringValue(ciDictValue(dict, keys: ["net"])) ?? "tcp"
@@ -482,7 +486,9 @@ public enum URIProtocolParsers {
                         alpn: parseCSV(params["alpn"]),
                         fingerprint: nonEmpty(params["fp"]),
                         pinnedPeerCertSha256: pin,
-                        verifyPeerCertByName: extractVerifyCertName(from: params)
+                        verifyPeerCertByName: extractVerifyCertName(from: params),
+                        echConfigList: extractECHConfigList(from: params),
+                        echForceQuery: extractECHForceQuery(from: params)
                     ) : nil
 
                     let transportTypeStr = nonEmpty(params["obfs"])
@@ -556,7 +562,9 @@ public enum URIProtocolParsers {
             alpn: parseCSV(params["alpn"]),
             fingerprint: nonEmpty(params["fp"]),
             pinnedPeerCertSha256: pin,
-            verifyPeerCertByName: extractVerifyCertName(from: params)
+            verifyPeerCertByName: extractVerifyCertName(from: params),
+            echConfigList: extractECHConfigList(from: params),
+            echForceQuery: extractECHForceQuery(from: params)
         ) : nil
         let transport = parseTransport(
             typeString: params["obfs"] ?? params["type"] ?? params["net"] ?? "tcp",
@@ -620,7 +628,9 @@ public enum URIProtocolParsers {
             pinnedPeerCertSha256: pin,
             verifyPeerCertByName: extractVerifyCertName(from: params),
             realitySpiderX: nonEmpty(params["spx"] ?? params["spiderx"]),
-            realityMldsa65Verify: nonEmpty(params["pqv"] ?? params["mldsa65verify"])
+            realityMldsa65Verify: nonEmpty(params["pqv"] ?? params["mldsa65verify"]),
+            echConfigList: extractECHConfigList(from: params),
+            echForceQuery: extractECHForceQuery(from: params)
         ) : nil
 
         let transport = parseTransport(
@@ -769,7 +779,9 @@ public enum URIProtocolParsers {
             alpn: parseCSV(params["alpn"]),
             fingerprint: nonEmpty(params["fp"]),
             pinnedPeerCertSha256: pin,
-            verifyPeerCertByName: extractVerifyCertName(from: params)
+            verifyPeerCertByName: extractVerifyCertName(from: params),
+            echConfigList: extractECHConfigList(from: params),
+            echForceQuery: extractECHForceQuery(from: params)
         )
 
         let obfsType = nonEmpty(params["obfs"])?.lowercased()
@@ -1271,6 +1283,14 @@ public enum URIProtocolParsers {
 
     private static func extractVerifyCertName(from params: [String: String]) -> String? {
         nonEmpty(params["vcn"] ?? params["verifypeercertbyname"])
+    }
+
+    private static func extractECHConfigList(from params: [String: String]) -> String? {
+        nonEmpty(params["ech"] ?? params["echconfiglist"])
+    }
+
+    private static func extractECHForceQuery(from params: [String: String]) -> String? {
+        nonEmpty(params["echforcequery"])
     }
 
     private static func extractInsecureFlag(from params: [String: String]) -> Bool {

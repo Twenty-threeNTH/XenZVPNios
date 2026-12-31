@@ -189,13 +189,13 @@ struct NetworkToolsView: View {
                     .font(.headline)
                     .foregroundStyle(XenZTheme.textPrimary)
                 Spacer()
-                Text("6 Services")
+                Text("8 Checks")
                     .font(.caption2.monospaced())
                     .foregroundStyle(accent)
             }
 
             if diagnostics.unlockResults.isEmpty {
-                Text("Verifies whether your active route unlocks ChatGPT, Gemini, Netflix, YouTube, TikTok, and Disney+.")
+                Text("Verifies whether your active route unlocks ChatGPT, Claude, Gemini, Netflix, YouTube, TikTok, Disney+, and Residential vs. Datacenter IP.")
                     .font(.caption)
                     .foregroundStyle(XenZTheme.textSecondary)
             } else {
@@ -500,6 +500,24 @@ struct NetworkToolsView: View {
                             color: accent
                         )
                     }
+                    HStack(spacing: 8) {
+                        let jitterColor: Color = result.jitterDeltaMs <= 10
+                            ? XenZTheme.emerald
+                            : (result.jitterDeltaMs <= 30 ? XenZTheme.amber : XenZTheme.rose)
+                        Image(systemName: "waveform.path")
+                            .font(.caption)
+                            .foregroundStyle(jitterColor)
+                        Text("Jitter Δ +\(result.jitterDeltaMs) ms")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                        Spacer()
+                        Text("\(result.unloadedJitterMs) ms → \(result.loadedJitterMs) ms")
+                            .font(.caption2)
+                            .foregroundStyle(XenZTheme.textSecondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10))
                 }
                 .monospacedDigit()
 

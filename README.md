@@ -1,10 +1,28 @@
-# XenZVPN (`XenZVPN.ipa`) — v2.1.1 (Build 22)
+# XenZVPN (`XenZVPN.ipa`) — v2.1.1 (Build 23)
 
-Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict concurrency) powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension — featuring kernel-level Apple APNs push reliability, Anti-DPI `finalmask`, Live DNS Query Inspector with one-tap remediation, Loaded Bufferbloat Grading (`A+`–`F`), Share Extension import, 30-day Traffic Analytics, Khmer & Chinese localization, adaptive Light/Dark themes, and hardened zero-trust local IPC & encryption.
+Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict concurrency) powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension — featuring one-shot Exit IP verification latch, Multi-Node Policy Groups, Silent Backup 1/2 Auto-Failover, RFC1918 LAN Proxy Gateway with QR & PAC snippet, Post-Quantum & Stealth Health Inspector, 2-concurrent Batch Unlock Matrix, Loaded Bufferbloat Grading (`A+`–`F`) with jitter delta, and hardened zero-trust local IPC & encryption.
 
 ---
 
-## What's New in v2.1.1 (Build 22)
+## What's New in v2.1.1 (Build 23)
+
+### 1. One-Shot Exit IP Verification Latch & Edge-First Probes
+- **Strict `ExitIPTrigger` & `armedForConnectVerification` Lockdown**: Eliminated all 10 hidden automatic Exit IP triggers (`didBecomeActive`, `loadManager`, `refreshStatus`, `NWPathMonitor`, `onAutoSelectedNodeChanged`, `startFailoverMonitor`, unguarded `observe(_:)`, unconditional `performHotReload`, missing `.dropFirst()`, and legacy wrappers). Only `.freshTunnelConnect` (350 ms settle), `.liveNodeOrWarpSwitch` (200 ms settle, strictly when node or WARP exit actually changes), and `.manualRefresh` (0 ms settle) can run verification.
+- **Force-Quit Session Cache (`CachedExitIPSession`)**: Persists verified Exit IP + `(connectedDate, activeNodeID, isWARPChained)` in `SharedContainerStore` with a `2.0s` timestamp tolerance so reopening or force-quitting the app restores the verified badge instantly with zero network calls.
+- **Edge-First Sequential Fallback**: Added `"speed.cloudflare.com"` to `AdBlockRules.exitIPProbeDomains` and switched verification order to `speed.cloudflare.com/meta` → `api.ip.sb/geoip` → `ipwho.is` → `api4.ipify.org` (with non-CF safety nets `ipinfo.io/json` → `checkip.amazonaws.com`), `2.5s`/`3.5s` timeouts, `11.5s` total budget, and `0 ms` provider switching (`500 ms` only on transport reset / worker close `1013`).
+
+### 2. Flagship VPN & Diagnostic Functions (Part 1)
+- **Multi-Node Policy Groups (`serviceRoutingNodeIDs`)**: Assign specific Xray-supported nodes to individual services (AI, Streaming, Gaming, etc.) inside one config (`service-<group>-node`), respecting `.direct`/`.block` precedence, `simulateRouteMatch`, and Rule Pack export/import.
+- **Silent Auto-Failover Group (`failoverBackupNodeIDs`)**: Configure ordered **Backup Node 1** and **Backup Node 2** in Settings → Network; failover tries Primary → Backup 1 → Backup 2 before quality fallback, quarantines dead nodes for 30 minutes, and avoids background Exit IP probing.
+- **RFC1918 LAN Proxy Gateway**: Binds LAN mixed SOCKS5/HTTP proxy to the active RFC1918 Wi-Fi IPv4 (`en0`), displays an RFC1918 Gateway Card with scannable CoreImage QR code + copyable PAC snippet for PlayStation/Apple TV/macOS, and automatically shuts off on Wi-Fi disconnect or gateway change (`lanSharingAutoShutoffOnWiFiChange`).
+- **Any-to-Any Multi-Hop Relay Presets & Visual XHTTP `downloadSettings`**: Save/apply reusable `MultiHopRelayPreset` chips and edit split download endpoints (`address`, `port`, `sni`) visually in `NodeEditorSheet`, alongside **ECH** (`echConfigList` / `echForceQuery`) parsing, emission, and URI round-trip.
+- **Post-Quantum & Stealth Health Inspector**: Surfaces `ML-KEM-768`, `0-RTT`/`1-RTT`, `Padding`, XHTTP mode, `Split DL`, `ECH`, `REALITY OK`, and `Cert Pin` badges on `NodeListView` and `NodeDetailSheet`, plus non-blocking `preConnectStealthWarning` banners on `DashboardView` and `NodeDetailSheet`.
+- **Bufferbloat Jitter Delta & Batch Unlock Matrix**: Added `unloadedJitterMs`, `loadedJitterMs`, and `jitterDeltaMs` to `BufferbloatTester`, expanded `NetworkToolsView` unlock checks from 6 → **8** (adding **Claude** and **Residential vs. Datacenter IP**), and added a capped 2-concurrent on-demand `NodeUnlockMatrixService` batch checker in `NodeListView`.
+- **Test & Warning Cleanup**: Fixed all 8 redundant `internal(set)` warnings in `NetworkDiagnosticsService.swift` and added 6 new `XenZCore` unit tests (**43 total tests**).
+
+---
+
+## Previous Highlight: v2.1.1 (Build 22)
 
 ### Modularization, Performance & New Diagnostics Tools
 - **Codebase Decomposition for Faster Builds & 120 Hz UI**:
@@ -119,7 +137,7 @@ swift test --package-path Packages/XenZCore
 ## Repository Layout
 
 ```text
-Config/Base.xcconfig                     # Bundle ID, App Group, v2.1.1 / Build 22, Swift 6.0 complete concurrency
+Config/Base.xcconfig                     # Bundle ID, App Group, v2.1.1 / Build 23, Swift 6.0 complete concurrency
 Config/AppStore.xcconfig                 # App Store override (APP_STORE flag + XenZVPN-AppStore.entitlements)
 project.yml                              # XcodeGen spec (XenZVPN, XenZVPNTunnel, XenZVPNWidget, XenZVPNShare + 4 PrivacyInfo.xcprivacy)
 GoXrayBridge/                            # Zero-fork Go Xray-core v26.12.22 bridge (IPC hardening, DNS inspector, TestNode, runtime/metrics)

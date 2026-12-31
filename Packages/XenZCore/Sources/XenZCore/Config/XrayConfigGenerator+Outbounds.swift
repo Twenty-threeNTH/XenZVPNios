@@ -645,6 +645,12 @@ extension XrayConfigGenerator {
         if let vcn = nonEmpty(config.verifyPeerCertByName) {
             tls["verifyPeerCertByName"] = vcn
         }
+        if let echConfigList = nonEmpty(config.echConfigList) {
+            tls["echConfigList"] = echConfigList
+        }
+        if let echForceQuery = nonEmpty(config.echForceQuery) {
+            tls["echForceQuery"] = echForceQuery
+        }
 
         return tls
     }

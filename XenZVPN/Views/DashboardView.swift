@@ -89,21 +89,41 @@ struct DashboardView: View {
                     activeServerCard
 
                     if !subscriptionService.settings.autoSelectFastest,
-                       let node = subscriptionService.activeNode,
-                       let compatWarning = node.xrayCompatibilityWarning
+                       let node = subscriptionService.activeNode
                     {
-                        let tint: Color = node.isXraySupported ? XenZTheme.amber : XenZTheme.rose
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(tint)
-                            Text(compatWarning)
-                                .font(.caption)
-                                .foregroundStyle(XenZTheme.textPrimary.opacity(0.9))
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                        if let compatWarning = node.xrayCompatibilityWarning {
+                            let tint: Color = node.isXraySupported ? XenZTheme.amber : XenZTheme.rose
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(tint)
+                                Text(compatWarning)
+                                    .font(.caption)
+                                    .foregroundStyle(XenZTheme.textPrimary.opacity(0.9))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(12)
+                            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.45), lineWidth: 1))
                         }
-                        .padding(12)
-                        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.45), lineWidth: 1))
+
+                        if let stealthWarning = node.preConnectStealthWarning,
+                           stealthWarning != node.xrayCompatibilityWarning
+                        {
+                            let tint: Color = stealthWarning.lowercased().contains("allowinsecure")
+                                ? XenZTheme.rose
+                                : XenZTheme.amber
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "shield.slash.fill")
+                                    .foregroundStyle(tint)
+                                Text(stealthWarning)
+                                    .font(.caption)
+                                    .foregroundStyle(XenZTheme.textPrimary.opacity(0.9))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(12)
+                            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.45), lineWidth: 1))
+                        }
                     }
 
                     routingModeCard
@@ -956,7 +976,7 @@ struct DashboardView: View {
 
             Button {
                 HapticsManager.selection()
-                Task { await vpnManager.verifyExitIP(force: true, waitForTunnelSettle: false) }
+                Task { await vpnManager.verifyExitIP(trigger: .manualRefresh) }
             } label: {
                 switch exitState {
                 case .verifying:

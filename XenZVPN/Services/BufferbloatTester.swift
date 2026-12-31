@@ -43,6 +43,9 @@ struct BufferbloatResult: Sendable, Equatable {
     let unloadedLatencyMs: Int
     let loadedLatencyMs: Int
     let addedLatencyMs: Int
+    let unloadedJitterMs: Int
+    let loadedJitterMs: Int
+    let jitterDeltaMs: Int
     let loadedDownloadMbps: Double
     let sampleCount: Int
     let mirrorHost: String
@@ -360,6 +363,9 @@ extension NetworkDiagnosticsService {
 
             let loadedLatencyMs = Self.medianLatencyMs(loadedSamples)
             let addedLatencyMs = max(0, loadedLatencyMs - unloadedLatencyMs)
+            let unloadedJitterMs = Self.jitterMs(of: baselineSamples)
+            let loadedJitterMs = Self.jitterMs(of: loadedSamples)
+            let jitterDeltaMs = max(0, loadedJitterMs - unloadedJitterMs)
             let loadedDownloadMbps = (Double(loadSnapshot.totalBytes) * 8.0) / burstElapsed / 1_000_000.0
             let grade = Self.gradeBufferbloat(unloadedMs: unloadedLatencyMs, loadedMs: loadedLatencyMs)
 
@@ -368,6 +374,9 @@ extension NetworkDiagnosticsService {
                 unloadedLatencyMs: unloadedLatencyMs,
                 loadedLatencyMs: loadedLatencyMs,
                 addedLatencyMs: addedLatencyMs,
+                unloadedJitterMs: unloadedJitterMs,
+                loadedJitterMs: loadedJitterMs,
+                jitterDeltaMs: jitterDeltaMs,
                 loadedDownloadMbps: loadedDownloadMbps,
                 sampleCount: loadedSamples.count,
                 mirrorHost: loadSnapshot.mirrorHost ?? "Unknown",
@@ -501,5 +510,14 @@ extension NetworkDiagnosticsService {
             return Int(((Double(sorted[mid - 1]) + Double(sorted[mid])) / 2.0).rounded())
         }
         return sorted[mid]
+    }
+
+    nonisolated private static func jitterMs(of samples: [Int]) -> Int {
+        guard samples.count >= 2 else { return 0 }
+        var totalDiff = 0
+        for idx in 1..<samples.count {
+            totalDiff += abs(samples[idx] - samples[idx - 1])
+        }
+        return Int((Double(totalDiff) / Double(samples.count - 1)).rounded())
     }
 }

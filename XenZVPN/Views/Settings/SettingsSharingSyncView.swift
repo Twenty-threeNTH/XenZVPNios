@@ -1,3 +1,4 @@
+import CoreImage.CIFilterBuiltins
 import Darwin
 import SwiftUI
 import UIKit
@@ -5,6 +6,8 @@ import UserNotifications
 import XenZCore
 
 struct SettingsSharingSyncView: View {
+    private static let qrContext = CIContext()
+
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
@@ -22,6 +25,7 @@ struct SettingsSharingSyncView: View {
     @State private var showClearICloudDialog = false
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
     @State private var wifiIPv4Address: String?
+    @State private var lanQRImage: UIImage?
     @State private var iCloudSyncPassword = ""
     @State private var iCloudStatusMessage: String?
     @State private var iCloudStatusIsError = false
@@ -83,6 +87,10 @@ struct SettingsSharingSyncView: View {
 
     private var lanSharingSection: some View {
         let port = max(1024, min(65535, subscriptionService.settings.lanSharingPort))
+        let trimmedUser = subscriptionService.settings.lanSharingUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPass = subscriptionService.settings.lanSharingPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasCredentials = !trimmedUser.isEmpty && !trimmedPass.isEmpty
+
         return Section {
             Toggle("Share VPN on Wi-Fi", isOn: SettingsSharedHelpers.binding(for: subscriptionService, \.lanSharingEnabled))
 
@@ -145,13 +153,119 @@ struct SettingsSharingSyncView: View {
                         .focused($focusedField, equals: .lanSharingPassword)
                         .font(.subheadline.monospaced())
                 }
+
+                Toggle(
+                    "Auto-Shutoff on Wi-Fi Change",
+                    isOn: SettingsSharedHelpers.binding(for: subscriptionService, \.lanSharingAutoShutoffOnWiFiChange)
+                )
+
+                if let ip = wifiIPv4Address {
+                    let httpEndpoint = "http://\(ip):\(port)"
+                    let socksEndpoint = "socks5://\(ip):\(port)"
+                    let qrURI = Self.makeLANProxyURI(ip: ip, port: port, username: trimmedUser, password: trimmedPass)
+                    let pacSnippet = "function FindProxyForURL(url, host) { return \"PROXY \(ip):\(port); SOCKS5 \(ip):\(port); DIRECT\"; }"
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "network")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accent)
+                            Text("RFC1918 Gateway")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(XenZTheme.textPrimary)
+                            Spacer()
+                            Text("Private Wi-Fi")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(XenZTheme.emerald)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(XenZTheme.emerald.opacity(0.14), in: Capsule())
+                        }
+
+                        gatewayCopyRow(label: "HTTP", value: httpEndpoint)
+                        gatewayCopyRow(label: "SOCKS5", value: socksEndpoint)
+
+                        if let lanQRImage {
+                            VStack(spacing: 6) {
+                                Image(uiImage: lanQRImage)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 140, height: 140)
+                                    .padding(8)
+                                    .background(Color.white, in: RoundedRectangle(cornerRadius: 10))
+                                Text(hasCredentials ? "Scan HTTP proxy QR (includes credentials)" : "Scan HTTP proxy QR")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                        }
+
+                        Button {
+                            ClipboardPrivacyHelper.copyPlain(pacSnippet)
+                            HapticsManager.selection()
+                            subscriptionService.showToast(String(localized: "PAC snippet copied"))
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "doc.on.doc")
+                                Text("Copy PAC Snippet")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(XenZTheme.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(accent, in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+
+                        Text("PlayStation / Apple TV / macOS: set HTTP or SOCKS5 host & port above, or paste the PAC snippet into Automatic Proxy Configuration.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .background(XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.cardBorder, lineWidth: 1))
+                    .padding(.vertical, 2)
+                    .task(id: qrURI) {
+                        lanQRImage = makeQRCodeImage(from: qrURI)
+                    }
+                }
             }
         } header: {
             Text("LAN Sharing (Wi-Fi Proxy Hotspot)")
         } footer: {
-            Text("Exposes a mixed SOCKS5 & HTTP proxy on 0.0.0.0:\(port). Configure other devices on the same Wi-Fi network with the IP and port above, then tap Apply Changes or reconnect.")
+            Text("Binds a mixed SOCKS5 & HTTP proxy strictly to your private RFC1918 Wi-Fi address on port \(port). Configure other devices on the same Wi-Fi network, then tap Apply Changes or reconnect.")
         }
         .listRowBackground(XenZTheme.card)
+    }
+
+    private func gatewayCopyRow(label: String, value: String) -> some View {
+        Button {
+            ClipboardPrivacyHelper.copyPlain(value)
+            HapticsManager.selection()
+            subscriptionService.showToast("Copied \(value)")
+        } label: {
+            HStack(spacing: 8) {
+                Text(label)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(XenZTheme.textSecondary)
+                    .frame(width: 48, alignment: .leading)
+                Text(value)
+                    .font(.caption.monospaced().weight(.medium))
+                    .foregroundStyle(XenZTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                Image(systemName: "doc.on.doc")
+                    .font(.caption2)
+                    .foregroundStyle(accent)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
     }
 
     private var iCloudSyncSection: some View {
@@ -384,10 +498,31 @@ struct SettingsSharingSyncView: View {
         }
     }
 
+    private static func makeLANProxyURI(ip: String, port: Int, username: String, password: String) -> String {
+        guard !username.isEmpty, !password.isEmpty else {
+            return "http://\(ip):\(port)"
+        }
+        let userInfoAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encodedUser = username.addingPercentEncoding(withAllowedCharacters: userInfoAllowed) ?? username
+        let encodedPass = password.addingPercentEncoding(withAllowedCharacters: userInfoAllowed) ?? password
+        return "http://\(encodedUser):\(encodedPass)@\(ip):\(port)"
+    }
+
+    private func makeQRCodeImage(from string: String) -> UIImage? {
+        guard let data = string.data(using: .utf8) else { return nil }
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = data
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        guard let cgImage = Self.qrContext.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+
     private static func currentWiFiIPv4Address() -> String? {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
-        defer { freeifaddrs(ifaddr) }
+        defer { freeifaddrs(firstAddr) }
 
         var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
         while let current = ptr {
@@ -415,7 +550,7 @@ struct SettingsSharingSyncView: View {
             )
             if result == 0 {
                 let ip = String(decoding: hostBuffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-                if !ip.isEmpty {
+                if !ip.isEmpty && XrayConfigGenerator.isRFC1918IPv4(ip) {
                     return ip
                 }
             }

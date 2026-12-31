@@ -322,8 +322,73 @@ struct SettingsNetworkView: View {
     }
 
     private var autoFailoverSection: some View {
-        Section("Auto-Failover & URL Test") {
+        let failoverNodes = subscriptionService.activeNodesForConfig.filter(\.isXraySupported)
+        let backupIDs = subscriptionService.settings.failoverBackupNodeIDs
+        let backup1ID = backupIDs.first
+        let backup2ID = backupIDs.count > 1 ? backupIDs[1] : nil
+        let backup2Candidates = failoverNodes.filter { $0.id != backup1ID }
+
+        let backup1Binding = Binding<UUID?>(
+            get: { backup1ID },
+            set: { newFirst in
+                subscriptionService.updateSettings { s in
+                    let currentSecond = s.failoverBackupNodeIDs.count > 1 ? s.failoverBackupNodeIDs[1] : nil
+                    var updated: [UUID] = []
+                    if let newFirst {
+                        updated.append(newFirst)
+                        if let currentSecond, currentSecond != newFirst {
+                            updated.append(currentSecond)
+                        }
+                    } else if let currentSecond {
+                        updated.append(currentSecond)
+                    }
+                    s.failoverBackupNodeIDs = updated
+                }
+                HapticsManager.selection()
+            }
+        )
+
+        let backup2Binding = Binding<UUID?>(
+            get: { backup2ID },
+            set: { newSecond in
+                subscriptionService.updateSettings { s in
+                    let currentFirst = s.failoverBackupNodeIDs.first
+                    var updated: [UUID] = []
+                    if let currentFirst {
+                        updated.append(currentFirst)
+                        if let newSecond, newSecond != currentFirst {
+                            updated.append(newSecond)
+                        }
+                    } else if let newSecond {
+                        updated.append(newSecond)
+                    }
+                    s.failoverBackupNodeIDs = updated
+                }
+                HapticsManager.selection()
+            }
+        )
+
+        return Section {
             Toggle("Auto-Failover on Failures", isOn: SettingsSharedHelpers.binding(for: subscriptionService, \.autoFailoverEnabled))
+            Picker("Backup Node 1", selection: backup1Binding) {
+                Text("Auto (Best Remaining)").tag(UUID?.none)
+                if let backup1ID, !failoverNodes.contains(where: { $0.id == backup1ID }) {
+                    Text(failoverNodeFallbackLabel(for: backup1ID)).tag(Optional(backup1ID))
+                }
+                ForEach(failoverNodes) { node in
+                    Text("\(node.displayName) (\(node.protocol.shortTag))").tag(Optional(node.id))
+                }
+            }
+            Picker("Backup Node 2", selection: backup2Binding) {
+                Text("Auto (Best Remaining)").tag(UUID?.none)
+                if let backup2ID, !backup2Candidates.contains(where: { $0.id == backup2ID }) {
+                    Text(failoverNodeFallbackLabel(for: backup2ID)).tag(Optional(backup2ID))
+                }
+                ForEach(backup2Candidates) { node in
+                    Text("\(node.displayName) (\(node.protocol.shortTag))").tag(Optional(node.id))
+                }
+            }
+            .disabled(backup1ID == nil)
             Stepper(
                 "Failure Threshold: \(subscriptionService.settings.failoverThreshold)",
                 value: SettingsSharedHelpers.binding(for: subscriptionService, \.failoverThreshold),
@@ -363,8 +428,19 @@ struct SettingsNetworkView: View {
                     }
                 }
             }
+        } header: {
+            Text("Auto-Failover & URL Test")
+        } footer: {
+            Text("Primary → Backup 1 → Backup 2 silent failover triggers after consecutive probe failures and quarantines dead nodes for 30 minutes.")
         }
         .listRowBackground(XenZTheme.card)
+    }
+
+    private func failoverNodeFallbackLabel(for id: UUID) -> String {
+        if let existing = subscriptionService.allNodes.first(where: { $0.id == id }) {
+            return "\(existing.displayName) (Inactive)"
+        }
+        return String(localized: "Saved Node (Unavailable)")
     }
 
     private func syncMTUState() {

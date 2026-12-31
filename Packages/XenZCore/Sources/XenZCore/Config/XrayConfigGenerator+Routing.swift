@@ -13,7 +13,8 @@ extension XrayConfigGenerator {
         geoAssets: GeoAssetAvailability,
         networkHasIPv4: Bool = true,
         warpNodeTag: String? = nil,
-        balancerFallbackTag: String? = nil
+        balancerFallbackTag: String? = nil,
+        serviceNodeTags: [String: String] = [:]
     ) -> [String: Any] {
         func applyProxyTarget(to rule: inout [String: Any]) {
             if useBalancer {
@@ -248,8 +249,31 @@ extension XrayConfigGenerator {
             }
         }
 
+        // Explicit per-service node pins sit below direct/block rules and above selective-warp so user-pinned exits
+        // (including AI services) are honored even when `warpSelectiveMode` is enabled.
+        if settings.routingMode == .rule {
+            for group in ServiceRoutingGroup.allCases {
+                let overrideAction = settings.serviceRoutingOverrides[group.rawValue]
+                guard overrideAction != .block,
+                      overrideAction != .direct,
+                      let pinnedTag = serviceNodeTags[group.rawValue],
+                      !pinnedTag.isEmpty
+                else {
+                    continue
+                }
+                let domains = deduplicated(group.domains.compactMap { formatXrayDomainSuffix($0) })
+                guard !domains.isEmpty else { continue }
+                rules.append([
+                    "ruleTag": "service-\(group.rawValue)-node",
+                    "domain": domains,
+                    "outboundTag": pinnedTag,
+                ])
+            }
+        }
+
         // (12) Selective WARP routing (AI + Cloudflare CAPTCHA domains -> WARP outbound when enabled).
-        // Positioned below direct/block rules and strictly above custom-proxy-*, service-ai-proxy, and ruleset-*-proxy.
+        // Positioned below direct/block rules and explicit service-*-node pins, and strictly above
+        // custom-proxy-*, service-ai-proxy, and ruleset-*-proxy.
         if settings.warpSelectiveMode, let warpNodeTag, !warpNodeTag.isEmpty {
             rules.append([
                 "ruleTag": "selective-warp",
@@ -272,6 +296,9 @@ extension XrayConfigGenerator {
 
             for group in ServiceRoutingGroup.allCases {
                 guard settings.serviceRoutingOverrides[group.rawValue] == .proxy else { continue }
+                if let pinnedTag = serviceNodeTags[group.rawValue], !pinnedTag.isEmpty {
+                    continue
+                }
                 let domains = deduplicated(group.domains.compactMap { formatXrayDomainSuffix($0) })
                 guard !domains.isEmpty else { continue }
                 var entry: [String: Any] = [

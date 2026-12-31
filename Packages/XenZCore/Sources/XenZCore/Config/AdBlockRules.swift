@@ -20,6 +20,7 @@ public enum AdBlockRules {
 
     /// Exit-IP verification endpoints that must never be blocked by AdBlock or AdGuard DoH.
     public static let exitIPProbeDomains: [String] = [
+        "speed.cloudflare.com",
         "ipinfo.io",
         "api.ipapi.is",
         "ipwho.is",

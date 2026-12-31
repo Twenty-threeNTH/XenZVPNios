@@ -25,6 +25,7 @@ struct NodeListView: View {
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var commandClient: TunnelCommandClient
 
+    @StateObject private var unlockMatrix = NodeUnlockMatrixService()
     @State private var activeSheet: NodeListSheet?
     @State private var pendingEditNodeID: UUID?
     @State private var searchText = ""
@@ -228,6 +229,34 @@ struct NodeListView: View {
                 }
                 .listRowBackground(Color.clear)
 
+                if unlockMatrix.isRunning {
+                    Section {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(accent)
+                                Text(unlockMatrix.statusText.isEmpty ? "Checking unlock matrix…" : unlockMatrix.statusText)
+                                    .font(.caption.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(XenZTheme.textPrimary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("Cancel") {
+                                    unlockMatrix.cancel()
+                                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(XenZTheme.rose)
+                                .buttonStyle(.borderless)
+                            }
+                            ProgressView(value: unlockMatrix.progress)
+                                .tint(accent)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .listRowBackground(XenZTheme.card)
+                }
+
                 let matchingNodes = filteredNodes(in: sub)
                 let orderedNodes = sortedNodes(matchingNodes, tagMap: tagMap)
                 let favorites = orderedNodes.filter(\.isFavorite)
@@ -299,6 +328,29 @@ struct NodeListView: View {
                             }
                         }
                         Toggle("Group by Country", isOn: groupByCountryBinding)
+                        if let sub = subscription {
+                            Divider()
+                            Button {
+                                if unlockMatrix.isRunning {
+                                    unlockMatrix.cancel()
+                                } else {
+                                    unlockMatrix.runBatchCheck(
+                                        nodes: sub.nodes,
+                                        allNodes: subscriptionService.allNodes,
+                                        settings: subscriptionService.settings,
+                                        activeNodeID: subscriptionService.activeNodeID,
+                                        isVPNConnected: vpnManager.isConnected
+                                    )
+                                }
+                                HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                            } label: {
+                                Label(
+                                    unlockMatrix.isRunning ? "Stop Unlock Matrix" : "Check Unlock Matrix",
+                                    systemImage: unlockMatrix.isRunning ? "stop.circle" : "checklist"
+                                )
+                            }
+                            .disabled(sub.nodes.isEmpty && !unlockMatrix.isRunning)
+                        }
                     } label: {
                         Image(systemName: "line.3.horizontal.decrease.circle")
                     }
@@ -428,24 +480,44 @@ struct NodeListView: View {
                         }
                     }
 
-                    if node.isPostQuantum || node.isAntiDPI || node.securityWarningBadge != nil || node.quality != nil || vpnManager.quarantinedNodeIDs.contains(node.id) {
-                        HStack(spacing: 5) {
-                            if vpnManager.quarantinedNodeIDs.contains(node.id) {
-                                securityPill("Quarantined", icon: "pause.circle.fill", color: XenZTheme.rose)
+                    let stealthBadges = node.stealthHealthBadges
+                    let matrix = unlockMatrix.results[node.id]
+                    if !stealthBadges.isEmpty || node.isPostQuantum || node.isAntiDPI || node.securityWarningBadge != nil || node.quality != nil || vpnManager.quarantinedNodeIDs.contains(node.id) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 5) {
+                                if vpnManager.quarantinedNodeIDs.contains(node.id) {
+                                    securityPill("Quarantined", icon: "pause.circle.fill", color: XenZTheme.rose)
+                                }
+                                if node.isPostQuantum && !stealthBadges.contains(where: { $0.id == "vless-pq" }) {
+                                    securityPill("PQ", icon: "lock.shield.fill", color: XenZTheme.violet)
+                                }
+                                if node.isAntiDPI {
+                                    securityPill("Anti-DPI", icon: "waveform.path.ecg", color: accent)
+                                }
+                                ForEach(stealthBadges) { badge in
+                                    securityPill(badge.label, icon: badge.icon, color: Self.stealthToneColor(badge.tone))
+                                }
+                                if let warning = node.securityWarningBadge {
+                                    let isCleartext = warning.lowercased().contains("cleartext") || warning.lowercased().contains("unencrypted")
+                                    securityPill(warning, icon: "exclamationmark.triangle.fill", color: isCleartext ? XenZTheme.rose : XenZTheme.amber)
+                                }
+                                if let quality = node.quality, quality.qualityScore > 0 {
+                                    let qColor: Color = quality.qualityScore >= 75 ? XenZTheme.emerald : (quality.qualityScore >= 45 ? XenZTheme.amber : XenZTheme.rose)
+                                    securityPill("Q\(Int(quality.qualityScore.rounded()))", icon: nil, color: qColor)
+                                }
                             }
-                            if node.isPostQuantum {
-                                securityPill("PQ", icon: "lock.shield.fill", color: XenZTheme.violet)
-                            }
-                            if node.isAntiDPI {
-                                securityPill("Anti-DPI", icon: "waveform.path.ecg", color: accent)
-                            }
-                            if let warning = node.securityWarningBadge {
-                                let isCleartext = warning.lowercased().contains("cleartext") || warning.lowercased().contains("unencrypted")
-                                securityPill(warning, icon: "exclamationmark.triangle.fill", color: isCleartext ? XenZTheme.rose : XenZTheme.amber)
-                            }
-                            if let quality = node.quality, quality.qualityScore > 0 {
-                                let qColor: Color = quality.qualityScore >= 75 ? XenZTheme.emerald : (quality.qualityScore >= 45 ? XenZTheme.amber : XenZTheme.rose)
-                                securityPill("Q\(Int(quality.qualityScore.rounded()))", icon: nil, color: qColor)
+                        }
+                    }
+
+                    if let matrix {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 4) {
+                                unlockPill("GPT", status: matrix.chatGPT)
+                                unlockPill("Claude", status: matrix.claude)
+                                unlockPill("Gemini", status: matrix.gemini)
+                                unlockPill("NF", status: matrix.netflix)
+                                unlockPill("D+", status: matrix.disneyPlus)
+                                ipTypePill(matrix.ipTypeLabel)
                             }
                         }
                     }
@@ -582,6 +654,67 @@ struct NodeListView: View {
         }
     }
 
+    fileprivate static func stealthToneColor(_ tone: NodeStealthBadgeTone) -> Color {
+        switch tone {
+        case .emerald: return XenZTheme.emerald
+        case .violet: return XenZTheme.violet
+        case .cyan: return XenZTheme.cyan
+        case .amber: return XenZTheme.amber
+        case .rose: return XenZTheme.rose
+        }
+    }
+
+    private func unlockStatusColor(_ status: UnlockStatus) -> Color {
+        switch status {
+        case .unlocked: return XenZTheme.emerald
+        case .regionLocked: return XenZTheme.amber
+        case .blocked: return XenZTheme.rose
+        case .unknown: return XenZTheme.textSecondary
+        }
+    }
+
+    private func unlockPill(_ label: String, status: UnlockStatus) -> some View {
+        let color = unlockStatusColor(status)
+        return HStack(spacing: 3) {
+            Circle()
+                .fill(color)
+                .frame(width: 4.5, height: 4.5)
+            Text(label)
+                .font(.system(size: 8.5, weight: .bold).monospacedDigit())
+                .lineLimit(1)
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 5.5)
+        .padding(.vertical, 2)
+        .background(color.opacity(0.13), in: Capsule())
+    }
+
+    private func ipTypePill(_ ipTypeLabel: String) -> some View {
+        let display: String
+        let color: Color
+        switch ipTypeLabel {
+        case "Residential":
+            display = "Res"
+            color = XenZTheme.emerald
+        case "Datacenter":
+            display = "DC"
+            color = XenZTheme.amber
+        case "Connect for IP":
+            display = "IP: Connect"
+            color = XenZTheme.textSecondary
+        default:
+            display = ipTypeLabel
+            color = XenZTheme.textSecondary
+        }
+        return Text(display)
+            .font(.system(size: 8.5, weight: .bold).monospacedDigit())
+            .lineLimit(1)
+            .foregroundStyle(color)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.13), in: Capsule())
+    }
+
     private func securityPill(_ title: String, icon: String?, color: Color) -> some View {
         HStack(spacing: 3) {
             if let icon {
@@ -589,7 +722,8 @@ struct NodeListView: View {
                     .font(.system(size: 8, weight: .bold))
             }
             Text(title)
-                .font(.system(size: 9, weight: .bold))
+                .font(.system(size: 9, weight: .bold).monospacedDigit())
+                .lineLimit(1)
         }
         .foregroundStyle(color)
         .padding(.horizontal, 6)
@@ -880,6 +1014,40 @@ private struct NodeDetailSheet: View {
                     if let down = activeNode.downMbps, down > 0 {
                         detailRow("Down Mbps", "\(down)")
                     }
+                }
+                let stealthBadges = activeNode.stealthHealthBadges
+                let stealthWarning = activeNode.preConnectStealthWarning
+                if !stealthBadges.isEmpty || stealthWarning != nil {
+                    Section("Stealth & Post-Quantum Health") {
+                        if !stealthBadges.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(stealthBadges) { badge in
+                                        let toneColor = NodeListView.stealthToneColor(badge.tone)
+                                        HStack(spacing: 4) {
+                                            Image(systemName: badge.icon)
+                                                .font(.system(size: 10, weight: .bold))
+                                            Text(badge.label)
+                                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                                .lineLimit(1)
+                                        }
+                                        .foregroundStyle(toneColor)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(toneColor.opacity(0.14), in: Capsule())
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                        if let stealthWarning {
+                            let isInsecure = stealthWarning.lowercased().contains("allowinsecure")
+                            Label(stealthWarning, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(isInsecure ? XenZTheme.rose : XenZTheme.amber)
+                        }
+                    }
+                    .listRowBackground(XenZTheme.card)
                 }
                 if let tls = activeNode.tls, tls.enabled {
                     Section("TLS / REALITY") {

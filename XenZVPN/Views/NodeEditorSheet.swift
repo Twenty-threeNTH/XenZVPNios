@@ -53,6 +53,8 @@ struct NodeEditorSheet: View {
     @State private var realityShortId = ""
     @State private var realitySpiderX = ""
     @State private var realityMldsa65Verify = ""
+    @State private var echConfigList = ""
+    @State private var echForceQuery = ""
 
     // Transport
     @State private var transportType: VPNTransportType = .tcp
@@ -63,6 +65,10 @@ struct NodeEditorSheet: View {
     @State private var xhttpMode = "auto"
     @State private var xhttpExtra = ""
     @State private var xhttpDisableChromeParrot = false
+    @State private var splitDownloadEnabled = false
+    @State private var splitDownloadAddress = ""
+    @State private var splitDownloadPort = ""
+    @State private var splitDownloadSNI = ""
     @State private var kcpSeed = ""
     @State private var kcpHeaderType = "none"
 
@@ -390,8 +396,10 @@ struct NodeEditorSheet: View {
             String(tlsEnabled), sni, String(insecure), String(useSystemCA),
             pinnedPeerCertSha256, verifyPeerCertByName, alpnText, fingerprint,
             realityPublicKey, realityShortId, realitySpiderX, realityMldsa65Verify,
+            echConfigList, echForceQuery,
             transportType.rawValue, transportPath, transportHost, grpcServiceName,
             wsEarlyData, xhttpMode, xhttpExtra, String(xhttpDisableChromeParrot),
+            String(splitDownloadEnabled), splitDownloadAddress, splitDownloadPort, splitDownloadSNI,
             kcpSeed, kcpHeaderType, wgPrivateKey, wgPublicKey, wgPSK, wgAddress,
             wgMTU, wgReserved, sshPrivateKey, detourNodeID?.uuidString ?? "",
         ].joined(separator: "\u{1F}")
@@ -539,6 +547,16 @@ struct NodeEditorSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
+                    TextField("ECH Config List (optional)", text: $echConfigList)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.caption.monospaced())
+                    Picker("ECH Force Query", selection: $echForceQuery) {
+                        Text("Default").tag("")
+                        Text("None").tag("none")
+                        Text("Half").tag("half")
+                        Text("Full").tag("full")
+                    }
                     if supportsReality {
                         TextField("REALITY Public Key (pbk, optional)", text: $realityPublicKey)
                             .textInputAutocapitalization(.never)
@@ -625,10 +643,74 @@ struct NodeEditorSheet: View {
                     TextField("Host Header (optional)", text: $transportHost)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField("XHTTP Extra JSON (optional)", text: $xhttpExtra)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.caption.monospaced())
+                    TextField(
+                        "XHTTP Extra JSON (optional)",
+                        text: Binding(
+                            get: { xhttpExtra },
+                            set: { newValue in
+                                xhttpExtra = newValue
+                                loadSplitDownloadSettingsIfValidJSON(from: newValue)
+                            }
+                        )
+                    )
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.caption.monospaced())
+                    DisclosureGroup("Split Upload/Download (downloadSettings)") {
+                        Toggle(
+                            "Enable Split Download",
+                            isOn: Binding(
+                                get: { splitDownloadEnabled },
+                                set: { enabled in
+                                    splitDownloadEnabled = enabled
+                                    syncSplitDownloadIntoXHTTPExtra()
+                                }
+                            )
+                        )
+                        if splitDownloadEnabled {
+                            TextField(
+                                "Download Address (optional)",
+                                text: Binding(
+                                    get: { splitDownloadAddress },
+                                    set: { newValue in
+                                        splitDownloadAddress = newValue
+                                        syncSplitDownloadIntoXHTTPExtra()
+                                    }
+                                )
+                            )
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.caption.monospaced())
+                            TextField(
+                                "Download Port (optional, 1-65535)",
+                                text: Binding(
+                                    get: { splitDownloadPort },
+                                    set: { newValue in
+                                        splitDownloadPort = newValue
+                                        syncSplitDownloadIntoXHTTPExtra()
+                                    }
+                                )
+                            )
+                            .keyboardType(.numberPad)
+                            .font(.caption.monospaced())
+                            TextField(
+                                "Download SNI (optional)",
+                                text: Binding(
+                                    get: { splitDownloadSNI },
+                                    set: { newValue in
+                                        splitDownloadSNI = newValue
+                                        syncSplitDownloadIntoXHTTPExtra()
+                                    }
+                                )
+                            )
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.caption.monospaced())
+                            Text("Preserves any other keys inside XHTTP Extra JSON.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     if hasXHTTPDownloadSettingsHint {
                         Label(
                             "downloadSettings detected — XHTTP mode will automatically use 'auto' for split upload/download.",
@@ -725,6 +807,72 @@ struct NodeEditorSheet: View {
                         )
                     }
 
+                    if !subscriptionService.settings.savedRelayPresets.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Saved Relay Presets")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(XenZTheme.textSecondary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(subscriptionService.settings.savedRelayPresets) { preset in
+                                        let isValidCandidate = candidateDetourNodes.contains(where: { $0.id == preset.entryNodeID })
+                                        let isApplied = detourNodeID == preset.entryNodeID
+                                        HStack(spacing: 4) {
+                                            Button {
+                                                if isValidCandidate {
+                                                    detourNodeID = preset.entryNodeID
+                                                    HapticsManager.selection()
+                                                } else {
+                                                    subscriptionService.showToast(String(localized: "Preset entry node is unavailable or cyclic."))
+                                                }
+                                            } label: {
+                                                Text(preset.name)
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(isApplied ? XenZTheme.onAccent : (isValidCandidate ? XenZTheme.textPrimary : XenZTheme.textSecondary))
+                                                    .lineLimit(1)
+                                            }
+                                            .buttonStyle(.plain)
+
+                                            Button {
+                                                deleteRelayPreset(preset.id)
+                                            } label: {
+                                                Image(systemName: "xmark")
+                                                    .font(.system(size: 8, weight: .bold))
+                                                    .foregroundStyle(isApplied ? XenZTheme.onAccent.opacity(0.85) : XenZTheme.textSecondary)
+                                                    .padding(2)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("Delete Preset \(preset.name)")
+                                        }
+                                        .padding(.leading, 10)
+                                        .padding(.trailing, 7)
+                                        .padding(.vertical, 5)
+                                        .background(isApplied ? accent : XenZTheme.surfaceInset, in: Capsule())
+                                        .overlay(
+                                            Capsule().stroke(isApplied ? Color.clear : XenZTheme.cardBorder, lineWidth: 1)
+                                        )
+                                        .contextMenu {
+                                            if isValidCandidate {
+                                                Button {
+                                                    detourNodeID = preset.entryNodeID
+                                                    HapticsManager.selection()
+                                                } label: {
+                                                    Label("Apply Preset", systemImage: "arrow.triangle.branch")
+                                                }
+                                            }
+                                            Button(role: .destructive) {
+                                                deleteRelayPreset(preset.id)
+                                            } label: {
+                                                Label("Delete Preset", systemImage: "trash")
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 1)
+                            }
+                        }
+                    }
+
                     if !quickPairRelays.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Quick 2-Tap Relay Pairing")
@@ -777,6 +925,17 @@ struct NodeEditorSheet: View {
                         Text("\(candidate.displayName) (\(candidate.protocol.shortTag))")
                             .tag(Optional(candidate.id))
                     }
+                }
+
+                if let entryID = detourNodeID, let currentEditing = editingNode, let entry = selectedDetourNode {
+                    Button {
+                        saveRelayPreset(entryID: entryID, entryName: entry.displayName, exitID: currentEditing.id, exitTitle: exitTitle)
+                    } label: {
+                        Label("Save Relay Preset", systemImage: "bookmark.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accent)
+                    }
+                    .buttonStyle(.borderless)
                 }
 
                 if detourNodeID != nil {
@@ -842,6 +1001,144 @@ struct NodeEditorSheet: View {
         )
     }
 
+    private func saveRelayPreset(entryID: UUID, entryName: String, exitID: UUID, exitTitle: String) {
+        let presetName = "\(entryName) → \(exitTitle)"
+        subscriptionService.updateSettings { s in
+            s.savedRelayPresets.removeAll { $0.entryNodeID == entryID && $0.exitNodeID == exitID }
+            s.savedRelayPresets.insert(
+                MultiHopRelayPreset(
+                    name: presetName,
+                    entryNodeID: entryID,
+                    exitNodeID: exitID
+                ),
+                at: 0
+            )
+        }
+        HapticsManager.selection()
+        subscriptionService.showToast("Saved preset: \(presetName)")
+    }
+
+    private func deleteRelayPreset(_ id: UUID) {
+        subscriptionService.updateSettings { s in
+            s.savedRelayPresets.removeAll { $0.id == id }
+        }
+        HapticsManager.selection()
+    }
+
+    private func loadSplitDownloadSettingsIfValidJSON(from raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            splitDownloadEnabled = false
+            splitDownloadAddress = ""
+            splitDownloadPort = ""
+            splitDownloadSNI = ""
+            return
+        }
+        guard let data = trimmed.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else {
+            return
+        }
+        let dlKey = dict.keys.first { $0.lowercased() == "downloadsettings" || $0.lowercased() == "download-settings" }
+        guard let dlKey, let dl = dict[dlKey] as? [String: Any], !dl.isEmpty else {
+            splitDownloadEnabled = false
+            splitDownloadAddress = ""
+            splitDownloadPort = ""
+            splitDownloadSNI = ""
+            return
+        }
+        splitDownloadEnabled = true
+        splitDownloadAddress = (dl["address"] as? String) ?? ""
+        if let intPort = dl["port"] as? Int {
+            splitDownloadPort = String(intPort)
+        } else if let strPort = dl["port"] as? String {
+            splitDownloadPort = strPort
+        } else {
+            splitDownloadPort = ""
+        }
+        if let tlsDict = dl["tlsSettings"] as? [String: Any],
+           let serverName = tlsDict["serverName"] as? String
+        {
+            splitDownloadSNI = serverName
+        } else {
+            splitDownloadSNI = ""
+        }
+    }
+
+    private func syncSplitDownloadIntoXHTTPExtra() {
+        let trimmedRaw = xhttpExtra.trimmingCharacters(in: .whitespacesAndNewlines)
+        var root: [String: Any] = [:]
+        if !trimmedRaw.isEmpty {
+            guard let data = trimmedRaw.data(using: .utf8),
+                  let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            else {
+                return
+            }
+            root = parsed
+        }
+
+        let existingKeys = root.keys.filter {
+            let lower = $0.lowercased()
+            return lower == "downloadsettings" || lower == "download-settings"
+        }
+
+        if !splitDownloadEnabled {
+            for key in existingKeys {
+                root.removeValue(forKey: key)
+            }
+        } else {
+            var dl: [String: Any] = existingKeys.first.flatMap { root[$0] as? [String: Any] } ?? [:]
+            for key in existingKeys where key != "downloadSettings" {
+                root.removeValue(forKey: key)
+            }
+
+            let cleanAddr = splitDownloadAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanAddr.isEmpty {
+                dl.removeValue(forKey: "address")
+            } else {
+                dl["address"] = cleanAddr
+            }
+
+            let cleanPortStr = splitDownloadPort.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let port = Int(cleanPortStr), (1...65535).contains(port) {
+                dl["port"] = port
+            } else {
+                dl.removeValue(forKey: "port")
+            }
+
+            let cleanSNI = splitDownloadSNI.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanSNI.isEmpty {
+                if var tlsDict = dl["tlsSettings"] as? [String: Any] {
+                    tlsDict.removeValue(forKey: "serverName")
+                    if tlsDict.isEmpty {
+                        dl.removeValue(forKey: "tlsSettings")
+                    } else {
+                        dl["tlsSettings"] = tlsDict
+                    }
+                }
+            } else {
+                var tlsDict = (dl["tlsSettings"] as? [String: Any]) ?? [:]
+                tlsDict["serverName"] = cleanSNI
+                dl["tlsSettings"] = tlsDict
+            }
+
+            if dl.isEmpty {
+                root.removeValue(forKey: "downloadSettings")
+            } else {
+                root["downloadSettings"] = dl
+            }
+        }
+
+        if root.isEmpty {
+            xhttpExtra = ""
+        } else if JSONSerialization.isValidJSONObject(root),
+                  let data = try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys, .withoutEscapingSlashes]),
+                  let json = String(data: data, encoding: .utf8)
+        {
+            xhttpExtra = json
+        }
+    }
+
     private func populateIfEditing() {
         guard let node = editingNode else { return }
         name = node.displayName
@@ -880,6 +1177,8 @@ struct NodeEditorSheet: View {
         realityShortId = node.tls?.realityShortId ?? ""
         realitySpiderX = node.tls?.realitySpiderX ?? ""
         realityMldsa65Verify = node.tls?.realityMldsa65Verify ?? ""
+        echConfigList = node.tls?.echConfigList ?? ""
+        echForceQuery = node.tls?.echForceQuery?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
 
         transportType = node.transport?.type ?? .tcp
         transportPath = node.transport?.path ?? "/"
@@ -888,6 +1187,7 @@ struct NodeEditorSheet: View {
         wsEarlyData = (node.wsEarlyData ?? node.transport?.maxEarlyData).map(String.init) ?? ""
         xhttpMode = node.transport?.xhttpMode ?? "auto"
         xhttpExtra = node.transport?.xhttpExtra ?? ""
+        loadSplitDownloadSettingsIfValidJSON(from: xhttpExtra)
         xhttpDisableChromeParrot = node.xhttpDisableChromeParrot ?? false
         kcpSeed = node.transport?.kcpSeed ?? ""
         kcpHeaderType = node.transport?.kcpHeaderType ?? "none"
@@ -944,6 +1244,8 @@ struct NodeEditorSheet: View {
         let cleanRealitySid = realityShortId.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRealitySpx = realitySpiderX.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRealityPQV = realityMldsa65Verify.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanECHConfigList = echConfigList.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanECHForceQuery = echForceQuery.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let tls: VPNTLSConfig?
         if !supportsTLS {
@@ -963,6 +1265,8 @@ struct NodeEditorSheet: View {
             builtTLS.verifyPeerCertByName = cleanVCN.isEmpty ? nil : cleanVCN
             builtTLS.realitySpiderX = (supportsReality && !cleanRealitySpx.isEmpty) ? cleanRealitySpx : nil
             builtTLS.realityMldsa65Verify = (supportsReality && !cleanRealityPQV.isEmpty) ? cleanRealityPQV : nil
+            builtTLS.echConfigList = cleanECHConfigList.isEmpty ? nil : cleanECHConfigList
+            builtTLS.echForceQuery = cleanECHForceQuery.isEmpty ? nil : cleanECHForceQuery
             tls = builtTLS
         } else {
             tls = nil

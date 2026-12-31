@@ -111,12 +111,27 @@ struct RoutingRulesView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
+                    let assignableNodes = subscriptionService.activeNodesForConfig.filter(\.isXraySupported)
                     ForEach(filteredServiceGroups) { group in
                         let currentAction = subscriptionService.settings.serviceRoutingOverrides[group.rawValue] ?? .default
+                        let pinnedNodeID = (currentAction != .direct && currentAction != .block)
+                            ? subscriptionService.settings.serviceRoutingNodeIDs[group.rawValue]
+                            : nil
+                        let modeLabel = serviceModeLabel(
+                            action: currentAction,
+                            pinnedNodeID: pinnedNodeID,
+                            nodes: assignableNodes
+                        )
+                        let modeColor = serviceModeColor(
+                            action: currentAction,
+                            pinnedNodeID: pinnedNodeID,
+                            nodes: assignableNodes
+                        )
+
                         HStack(spacing: 10) {
                             Image(systemName: group.iconName)
                                 .font(.subheadline)
-                                .foregroundStyle(serviceActionColor(currentAction))
+                                .foregroundStyle(modeColor)
                                 .frame(width: 24)
 
                             VStack(alignment: .leading, spacing: 2) {
@@ -127,24 +142,68 @@ struct RoutingRulesView: View {
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
+                            .layoutPriority(1)
 
-                            Spacer()
+                            Spacer(minLength: 8)
 
-                            Picker(group.displayName, selection: serviceActionBinding(for: group)) {
+                            Menu {
                                 ForEach(ServiceRoutingAction.allCases) { action in
-                                    Text(action.displayName).tag(action)
+                                    let isActive: Bool = {
+                                        switch action {
+                                        case .default: return currentAction == .default && pinnedNodeID == nil
+                                        case .proxy: return currentAction == .proxy && pinnedNodeID == nil
+                                        case .direct: return currentAction == .direct
+                                        case .block: return currentAction == .block
+                                        }
+                                    }()
+                                    Button {
+                                        setServiceRouting(group: group, action: action, nodeID: nil)
+                                    } label: {
+                                        if isActive {
+                                            Label(serviceActionTitle(action), systemImage: "checkmark")
+                                        } else {
+                                            Text(serviceActionTitle(action))
+                                        }
+                                    }
                                 }
+
+                                if !assignableNodes.isEmpty {
+                                    Divider()
+                                    Section("Assign Specific Node") {
+                                        ForEach(assignableNodes) { node in
+                                            Button {
+                                                setServiceRouting(group: group, action: .proxy, nodeID: node.id)
+                                            } label: {
+                                                if pinnedNodeID == node.id {
+                                                    Label("\(node.displayName) (\(node.protocol.shortTag))", systemImage: "checkmark")
+                                                } else {
+                                                    Text("\(node.displayName) (\(node.protocol.shortTag))")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(modeLabel)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                }
+                                .foregroundStyle(modeColor)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(modeColor.opacity(0.12), in: Capsule())
                             }
-                            .pickerStyle(.menu)
-                            .labelsHidden()
-                            .tint(serviceActionColor(currentAction))
                         }
                     }
                 }
             } header: {
                 Text("Per-Service Routing Groups")
             } footer: {
-                Text("Override routing for AI, Streaming, Gaming, Banking, Social, Messaging, Apple, Google, or Crypto domains. Block overrides apply in both Rule and Global modes.")
+                Text("Override routing for AI, Streaming, Gaming, Banking, Social, Messaging, Apple, Google, or Crypto domains—or pin a group to a specific node. Block overrides apply in both Rule and Global modes.")
             }
             .listRowBackground(XenZTheme.card)
 
@@ -506,20 +565,91 @@ struct RoutingRulesView: View {
         }
     }
 
-    private func serviceActionBinding(for group: ServiceRoutingGroup) -> Binding<ServiceRoutingAction> {
-        Binding(
-            get: { subscriptionService.settings.serviceRoutingOverrides[group.rawValue] ?? .default },
-            set: { newAction in
-                HapticsManager.selection()
-                subscriptionService.updateSettings { settings in
-                    if newAction == .default {
-                        settings.serviceRoutingOverrides.removeValue(forKey: group.rawValue)
-                    } else {
-                        settings.serviceRoutingOverrides[group.rawValue] = newAction
-                    }
+    private func serviceActionTitle(_ action: ServiceRoutingAction) -> String {
+        switch action {
+        case .default: return "Default"
+        case .proxy: return "Active Proxy"
+        case .direct: return "Direct"
+        case .block: return "Block"
+        }
+    }
+
+    private func serviceModeLabel(action: ServiceRoutingAction, pinnedNodeID: UUID?, nodes: [VPNNode]) -> String {
+        if action != .direct && action != .block, let pinnedNodeID {
+            if let node = nodes.first(where: { $0.id == pinnedNodeID }) {
+                return "Pinned: \(node.displayName)"
+            }
+            if let existing = subscriptionService.allNodes.first(where: { $0.id == pinnedNodeID }) {
+                return "Pinned: \(existing.displayName)"
+            }
+            return "Pinned: Missing Node"
+        }
+        return serviceActionTitle(action)
+    }
+
+    private func serviceModeColor(action: ServiceRoutingAction, pinnedNodeID: UUID?, nodes: [VPNNode]) -> Color {
+        if action != .direct && action != .block, let pinnedNodeID {
+            return nodes.contains(where: { $0.id == pinnedNodeID }) ? XenZTheme.violet : XenZTheme.amber
+        }
+        return serviceActionColor(action)
+    }
+
+    @MainActor
+    private func setServiceRouting(group: ServiceRoutingGroup, action: ServiceRoutingAction, nodeID: UUID?) {
+        HapticsManager.selection()
+        let currentAction = subscriptionService.settings.serviceRoutingOverrides[group.rawValue] ?? .default
+        let currentNodeID = subscriptionService.settings.serviceRoutingNodeIDs[group.rawValue]
+        let nextAction: ServiceRoutingAction = nodeID != nil ? .proxy : action
+        guard currentAction != nextAction || currentNodeID != nodeID else { return }
+
+        subscriptionService.updateSettings { settings in
+            if let nodeID {
+                settings.serviceRoutingOverrides[group.rawValue] = .proxy
+                settings.serviceRoutingNodeIDs[group.rawValue] = nodeID
+            } else {
+                settings.serviceRoutingNodeIDs.removeValue(forKey: group.rawValue)
+                if action == .default {
+                    settings.serviceRoutingOverrides.removeValue(forKey: group.rawValue)
+                } else {
+                    settings.serviceRoutingOverrides[group.rawValue] = action
                 }
             }
-        )
+        }
+
+        let toastMessage: String = {
+            if let nodeID,
+               let node = subscriptionService.activeNodesForConfig.first(where: { $0.id == nodeID })
+            {
+                return "\(group.displayName) pinned to \(node.displayName)"
+            }
+            return "\(group.displayName): \(serviceActionTitle(action))"
+        }()
+
+        guard vpnManager.isConnected else {
+            subscriptionService.showToast(toastMessage)
+            return
+        }
+        let settings = subscriptionService.settings
+        let nodes = subscriptionService.activeNodesForConfig
+        let activeNodeID = subscriptionService.activeNodeID
+        let activeSubscription = subscriptionService.activeSubscription
+        Task {
+            let ok = await vpnManager.hotReload(
+                nodes: nodes,
+                activeNodeID: activeNodeID,
+                activeSubscription: activeSubscription,
+                settings: settings
+            )
+            if ok {
+                _ = await vpnManager.flushLiveDNSCache()
+                HapticsManager.connectSuccess()
+            } else {
+                HapticsManager.error()
+            }
+            subscriptionService.showToast(
+                ok ? toastMessage : (vpnManager.lastError ?? String(localized: "Reload failed"))
+            )
+        }
     }
 
     private func serviceActionColor(_ action: ServiceRoutingAction) -> Color {
@@ -611,14 +741,29 @@ struct RoutingRulesView: View {
     }
 
     private func runRouteMatchTest() {
+        let nodes = subscriptionService.activeNodesForConfig
+        let tagMap = XrayConfigGenerator.outboundTagMap(for: nodes)
+        let supportedTagSet = Set(nodes.filter(\.isXraySupported).compactMap { tagMap[$0.id] })
+        var serviceNodeTags: [String: String] = [:]
+        for group in ServiceRoutingGroup.allCases {
+            let overrideAction = subscriptionService.settings.serviceRoutingOverrides[group.rawValue]
+            guard overrideAction != .direct && overrideAction != .block else { continue }
+            if let targetNodeID = subscriptionService.settings.serviceRoutingNodeIDs[group.rawValue],
+               let targetTag = tagMap[targetNodeID],
+               supportedTagSet.contains(targetTag)
+            {
+                serviceNodeTags[group.rawValue] = targetTag
+            }
+        }
         let activeTag = subscriptionService.activeNode?.displayName ?? "proxy"
-        let warpTag = subscriptionService.activeNodesForConfig.first(where: { $0.protocol == .wireguard })?.displayName
+        let warpTag = nodes.first(where: { $0.protocol == .wireguard })?.displayName
         routeTestResult = XrayConfigGenerator.simulateRouteMatch(
             input: routeTestQuery,
             settings: subscriptionService.settings,
             activeNodeTag: activeTag,
             warpNodeTag: warpTag,
-            geoAssets: geoAssets
+            geoAssets: geoAssets,
+            serviceNodeTags: serviceNodeTags
         )
     }
 
@@ -628,7 +773,7 @@ struct RoutingRulesView: View {
         case "proxy": return accent
         case "warp": return XenZTheme.amber
         case "block": return XenZTheme.rose
-        default: return .secondary
+        default: return XenZTheme.violet
         }
     }
 
@@ -700,7 +845,7 @@ struct RoutingRulesView: View {
         } header: {
             Text("Rule Pack Portability")
         } footer: {
-            Text("Exports custom rules, bypass suffixes, service overrides, and AdBlock allowlist with version & SHA-256 verification.")
+            Text("Exports custom rules, bypass suffixes, service overrides, pinned service nodes, and AdBlock allowlist with version & SHA-256 verification.")
         }
         .listRowBackground(XenZTheme.card)
     }
@@ -768,7 +913,8 @@ struct RoutingRulesView: View {
             customRules: s.customRules,
             adBlockAllowlist: s.adBlockAllowlist,
             customBypassDomains: s.customBypassDomains,
-            serviceRoutingOverrides: s.serviceRoutingOverrides
+            serviceRoutingOverrides: s.serviceRoutingOverrides,
+            serviceRoutingNodeIDs: s.serviceRoutingNodeIDs
         )
         do {
             let data = try doc.encodeVerifiedJSON()
@@ -811,6 +957,7 @@ struct RoutingRulesView: View {
                     s.adBlockAllowlist = doc.adBlockAllowlist
                     s.customBypassDomains = doc.customBypassDomains
                     s.serviceRoutingOverrides = doc.serviceRoutingOverrides
+                    s.serviceRoutingNodeIDs = doc.serviceRoutingNodeIDs
                 }
                 bypassDomainsText = doc.customBypassDomains.joined(separator: ", ")
                 rulePackIsError = false

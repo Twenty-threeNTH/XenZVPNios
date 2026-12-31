@@ -163,6 +163,46 @@ public struct VPNTransportConfig: Codable, Hashable, Sendable {
     }
 }
 
+public struct MultiHopRelayPreset: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var entryNodeID: UUID
+    public var exitNodeID: UUID
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        entryNodeID: UUID,
+        exitNodeID: UUID,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.entryNodeID = entryNodeID
+        self.exitNodeID = exitNodeID
+        self.createdAt = createdAt
+    }
+}
+
+public enum NodeStealthBadgeTone: String, Equatable, Hashable, Sendable {
+    case emerald, violet, cyan, amber, rose
+}
+
+public struct NodeStealthBadge: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let label: String
+    public let icon: String
+    public let tone: NodeStealthBadgeTone
+
+    public init(id: String, label: String, icon: String, tone: NodeStealthBadgeTone) {
+        self.id = id
+        self.label = label
+        self.icon = icon
+        self.tone = tone
+    }
+}
+
 public struct VPNTLSConfig: Codable, Hashable, Sendable {
     public var enabled: Bool
     public var serverName: String?
@@ -175,6 +215,8 @@ public struct VPNTLSConfig: Codable, Hashable, Sendable {
     public var verifyPeerCertByName: String?
     public var realitySpiderX: String?
     public var realityMldsa65Verify: String?
+    public var echConfigList: String?
+    public var echForceQuery: String?
 
     public init(
         enabled: Bool = false,
@@ -187,7 +229,9 @@ public struct VPNTLSConfig: Codable, Hashable, Sendable {
         pinnedPeerCertSha256: String? = nil,
         verifyPeerCertByName: String? = nil,
         realitySpiderX: String? = nil,
-        realityMldsa65Verify: String? = nil
+        realityMldsa65Verify: String? = nil,
+        echConfigList: String? = nil,
+        echForceQuery: String? = nil
     ) {
         self.enabled = enabled
         self.serverName = serverName
@@ -200,6 +244,8 @@ public struct VPNTLSConfig: Codable, Hashable, Sendable {
         self.verifyPeerCertByName = verifyPeerCertByName
         self.realitySpiderX = realitySpiderX
         self.realityMldsa65Verify = realityMldsa65Verify
+        self.echConfigList = echConfigList
+        self.echForceQuery = echForceQuery
     }
 
     public init(from decoder: Decoder) throws {
@@ -215,6 +261,8 @@ public struct VPNTLSConfig: Codable, Hashable, Sendable {
         verifyPeerCertByName = try c.decodeIfPresent(String.self, forKey: .verifyPeerCertByName)
         realitySpiderX = try c.decodeIfPresent(String.self, forKey: .realitySpiderX)
         realityMldsa65Verify = try c.decodeIfPresent(String.self, forKey: .realityMldsa65Verify)
+        echConfigList = try c.decodeIfPresent(String.self, forKey: .echConfigList)
+        echForceQuery = try c.decodeIfPresent(String.self, forKey: .echForceQuery)
     }
 }
 
@@ -757,6 +805,77 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
             return true
         }
         return false
+    }
+
+    public var stealthHealthBadges: [NodeStealthBadge] {
+        var badges: [NodeStealthBadge] = []
+
+        let enc = vlessEncryption?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if !enc.isEmpty && enc != "none" {
+            if enc.contains("mlkem768x25519plus") {
+                badges.append(NodeStealthBadge(id: "vless-pq", label: "ML-KEM-768", icon: "lock.shield.fill", tone: .violet))
+            }
+            if enc.contains("0rtt") {
+                badges.append(NodeStealthBadge(id: "vless-0rtt", label: "0-RTT", icon: "bolt.fill", tone: .cyan))
+            } else if enc.contains("1rtt") {
+                badges.append(NodeStealthBadge(id: "vless-1rtt", label: "1-RTT", icon: "lock.fill", tone: .cyan))
+            }
+            let segments = enc.split(separator: ".", omittingEmptySubsequences: true)
+            let hasPaddingRangeSegment = segments.dropFirst(3).contains { seg in
+                let parts = seg.split(separator: "-", omittingEmptySubsequences: false)
+                return parts.count >= 2 && parts.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }
+            }
+            if enc.contains("padding") || hasPaddingRangeSegment || segments.count >= 5 {
+                badges.append(NodeStealthBadge(id: "vless-pad", label: "Padding", icon: "square.grid.2x2.fill", tone: .violet))
+            }
+        }
+
+        if transport?.type == .xhttp {
+            let rawMode = transport?.xhttpMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let mode = rawMode.isEmpty ? "auto" : rawMode
+            badges.append(NodeStealthBadge(id: "xhttp-mode", label: "XHTTP \(mode)", icon: "arrow.left.arrow.right", tone: .cyan))
+            if hasXHTTPDownloadSettings {
+                badges.append(NodeStealthBadge(id: "xhttp-split", label: "Split DL", icon: "arrow.up.arrow.down", tone: .emerald))
+            }
+        }
+
+        let echList = tls?.echConfigList?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let echForce = tls?.echForceQuery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !echList.isEmpty || !echForce.isEmpty {
+            let echLabel = echForce.isEmpty ? "ECH" : "ECH \(echForce)"
+            badges.append(NodeStealthBadge(id: "ech", label: echLabel, icon: "eye.slash.fill", tone: .emerald))
+        }
+
+        let hasTLS = tls?.enabled == true
+        let hasReality = hasTLS && !(tls?.realityPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let realitySupportedTransport = transport == nil
+            || transport?.type == .tcp
+            || transport?.type == .xhttp
+            || transport?.type == .grpc
+        if hasReality && realitySupportedTransport && !hasMissingRealitySNI {
+            badges.append(NodeStealthBadge(id: "reality-ok", label: "REALITY OK", icon: "checkmark.shield.fill", tone: .emerald))
+        }
+
+        let hasCertPin = hasTLS && !(tls?.pinnedPeerCertSha256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if hasCertPin {
+            badges.append(NodeStealthBadge(id: "cert-pin", label: "Cert Pin", icon: "pin.fill", tone: .emerald))
+        }
+
+        return badges
+    }
+
+    public var preConnectStealthWarning: String? {
+        if hasMissingRealitySNI {
+            return "REALITY SNI (serverName) is missing or an IP address. Modern DPI detectors flag REALITY connections without a valid domain SNI."
+        }
+        if tls?.enabled == true,
+           tls?.insecure == true,
+           (tls?.realityPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+           (tls?.pinnedPeerCertSha256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        {
+            return "Legacy allowInsecure was removed in Xray-core v26. Pin the certificate SHA-256 (pcs) or set Verify Cert Name (vcn) before connecting."
+        }
+        return nil
     }
 
     private static let supportedXrayShadowsocksCiphers: Set<String> = [
@@ -2162,11 +2281,15 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     public var nextDNSProfileID: String
     public var adGuardProfileID: String
     public var serviceRoutingOverrides: [String: ServiceRoutingAction]
+    public var serviceRoutingNodeIDs: [String: UUID]
+    public var failoverBackupNodeIDs: [UUID]
     public var remoteRuleSets: [RemoteRuleSet]
     public var lanSharingEnabled: Bool
     public var lanSharingPort: Int
     public var lanSharingUsername: String
     public var lanSharingPassword: String
+    public var lanSharingAutoShutoffOnWiFiChange: Bool
+    public var savedRelayPresets: [MultiHopRelayPreset]
     public var blockIPv6Leaks: Bool
     public var enforceTLS12Minimum: Bool
     public var hapticFeedbackEnabled: Bool
@@ -2230,11 +2353,15 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         nextDNSProfileID: String = "",
         adGuardProfileID: String = "",
         serviceRoutingOverrides: [String: ServiceRoutingAction] = [:],
+        serviceRoutingNodeIDs: [String: UUID] = [:],
+        failoverBackupNodeIDs: [UUID] = [],
         remoteRuleSets: [RemoteRuleSet] = [],
         lanSharingEnabled: Bool = false,
         lanSharingPort: Int = 10808,
         lanSharingUsername: String = "",
         lanSharingPassword: String = "",
+        lanSharingAutoShutoffOnWiFiChange: Bool = true,
+        savedRelayPresets: [MultiHopRelayPreset] = [],
         blockIPv6Leaks: Bool = true,
         enforceTLS12Minimum: Bool = true,
         hapticFeedbackEnabled: Bool = true,
@@ -2292,11 +2419,15 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         self.nextDNSProfileID = nextDNSProfileID
         self.adGuardProfileID = adGuardProfileID
         self.serviceRoutingOverrides = serviceRoutingOverrides
+        self.serviceRoutingNodeIDs = serviceRoutingNodeIDs
+        self.failoverBackupNodeIDs = failoverBackupNodeIDs
         self.remoteRuleSets = remoteRuleSets
         self.lanSharingEnabled = lanSharingEnabled
         self.lanSharingPort = lanSharingPort
         self.lanSharingUsername = lanSharingUsername
         self.lanSharingPassword = lanSharingPassword
+        self.lanSharingAutoShutoffOnWiFiChange = lanSharingAutoShutoffOnWiFiChange
+        self.savedRelayPresets = savedRelayPresets
         self.blockIPv6Leaks = blockIPv6Leaks
         self.enforceTLS12Minimum = enforceTLS12Minimum
         self.hapticFeedbackEnabled = hapticFeedbackEnabled
@@ -2374,11 +2505,37 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         } else {
             serviceRoutingOverrides = [:]
         }
+        if let rawNodeIDs = try? c.decodeIfPresent([String: String].self, forKey: .serviceRoutingNodeIDs) {
+            var parsed: [String: UUID] = [:]
+            for (k, v) in rawNodeIDs {
+                if let uuid = UUID(uuidString: v) {
+                    parsed[k] = uuid
+                }
+            }
+            serviceRoutingNodeIDs = parsed
+        } else {
+            serviceRoutingNodeIDs = [:]
+        }
+        if let decodedBackups = (try? c.decodeIfPresent([LossyDecodable<UUID>].self, forKey: .failoverBackupNodeIDs))?.compactMap(\.value) {
+            var uniqueBackups: [UUID] = []
+            var seen: Set<UUID> = []
+            for id in decodedBackups where seen.insert(id).inserted {
+                uniqueBackups.append(id)
+                if uniqueBackups.count == 2 {
+                    break
+                }
+            }
+            failoverBackupNodeIDs = uniqueBackups
+        } else {
+            failoverBackupNodeIDs = []
+        }
         remoteRuleSets = (try? c.decodeIfPresent([LossyDecodable<RemoteRuleSet>].self, forKey: .remoteRuleSets))?.compactMap(\.value) ?? []
         lanSharingEnabled = try c.decodeIfPresent(Bool.self, forKey: .lanSharingEnabled) ?? false
         lanSharingPort = try c.decodeIfPresent(Int.self, forKey: .lanSharingPort) ?? 10808
         lanSharingUsername = try c.decodeIfPresent(String.self, forKey: .lanSharingUsername) ?? ""
         lanSharingPassword = try c.decodeIfPresent(String.self, forKey: .lanSharingPassword) ?? ""
+        lanSharingAutoShutoffOnWiFiChange = try c.decodeIfPresent(Bool.self, forKey: .lanSharingAutoShutoffOnWiFiChange) ?? true
+        savedRelayPresets = (try? c.decodeIfPresent([LossyDecodable<MultiHopRelayPreset>].self, forKey: .savedRelayPresets))?.compactMap(\.value) ?? []
         blockIPv6Leaks = try c.decodeIfPresent(Bool.self, forKey: .blockIPv6Leaks) ?? true
         enforceTLS12Minimum = try c.decodeIfPresent(Bool.self, forKey: .enforceTLS12Minimum) ?? true
         hapticFeedbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticFeedbackEnabled) ?? true
@@ -2500,6 +2657,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         adGuardProfileID = fresh.adGuardProfileID
         lanSharingEnabled = fresh.lanSharingEnabled
         lanSharingPort = fresh.lanSharingPort
+        lanSharingAutoShutoffOnWiFiChange = fresh.lanSharingAutoShutoffOnWiFiChange
         blockIPv6Leaks = fresh.blockIPv6Leaks
         enforceTLS12Minimum = fresh.enforceTLS12Minimum
         gamingModeEnabled = fresh.gamingModeEnabled
@@ -2730,6 +2888,7 @@ public struct RulePackDocument: Codable, Equatable, Sendable {
     public var adBlockAllowlist: [String]
     public var customBypassDomains: [String]
     public var serviceRoutingOverrides: [String: ServiceRoutingAction]
+    public var serviceRoutingNodeIDs: [String: UUID]
     public var sha256: String
 
     public init(
@@ -2740,6 +2899,7 @@ public struct RulePackDocument: Codable, Equatable, Sendable {
         adBlockAllowlist: [String] = [],
         customBypassDomains: [String] = [],
         serviceRoutingOverrides: [String: ServiceRoutingAction] = [:],
+        serviceRoutingNodeIDs: [String: UUID] = [:],
         sha256: String = ""
     ) {
         self.version = version
@@ -2749,10 +2909,24 @@ public struct RulePackDocument: Codable, Equatable, Sendable {
         self.adBlockAllowlist = adBlockAllowlist
         self.customBypassDomains = customBypassDomains
         self.serviceRoutingOverrides = serviceRoutingOverrides
+        self.serviceRoutingNodeIDs = serviceRoutingNodeIDs
         self.sha256 = sha256
     }
 
-    private struct ChecksumPayload: Codable {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decode(Int.self, forKey: .version)
+        exportedAt = try c.decode(Date.self, forKey: .exportedAt)
+        name = try c.decode(String.self, forKey: .name)
+        customRules = try c.decode([CustomRoutingRule].self, forKey: .customRules)
+        adBlockAllowlist = try c.decode([String].self, forKey: .adBlockAllowlist)
+        customBypassDomains = try c.decode([String].self, forKey: .customBypassDomains)
+        serviceRoutingOverrides = try c.decode([String: ServiceRoutingAction].self, forKey: .serviceRoutingOverrides)
+        serviceRoutingNodeIDs = try c.decodeIfPresent([String: UUID].self, forKey: .serviceRoutingNodeIDs) ?? [:]
+        sha256 = try c.decode(String.self, forKey: .sha256)
+    }
+
+    private struct LegacyChecksumPayload: Codable {
         var version: Int
         var name: String
         var customRules: [CustomRoutingRule]
@@ -2761,18 +2935,42 @@ public struct RulePackDocument: Codable, Equatable, Sendable {
         var serviceRoutingOverrides: [String: ServiceRoutingAction]
     }
 
+    private struct ExtendedChecksumPayload: Codable {
+        var version: Int
+        var name: String
+        var customRules: [CustomRoutingRule]
+        var adBlockAllowlist: [String]
+        var customBypassDomains: [String]
+        var serviceRoutingOverrides: [String: ServiceRoutingAction]
+        var serviceRoutingNodeIDs: [String: UUID]
+    }
+
     private static func computeChecksum(for doc: RulePackDocument) throws -> String {
-        let payload = ChecksumPayload(
-            version: doc.version,
-            name: doc.name,
-            customRules: doc.customRules,
-            adBlockAllowlist: doc.adBlockAllowlist,
-            customBypassDomains: doc.customBypassDomains,
-            serviceRoutingOverrides: doc.serviceRoutingOverrides
-        )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let bytes = try encoder.encode(payload)
+        let bytes: Data
+        if doc.serviceRoutingNodeIDs.isEmpty {
+            let payload = LegacyChecksumPayload(
+                version: doc.version,
+                name: doc.name,
+                customRules: doc.customRules,
+                adBlockAllowlist: doc.adBlockAllowlist,
+                customBypassDomains: doc.customBypassDomains,
+                serviceRoutingOverrides: doc.serviceRoutingOverrides
+            )
+            bytes = try encoder.encode(payload)
+        } else {
+            let payload = ExtendedChecksumPayload(
+                version: doc.version,
+                name: doc.name,
+                customRules: doc.customRules,
+                adBlockAllowlist: doc.adBlockAllowlist,
+                customBypassDomains: doc.customBypassDomains,
+                serviceRoutingOverrides: doc.serviceRoutingOverrides,
+                serviceRoutingNodeIDs: doc.serviceRoutingNodeIDs
+            )
+            bytes = try encoder.encode(payload)
+        }
         return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 

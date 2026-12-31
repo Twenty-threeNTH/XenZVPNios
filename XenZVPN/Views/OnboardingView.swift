@@ -521,19 +521,19 @@ struct OnboardingView: View {
                             ProgressView().tint(accent)
                         case .verified:
                             Button("Refresh") {
-                                Task { await vpnManager.verifyExitIP(force: true) }
+                                Task { await vpnManager.verifyExitIP(trigger: .manualRefresh) }
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(accent)
                         case .failed:
                             Button("Retry") {
-                                Task { await vpnManager.verifyExitIP(force: true) }
+                                Task { await vpnManager.verifyExitIP(trigger: .manualRefresh) }
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(XenZTheme.amber)
                         case .idle:
                             Button("Verify IP") {
-                                Task { await vpnManager.verifyExitIP(force: true) }
+                                Task { await vpnManager.verifyExitIP(trigger: .manualRefresh) }
                             }
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(accent)

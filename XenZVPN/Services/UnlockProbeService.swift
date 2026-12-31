@@ -30,14 +30,16 @@ extension NetworkDiagnosticsService {
                 self.unlockTask = nil
             }
 
-            let order = ["chatgpt", "gemini", "netflix", "youtube", "tiktok", "disneyplus"]
+            let order = ["chatgpt", "claude", "gemini", "netflix", "youtube", "tiktok", "disneyplus", "iptype"]
             let results = await withTaskGroup(of: UnlockCheckItem.self) { group in
                 group.addTask { await Self.probeChatGPTUnlock() }
+                group.addTask { await Self.probeClaudeUnlock() }
                 group.addTask { await Self.probeGeminiUnlock() }
                 group.addTask { await Self.probeNetflixUnlock() }
                 group.addTask { await Self.probeYouTubeUnlock() }
                 group.addTask { await Self.probeTikTokUnlock() }
                 group.addTask { await Self.probeDisneyPlusUnlock() }
+                group.addTask { await Self.probeIPClassification() }
 
                 var items: [UnlockCheckItem] = []
                 for await item in group {
@@ -102,7 +104,7 @@ extension NetworkDiagnosticsService {
         return nil
     }
 
-    nonisolated private static func probeChatGPTUnlock() async -> UnlockCheckItem {
+    nonisolated static func probeChatGPTUnlock() async -> UnlockCheckItem {
         let blockedRegions: Set<String> = ["CN", "HK", "MO", "RU", "BY", "IR", "KP", "SY", "CU", "VE", "AF"]
         var detectedRegion: String?
 
@@ -184,7 +186,69 @@ extension NetworkDiagnosticsService {
         )
     }
 
-    nonisolated private static func probeGeminiUnlock() async -> UnlockCheckItem {
+    nonisolated static func probeClaudeUnlock() async -> UnlockCheckItem {
+        guard let resp = await fetchUnlockProbe(urlString: "https://claude.ai/login", timeout: 7) else {
+            return UnlockCheckItem(
+                id: "claude",
+                name: "Claude",
+                category: "AI",
+                status: .unknown,
+                region: nil,
+                detail: "Connection timed out",
+                latencyMs: nil
+            )
+        }
+
+        let lower = resp.body.lowercased()
+        let finalPath = resp.finalURL?.path.lowercased() ?? ""
+        if finalPath.contains("app-unavailable")
+            || lower.contains("app unavailable")
+            || lower.contains("not available in your country")
+        {
+            return UnlockCheckItem(
+                id: "claude",
+                name: "Claude",
+                category: "AI",
+                status: .regionLocked,
+                region: nil,
+                detail: "Region not supported",
+                latencyMs: resp.latencyMs
+            )
+        }
+        if resp.statusCode == 403 || resp.statusCode == 451 {
+            return UnlockCheckItem(
+                id: "claude",
+                name: "Claude",
+                category: "AI",
+                status: .blocked,
+                region: nil,
+                detail: "Blocked (HTTP \(resp.statusCode))",
+                latencyMs: resp.latencyMs
+            )
+        }
+        if (200...299).contains(resp.statusCode) {
+            return UnlockCheckItem(
+                id: "claude",
+                name: "Claude",
+                category: "AI",
+                status: .unlocked,
+                region: nil,
+                detail: "Available (HTTP \(resp.statusCode))",
+                latencyMs: resp.latencyMs
+            )
+        }
+        return UnlockCheckItem(
+            id: "claude",
+            name: "Claude",
+            category: "AI",
+            status: .unknown,
+            region: nil,
+            detail: "HTTP \(resp.statusCode)",
+            latencyMs: resp.latencyMs
+        )
+    }
+
+    nonisolated static func probeGeminiUnlock() async -> UnlockCheckItem {
         guard let resp = await fetchUnlockProbe(urlString: "https://gemini.google.com/app", timeout: 7) else {
             return UnlockCheckItem(
                 id: "gemini",
@@ -243,7 +307,7 @@ extension NetworkDiagnosticsService {
         )
     }
 
-    nonisolated private static func probeNetflixUnlock() async -> UnlockCheckItem {
+    nonisolated static func probeNetflixUnlock() async -> UnlockCheckItem {
         guard let resp = await fetchUnlockProbe(urlString: "https://www.netflix.com/title/81280792", timeout: 7) else {
             return UnlockCheckItem(
                 id: "netflix",
@@ -430,7 +494,7 @@ extension NetworkDiagnosticsService {
         )
     }
 
-    nonisolated private static func probeDisneyPlusUnlock() async -> UnlockCheckItem {
+    nonisolated static func probeDisneyPlusUnlock() async -> UnlockCheckItem {
         guard let resp = await fetchUnlockProbe(urlString: "https://www.disneyplus.com/", timeout: 7) else {
             return UnlockCheckItem(
                 id: "disneyplus",
@@ -489,6 +553,150 @@ extension NetworkDiagnosticsService {
             detail: "HTTP \(resp.statusCode)",
             latencyMs: resp.latencyMs
         )
+    }
+
+    nonisolated static func probeIPClassification() async -> UnlockCheckItem {
+        if let resp = await fetchUnlockProbe(urlString: "https://api.ipapi.is/", timeout: 6),
+           (200...299).contains(resp.statusCode),
+           let data = resp.body.data(using: .utf8),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           (json["is_bogon"] as? Bool) != true,
+           let ip = Self.trimmedNonEmpty(json["ip"]),
+           Self.isValidExitIP(ip)
+        {
+            let rawIsDatacenter = json["is_datacenter"] as? Bool
+            let rawIsHosting = json["is_hosting"] as? Bool
+            let isDatacenterFlag = rawIsDatacenter == true
+            let isHostingFlag = rawIsHosting == true
+            let asnDict = json["asn"] as? [String: Any]
+            let asnType = Self.trimmedNonEmpty(asnDict?["type"])?.lowercased()
+            let asnOrg = Self.trimmedNonEmpty(asnDict?["org"]) ?? Self.trimmedNonEmpty(json["asn"])
+            let companyDict = json["company"] as? [String: Any]
+            let companyType = Self.trimmedNonEmpty(companyDict?["type"])?.lowercased()
+            let companyName = Self.trimmedNonEmpty(companyDict?["name"])
+            let combined = [asnOrg, companyName].compactMap { $0 }.joined(separator: " ")
+
+            let hasExplicitType = (rawIsDatacenter != nil)
+                || (rawIsHosting != nil)
+                || asnType != nil
+                || companyType != nil
+                || !combined.isEmpty
+            if hasExplicitType {
+                let isResidential: Bool
+                if isDatacenterFlag || isHostingFlag || asnType == "hosting" || companyType == "hosting" {
+                    isResidential = false
+                } else if asnType == "isp" || asnType == "residential" || companyType == "isp" || companyType == "residential" {
+                    isResidential = true
+                } else {
+                    isResidential = !isDatacenterKeywordMatch(combined)
+                }
+                let providerLabel = asnOrg ?? companyName ?? ip
+                return UnlockCheckItem(
+                    id: "iptype",
+                    name: "IP Type",
+                    category: "IP",
+                    status: .unlocked,
+                    region: isResidential ? "Res" : "DC",
+                    detail: isResidential ? "Residential • \(providerLabel)" : "Datacenter • \(providerLabel)",
+                    latencyMs: resp.latencyMs
+                )
+            }
+        }
+
+        if Task.isCancelled {
+            return UnlockCheckItem(
+                id: "iptype",
+                name: "IP Type",
+                category: "IP",
+                status: .unknown,
+                region: nil,
+                detail: "Cancelled",
+                latencyMs: nil
+            )
+        }
+
+        if let resp = await fetchUnlockProbe(urlString: "https://ipinfo.io/json", timeout: 6),
+           (200...299).contains(resp.statusCode),
+           let data = resp.body.data(using: .utf8),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let ip = Self.trimmedNonEmpty(json["ip"]),
+           Self.isValidExitIP(ip),
+           let org = Self.trimmedNonEmpty(json["org"])
+        {
+            let isResidential = !isDatacenterKeywordMatch(org)
+            return UnlockCheckItem(
+                id: "iptype",
+                name: "IP Type",
+                category: "IP",
+                status: .unlocked,
+                region: isResidential ? "Res" : "DC",
+                detail: isResidential ? "Residential • \(org)" : "Datacenter • \(org)",
+                latencyMs: resp.latencyMs
+            )
+        }
+
+        if Task.isCancelled {
+            return UnlockCheckItem(
+                id: "iptype",
+                name: "IP Type",
+                category: "IP",
+                status: .unknown,
+                region: nil,
+                detail: "Cancelled",
+                latencyMs: nil
+            )
+        }
+
+        if let resp = await fetchUnlockProbe(urlString: "https://ipwho.is/", timeout: 6),
+           (200...299).contains(resp.statusCode),
+           let data = resp.body.data(using: .utf8),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           (json["success"] as? Bool) != false,
+           let ip = Self.trimmedNonEmpty(json["ip"]),
+           Self.isValidExitIP(ip)
+        {
+            let conn = json["connection"] as? [String: Any]
+            let isp = Self.trimmedNonEmpty(conn?["isp"])
+            let org = Self.trimmedNonEmpty(conn?["org"])
+            let domain = Self.trimmedNonEmpty(conn?["domain"])
+            let combined = [isp, org, domain].compactMap { $0 }.joined(separator: " ")
+            if !combined.isEmpty {
+                let providerLabel = isp ?? org ?? domain ?? ip
+                let isResidential = !isDatacenterKeywordMatch(combined)
+                return UnlockCheckItem(
+                    id: "iptype",
+                    name: "IP Type",
+                    category: "IP",
+                    status: .unlocked,
+                    region: isResidential ? "Res" : "DC",
+                    detail: isResidential ? "Residential • \(providerLabel)" : "Datacenter • \(providerLabel)",
+                    latencyMs: resp.latencyMs
+                )
+            }
+        }
+
+        return UnlockCheckItem(
+            id: "iptype",
+            name: "IP Type",
+            category: "IP",
+            status: .unknown,
+            region: nil,
+            detail: "IP classification unavailable",
+            latencyMs: nil
+        )
+    }
+
+    nonisolated private static func isDatacenterKeywordMatch(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let exactSubstrings = [
+            "cloudflare", "amazon", "google", "microsoft", "digitalocean",
+            "linode", "vultr", "hetzner", "ovhcloud", "oracle", "datacamp",
+            "choopa", "hosting", "datacenter", "data center",
+        ]
+        if exactSubstrings.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        return firstRegexCapture(pattern: #"\b(aws|ovh|vps|server)\b"#, in: lower) != nil
     }
 
     nonisolated private static func firstRegexCapture(pattern: String, in text: String) -> String? {

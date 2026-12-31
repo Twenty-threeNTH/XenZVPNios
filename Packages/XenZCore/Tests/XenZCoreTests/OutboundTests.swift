@@ -1113,4 +1113,129 @@ final class OutboundTests: XCTestCase {
         let normalXHTTP = try XCTUnwrap((normalOutbound["streamSettings"] as? [String: Any])?["xhttpSettings"] as? [String: Any])
         XCTAssertEqual(normalXHTTP["mode"] as? String, "stream-up")
     }
+
+    func testECHFieldsParsingAndTLSEmission() throws {
+        let uri = "vless://11111111-2222-3333-4444-555555555555@ech.example.com:443?security=tls&sni=example.com&ech=BASE64CONFIG&echForceQuery=full#ECH-Node"
+        let node = try XCTUnwrap(URIProtocolParsers.parseNode(from: uri))
+        XCTAssertEqual(node.tls?.echConfigList, "BASE64CONFIG")
+        XCTAssertEqual(node.tls?.echForceQuery, "full")
+
+        let realityNode = makeSampleVLESSNode(
+            name: "REALITY-NoECH",
+            server: "203.0.113.10",
+            tls: VPNTLSConfig(
+                enabled: true,
+                serverName: "www.apple.com",
+                fingerprint: "chrome",
+                realityPublicKey: "pbk123456",
+                echConfigList: "BASE64CONFIG",
+                echForceQuery: "full"
+            )
+        )
+
+        let nodes = [node, realityNode]
+        let tagMap = XrayConfigGenerator.outboundTagMap(for: nodes)
+        let configJSON = try XrayConfigGenerator.generate(
+            nodes: nodes,
+            activeNodeID: node.id,
+            settings: VPNSettings()
+        )
+        let root = try parseJSONObject(configJSON)
+
+        let tlsOutbound = try findOutbound(in: root, tag: try XCTUnwrap(tagMap[node.id]))
+        let tlsSettings = try XCTUnwrap((tlsOutbound["streamSettings"] as? [String: Any])?["tlsSettings"] as? [String: Any])
+        XCTAssertEqual(tlsSettings["echConfigList"] as? String, "BASE64CONFIG")
+        XCTAssertEqual(tlsSettings["echForceQuery"] as? String, "full")
+
+        let realityOutbound = try findOutbound(in: root, tag: try XCTUnwrap(tagMap[realityNode.id]))
+        let realityStream = try XCTUnwrap(realityOutbound["streamSettings"] as? [String: Any])
+        let realitySettings = try XCTUnwrap(realityStream["realitySettings"] as? [String: Any])
+        XCTAssertNil(realitySettings["echConfigList"])
+        XCTAssertNil(realitySettings["echForceQuery"])
+        XCTAssertNil(realityStream["tlsSettings"])
+
+        var rebuilt = node
+        rebuilt.originalURI = nil
+        let exportedURI = XrayConfigGenerator.buildURI(for: rebuilt)
+        XCTAssertTrue(exportedURI.contains("ech=BASE64CONFIG"))
+        XCTAssertTrue(exportedURI.contains("echForceQuery=full"))
+        let reparsed = try XCTUnwrap(URIProtocolParsers.parseNode(from: exportedURI))
+        XCTAssertEqual(reparsed.tls?.echConfigList, "BASE64CONFIG")
+        XCTAssertEqual(reparsed.tls?.echForceQuery, "full")
+    }
+
+    func testLANInboundRFC1918BindingAndNewSettingsBackwardCompat() throws {
+        for rfc1918 in ["10.0.0.5", "172.16.1.2", "172.31.255.254", "192.168.1.42"] {
+            XCTAssertTrue(XrayConfigGenerator.isRFC1918IPv4(rfc1918), "Expected RFC1918 for \(rfc1918)")
+        }
+        for nonRFC1918 in ["8.8.8.8", "172.15.0.1", "172.32.0.1", "127.0.0.1", "", "example.com"] {
+            XCTAssertFalse(XrayConfigGenerator.isRFC1918IPv4(nonRFC1918), "Expected non-RFC1918 for \(nonRFC1918)")
+        }
+
+        let node = makeSampleVLESSNode(name: "LAN-Bind-Node")
+        var settings = VPNSettings()
+        settings.lanSharingEnabled = true
+
+        let boundRoot = try parseJSONObject(
+            try XrayConfigGenerator.generate(
+                nodes: [node],
+                activeNodeID: node.id,
+                settings: settings,
+                lanBindAddress: "192.168.1.42"
+            )
+        )
+        let boundInbounds = try XCTUnwrap(boundRoot["inbounds"] as? [[String: Any]])
+        let boundLAN = try XCTUnwrap(boundInbounds.first(where: { $0["tag"] as? String == "lan-in" }))
+        XCTAssertEqual(boundLAN["listen"] as? String, "192.168.1.42")
+
+        let publicFallbackRoot = try parseJSONObject(
+            try XrayConfigGenerator.generate(
+                nodes: [node],
+                activeNodeID: node.id,
+                settings: settings,
+                lanBindAddress: "8.8.8.8"
+            )
+        )
+        let publicInbounds = try XCTUnwrap(publicFallbackRoot["inbounds"] as? [[String: Any]])
+        let publicLAN = try XCTUnwrap(publicInbounds.first(where: { $0["tag"] as? String == "lan-in" }))
+        XCTAssertEqual(publicLAN["listen"] as? String, "0.0.0.0")
+
+        let nilFallbackRoot = try parseJSONObject(
+            try XrayConfigGenerator.generate(
+                nodes: [node],
+                activeNodeID: node.id,
+                settings: settings,
+                lanBindAddress: nil
+            )
+        )
+        let nilInbounds = try XCTUnwrap(nilFallbackRoot["inbounds"] as? [[String: Any]])
+        let nilLAN = try XCTUnwrap(nilInbounds.first(where: { $0["tag"] as? String == "lan-in" }))
+        XCTAssertEqual(nilLAN["listen"] as? String, "0.0.0.0")
+
+        let oldSettings = try JSONDecoder().decode(VPNSettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(oldSettings.serviceRoutingNodeIDs, [:])
+        XCTAssertEqual(oldSettings.failoverBackupNodeIDs, [])
+        XCTAssertTrue(oldSettings.lanSharingAutoShutoffOnWiFiChange)
+        XCTAssertEqual(oldSettings.savedRelayPresets, [])
+
+        let legacyRulePackJSON = Data(
+            """
+            {
+              "version": 1,
+              "exportedAt": "2026-01-01T00:00:00Z",
+              "name": "Legacy Pack",
+              "customRules": [],
+              "adBlockAllowlist": [],
+              "customBypassDomains": [],
+              "serviceRoutingOverrides": {},
+              "sha256": ""
+            }
+            """.utf8
+        )
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decodedRulePack = try decoder.decode(RulePackDocument.self, from: legacyRulePackJSON)
+        XCTAssertEqual(decodedRulePack.name, "Legacy Pack")
+        XCTAssertEqual(decodedRulePack.serviceRoutingNodeIDs, [:])
+    }
 }

@@ -383,7 +383,7 @@ final class RoutingTests: XCTestCase {
         XCTAssertTrue(tags.contains("dns-bootstrap"))
         XCTAssertTrue(tags.contains("dns-direct"))
         XCTAssertTrue(tags.contains("dns-remote"))
-        XCTAssertEqual(AdBlockRules.exitIPProbeDomains, ["ipinfo.io", "api.ipapi.is", "ipwho.is", "api.ip.sb", "checkip.amazonaws.com", "ifconfig.me", "api64.ipify.org", "api4.ipify.org", "api6.ipify.org"])
+        XCTAssertEqual(AdBlockRules.exitIPProbeDomains, ["speed.cloudflare.com", "ipinfo.io", "api.ipapi.is", "ipwho.is", "api.ip.sb", "checkip.amazonaws.com", "ifconfig.me", "api64.ipify.org", "api4.ipify.org", "api6.ipify.org"])
         let speedtestServer = try XCTUnwrap(dnsServers.first(where: { $0["tag"] as? String == "dns-speedtest" }))
         XCTAssertEqual(speedtestServer["address"] as? String, "https://dns.google/dns-query")
         let speedtestDomains = try XCTUnwrap(speedtestServer["domains"] as? [String])
@@ -832,5 +832,135 @@ final class RoutingTests: XCTestCase {
         XCTAssertEqual(customProxyMatch.outboundTarget, "proxy")
         XCTAssertEqual(customProxyMatch.dnsLayer, "dns-remote")
         XCTAssertFalse(customProxyMatch.isAllowlisted)
+    }
+
+    func testMultiNodePolicyGroupsPerServiceRoutingAndSimulateMatch() throws {
+        let defaultNode = makeSampleVLESSNode(name: "Default-Node")
+        let aiNode = makeSampleVLESSNode(name: "AI-US")
+        let streamingNode = makeSampleVLESSNode(name: "Streaming-JP")
+        let gamingNode = makeSampleVLESSNode(name: "Gaming-SG")
+        let nodes = [defaultNode, aiNode, streamingNode, gamingNode]
+
+        let nodeTags = XrayConfigGenerator.outboundTagMap(for: nodes)
+        let defaultTag = try XCTUnwrap(nodeTags[defaultNode.id])
+        let aiTag = try XCTUnwrap(nodeTags[aiNode.id])
+        let streamingTag = try XCTUnwrap(nodeTags[streamingNode.id])
+        let gamingTag = try XCTUnwrap(nodeTags[gamingNode.id])
+        XCTAssertEqual(Set([defaultTag, aiTag, streamingTag, gamingTag]).count, 4)
+
+        var settings = VPNSettings()
+        settings.routingMode = .rule
+        settings.serviceRoutingNodeIDs = [
+            ServiceRoutingGroup.ai.rawValue: aiNode.id,
+            ServiceRoutingGroup.streaming.rawValue: streamingNode.id,
+            ServiceRoutingGroup.gaming.rawValue: gamingNode.id,
+        ]
+        // Also set `.proxy` overrides to confirm pinned groups never emit duplicate `service-*-proxy` rules.
+        settings.serviceRoutingOverrides = [
+            ServiceRoutingGroup.ai.rawValue: .proxy,
+            ServiceRoutingGroup.streaming.rawValue: .proxy,
+            ServiceRoutingGroup.gaming.rawValue: .proxy,
+        ]
+
+        let root = try parseJSONObject(
+            try XrayConfigGenerator.generate(
+                nodes: nodes,
+                activeNodeID: defaultNode.id,
+                settings: settings
+            )
+        )
+        let aiRule = try XCTUnwrap(findRoutingRule(in: root, ruleTag: "service-ai-node"))
+        XCTAssertEqual(aiRule["outboundTag"] as? String, aiTag)
+        let streamingRule = try XCTUnwrap(findRoutingRule(in: root, ruleTag: "service-streaming-node"))
+        XCTAssertEqual(streamingRule["outboundTag"] as? String, streamingTag)
+        let gamingRule = try XCTUnwrap(findRoutingRule(in: root, ruleTag: "service-gaming-node"))
+        XCTAssertEqual(gamingRule["outboundTag"] as? String, gamingTag)
+
+        XCTAssertNil(findRoutingRule(in: root, ruleTag: "service-ai-proxy"))
+        XCTAssertNil(findRoutingRule(in: root, ruleTag: "service-streaming-proxy"))
+        XCTAssertNil(findRoutingRule(in: root, ruleTag: "service-gaming-proxy"))
+
+        let serviceNodeTags: [String: String] = [
+            ServiceRoutingGroup.ai.rawValue: aiTag,
+            ServiceRoutingGroup.streaming.rawValue: streamingTag,
+            ServiceRoutingGroup.gaming.rawValue: gamingTag,
+        ]
+        let aiMatch = XrayConfigGenerator.simulateRouteMatch(
+            input: "chatgpt.com",
+            settings: settings,
+            activeNodeTag: defaultTag,
+            geoAssets: .none,
+            serviceNodeTags: serviceNodeTags
+        )
+        XCTAssertEqual(aiMatch.ruleTag, "service-ai-node")
+        XCTAssertEqual(aiMatch.outboundTarget, aiTag)
+
+        // Explicit `.direct` and `.block` overrides take precedence over `serviceRoutingNodeIDs`.
+        var overrideSettings = settings
+        overrideSettings.serviceRoutingOverrides[ServiceRoutingGroup.ai.rawValue] = .direct
+        overrideSettings.serviceRoutingOverrides[ServiceRoutingGroup.gaming.rawValue] = .block
+
+        let overrideRoot = try parseJSONObject(
+            try XrayConfigGenerator.generate(
+                nodes: nodes,
+                activeNodeID: defaultNode.id,
+                settings: overrideSettings
+            )
+        )
+        let aiDirectRule = try XCTUnwrap(findRoutingRule(in: overrideRoot, ruleTag: "service-ai-direct"))
+        XCTAssertEqual(aiDirectRule["outboundTag"] as? String, "direct")
+        XCTAssertNil(findRoutingRule(in: overrideRoot, ruleTag: "service-ai-node"))
+
+        let gamingBlockRule = try XCTUnwrap(findRoutingRule(in: overrideRoot, ruleTag: "service-gaming-block"))
+        XCTAssertEqual(gamingBlockRule["outboundTag"] as? String, "block")
+        XCTAssertNil(findRoutingRule(in: overrideRoot, ruleTag: "service-gaming-node"))
+
+        let streamingStillPinned = try XCTUnwrap(findRoutingRule(in: overrideRoot, ruleTag: "service-streaming-node"))
+        XCTAssertEqual(streamingStillPinned["outboundTag"] as? String, streamingTag)
+        XCTAssertNil(findRoutingRule(in: overrideRoot, ruleTag: "service-streaming-proxy"))
+
+        let overrideAIMatch = XrayConfigGenerator.simulateRouteMatch(
+            input: "chatgpt.com",
+            settings: overrideSettings,
+            activeNodeTag: defaultTag,
+            geoAssets: .none,
+            serviceNodeTags: serviceNodeTags
+        )
+        XCTAssertEqual(overrideAIMatch.ruleTag, "service-ai-direct")
+        XCTAssertEqual(overrideAIMatch.outboundTarget, "direct")
+
+        let overrideGamingMatch = XrayConfigGenerator.simulateRouteMatch(
+            input: "steampowered.com",
+            settings: overrideSettings,
+            activeNodeTag: defaultTag,
+            geoAssets: .none,
+            serviceNodeTags: serviceNodeTags
+        )
+        XCTAssertEqual(overrideGamingMatch.ruleTag, "service-gaming-block")
+        XCTAssertEqual(overrideGamingMatch.outboundTarget, "block")
+    }
+
+    func testSpeedCloudflareIncludedInExitIPProbeDomains() throws {
+        XCTAssertTrue(AdBlockRules.exitIPProbeDomains.contains("speed.cloudflare.com"))
+        XCTAssertEqual(AdBlockRules.exitIPProbeDomains.first, "speed.cloudflare.com")
+
+        let node = makeSampleVLESSNode(name: "CF-Probe")
+        var settings = VPNSettings()
+        settings.routingMode = .rule
+
+        let root = try parseJSONObject(
+            try XrayConfigGenerator.generate(
+                nodes: [node],
+                activeNodeID: node.id,
+                settings: settings
+            )
+        )
+        let speedtestRule = try XCTUnwrap(findRoutingRule(in: root, ruleTag: "speedtest-allow"))
+        let domains = try XCTUnwrap(speedtestRule["domain"] as? [String])
+        XCTAssertTrue(domains.contains("domain:speed.cloudflare.com"))
+        XCTAssertEqual(
+            XrayConfigGenerator.simulateRouteMatch(input: "speed.cloudflare.com", settings: settings).ruleTag,
+            "speedtest-allow"
+        )
     }
 }
