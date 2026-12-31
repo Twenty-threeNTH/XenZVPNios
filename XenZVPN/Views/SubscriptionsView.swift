@@ -577,8 +577,10 @@ struct WARPGeneratorSheet: View {
     @State private var chainThroughActiveServer = false
     @State private var isGenerating = false
     @State private var isTestingConnection = false
+    @State private var isAutoScanningEndpoint = false
     @State private var isDeregistering = false
     @State private var warpTestResult: WARPTestResult?
+    @State private var fallbackNote: String?
     @State private var errorMessage: String?
     @FocusState private var focusedField: Field?
 
@@ -630,10 +632,35 @@ struct WARPGeneratorSheet: View {
                                 .padding(.vertical, 2)
                                 .background(creds.isWarpPlus ? XenZTheme.amber : accent, in: Capsule())
                         }
-                        if let ip = creds.localAddresses.first {
+                        if let v4 = creds.ipv4Address {
+                            infoRow("IPv4 Address", v4)
+                        }
+                        if let v6 = creds.ipv6Address {
+                            infoRow("IPv6 Address", v6)
+                        }
+                        if creds.ipv4Address == nil && creds.ipv6Address == nil,
+                           let ip = creds.localAddresses.first
+                        {
                             infoRow("Local Address", ip)
                         }
-                        infoRow("Reserved", creds.reserved.map(String.init).joined(separator: ","))
+                        if let cid = creds.clientID, !cid.isEmpty {
+                            infoRow("Client ID", cid)
+                        }
+                        if creds.hasValidReserved {
+                            infoRow("Reserved", creds.reserved.map(String.init).joined(separator: ","))
+                        } else {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(XenZTheme.rose)
+                                Text("Missing 3-byte reserved header (client_id). Re-registration is required for Cloudflare WARP handshakes.")
+                                    .font(.caption)
+                                    .foregroundStyle(XenZTheme.textPrimary.opacity(0.9))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(10)
+                            .background(XenZTheme.rose.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(XenZTheme.rose.opacity(0.45), lineWidth: 1))
+                        }
                         Toggle("Register Fresh Identity", isOn: $forceNewIdentity)
                     } else {
                         VStack(alignment: .leading, spacing: 4) {
@@ -656,6 +683,9 @@ struct WARPGeneratorSheet: View {
                         ForEach(WARPRegistrationService.endpointPresets) { preset in
                             Text(preset.label).tag(preset.host)
                         }
+                        if !WARPRegistrationService.endpointPresets.contains(where: { $0.host == selectedEndpointHost }) {
+                            Text("Custom • \(selectedEndpointHost)").tag(selectedEndpointHost)
+                        }
                     }
 
                     TextField("Custom Endpoint (optional, host or ip:port)", text: $customEndpointText)
@@ -676,7 +706,7 @@ struct WARPGeneratorSheet: View {
                 } header: {
                     Text("Endpoint & Port")
                 } footer: {
-                    Text("Leave Custom Endpoint blank to use the selected preset. MTU is set to 1280 for WireGuard/WARP safety. Try ports 500, 1701, or 4500 if UDP 2408 is throttled.")
+                    Text("Leave Custom Endpoint blank to use the selected preset (default clean IPv4 162.159.192.1:2408). MTU is set to 1280 for WireGuard/WARP safety. Fallback ports: 2408, 500, 1701, 4500.")
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -707,6 +737,30 @@ struct WARPGeneratorSheet: View {
                                 .foregroundStyle(chainThroughActiveServer ? accent : XenZTheme.textSecondary)
                                 .lineLimit(1)
                         }
+                        if chainThroughActiveServer {
+                            let probe = VPNNode(
+                                name: "WARP",
+                                protocol: .wireguard,
+                                server: WARPRegistrationService.defaultEndpointHost,
+                                port: selectedPort
+                            )
+                            if let warning = probe.warpDetourCompatibilityWarning(entryNode: hop) {
+                                let tint: Color = (hop.protocol == .http || hop.isLikelyCloudflareWorkerOrCDN)
+                                    ? XenZTheme.rose
+                                    : XenZTheme.amber
+                                HStack(alignment: .top, spacing: 10) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(tint)
+                                    Text(warning)
+                                        .font(.caption)
+                                        .foregroundStyle(XenZTheme.textPrimary.opacity(0.9))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .padding(10)
+                                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(tint.opacity(0.45), lineWidth: 1))
+                            }
+                        }
                     } else {
                         Text("Import or select another server first to chain WARP over a proxy hop.")
                             .font(.caption)
@@ -715,7 +769,7 @@ struct WARPGeneratorSheet: View {
                 } header: {
                     Text("Multi-Hop Proxy Chaining")
                 } footer: {
-                    Text("Routes WARP through your active server so traffic exits with a clean Cloudflare IP (helpful for reducing CAPTCHAs and IP blocks).")
+                    Text("Routes WARP through your active server so traffic exits with a clean Cloudflare IP. Mux is automatically disabled on chained entry hops for WireGuard UDP reliability.")
                 }
                 .listRowBackground(XenZTheme.card)
 
@@ -736,7 +790,27 @@ struct WARPGeneratorSheet: View {
                             }
                         }
                     }
-                    .disabled(isTestingConnection || isGenerating || isDeregistering)
+                    .disabled(isTestingConnection || isAutoScanningEndpoint || isGenerating || isDeregistering)
+
+                    Button {
+                        autoFindWorkingWARPEndpoint()
+                    } label: {
+                        HStack {
+                            Label("Auto-Find Clean Endpoint & Port", systemImage: "magnifyingglass.circle")
+                                .foregroundStyle(accent)
+                            Spacer()
+                            if isAutoScanningEndpoint {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(isTestingConnection || isAutoScanningEndpoint || isGenerating || isDeregistering)
+
+                    if let fallbackNote {
+                        Text(fallbackNote)
+                            .font(.caption)
+                            .foregroundStyle(XenZTheme.textSecondary)
+                    }
 
                     if let result = warpTestResult {
                         VStack(alignment: .leading, spacing: 6) {
@@ -807,7 +881,7 @@ struct WARPGeneratorSheet: View {
                         .padding(.vertical, 6)
                     }
                     .listRowBackground(accent)
-                    .disabled(isGenerating || isTestingConnection || isDeregistering)
+                    .disabled(isGenerating || isTestingConnection || isAutoScanningEndpoint || isDeregistering)
 
                     if savedCredentials != nil {
                         Button(role: .destructive) {
@@ -824,7 +898,7 @@ struct WARPGeneratorSheet: View {
                                 }
                             }
                         }
-                        .disabled(isGenerating || isTestingConnection || isDeregistering)
+                        .disabled(isGenerating || isTestingConnection || isAutoScanningEndpoint || isDeregistering)
                         .listRowBackground(XenZTheme.card)
                     }
                 } footer: {
@@ -851,6 +925,9 @@ struct WARPGeneratorSheet: View {
                 savedCredentials = WARPRegistrationService.shared.loadSavedCredentials()
                 if let existingKey = savedCredentials?.licenseKey, licenseKey.isEmpty {
                     licenseKey = existingKey
+                }
+                if let creds = savedCredentials, !creds.hasValidReserved {
+                    forceNewIdentity = true
                 }
             }
             .onDisappear {
@@ -889,10 +966,11 @@ struct WARPGeneratorSheet: View {
     @MainActor
     private func testWARPConnection() {
         focusedField = nil
-        guard !isTestingConnection else { return }
+        guard !isTestingConnection, !isAutoScanningEndpoint else { return }
         isTestingConnection = true
         errorMessage = nil
         warpTestResult = nil
+        fallbackNote = nil
         let cleanLicense = licenseKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let endpoint = effectiveEndpointInput
         let port = selectedPort
@@ -937,6 +1015,58 @@ struct WARPGeneratorSheet: View {
     }
 
     @MainActor
+    private func autoFindWorkingWARPEndpoint() {
+        focusedField = nil
+        guard !isAutoScanningEndpoint, !isTestingConnection else { return }
+        isAutoScanningEndpoint = true
+        errorMessage = nil
+        warpTestResult = nil
+        fallbackNote = nil
+        let cleanLicense = licenseKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint = effectiveEndpointInput
+        let port = selectedPort
+        let selectedHop = chainThroughActiveServer ? detourCandidate : nil
+        let allNodesSnapshot = subscriptionService.allNodes
+        let settingsSnapshot = subscriptionService.settings
+
+        Task {
+            do {
+                var creds = try await WARPRegistrationService.shared.loadOrRegisterAccount(forceNew: forceNewIdentity)
+                if !cleanLicense.isEmpty && cleanLicense != creds.licenseKey {
+                    creds = try await WARPRegistrationService.shared.bindLicenseKey(cleanLicense, to: creds)
+                }
+                savedCredentials = creds
+                forceNewIdentity = false
+
+                let found = await WARPRegistrationService.shared.testWARPNodeWithFallback(
+                    credentials: creds,
+                    preferredEndpoint: endpoint,
+                    preferredPort: port,
+                    detourNodeID: selectedHop?.id,
+                    allNodes: allNodesSnapshot,
+                    settings: settingsSnapshot
+                )
+                warpTestResult = found.result
+                if found.result.isSuccess {
+                    customEndpointText = ""
+                    selectedEndpointHost = found.endpoint
+                    selectedPort = found.port
+                    fallbackNote = "Selected \(found.endpoint):\(found.port) after \(found.attempts) check(s)."
+                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                    subscriptionService.showToast("Found working WARP endpoint \(found.endpoint):\(found.port) (\(found.result.latencyMs ?? 0) ms)")
+                } else {
+                    fallbackNote = "No clean endpoint responded across \(found.attempts) attempts."
+                    HapticsManager.error(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+                HapticsManager.error(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+            }
+            isAutoScanningEndpoint = false
+        }
+    }
+
+    @MainActor
     private func clearAndDeregisterWARP() {
         focusedField = nil
         guard !isDeregistering else { return }
@@ -948,6 +1078,7 @@ struct WARPGeneratorSheet: View {
             licenseKey = ""
             forceNewIdentity = false
             warpTestResult = nil
+            fallbackNote = nil
             isDeregistering = false
             HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
             subscriptionService.showToast("WARP credentials cleared & device deregistered")

@@ -45,7 +45,8 @@ extension XrayConfigGenerator {
         tag: String,
         detour: String? = nil,
         settings: VPNSettings = VPNSettings(),
-        networkHasIPv4: Bool = true
+        networkHasIPv4: Bool = true,
+        disableMultiplex: Bool = false
     ) -> [String: Any] {
         let activeLevel = settings.gamingModeEnabled ? 1 : 0
         let fallbackHost: String? = {
@@ -82,7 +83,7 @@ extension XrayConfigGenerator {
                 flowActive = false
             }
             // In Gaming Mode, keep multiplex suppressed so Xray-core v26.12.22 uses native single-stream VLESS XUDP automatically.
-            if settings.enableMultiplex, !settings.gamingModeEnabled, !flowActive, node.transport?.type != .xhttp {
+            if settings.enableMultiplex, !settings.gamingModeEnabled, !disableMultiplex, !flowActive, node.transport?.type != .xhttp {
                 protoSettings["multiplex"] = [
                     "maxInnerConns": 8,
                     "xudpMaxInnerConns": 8,
@@ -112,7 +113,7 @@ extension XrayConfigGenerator {
                 "id": node.uuid ?? "",
                 "security": nonEmpty(node.security) ?? "auto",
             ]
-            if settings.enableMultiplex, !settings.gamingModeEnabled, node.transport?.type != .xhttp {
+            if settings.enableMultiplex, !settings.gamingModeEnabled, !disableMultiplex, node.transport?.type != .xhttp {
                 protoSettings["multiplex"] = [
                     "maxInnerConns": 8,
                     "xudpMaxInnerConns": 8,
@@ -258,11 +259,19 @@ extension XrayConfigGenerator {
             ]
 
         case .wireguard:
-            let allowed = ((node.allowedIPs?.isEmpty == false) ? node.allowedIPs! : ["0.0.0.0/0", "::/0"]).map { normalizeCIDR($0) }
+            let ipv4Only = !settings.enableIPv6 && settings.blockIPv6Leaks && networkHasIPv4
+            let rawAllowed = ((node.allowedIPs?.isEmpty == false) ? node.allowedIPs! : ["0.0.0.0/0", "::/0"]).map { normalizeCIDR($0) }
+            let allowed: [String]
+            if ipv4Only {
+                let filtered = rawAllowed.filter { !$0.contains(":") }
+                allowed = filtered.isEmpty ? ["0.0.0.0/0"] : filtered
+            } else {
+                allowed = rawAllowed
+            }
             let cleanServer = cleanHost(node.server)
             let endpoint = cleanServer.contains(":") ? "[\(cleanServer)]:\(node.port)" : "\(cleanServer):\(node.port)"
             var peer: [String: Any] = [
-                "publicKey": node.publicKey ?? "",
+                "publicKey": nonEmpty(node.publicKey) ?? (node.isCloudflareWARPNode ? VPNNode.cloudflareWARPDefaultPublicKey : ""),
                 "endpoint": endpoint,
                 "keepAlive": 25,
                 "allowedIPs": allowed,
@@ -271,8 +280,17 @@ extension XrayConfigGenerator {
                 peer["preSharedKey"] = psk
             }
 
-            let addresses = ((node.localAddresses?.isEmpty == false) ? node.localAddresses! : ["10.0.0.2/32"]).map { normalizeCIDR($0) }
-            let effectiveMTU = node.mtu.flatMap { $0 > 0 ? $0 : nil } ?? 1280
+            let defaultAddresses = node.isCloudflareWARPNode ? ["172.16.0.2/32"] : ["10.0.0.2/32"]
+            let rawAddresses = ((node.localAddresses?.isEmpty == false) ? node.localAddresses! : defaultAddresses).map { normalizeCIDR($0) }
+            let addresses: [String]
+            if ipv4Only {
+                let filtered = rawAddresses.filter { !$0.contains(":") }
+                addresses = filtered.isEmpty ? defaultAddresses : filtered
+            } else {
+                addresses = rawAddresses
+            }
+            let rawMTU = node.mtu.flatMap { $0 > 0 ? $0 : nil } ?? 1280
+            let effectiveMTU = node.isCloudflareWARPNode ? 1280 : max(1280, min(1500, rawMTU))
             var wgSettings: [String: Any] = [
                 "noKernelTun": true,
                 "secretKey": node.privateKey ?? "",
@@ -281,20 +299,21 @@ extension XrayConfigGenerator {
                 "peers": [peer],
                 "remoteDNS": networkHasIPv4 ? ["1.1.1.1", "8.8.8.8"] : ["2606:4700:4700::1111", "2001:4860:4860::8888"],
             ]
-            if let reserved = node.reserved, reserved.count == 3 {
+            if let reserved = node.reserved, reserved.count == 3, reserved.allSatisfy({ (0...255).contains($0) }) {
                 wgSettings["reserved"] = reserved
             }
 
             var wgSockopt: [String: Any] = [
-                "domainStrategy": (!settings.enableIPv6 && networkHasIPv4) ? "UseIPv4" : "UseIP",
+                "domainStrategy": (!settings.enableIPv6 && networkHasIPv4) ? "ForceIPv4" : "ForceIPv4v6",
             ]
-            if let detour = nonEmpty(detour) {
-                wgSockopt["dialerProxy"] = detour
+            let resolvedDetour = nonEmpty(detour)
+            if let resolvedDetour {
+                wgSockopt["dialerProxy"] = resolvedDetour
             }
             var wgStream: [String: Any] = [
                 "sockopt": wgSockopt,
             ]
-            if let noiseMask = buildUDPNoiseMask(from: settings.antiDPI) {
+            if resolvedDetour == nil, let noiseMask = buildUDPNoiseMask(from: settings.antiDPI) {
                 wgStream["finalmask"] = ["udp": [noiseMask]]
             }
             return [

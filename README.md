@@ -1,10 +1,22 @@
-# XenZVPN (`XenZVPN.ipa`) — v2.1.1 (Build 23)
+# XenZVPN (`XenZVPN.ipa`) — v2.1.1 (Build 24)
 
-Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict concurrency) powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension — featuring one-shot Exit IP verification latch, Multi-Node Policy Groups, Silent Backup 1/2 Auto-Failover, RFC1918 LAN Proxy Gateway with QR & PAC snippet, Post-Quantum & Stealth Health Inspector, 2-concurrent Batch Unlock Matrix, Loaded Bufferbloat Grading (`A+`–`F`) with jitter delta, and hardened zero-trust local IPC & encryption.
+Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict concurrency) powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension — featuring hardened Cloudflare WARP / WARP+ standalone & multi-hop `dialerProxy` chaining, one-shot Exit IP verification latch, Multi-Node Policy Groups, Silent Backup 1/2 Auto-Failover, RFC1918 LAN Proxy Gateway with QR & PAC snippet, Post-Quantum & Stealth Health Inspector, 2-concurrent Batch Unlock Matrix, Loaded Bufferbloat Grading (`A+`–`F`) with jitter delta, and hardened zero-trust local IPC & encryption.
 
 ---
 
-## What's New in v2.1.1 (Build 23)
+## What's New in v2.1.1 (Build 24)
+
+### Cloudflare WARP / WARP+ & Multi-Hop `dialerProxy` Fixes
+- **Multi-Hop Mux Suppression & Clean WireGuard Transport**: Automatically disables outbound `multiplex` on VLESS and VMess entry hops inside WireGuard `dialerProxy` chains (in both `generate(...)` and `generateSingleNodeTestConfig(...)`) so WireGuard UDP handshakes are never broken by Mux framing, and omits `finalmask.udp` noise when WireGuard is detoured through an encrypted entry proxy.
+- **Xray-core v26.12.22 WireGuard Hardening**: Switches WireGuard `sockopt.domainStrategy` from `UseIPv4`/`UseIP` to `ForceIPv4` (IPv4-only / IPv6 Leak Guard) and `ForceIPv4v6` (dual-stack), filters IPv6 interface addresses and `::/0` `allowedIPs` when IPv6 Leak Guard is active, enforces `noKernelTun: true`, `mtu: 1280`, `keepAlive: 25`, and falls back to Cloudflare's static peer public key (`bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=`).
+- **Protected WARP Routing Rules**: Emits `warp-api-allow` (`domain:api.cloudflareclient.com`) above `adblock` and `block-quic`, and `warp-endpoint-direct` (standalone WARP endpoint UDP ports `500,1701,2408,4500`, including `162.159.192.0/21` when applicable) strictly above `block-ipv6-leak` and `block-quic`.
+- **Registration, `client_id` / 3-Byte `reserved` & License Binding Fixes**: Defaults `WARPRegistrationService` to clean IPv4 `162.159.192.1:2408`, sets `request.assumesHTTP3Capable = false` on all `api.cloudflareclient.com` requests, persists `clientID` in Keychain (backward-compatible), refuses to save missing/invalid `reserved` headers, auto-re-registers stale credentials lacking valid 3-byte `reserved`, surfaces clear **5-device limit**, **invalid/expired key**, and **HTTP 429** errors, and adds `testWARPNodeWithFallback(...)` across `162.159.192.1`/`193.1`/`195.1` and ports `2408, 500, 1701, 4500`.
+- **Compatibility Warnings & Auto-Endpoint Scanner UI**: Added `VPNNode.isCloudflareWARPNode`, `hasMissingWARPReservedBytes`, `isLikelyCloudflareWorkerOrCDN`, and `warpDetourCompatibilityWarning(entryNode:)` with inline warnings in `WARPGeneratorSheet` (`SubscriptionsView`), `NodeEditorSheet`, and `DashboardView`, pre-connect checks in `VPNConnectionManager`, and one-tap **Auto-Find Clean Endpoint & Port** in `SubscriptionsView`.
+- **Unit Test Coverage**: Updated WireGuard assertions and added 4 new `XenZCore` tests (`47` total tests across `XenZCore`).
+
+---
+
+## Previous Highlight: v2.1.1 (Build 23)
 
 ### 1. One-Shot Exit IP Verification Latch & Edge-First Probes
 - **Strict `ExitIPTrigger` & `armedForConnectVerification` Lockdown**: Eliminated all 10 hidden automatic Exit IP triggers (`didBecomeActive`, `loadManager`, `refreshStatus`, `NWPathMonitor`, `onAutoSelectedNodeChanged`, `startFailoverMonitor`, unguarded `observe(_:)`, unconditional `performHotReload`, missing `.dropFirst()`, and legacy wrappers). Only `.freshTunnelConnect` (350 ms settle), `.liveNodeOrWarpSwitch` (200 ms settle, strictly when node or WARP exit actually changes), and `.manualRefresh` (0 ms settle) can run verification.

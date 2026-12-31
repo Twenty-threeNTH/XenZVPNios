@@ -124,6 +124,27 @@ struct DashboardView: View {
                             .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
                             .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.45), lineWidth: 1))
                         }
+
+                        if node.protocol == .wireguard,
+                           let detourID = node.detourNodeID,
+                           let entryNode = subscriptionService.allNodes.first(where: { $0.id == detourID }),
+                           let warpChainWarning = node.warpDetourCompatibilityWarning(entryNode: entryNode)
+                        {
+                            let tint: Color = (entryNode.protocol == .http || entryNode.isLikelyCloudflareWorkerOrCDN)
+                                ? XenZTheme.rose
+                                : XenZTheme.amber
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(tint)
+                                Text(warpChainWarning)
+                                    .font(.caption)
+                                    .foregroundStyle(XenZTheme.textPrimary.opacity(0.9))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(12)
+                            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.45), lineWidth: 1))
+                        }
                     }
 
                     routingModeCard

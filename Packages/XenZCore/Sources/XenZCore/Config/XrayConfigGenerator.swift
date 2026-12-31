@@ -518,7 +518,7 @@ public enum XrayConfigGenerator {
         return false
     }
 
-    private static func isIPInCIDRs(_ rawIP: String, cidrs: [String]) -> Bool {
+    internal static func isIPInCIDRs(_ rawIP: String, cidrs: [String]) -> Bool {
         var ip4 = in_addr()
         if inet_pton(AF_INET, rawIP, &ip4) == 1 {
             let ipValue = UInt32(bigEndian: ip4.s_addr)
@@ -673,10 +673,13 @@ public enum XrayConfigGenerator {
 
         let nodeTagsByID = outboundTagMap(for: nodes)
         let supportedNodesByID = Dictionary(supportedNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let wgDetourHops = wireGuardDetourHopIDs(in: supportedNodesByID)
         var supportedNodeTags: [String] = []
         var nonQuarantinedNodeTags: [String] = []
         var outbounds: [[String: Any]] = []
         var warpNodeTag: String?
+        var warpEndpointIPs: [String] = []
+        var warpEndpointPorts: [Int] = []
 
         for node in supportedNodes {
             guard let tag = nodeTagsByID[node.id] else { continue }
@@ -688,7 +691,25 @@ public enum XrayConfigGenerator {
                 warpNodeTag = tag
             }
             let detourTag = resolveDetourTag(for: node, nodesByID: supportedNodesByID, tagsByID: nodeTagsByID)
-            outbounds.append(buildOutbound(node: node, tag: tag, detour: detourTag, settings: settings, networkHasIPv4: networkHasIPv4))
+            if node.isCloudflareWARPNode && detourTag == nil {
+                let serverHost = cleanHost(node.server)
+                if isIPAddress(serverHost) {
+                    warpEndpointIPs.append(serverHost)
+                } else if let resolved = bootstrapHosts[serverHost.lowercased()] {
+                    warpEndpointIPs.append(contentsOf: resolved)
+                }
+                if (1...65535).contains(node.port) {
+                    warpEndpointPorts.append(node.port)
+                }
+            }
+            outbounds.append(buildOutbound(
+                node: node,
+                tag: tag,
+                detour: detourTag,
+                settings: settings,
+                networkHasIPv4: networkHasIPv4,
+                disableMultiplex: wgDetourHops.contains(node.id)
+            ))
         }
 
         let activeNodeTag: String
@@ -772,7 +793,9 @@ public enum XrayConfigGenerator {
             networkHasIPv4: networkHasIPv4,
             warpNodeTag: warpNodeTag,
             balancerFallbackTag: balancerFallbackTag,
-            serviceNodeTags: serviceNodeTags
+            serviceNodeTags: serviceNodeTags,
+            warpEndpointIPs: warpEndpointIPs,
+            warpEndpointPorts: warpEndpointPorts
         )
 
         let logLevel = normalizeXrayLogLevel(settings.logLevel)
@@ -901,7 +924,15 @@ public enum XrayConfigGenerator {
         for idx in chain.indices {
             let tag = idx == 0 ? "test-proxy" : "test-detour-\(idx)"
             let detourTag: String? = (idx + 1 < chain.count) ? "test-detour-\(idx + 1)" : nil
-            outbounds.append(buildOutbound(node: chain[idx], tag: tag, detour: detourTag, settings: settings, networkHasIPv4: networkHasIPv4))
+            let isUpstreamOfWireGuard = chain[..<idx].contains(where: { $0.protocol == .wireguard })
+            outbounds.append(buildOutbound(
+                node: chain[idx],
+                tag: tag,
+                detour: detourTag,
+                settings: settings,
+                networkHasIPv4: networkHasIPv4,
+                disableMultiplex: isUpstreamOfWireGuard
+            ))
         }
         outbounds.append(buildDirectOutbound(settings: settings, networkHasIPv4: networkHasIPv4))
 
@@ -942,6 +973,39 @@ public enum XrayConfigGenerator {
         ]
 
         return try serialize(root)
+    }
+
+    /// Collects all upstream entry hop UUIDs along cycle-free detour chains used by WireGuard nodes.
+    internal static func wireGuardDetourHopIDs(in nodesByID: [UUID: VPNNode]) -> Set<UUID> {
+        var result: Set<UUID> = []
+        for node in nodesByID.values where node.protocol == .wireguard {
+            guard let firstHopID = node.detourNodeID,
+                  firstHopID != node.id,
+                  nodesByID[firstHopID] != nil
+            else {
+                continue
+            }
+            var visited: Set<UUID> = [node.id]
+            var chainHops: [UUID] = []
+            var cursor: UUID? = firstHopID
+            var hasCycle = false
+            while let currentID = cursor {
+                if visited.contains(currentID) {
+                    hasCycle = true
+                    break
+                }
+                guard let currentNode = nodesByID[currentID] else {
+                    break
+                }
+                visited.insert(currentID)
+                chainHops.append(currentID)
+                cursor = currentNode.detourNodeID
+            }
+            if !hasCycle {
+                result.formUnion(chainHops)
+            }
+        }
+        return result
     }
 
     /// Returns true if pointing `nodeID` through `proposedDetourID` would form a self-loop or multi-hop cycle.

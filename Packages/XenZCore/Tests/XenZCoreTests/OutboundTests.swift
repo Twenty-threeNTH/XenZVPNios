@@ -676,7 +676,7 @@ final class OutboundTests: XCTestCase {
 
         // WireGuard: sockopt.domainStrategy + finalmask.udp noise, NO finalmask.tcp
         let wgStream = try XCTUnwrap(try ob("WG-Node")["streamSettings"] as? [String: Any])
-        XCTAssertEqual((wgStream["sockopt"] as? [String: Any])?["domainStrategy"] as? String, "UseIPv4")
+        XCTAssertEqual((wgStream["sockopt"] as? [String: Any])?["domainStrategy"] as? String, "ForceIPv4")
         let wgMask = try XCTUnwrap(wgStream["finalmask"] as? [String: Any])
         XCTAssertNil(wgMask["tcp"])
         let wgUDP = try XCTUnwrap(wgMask["udp"] as? [[String: Any]])
@@ -1237,5 +1237,177 @@ final class OutboundTests: XCTestCase {
         let decodedRulePack = try decoder.decode(RulePackDocument.self, from: legacyRulePackJSON)
         XCTAssertEqual(decodedRulePack.name, "Legacy Pack")
         XCTAssertEqual(decodedRulePack.serviceRoutingNodeIDs, [:])
+    }
+
+    func testWARPWireGuardOutboundDefaultsIPv4OnlyAndDualStack() throws {
+        let decodedReserved = try XCTUnwrap(UniversalLinkResolver.decodeWARPReserved(fromClientID: "AQID"))
+        XCTAssertEqual(decodedReserved, [1, 2, 3])
+
+        let warp = VPNNode(
+            name: "WARP-Defaults",
+            protocol: .wireguard,
+            server: "162.159.192.1",
+            port: 2408,
+            privateKey: "priv",
+            publicKey: "",
+            localAddresses: ["172.16.0.2/32", "2606:4700:110:8a36::1/128"],
+            mtu: 1420,
+            reserved: decodedReserved,
+            allowedIPs: ["0.0.0.0/0", "::/0"]
+        )
+
+        var ipv4Settings = VPNSettings()
+        ipv4Settings.enableIPv6 = false
+        ipv4Settings.blockIPv6Leaks = true
+        let ipv4Root = try parseJSONObject(
+            try XrayConfigGenerator.generate(
+                nodes: [warp],
+                activeNodeID: warp.id,
+                settings: ipv4Settings,
+                networkHasIPv4: true
+            )
+        )
+        let ipv4OB = try findOutbound(in: ipv4Root, tag: "WARP-Defaults")
+        let ipv4WG = try XCTUnwrap(ipv4OB["settings"] as? [String: Any])
+        XCTAssertEqual(ipv4WG["noKernelTun"] as? Bool, true)
+        XCTAssertEqual(ipv4WG["mtu"] as? Int, 1280)
+        XCTAssertEqual(ipv4WG["reserved"] as? [Int], [1, 2, 3])
+        XCTAssertEqual(ipv4WG["address"] as? [String], ["172.16.0.2/32"])
+        let ipv4Peer = try XCTUnwrap((ipv4WG["peers"] as? [[String: Any]])?.first)
+        XCTAssertEqual(ipv4Peer["keepAlive"] as? Int, 25)
+        XCTAssertEqual(ipv4Peer["publicKey"] as? String, VPNNode.cloudflareWARPDefaultPublicKey)
+        XCTAssertEqual(ipv4Peer["allowedIPs"] as? [String], ["0.0.0.0/0"])
+        let ipv4Sockopt = try XCTUnwrap((ipv4OB["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])
+        XCTAssertEqual(ipv4Sockopt["domainStrategy"] as? String, "ForceIPv4")
+
+        var dualSettings = VPNSettings()
+        dualSettings.enableIPv6 = true
+        let dualRoot = try parseJSONObject(
+            try XrayConfigGenerator.generate(
+                nodes: [warp],
+                activeNodeID: warp.id,
+                settings: dualSettings,
+                networkHasIPv4: true
+            )
+        )
+        let dualOB = try findOutbound(in: dualRoot, tag: "WARP-Defaults")
+        let dualWG = try XCTUnwrap(dualOB["settings"] as? [String: Any])
+        XCTAssertEqual(dualWG["mtu"] as? Int, 1280)
+        XCTAssertEqual(dualWG["address"] as? [String], ["172.16.0.2/32", "2606:4700:110:8a36::1/128"])
+        let dualPeer = try XCTUnwrap((dualWG["peers"] as? [[String: Any]])?.first)
+        XCTAssertEqual(dualPeer["allowedIPs"] as? [String], ["0.0.0.0/0", "::/0"])
+        let dualSockopt = try XCTUnwrap((dualOB["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])
+        XCTAssertEqual(dualSockopt["domainStrategy"] as? String, "ForceIPv4v6")
+    }
+
+    func testWARPMultiHopDetourForcesMuxOffAndSkipsUDPNoise() throws {
+        let vlessEntry = VPNNode(
+            name: "VLESS-Entry",
+            protocol: .vless,
+            server: "vps1.example.com",
+            port: 443,
+            uuid: "11111111-1111-4111-8111-111111111111",
+            transport: VPNTransportConfig(type: .ws, path: "/ws", host: "vps1.example.com"),
+            tls: VPNTLSConfig(enabled: true, serverName: "vps1.example.com")
+        )
+        let vmessEntry = VPNNode(
+            name: "VMess-Entry",
+            protocol: .vmess,
+            server: "vps2.example.com",
+            port: 443,
+            uuid: "22222222-2222-4222-8222-222222222222",
+            transport: VPNTransportConfig(type: .ws, path: "/vm", host: "vps2.example.com"),
+            tls: VPNTLSConfig(enabled: true, serverName: "vps2.example.com")
+        )
+        let standaloneVLESS = VPNNode(
+            name: "VLESS-Standalone",
+            protocol: .vless,
+            server: "vps3.example.com",
+            port: 443,
+            uuid: "33333333-3333-4333-8333-333333333333",
+            transport: VPNTransportConfig(type: .ws, path: "/ws", host: "vps3.example.com"),
+            tls: VPNTLSConfig(enabled: true, serverName: "vps3.example.com")
+        )
+        let warpViaVLESS = VPNNode(
+            name: "WARP-via-VLESS",
+            protocol: .wireguard,
+            server: "162.159.192.1",
+            port: 2408,
+            privateKey: "priv1",
+            publicKey: VPNNode.cloudflareWARPDefaultPublicKey,
+            mtu: 1420,
+            reserved: [1, 2, 3],
+            detourNodeID: vlessEntry.id
+        )
+        let warpViaVMess = VPNNode(
+            name: "WARP-via-VMess",
+            protocol: .wireguard,
+            server: "162.159.193.1",
+            port: 2408,
+            privateKey: "priv2",
+            publicKey: VPNNode.cloudflareWARPDefaultPublicKey,
+            mtu: 1420,
+            reserved: [4, 5, 6],
+            detourNodeID: vmessEntry.id
+        )
+
+        let nodes = [vlessEntry, vmessEntry, standaloneVLESS, warpViaVLESS, warpViaVMess]
+        let tagMap = XrayConfigGenerator.outboundTagMap(for: nodes)
+        let vlessEntryTag = try XCTUnwrap(tagMap[vlessEntry.id])
+        let vmessEntryTag = try XCTUnwrap(tagMap[vmessEntry.id])
+        let standaloneTag = try XCTUnwrap(tagMap[standaloneVLESS.id])
+        let warpVLESSTag = try XCTUnwrap(tagMap[warpViaVLESS.id])
+        let warpVMessTag = try XCTUnwrap(tagMap[warpViaVMess.id])
+
+        var settings = VPNSettings()
+        settings.enableMultiplex = true
+        settings.gamingModeEnabled = false
+        settings.antiDPI = AntiDPIConfig.preset(.balanced)
+        XCTAssertTrue(settings.antiDPI.udpNoiseEnabled)
+
+        let root = try parseJSONObject(
+            try XrayConfigGenerator.generate(
+                nodes: nodes,
+                activeNodeID: warpViaVLESS.id,
+                settings: settings
+            )
+        )
+
+        for (warpTag, expectedEntryTag) in [(warpVLESSTag, vlessEntryTag), (warpVMessTag, vmessEntryTag)] {
+            let warpOB = try findOutbound(in: root, tag: warpTag)
+            let warpSettings = try XCTUnwrap(warpOB["settings"] as? [String: Any])
+            XCTAssertEqual(warpSettings["noKernelTun"] as? Bool, true)
+            XCTAssertEqual(warpSettings["mtu"] as? Int, 1280)
+            let warpPeer = try XCTUnwrap((warpSettings["peers"] as? [[String: Any]])?.first)
+            XCTAssertEqual(warpPeer["keepAlive"] as? Int, 25)
+            let warpStream = try XCTUnwrap(warpOB["streamSettings"] as? [String: Any])
+            let warpSockopt = try XCTUnwrap(warpStream["sockopt"] as? [String: Any])
+            XCTAssertEqual(warpSockopt["dialerProxy"] as? String, expectedEntryTag)
+            XCTAssertNil(warpStream["finalmask"])
+            XCTAssertNil((warpStream["finalmask"] as? [String: Any])?["udp"])
+        }
+
+        let vlessEntryOB = try findOutbound(in: root, tag: vlessEntryTag)
+        XCTAssertNil((vlessEntryOB["settings"] as? [String: Any])?["multiplex"])
+        let vmessEntryOB = try findOutbound(in: root, tag: vmessEntryTag)
+        XCTAssertNil((vmessEntryOB["settings"] as? [String: Any])?["multiplex"])
+        let standaloneOB = try findOutbound(in: root, tag: standaloneTag)
+        XCTAssertNotNil((standaloneOB["settings"] as? [String: Any])?["multiplex"])
+
+        let testRoot = try parseJSONObject(
+            try XrayConfigGenerator.generateSingleNodeTestConfig(
+                node: warpViaVLESS,
+                allNodes: nodes,
+                settings: settings
+            )
+        )
+        let testProxy = try findOutbound(in: testRoot, tag: "test-proxy")
+        let testProxyStream = try XCTUnwrap(testProxy["streamSettings"] as? [String: Any])
+        XCTAssertEqual((testProxyStream["sockopt"] as? [String: Any])?["dialerProxy"] as? String, "test-detour-1")
+        XCTAssertNil(testProxyStream["finalmask"])
+        XCTAssertNil((testProxyStream["finalmask"] as? [String: Any])?["udp"])
+
+        let testDetour = try findOutbound(in: testRoot, tag: "test-detour-1")
+        XCTAssertNil((testDetour["settings"] as? [String: Any])?["multiplex"])
     }
 }

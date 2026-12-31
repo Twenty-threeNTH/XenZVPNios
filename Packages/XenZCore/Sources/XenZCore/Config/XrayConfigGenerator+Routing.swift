@@ -14,7 +14,9 @@ extension XrayConfigGenerator {
         networkHasIPv4: Bool = true,
         warpNodeTag: String? = nil,
         balancerFallbackTag: String? = nil,
-        serviceNodeTags: [String: String] = [:]
+        serviceNodeTags: [String: String] = [:],
+        warpEndpointIPs: [String] = [],
+        warpEndpointPorts: [Int] = []
     ) -> [String: Any] {
         func applyProxyTarget(to rule: inout [String: Any]) {
             if useBalancer {
@@ -156,6 +158,14 @@ extension XrayConfigGenerator {
             applyProxyTarget(to: &speedtestRule)
             rules.append(speedtestRule)
         }
+
+        // Cloudflare WARP API allowlist (active in both Rule and Global modes, above AdBlock)
+        var warpAPIRule: [String: Any] = [
+            "ruleTag": "warp-api-allow",
+            "domain": ["domain:api.cloudflareclient.com"],
+        ]
+        applyProxyTarget(to: &warpAPIRule)
+        rules.append(warpAPIRule)
 
         // (10) Custom direct rules, block rules, selective WARP, custom proxy rules, service overrides, remote rule-sets, custom bypass
         if settings.routingMode == .rule {
@@ -358,6 +368,47 @@ extension XrayConfigGenerator {
                         "outboundTag": "direct",
                     ])
                 }
+            }
+        }
+
+        // Cloudflare WARP endpoint UDP direct bypass (above block-ipv6-leak and block-quic)
+        if !warpEndpointIPs.isEmpty {
+            var normalizedWARPIPs: [String] = []
+            var includeWARPSubnet = false
+            for raw in warpEndpointIPs {
+                let trimmed = cleanHost(raw)
+                guard !trimmed.isEmpty else { continue }
+                if trimmed.contains("/") {
+                    if let cidr = validatedCIDR(trimmed) {
+                        normalizedWARPIPs.append(cidr)
+                        let ipPart = String(cidr.split(separator: "/", maxSplits: 1)[0])
+                        if isIPInCIDRs(ipPart, cidrs: ["162.159.192.0/21"]) {
+                            includeWARPSubnet = true
+                        }
+                    }
+                } else if let cidr = validatedCIDR(trimmed), !cidr.contains(":") {
+                    normalizedWARPIPs.append(cidr)
+                    if isIPInCIDRs(trimmed, cidrs: ["162.159.192.0/21"]) {
+                        includeWARPSubnet = true
+                    }
+                }
+            }
+            if includeWARPSubnet {
+                normalizedWARPIPs.append("162.159.192.0/21")
+            }
+            let uniqueWARPIPs = deduplicated(normalizedWARPIPs)
+            if !uniqueWARPIPs.isEmpty {
+                let ports = Set([500, 1701, 2408, 4500] + warpEndpointPorts.filter { (1...65535).contains($0) })
+                    .sorted()
+                    .map(String.init)
+                    .joined(separator: ",")
+                rules.append([
+                    "ruleTag": "warp-endpoint-direct",
+                    "network": "udp",
+                    "ip": uniqueWARPIPs,
+                    "port": ports,
+                    "outboundTag": "direct",
+                ])
             }
         }
 

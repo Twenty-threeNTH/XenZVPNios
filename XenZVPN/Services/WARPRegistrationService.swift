@@ -14,10 +14,78 @@ struct WARPCredentials: Codable, Equatable, Sendable {
     let licenseKey: String?
     let accountType: String
     let createdAt: Date
+    let clientID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case accountID
+        case token
+        case privateKey
+        case publicKey
+        case localAddresses
+        case reserved
+        case licenseKey
+        case accountType
+        case createdAt
+        case clientID
+    }
+
+    init(
+        accountID: String,
+        token: String,
+        privateKey: String,
+        publicKey: String,
+        localAddresses: [String],
+        reserved: [Int],
+        licenseKey: String?,
+        accountType: String,
+        createdAt: Date,
+        clientID: String? = nil
+    ) {
+        self.accountID = accountID
+        self.token = token
+        self.privateKey = privateKey
+        self.publicKey = publicKey
+        self.localAddresses = localAddresses
+        self.reserved = reserved
+        self.licenseKey = licenseKey
+        self.accountType = accountType
+        self.createdAt = createdAt
+        self.clientID = clientID
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        accountID = try container.decode(String.self, forKey: .accountID)
+        token = try container.decode(String.self, forKey: .token)
+        privateKey = try container.decode(String.self, forKey: .privateKey)
+        publicKey = try container.decode(String.self, forKey: .publicKey)
+        localAddresses = try container.decode([String].self, forKey: .localAddresses)
+        reserved = try container.decode([Int].self, forKey: .reserved)
+        licenseKey = try container.decodeIfPresent(String.self, forKey: .licenseKey)
+        accountType = try container.decode(String.self, forKey: .accountType)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        clientID = try container.decodeIfPresent(String.self, forKey: .clientID)
+    }
 
     var isWarpPlus: Bool {
         let lower = accountType.lowercased()
         return lower == "unlimited" || lower == "team" || lower.contains("plus")
+    }
+
+    var hasValidReserved: Bool {
+        reserved.count == 3 && reserved.allSatisfy { (0...255).contains($0) }
+    }
+
+    var hasValidCredentials: Bool {
+        !accountID.isEmpty && !token.isEmpty && !privateKey.isEmpty && !publicKey.isEmpty && hasValidReserved && !localAddresses.isEmpty
+    }
+
+    var ipv4Address: String? {
+        localAddresses.first(where: { !$0.contains(":") })
+    }
+
+    var ipv6Address: String? {
+        localAddresses.first(where: { $0.contains(":") })
     }
 }
 
@@ -47,12 +115,21 @@ struct WARPTestResult: Sendable, Equatable {
     }
 }
 
+struct WARPFallbackTestResult: Sendable, Equatable {
+    let endpoint: String
+    let port: Int
+    let result: WARPTestResult
+    let attempts: Int
+}
+
 final class WARPRegistrationService: Sendable {
     static let shared = WARPRegistrationService()
 
     static let defaultPeerPublicKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
-    static let defaultEndpointHost = "engage.cloudflareclient.com"
+    static let defaultEndpointHost = "162.159.192.1"
     static let defaultEndpointPort = 2408
+    static let fallbackCleanEndpoints: [String] = ["162.159.192.1", "162.159.193.1", "162.159.195.1"]
+    static let fallbackPorts: [Int] = [2408, 500, 1701, 4500]
     static let supportedPorts: [Int] = [2408, 500, 1701, 4500, 854, 939]
     static let defaultMTU = 1280
     static let warpTraceURL = "https://1.1.1.1/cdn-cgi/trace"
@@ -70,14 +147,8 @@ final class WARPRegistrationService: Sendable {
 
     static let endpointPresets: [WARPEndpointPreset] = [
         WARPEndpointPreset(
-            id: "engage",
-            label: "Default (engage.cloudflareclient.com)",
-            host: "engage.cloudflareclient.com",
-            defaultPort: 2408
-        ),
-        WARPEndpointPreset(
             id: "cf-192",
-            label: "Clean IP • 162.159.192.1",
+            label: "Clean IP • 162.159.192.1 (Recommended)",
             host: "162.159.192.1",
             defaultPort: 2408
         ),
@@ -91,6 +162,12 @@ final class WARPRegistrationService: Sendable {
             id: "cf-195",
             label: "Clean IP • 162.159.195.1",
             host: "162.159.195.1",
+            defaultPort: 2408
+        ),
+        WARPEndpointPreset(
+            id: "engage",
+            label: "Hostname (engage.cloudflareclient.com)",
+            host: "engage.cloudflareclient.com",
             defaultPort: 2408
         ),
     ]
@@ -335,7 +412,7 @@ final class WARPRegistrationService: Sendable {
                     continue
                 }
                 guard (200...299).contains(http.statusCode) else {
-                    let serverMsg = extractAPIError(from: data) ?? "HTTP \(http.statusCode)"
+                    let serverMsg = extractAPIError(from: data, statusCode: http.statusCode) ?? "HTTP \(http.statusCode)"
                     lastError = makeError("Cloudflare WARP registration failed: \(serverMsg)")
                     if index + 1 < Self.apiProfiles.count,
                        http.statusCode == 404 || http.statusCode == 410 || http.statusCode == 429 || http.statusCode >= 500
@@ -371,7 +448,12 @@ final class WARPRegistrationService: Sendable {
 
     func loadOrRegisterAccount(forceNew: Bool = false) async throws -> WARPCredentials {
         if !forceNew, let existing = loadSavedCredentials() {
-            return existing
+            if existing.hasValidCredentials {
+                return existing
+            }
+            Task.detached(priority: .utility) {
+                _ = await self.deleteRemoteAccount(existing)
+            }
         }
         return try await registerNewAccount()
     }
@@ -411,7 +493,7 @@ final class WARPRegistrationService: Sendable {
                     continue
                 }
                 guard (200...299).contains(http.statusCode) else {
-                    let serverMsg = extractAPIError(from: data) ?? "HTTP \(http.statusCode)"
+                    let serverMsg = extractAPIError(from: data, statusCode: http.statusCode, isLicenseBinding: true) ?? "HTTP \(http.statusCode)"
                     lastError = makeError("WARP+ license binding failed: \(serverMsg)")
                     if index + 1 < Self.apiProfiles.count,
                        http.statusCode == 404 || http.statusCode == 410 || http.statusCode == 429 || http.statusCode >= 500
@@ -443,6 +525,9 @@ final class WARPRegistrationService: Sendable {
 
         // Verify actual account status, addresses, and client_id via GET /reg/{id} (never fabricate "unlimited").
         if let verified = await fetchVerifiedRegistration(base: base, fallbackLicense: trimmedLicense, session: session) {
+            guard verified.hasValidReserved else {
+                throw makeError("Saved WARP account is missing its 3-byte reserved header (client_id). Please re-register a fresh WARP identity before binding your license.")
+            }
             try saveCredentials(verified)
             return verified
         }
@@ -460,8 +545,12 @@ final class WARPRegistrationService: Sendable {
             reserved: base.reserved,
             licenseKey: resolvedLicense,
             accountType: resolvedType,
-            createdAt: base.createdAt
+            createdAt: base.createdAt,
+            clientID: base.clientID
         )
+        guard updated.hasValidReserved else {
+            throw makeError("Saved WARP account is missing its 3-byte reserved header (client_id). Please re-register a fresh WARP identity before binding your license.")
+        }
         try saveCredentials(updated)
         return updated
     }
@@ -490,16 +579,21 @@ final class WARPRegistrationService: Sendable {
                 ?? base.licenseKey
 
             let configDict = json["config"] as? [String: Any]
-            let clientID = (configDict?["client_id"] as? String) ?? ""
-            let parsedReserved = UniversalLinkResolver.decodeWARPReserved(fromClientID: clientID)
-            let reserved = (parsedReserved?.isEmpty == false) ? parsedReserved! : base.reserved
+            let rawClientID = (configDict?["client_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let parsedReserved = UniversalLinkResolver.decodeWARPReserved(fromClientID: rawClientID)
+            let hasValidNewReserved = parsedReserved.map { $0.count == 3 && $0.allSatisfy { (0...255).contains($0) } } ?? false
+            let reserved = hasValidNewReserved ? parsedReserved! : base.reserved
+            let resolvedClientID = hasValidNewReserved ? rawClientID : base.clientID
 
             let peers = configDict?["peers"] as? [[String: Any]]
             let peerPublicKey = (peers?.first?["public_key"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 ?? base.publicKey
 
             let parsedAddresses = extractLocalAddresses(from: configDict)
-            let localAddresses = parsedAddresses.isEmpty ? base.localAddresses : parsedAddresses
+            var localAddresses = parsedAddresses.isEmpty ? base.localAddresses : parsedAddresses
+            if !localAddresses.contains(where: { !$0.contains(":") }) {
+                localAddresses.insert(base.ipv4Address ?? "172.16.0.2/32", at: 0)
+            }
 
             return WARPCredentials(
                 accountID: base.accountID,
@@ -510,7 +604,8 @@ final class WARPRegistrationService: Sendable {
                 reserved: reserved,
                 licenseKey: resolvedLicense,
                 accountType: resolvedType,
-                createdAt: base.createdAt
+                createdAt: base.createdAt,
+                clientID: resolvedClientID
             )
         }
         return nil
@@ -538,6 +633,90 @@ final class WARPRegistrationService: Sendable {
             latencyMs: probe.latencyMs,
             warpStatus: probe.warpStatus,
             error: probe.error
+        )
+    }
+
+    /// Probes the preferred WARP endpoint/port first, then falls back sequentially across
+    /// `fallbackPorts` and `fallbackCleanEndpoints` (capped at 8 attempts) until one succeeds.
+    func testWARPNodeWithFallback(
+        credentials: WARPCredentials,
+        preferredEndpoint: String,
+        preferredPort: Int,
+        detourNodeID: UUID?,
+        allNodes: [VPNNode],
+        settings: VPNSettings,
+        timeoutMs: Int = 5000
+    ) async -> WARPFallbackTestResult {
+        let (preferredHost, resolvedPreferredPort) = Self.parseEndpoint(preferredEndpoint, fallbackPort: preferredPort)
+
+        var seen = Set<String>()
+        var candidates: [(host: String, port: Int)] = []
+        func appendCandidate(_ host: String, _ port: Int) {
+            let normalizedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalizedHost.isEmpty, (1...65535).contains(port) else { return }
+            let key = "\(normalizedHost.lowercased()):\(port)"
+            if seen.insert(key).inserted {
+                candidates.append((host: normalizedHost, port: port))
+            }
+        }
+
+        appendCandidate(preferredHost, resolvedPreferredPort)
+        for port in Self.fallbackPorts {
+            appendCandidate(preferredHost, port)
+        }
+        for host in Self.fallbackCleanEndpoints {
+            for port in Self.fallbackPorts {
+                appendCandidate(host, port)
+            }
+        }
+
+        let cappedCandidates = Array(candidates.prefix(8))
+        var attempts = 0
+        var lastEndpoint = preferredHost
+        var lastPort = resolvedPreferredPort
+        var lastResult = WARPTestResult(latencyMs: nil, warpStatus: nil, error: "No candidate endpoints available.")
+
+        for candidate in cappedCandidates {
+            if Task.isCancelled {
+                return WARPFallbackTestResult(
+                    endpoint: lastEndpoint,
+                    port: lastPort,
+                    result: WARPTestResult(latencyMs: nil, warpStatus: nil, error: "Endpoint scan cancelled."),
+                    attempts: attempts
+                )
+            }
+            attempts += 1
+            lastEndpoint = candidate.host
+            lastPort = candidate.port
+            let node = makeNode(
+                from: credentials,
+                endpoint: candidate.host,
+                port: candidate.port,
+                name: "WARP Probe",
+                detourNodeID: detourNodeID
+            )
+            let result = await testWARPNode(
+                node,
+                allNodes: allNodes,
+                settings: settings,
+                timeoutMs: timeoutMs
+            )
+            lastResult = result
+            if result.isSuccess {
+                return WARPFallbackTestResult(
+                    endpoint: candidate.host,
+                    port: candidate.port,
+                    result: result,
+                    attempts: attempts
+                )
+            }
+        }
+
+        return WARPFallbackTestResult(
+            endpoint: lastEndpoint,
+            port: lastPort,
+            result: lastResult,
+            attempts: attempts
         )
     }
 
@@ -631,6 +810,7 @@ final class WARPRegistrationService: Sendable {
     ) -> URLRequest {
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.httpMethod = method
+        request.assumesHTTP3Capable = false
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
         request.setValue(profile.userAgent, forHTTPHeaderField: "User-Agent")
@@ -658,16 +838,21 @@ final class WARPRegistrationService: Sendable {
         let licenseKey = (accountDict?["license"] as? String).flatMap { $0.isEmpty ? nil : $0 }
 
         let configDict = json["config"] as? [String: Any]
-        let clientID = (configDict?["client_id"] as? String) ?? ""
-        let reserved = UniversalLinkResolver.decodeWARPReserved(fromClientID: clientID) ?? []
+        let clientID = (configDict?["client_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let reserved = UniversalLinkResolver.decodeWARPReserved(fromClientID: clientID),
+              reserved.count == 3,
+              reserved.allSatisfy({ (0...255).contains($0) })
+        else {
+            throw makeError("Cloudflare WARP registration did not return a valid client_id (3-byte reserved header). Please retry registration.")
+        }
 
         let peers = configDict?["peers"] as? [[String: Any]]
         let peerPublicKey = (peers?.first?["public_key"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             ?? Self.defaultPeerPublicKey
 
         var localAddresses = extractLocalAddresses(from: configDict)
-        if localAddresses.isEmpty {
-            localAddresses = ["172.16.0.2/32"]
+        if !localAddresses.contains(where: { !$0.contains(":") }) {
+            localAddresses.insert("172.16.0.2/32", at: 0)
         }
 
         return WARPCredentials(
@@ -679,7 +864,8 @@ final class WARPRegistrationService: Sendable {
             reserved: reserved,
             licenseKey: licenseKey,
             accountType: accountType,
-            createdAt: fallbackCreatedAt
+            createdAt: fallbackCreatedAt,
+            clientID: clientID
         )
     }
 
@@ -718,20 +904,76 @@ final class WARPRegistrationService: Sendable {
         return URLSession(configuration: config)
     }
 
-    private func extractAPIError(from data: Data) -> String? {
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+    private func extractAPIError(from data: Data, statusCode: Int, isLicenseBinding: Bool = false) -> String? {
+        var codes: [Int] = []
+        var messages: [String] = []
+
+        if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let errors = json["errors"] as? [[String: Any]] {
+                for entry in errors {
+                    if let code = entry["code"] as? Int {
+                        codes.append(code)
+                    } else if let codeStr = entry["code"] as? String, let code = Int(codeStr) {
+                        codes.append(code)
+                    }
+                    if let message = (entry["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !message.isEmpty
+                    {
+                        messages.append(message)
+                    }
+                }
+            }
+            if let code = json["code"] as? Int {
+                codes.append(code)
+            } else if let codeStr = json["code"] as? String, let code = Int(codeStr) {
+                codes.append(code)
+            }
+            if let msg = (json["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !msg.isEmpty
+            {
+                messages.append(msg)
+            }
+        }
+
+        let combinedLower = messages.joined(separator: " ").lowercased()
+
+        if isLicenseBinding {
+            let isDeviceLimit = codes.contains(40007)
+                || codes.contains(40301)
+                || (combinedLower.contains("device")
+                    && (combinedLower.contains("limit")
+                        || combinedLower.contains("maximum")
+                        || combinedLower.contains("too many")
+                        || combinedLower.contains("5")))
+            if isDeviceLimit {
+                return "WARP+ license has reached Cloudflare's 5-device limit. Remove an unused device in the 1.1.1.1 app or deregister old XenZVPN installs, then try again."
+            }
+        }
+
+        if statusCode == 429 {
+            return "Cloudflare WARP API rate limit reached (HTTP 429). Wait 60 seconds and try again."
+        }
+
+        if isLicenseBinding {
+            let isInvalidOrExpired = combinedLower.contains("invalid")
+                || combinedLower.contains("license")
+                || combinedLower.contains("expired")
+                || combinedLower.contains("not found")
+                || statusCode == 400
+                || statusCode == 404
+            if isInvalidOrExpired {
+                return "Invalid or expired WARP+ license key. Verify the key in the 1.1.1.1 app and try again."
+            }
+        }
+
+        guard let rawMessage = messages.first else {
             return nil
         }
-        if let errors = json["errors"] as? [[String: Any]],
-           let firstMessage = errors.first?["message"] as? String,
-           !firstMessage.isEmpty
-        {
-            return firstMessage
-        }
-        if let msg = json["message"] as? String, !msg.isEmpty {
-            return msg
-        }
-        return nil
+        let sanitized = rawMessage
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return sanitized.isEmpty ? nil : String(sanitized.prefix(240))
     }
 
     private func makeError(_ message: String) -> NSError {

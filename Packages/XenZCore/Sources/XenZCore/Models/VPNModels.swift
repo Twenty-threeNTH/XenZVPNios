@@ -875,6 +875,9 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         {
             return "Legacy allowInsecure was removed in Xray-core v26. Pin the certificate SHA-256 (pcs) or set Verify Cert Name (vcn) before connecting."
         }
+        if hasMissingWARPReservedBytes {
+            return "Cloudflare WARP node is missing its 3-byte reserved header (client_id). Re-register WARP in Subscriptions → Cloudflare WARP so Cloudflare accepts WireGuard handshakes."
+        }
         return nil
     }
 
@@ -996,6 +999,9 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         if hasMissingRealitySNI {
             return "REALITY SNI (serverName) is missing or an IP address. Modern DPI detectors flag REALITY connections without a valid domain SNI."
         }
+        if hasMissingWARPReservedBytes {
+            return "Cloudflare WARP node is missing its 3-byte reserved header (client_id). Re-register WARP in Subscriptions → Cloudflare WARP so Cloudflare accepts WireGuard handshakes."
+        }
         return nil
     }
 
@@ -1046,6 +1052,105 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         }
 
         return false
+    }
+
+    public static let cloudflareWARPDefaultPublicKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+
+    private static let cloudflareWorkerOrCDNSuffixes: [String] = [
+        ".workers.dev",
+        ".pages.dev",
+        ".cfargotunnel.com",
+        ".trycloudflare.com",
+    ]
+
+    private static let cloudflareIPv4CIDRs: [(network: UInt32, mask: UInt32)] = [
+        ipv4CIDR(104, 16, 0, 0, prefix: 12),
+        ipv4CIDR(172, 64, 0, 0, prefix: 13),
+        ipv4CIDR(162, 159, 0, 0, prefix: 16),
+        ipv4CIDR(188, 114, 96, 0, prefix: 22),
+        ipv4CIDR(141, 101, 64, 0, prefix: 18),
+        ipv4CIDR(108, 162, 192, 0, prefix: 18),
+        ipv4CIDR(190, 93, 240, 0, prefix: 20),
+        ipv4CIDR(197, 234, 240, 0, prefix: 22),
+        ipv4CIDR(198, 41, 128, 0, prefix: 17),
+    ]
+
+    private static func ipv4CIDR(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32, prefix: Int) -> (network: UInt32, mask: UInt32) {
+        let addr = (a << 24) | (b << 16) | (c << 8) | d
+        let mask: UInt32 = prefix == 0 ? 0 : (UInt32.max << (32 - prefix))
+        return (addr & mask, mask)
+    }
+
+    private static func normalizedDomainHost(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        var host = normalizeHost(raw).lowercased()
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        return host
+    }
+
+    public var isCloudflareWARPNode: Bool {
+        guard `protocol` == .wireguard else { return false }
+        if publicKey?.trimmingCharacters(in: .whitespacesAndNewlines) == Self.cloudflareWARPDefaultPublicKey {
+            return true
+        }
+        let normalizedServer = Self.normalizedDomainHost(server)
+        if normalizedServer == "cloudflareclient.com"
+            || normalizedServer.hasSuffix(".cloudflareclient.com")
+            || normalizedServer.hasPrefix("162.159.")
+        {
+            return true
+        }
+        if localAddresses?.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("172.16.0.") }) == true {
+            return true
+        }
+        if name.localizedCaseInsensitiveContains("warp") {
+            return true
+        }
+        return false
+    }
+
+    public var hasMissingWARPReservedBytes: Bool {
+        guard isCloudflareWARPNode else { return false }
+        guard let reserved, reserved.count == 3 else { return true }
+        return !reserved.allSatisfy { (0...255).contains($0) }
+    }
+
+    public var isLikelyCloudflareWorkerOrCDN: Bool {
+        let normalizedServer = Self.normalizedDomainHost(server)
+        let candidates = [
+            normalizedServer,
+            Self.normalizedDomainHost(tls?.serverName),
+            Self.normalizedDomainHost(transport?.host),
+        ]
+        for candidate in candidates where !candidate.isEmpty {
+            if Self.cloudflareWorkerOrCDNSuffixes.contains(where: { candidate.hasSuffix($0) }) {
+                return true
+            }
+        }
+        if `protocol` != .wireguard, !normalizedServer.isEmpty {
+            var ipv4 = in_addr()
+            if inet_pton(AF_INET, normalizedServer, &ipv4) == 1 {
+                let ipValue = UInt32(bigEndian: ipv4.s_addr)
+                return Self.cloudflareIPv4CIDRs.contains { (ipValue & $0.mask) == $0.network }
+            }
+        }
+        return false
+    }
+
+    public func warpDetourCompatibilityWarning(entryNode: VPNNode?) -> String? {
+        guard `protocol` == .wireguard, let entryNode else { return nil }
+        if entryNode.protocol == .http {
+            return "HTTP proxy entry servers cannot relay WireGuard UDP traffic. Turn Multi-Hop chaining OFF or choose a VLESS, Trojan, VMess, Shadowsocks, Hysteria2, or SOCKS5 entry server."
+        }
+        if entryNode.isLikelyCloudflareWorkerOrCDN {
+            return "Cloudflare Worker / CDN entry servers cannot relay outbound UDP to WARP endpoints (162.159.x.x). Chained WARP+ handshakes will time out — turn Multi-Hop chaining OFF or select a direct VPS entry server."
+        }
+        if entryNode.protocol == .wireguard {
+            return "Chaining WireGuard over another WireGuard hop can cause MTU fragmentation timeouts. Prefer a direct VPS entry node or standalone WARP+."
+        }
+        return nil
     }
 }
 

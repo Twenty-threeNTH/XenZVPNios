@@ -114,7 +114,7 @@ final class RoutingTests: XCTestCase {
             XCTAssertEqual(wgOB["protocol"] as? String, "wireguard")
             let wgSettings = try XCTUnwrap(wgOB["settings"] as? [String: Any])
             XCTAssertEqual(wgSettings["noKernelTun"] as? Bool, true)
-            XCTAssertEqual(wgSettings["address"] as? [String], ["10.0.0.2/32", "fd00::2/128"])
+            XCTAssertEqual(wgSettings["address"] as? [String], ["10.0.0.2/32"])
             XCTAssertEqual(wgSettings["mtu"] as? Int, 1420)
             XCTAssertEqual(wgSettings["reserved"] as? [Int], [1, 2, 3])
             let wgPeers = try XCTUnwrap(wgSettings["peers"] as? [[String: Any]])
@@ -962,5 +962,207 @@ final class RoutingTests: XCTestCase {
             XrayConfigGenerator.simulateRouteMatch(input: "speed.cloudflare.com", settings: settings).ruleTag,
             "speedtest-allow"
         )
+    }
+
+    func testWARPRoutingGuardsProtectEndpointAndAPI() throws {
+        let warpNode = VPNNode(
+            name: "CF-WARP",
+            protocol: .wireguard,
+            server: "162.159.192.1",
+            port: 2408,
+            privateKey: "priv",
+            publicKey: VPNNode.cloudflareWARPDefaultPublicKey,
+            reserved: [1, 2, 3]
+        )
+
+        func assertGuards(in root: [String: Any]) throws {
+            let rules = try XCTUnwrap((root["routing"] as? [String: Any])?["rules"] as? [[String: Any]])
+            let idxByTag = Dictionary(uniqueKeysWithValues: rules.enumerated().compactMap { i, r in
+                (r["ruleTag"] as? String).map { ($0, i) }
+            })
+
+            let apiIdx = try XCTUnwrap(idxByTag["warp-api-allow"])
+            let endpointIdx = try XCTUnwrap(idxByTag["warp-endpoint-direct"])
+            let adblockIdx = try XCTUnwrap(idxByTag["adblock"])
+            let ipv6Idx = try XCTUnwrap(idxByTag["block-ipv6-leak"])
+            let quicIdx = try XCTUnwrap(idxByTag["block-quic"])
+
+            let apiRule = rules[apiIdx]
+            XCTAssertEqual(apiRule["domain"] as? [String], ["domain:api.cloudflareclient.com"])
+            XCTAssertLessThan(apiIdx, adblockIdx)
+            XCTAssertLessThan(apiIdx, quicIdx)
+
+            let endpointRule = rules[endpointIdx]
+            XCTAssertEqual(endpointRule["network"] as? String, "udp")
+            XCTAssertEqual(endpointRule["outboundTag"] as? String, "direct")
+            let ips = try XCTUnwrap(endpointRule["ip"] as? [String])
+            XCTAssertTrue(ips.contains("162.159.192.1/32"))
+            XCTAssertTrue(ips.contains("162.159.192.0/21"))
+            let portString = try XCTUnwrap(endpointRule["port"] as? String)
+            let ports = Set(portString.split(separator: ",").compactMap { Int($0) })
+            for expectedPort in [500, 1701, 2408, 4500] {
+                XCTAssertTrue(ports.contains(expectedPort), "Expected port \(expectedPort) in \(portString)")
+            }
+            XCTAssertLessThan(endpointIdx, ipv6Idx)
+            XCTAssertLessThan(endpointIdx, quicIdx)
+        }
+
+        var ruleSettings = VPNSettings()
+        ruleSettings.routingMode = .rule
+        ruleSettings.blockQUIC = true
+        ruleSettings.blockIPv6Leaks = true
+        ruleSettings.adBlockEnabled = true
+        let ruleRoot = try parseJSONObject(
+            try XrayConfigGenerator.generate(
+                nodes: [warpNode],
+                activeNodeID: warpNode.id,
+                settings: ruleSettings
+            )
+        )
+        try assertGuards(in: ruleRoot)
+
+        var globalSettings = ruleSettings
+        globalSettings.routingMode = .global
+        let globalRoot = try parseJSONObject(
+            try XrayConfigGenerator.generate(
+                nodes: [warpNode],
+                activeNodeID: warpNode.id,
+                settings: globalSettings
+            )
+        )
+        try assertGuards(in: globalRoot)
+
+        XCTAssertEqual(
+            AdBlockRules.exitIPProbeDomains,
+            ["speed.cloudflare.com", "ipinfo.io", "api.ipapi.is", "ipwho.is", "api.ip.sb", "checkip.amazonaws.com", "ifconfig.me", "api64.ipify.org", "api4.ipify.org", "api6.ipify.org"]
+        )
+
+        // Detoured WARP node must not emit warp-endpoint-direct
+        let relay = makeSampleVLESSNode(name: "Relay", server: "203.0.113.10")
+        let detouredWARP = VPNNode(
+            name: "CF-WARP-Detoured",
+            protocol: .wireguard,
+            server: "162.159.192.1",
+            port: 2408,
+            privateKey: "priv",
+            publicKey: VPNNode.cloudflareWARPDefaultPublicKey,
+            reserved: [1, 2, 3],
+            detourNodeID: relay.id
+        )
+        let detouredRoot = try parseJSONObject(
+            try XrayConfigGenerator.generate(
+                nodes: [relay, detouredWARP],
+                activeNodeID: detouredWARP.id,
+                settings: ruleSettings
+            )
+        )
+        XCTAssertNil(findRoutingRule(in: detouredRoot, ruleTag: "warp-endpoint-direct"))
+
+        // Generic WireGuard with enableIPv6 = true preserves IPv6 local address and MTU 1420
+        let genericWG = VPNNode(
+            name: "Generic-WG",
+            protocol: .wireguard,
+            server: "wg.example.com",
+            port: 51820,
+            privateKey: "priv",
+            publicKey: "pub",
+            localAddresses: ["10.0.0.2", "fd00::2"],
+            mtu: 1420,
+            reserved: [1, 2, 3]
+        )
+        var v6Settings = VPNSettings()
+        v6Settings.enableIPv6 = true
+        let genericRoot = try parseJSONObject(
+            try XrayConfigGenerator.generate(
+                nodes: [genericWG],
+                activeNodeID: genericWG.id,
+                settings: v6Settings
+            )
+        )
+        let genericOB = try findOutbound(in: genericRoot, tag: "Generic-WG")
+        let genericSettings = try XCTUnwrap(genericOB["settings"] as? [String: Any])
+        XCTAssertEqual(genericSettings["address"] as? [String], ["10.0.0.2/32", "fd00::2/128"])
+        XCTAssertEqual(genericSettings["mtu"] as? Int, 1420)
+    }
+
+    func testWARPDetourCompatibilityAndReservedValidation() throws {
+        func makeWG(
+            name: String = "Edge",
+            server: String = "wg.example.com",
+            publicKey: String = "pub",
+            localAddresses: [String]? = ["10.0.0.2/32"],
+            reserved: [Int]? = [1, 2, 3]
+        ) -> VPNNode {
+            VPNNode(
+                name: name,
+                protocol: .wireguard,
+                server: server,
+                port: 2408,
+                privateKey: "priv",
+                publicKey: publicKey,
+                localAddresses: localAddresses,
+                reserved: reserved
+            )
+        }
+
+        // isCloudflareWARPNode
+        XCTAssertTrue(makeWG(publicKey: VPNNode.cloudflareWARPDefaultPublicKey).isCloudflareWARPNode)
+        XCTAssertTrue(makeWG(server: "engage.cloudflareclient.com").isCloudflareWARPNode)
+        XCTAssertTrue(makeWG(server: "162.159.192.1").isCloudflareWARPNode)
+        XCTAssertTrue(makeWG(localAddresses: ["172.16.0.2/32"]).isCloudflareWARPNode)
+        XCTAssertTrue(makeWG(name: "WARP+").isCloudflareWARPNode)
+        let genericWG = makeWG(name: "Office-WG", server: "wg.example.com", publicKey: "pub", localAddresses: ["10.0.0.2/32"], reserved: nil)
+        XCTAssertFalse(genericWG.isCloudflareWARPNode)
+
+        // hasMissingWARPReservedBytes
+        let badReservedCases: [[Int]?] = [nil, [], [1, 2], [1, 2, 3, 4], [1, 2, 300]]
+        for badReserved in badReservedCases {
+            XCTAssertTrue(
+                makeWG(server: "162.159.192.1", reserved: badReserved).hasMissingWARPReservedBytes,
+                "Expected missing reserved warning for \(String(describing: badReserved))"
+            )
+        }
+        let validWARP = makeWG(name: "WARP+", server: "162.159.192.1", publicKey: VPNNode.cloudflareWARPDefaultPublicKey, reserved: [1, 2, 3])
+        XCTAssertFalse(validWARP.hasMissingWARPReservedBytes)
+        XCTAssertFalse(genericWG.hasMissingWARPReservedBytes)
+
+        // isLikelyCloudflareWorkerOrCDN
+        let workerEntry = makeSampleVLESSNode(name: "Worker", server: "edge.example.workers.dev")
+        let pagesEntry = makeSampleVLESSNode(name: "Pages", server: "app.pages.dev")
+        let tunnelEntry = makeSampleVLESSNode(name: "Tunnel", server: "tun.cfargotunnel.com")
+        let tryCFEntry = makeSampleVLESSNode(name: "TryCF", server: "demo.trycloudflare.com")
+        let cfIP104Entry = makeSampleVLESSNode(name: "CF104", server: "104.18.10.20")
+        let cfIP172Entry = makeSampleVLESSNode(name: "CF172", server: "172.67.15.2")
+        let directVLESSEntry = makeSampleVLESSNode(name: "VPS", server: "203.0.113.10")
+        let directTrojanEntry = VPNNode(
+            name: "Trojan-VPS",
+            protocol: .trojan,
+            server: "203.0.113.11",
+            port: 443,
+            password: "pw",
+            tls: VPNTLSConfig(enabled: true, serverName: "vps.example.com")
+        )
+        let httpEntry = VPNNode(name: "HTTP-Proxy", protocol: .http, server: "203.0.113.20", port: 8080)
+
+        XCTAssertTrue(workerEntry.isLikelyCloudflareWorkerOrCDN)
+        XCTAssertTrue(pagesEntry.isLikelyCloudflareWorkerOrCDN)
+        XCTAssertTrue(tunnelEntry.isLikelyCloudflareWorkerOrCDN)
+        XCTAssertTrue(tryCFEntry.isLikelyCloudflareWorkerOrCDN)
+        XCTAssertTrue(cfIP104Entry.isLikelyCloudflareWorkerOrCDN)
+        XCTAssertTrue(cfIP172Entry.isLikelyCloudflareWorkerOrCDN)
+        XCTAssertFalse(validWARP.isLikelyCloudflareWorkerOrCDN)
+        XCTAssertFalse(directVLESSEntry.isLikelyCloudflareWorkerOrCDN)
+
+        // warpDetourCompatibilityWarning(entryNode:)
+        XCTAssertNotNil(validWARP.warpDetourCompatibilityWarning(entryNode: workerEntry))
+        XCTAssertNotNil(validWARP.warpDetourCompatibilityWarning(entryNode: pagesEntry))
+        XCTAssertNotNil(validWARP.warpDetourCompatibilityWarning(entryNode: cfIP104Entry))
+        XCTAssertNotNil(validWARP.warpDetourCompatibilityWarning(entryNode: cfIP172Entry))
+        XCTAssertNotNil(validWARP.warpDetourCompatibilityWarning(entryNode: httpEntry))
+        XCTAssertNotNil(validWARP.warpDetourCompatibilityWarning(entryNode: genericWG))
+        XCTAssertNil(validWARP.warpDetourCompatibilityWarning(entryNode: directVLESSEntry))
+        XCTAssertNil(validWARP.warpDetourCompatibilityWarning(entryNode: directTrojanEntry))
+        XCTAssertNil(validWARP.warpDetourCompatibilityWarning(entryNode: nil))
+        XCTAssertNil(directVLESSEntry.warpDetourCompatibilityWarning(entryNode: workerEntry))
     }
 }

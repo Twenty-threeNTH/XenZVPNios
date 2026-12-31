@@ -205,6 +205,20 @@ struct NodeEditorSheet: View {
         return !downloadSettings.isEmpty
     }
 
+    private var isEditingWARPNode: Bool {
+        guard selectedProtocol == .wireguard else { return false }
+        let trimmedServer = server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmedServer.contains("cloudflareclient.com")
+            || trimmedServer.hasPrefix("162.159.")
+            || name.localizedCaseInsensitiveContains("warp")
+            || wgPublicKey.trimmingCharacters(in: .whitespacesAndNewlines) == VPNNode.cloudflareWARPDefaultPublicKey
+    }
+
+    private var hasValidWGReservedInput: Bool {
+        guard let parsed = parseWireGuardReserved(wgReserved) else { return false }
+        return parsed.count == 3 && parsed.allSatisfy { (0...255).contains($0) }
+    }
+
     private func transportLabel(_ type: VPNTransportType) -> String {
         switch type {
         case .tcp: return "TCP (RAW)"
@@ -278,6 +292,19 @@ struct NodeEditorSheet: View {
                         TextField("Reserved (optional, e.g. 1,2,3 or Base64)", text: $wgReserved)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                        if isEditingWARPNode && !hasValidWGReservedInput {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(XenZTheme.amber)
+                                    .padding(.top, 1)
+                                Text("Cloudflare WARP requires a 3-byte reserved array decoded from client_id; otherwise handshakes silently time out.")
+                                    .font(.caption2)
+                                    .foregroundStyle(XenZTheme.textPrimary.opacity(0.92))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.vertical, 2)
+                        }
                     }
                     .listRowBackground(XenZTheme.card)
                 } else {
@@ -924,6 +951,34 @@ struct NodeEditorSheet: View {
                     ForEach(candidateDetourNodes) { candidate in
                         Text("\(candidate.displayName) (\(candidate.protocol.shortTag))")
                             .tag(Optional(candidate.id))
+                    }
+                }
+
+                if selectedProtocol == .wireguard,
+                   let entry = selectedDetourNode
+                {
+                    let trimmedServer = server.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let probe = VPNNode(
+                        name: name,
+                        protocol: .wireguard,
+                        server: trimmedServer.isEmpty ? "162.159.192.1" : trimmedServer,
+                        port: Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 2408
+                    )
+                    if let warning = probe.warpDetourCompatibilityWarning(entryNode: entry) {
+                        let tint: Color = (entry.protocol == .http || entry.isLikelyCloudflareWorkerOrCDN)
+                            ? XenZTheme.rose
+                            : XenZTheme.amber
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(tint)
+                            Text(warning)
+                                .font(.caption)
+                                .foregroundStyle(XenZTheme.textPrimary.opacity(0.9))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(10)
+                        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(tint.opacity(0.45), lineWidth: 1))
                     }
                 }
 

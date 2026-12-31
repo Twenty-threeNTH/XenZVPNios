@@ -743,6 +743,24 @@ final class VPNConnectionManager: ObservableObject {
             }
 
             do {
+                if activeSubscription?.useRawConfig != true && !settings.autoSelectFastest {
+                    let selectedNode = activeNodeID.flatMap { id in nodes.first(where: { $0.id == id }) } ?? nodes.first
+                    if let selectedNode {
+                        if selectedNode.hasMissingWARPReservedBytes {
+                            self.lastError = "This Cloudflare WARP server is missing its 3-byte reserved header (client_id). Open Subscriptions → Cloudflare WARP to re-register and replace it."
+                            return
+                        }
+                        if selectedNode.protocol == .wireguard,
+                           let detourID = selectedNode.detourNodeID,
+                           let entry = nodes.first(where: { $0.id == detourID }),
+                           entry.protocol == .http
+                        {
+                            self.lastError = selectedNode.warpDetourCompatibilityWarning(entryNode: entry)
+                            return
+                        }
+                    }
+                }
+
                 self.stageText = "Resolving server…"
                 let preResolvedHosts = await self.preResolveNodes(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
                 guard !Task.isCancelled, self.connectGeneration == gen else { return }
@@ -1020,13 +1038,7 @@ final class VPNConnectionManager: ObservableObject {
         let activeNode = activeNodeID.flatMap { id in nodes.first(where: { $0.id == id }) } ?? nodes.first
         let nodesByID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         if settings.warpSelectiveMode,
-           let warp = nodes.first(where: {
-               $0.protocol == .wireguard && (
-                   $0.server.lowercased().contains("cloudflare") ||
-                   $0.server.hasPrefix("162.159.") ||
-                   $0.name.localizedCaseInsensitiveContains("warp")
-               )
-           })
+           let warp = nodes.first(where: { $0.isCloudflareWARPNode })
         {
             isWARPExitActive = true
             let entryName = activeNode?.name ?? "Proxy"
