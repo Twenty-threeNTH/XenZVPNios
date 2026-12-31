@@ -1,0 +1,149 @@
+import SwiftUI
+import XenZCore
+
+struct SettingsAntiDPIView: View {
+    @EnvironmentObject private var subscriptionService: SubscriptionService
+    @EnvironmentObject private var vpnManager: VPNConnectionManager
+    @ObservedObject var applyCoordinator: SettingsApplyCoordinator
+
+    private enum AntiDPIField: Hashable {
+        case fragmentPackets
+        case fragmentLength
+        case fragmentDelay
+        case udpNoiseRand
+        case udpNoiseDelay
+    }
+
+    @FocusState private var focusedField: AntiDPIField?
+
+    var body: some View {
+        Form {
+            if vpnManager.isConnected {
+                SettingsApplyChangesBanner(applyCoordinator: applyCoordinator)
+            }
+
+            antiDPISection
+            transportSecuritySection
+        }
+        .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
+        .background(XenZTheme.background)
+        .navigationTitle("Anti-DPI & TLS")
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear {
+            focusedField = nil
+            subscriptionService.save()
+        }
+    }
+
+    private var antiDPISection: some View {
+        let antiDPI = subscriptionService.settings.antiDPI
+        return Section {
+            Picker("Preset", selection: Binding(
+                get: { antiDPI.preset },
+                set: { preset in
+                    HapticsManager.selection()
+                    subscriptionService.updateSettings { s in
+                        if preset == .custom {
+                            var copy = s.antiDPI
+                            copy.preset = .custom
+                            if !copy.fragmentEnabled && !copy.udpNoiseEnabled {
+                                copy.fragmentEnabled = true
+                            }
+                            s.antiDPI = copy
+                        } else {
+                            s.antiDPI = AntiDPIConfig.preset(preset)
+                        }
+                    }
+                }
+            )) {
+                ForEach(AntiDPIPreset.allCases) { preset in
+                    Text(preset.displayName).tag(preset)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text(antiDPI.preset.summary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if antiDPI.preset != .off {
+                Toggle("TLS ClientHello Fragment", isOn: Binding(
+                    get: { antiDPI.fragmentEnabled },
+                    set: { enabled in
+                        subscriptionService.updateSettings { s in
+                            s.antiDPI.fragmentEnabled = enabled
+                            s.antiDPI.preset = .custom
+                        }
+                    }
+                ))
+
+                if antiDPI.preset == .custom && antiDPI.fragmentEnabled {
+                    antiDPITextRow("Fragment Packets", placeholder: "tlshello", keyPath: \.fragmentPackets, field: .fragmentPackets)
+                    antiDPITextRow("Fragment Length", placeholder: "50-100", keyPath: \.fragmentLength, field: .fragmentLength)
+                    antiDPITextRow("Fragment Delay (ms)", placeholder: "10-20", keyPath: \.fragmentDelay, field: .fragmentDelay)
+                }
+
+                Toggle("UDP Noise", isOn: Binding(
+                    get: { antiDPI.udpNoiseEnabled },
+                    set: { enabled in
+                        subscriptionService.updateSettings { s in
+                            s.antiDPI.udpNoiseEnabled = enabled
+                            s.antiDPI.preset = .custom
+                        }
+                    }
+                ))
+
+                if antiDPI.preset == .custom && antiDPI.udpNoiseEnabled {
+                    antiDPITextRow("UDP Noise Size", placeholder: "10-20", keyPath: \.udpNoiseRand, field: .udpNoiseRand)
+                    antiDPITextRow("UDP Noise Delay (ms)", placeholder: "10-16", keyPath: \.udpNoiseDelay, field: .udpNoiseDelay)
+                }
+            }
+        } header: {
+            Text("Anti-DPI Protection")
+        } footer: {
+            Text("Uses Xray-core v26 native streamSettings.finalmask for zero-warning TLS ClientHello fragmentation and WireGuard/Hysteria2/mKCP UDP noise.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var transportSecuritySection: some View {
+        Section {
+            Toggle(
+                "Enforce TLS 1.2+",
+                isOn: SettingsSharedHelpers.binding(for: subscriptionService, \.enforceTLS12Minimum)
+            )
+        } header: {
+            Text("Transport Security")
+        } footer: {
+            Text("Rejects legacy TLS 1.0/1.1 handshakes when supported by the outbound transport.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private func antiDPITextRow(
+        _ title: LocalizedStringKey,
+        placeholder: String,
+        keyPath: WritableKeyPath<AntiDPIConfig, String>,
+        field: AntiDPIField
+    ) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            TextField(placeholder, text: Binding(
+                get: { subscriptionService.settings.antiDPI[keyPath: keyPath] },
+                set: { newValue in
+                    subscriptionService.updateSettingsDebounced { s in
+                        s.antiDPI[keyPath: keyPath] = newValue
+                        s.antiDPI.preset = .custom
+                    }
+                }
+            ))
+            .multilineTextAlignment(.trailing)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .focused($focusedField, equals: field)
+            .font(.subheadline.monospaced())
+        }
+    }
+}

@@ -438,6 +438,9 @@ extension XrayConfigGenerator {
                !sanitizedExtra.isEmpty
             {
                 xhttp["extra"] = sanitizedExtra
+                if let ds = sanitizedExtra["downloadSettings"] as? [String: Any], !ds.isEmpty {
+                    xhttp["mode"] = "auto"
+                }
             }
             stream["xhttpSettings"] = xhttp
             if node.xhttpDisableChromeParrot == true {
@@ -546,8 +549,16 @@ extension XrayConfigGenerator {
             let realitySupportedTransport = transportType == .tcp || transportType == .xhttp || transportType == .grpc
             if let pbk = nonEmpty(tls.realityPublicKey), realitySupportedTransport {
                 stream["security"] = "reality"
+                let resolvedServerName: String
+                if let sni = nonEmpty(cleanHost(tls.serverName ?? "")), !isIPAddress(sni) {
+                    resolvedServerName = sni
+                } else if let host = nonEmpty(cleanHost(node.server)), !isIPAddress(host) {
+                    resolvedServerName = host
+                } else {
+                    resolvedServerName = ""
+                }
                 var reality: [String: Any] = [
-                    "serverName": nonEmpty(tls.serverName) ?? cleanHost(node.server),
+                    "serverName": resolvedServerName,
                     "fingerprint": normalizeUTLSFingerprint(tls.fingerprint ?? "chrome"),
                     "publicKey": pbk,
                     "shortId": (tls.realityShortId ?? "").trimmingCharacters(in: .whitespacesAndNewlines),

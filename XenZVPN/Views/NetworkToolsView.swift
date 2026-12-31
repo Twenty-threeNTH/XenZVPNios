@@ -33,6 +33,7 @@ struct NetworkToolsView: View {
                     unlockCheckerCard
                     mtuProbeCard
                     networkQualityCard
+                    bufferbloatCard
                     stunTestCard
                     leakTestCard
                     reachabilityCard
@@ -432,6 +433,131 @@ struct NetworkToolsView: View {
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
     }
 
+    private var bufferbloatCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Bufferbloat Grade", systemImage: "waveform.path.ecg")
+                    .font(.headline)
+                    .foregroundStyle(XenZTheme.textPrimary)
+                Spacer()
+                Text("A+ – F")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(accent)
+            }
+
+            Text(diagnostics.bufferbloatPhaseLabel)
+                .font(.caption)
+                .foregroundStyle(XenZTheme.textSecondary)
+
+            if let result = diagnostics.bufferbloatResult {
+                let gradeColor = bufferbloatGradeColor(result.grade)
+
+                HStack(spacing: 12) {
+                    Text(result.grade.rawValue)
+                        .font(.system(.title2, design: .monospaced).weight(.bold))
+                        .foregroundStyle(gradeColor)
+                        .frame(minWidth: 54, minHeight: 54)
+                        .background(gradeColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 14))
+                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(gradeColor.opacity(0.55), lineWidth: 1.5))
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(result.grade.summary)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                        Text("Tested \(result.testedAt.formatted(date: .omitted, time: .shortened))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(XenZTheme.textSecondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                VStack(spacing: 10) {
+                    HStack(spacing: 12) {
+                        metricBox(
+                            "Unloaded RTT",
+                            "\(result.unloadedLatencyMs) ms",
+                            sub: "Baseline",
+                            color: XenZTheme.textPrimary
+                        )
+                        metricBox(
+                            "Loaded RTT",
+                            "\(result.loadedLatencyMs) ms",
+                            sub: "\(result.sampleCount) samples",
+                            color: gradeColor
+                        )
+                    }
+                    HStack(spacing: 12) {
+                        metricBox(
+                            "Bufferbloat",
+                            "+\(result.addedLatencyMs) ms",
+                            sub: "Under load",
+                            color: gradeColor
+                        )
+                        metricBox(
+                            "Burst Speed",
+                            String(format: "%.1f Mbps", result.loadedDownloadMbps),
+                            sub: result.mirrorHost,
+                            color: accent
+                        )
+                    }
+                }
+                .monospacedDigit()
+
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(gradeColor)
+                        .padding(.top, 1)
+                    Text(result.grade.advice)
+                        .font(.caption)
+                        .foregroundStyle(XenZTheme.textPrimary.opacity(0.92))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(gradeColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(gradeColor.opacity(0.35), lineWidth: 1))
+            }
+
+            if diagnostics.isRunningBufferbloat {
+                ProgressView(value: diagnostics.bufferbloatProgress)
+                    .tint(accent)
+            }
+
+            if let err = diagnostics.bufferbloatError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(XenZTheme.rose)
+            }
+
+            Button {
+                if diagnostics.isRunningBufferbloat {
+                    diagnostics.cancelBufferbloatTest()
+                } else {
+                    diagnostics.startBufferbloatTest()
+                }
+            } label: {
+                HStack {
+                    if diagnostics.isRunningBufferbloat {
+                        ProgressView().tint(XenZTheme.onAccent)
+                        Text("Stop Bufferbloat Test")
+                    } else {
+                        Image(systemName: "waveform.path.ecg")
+                        Text("Run Bufferbloat Test")
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(XenZTheme.onAccent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(diagnostics.isRunningBufferbloat ? XenZTheme.rose : accent, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .padding(14)
+        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+    }
+
     private var stunTestCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -743,6 +869,15 @@ struct NetworkToolsView: View {
                 .font(.caption.monospaced())
                 .foregroundStyle(XenZTheme.textPrimary)
                 .multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func bufferbloatGradeColor(_ grade: BufferbloatGrade) -> Color {
+        switch grade {
+        case .aPlus, .a: return XenZTheme.emerald
+        case .b: return accent
+        case .c: return XenZTheme.amber
+        case .d, .f: return XenZTheme.rose
         }
     }
 

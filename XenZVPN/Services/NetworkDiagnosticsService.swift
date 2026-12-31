@@ -155,30 +155,6 @@ private final class BoundedExitIPDelegate: NSObject, URLSessionDataDelegate, URL
     }
 }
 
-struct ExitIPResult: Equatable, Sendable {
-    let ip: String
-    let country: String?
-    let countryCode: String?
-    let city: String?
-    let isp: String?
-    let latitude: Double?
-    let longitude: Double?
-    let isWARPExit: Bool
-    let checkedAt: Date
-}
-
-enum ExitIPState: Equatable, Sendable {
-    case idle
-    case verifying
-    case verified(ExitIPResult)
-    case failed(String)
-
-    var isFailed: Bool {
-        if case .failed = self { return true }
-        return false
-    }
-}
-
 enum LeakVerdict: String, Sendable {
     case safe
     case warning
@@ -217,22 +193,6 @@ struct ReachabilityCheckItem: Identifiable, Sendable {
     let isReachable: Bool
 }
 
-enum UnlockStatus: String, Codable, Hashable, Sendable {
-    case unlocked = "Unlocked"
-    case regionLocked = "Region-Locked"
-    case blocked = "Blocked"
-    case unknown = "Unavailable"
-}
-
-struct UnlockCheckItem: Identifiable, Hashable, Sendable {
-    let id: String
-    let name: String
-    let category: String
-    let status: UnlockStatus
-    let region: String?
-    let detail: String
-    let latencyMs: Int?
-}
 
 struct WARPEndpointScanResult: Identifiable, Hashable, Sendable {
     let id: String
@@ -286,19 +246,19 @@ final class NetworkDiagnosticsService: ObservableObject {
     private static let stunPhaseDone: Int32 = 3
 
     // MARK: - Exit IP Verification State
-    @Published private(set) var exitIPState: ExitIPState = .idle
-    nonisolated(unsafe) private var activeExitIPTask: Task<Void, Never>?
-    private var exitIPGeneration: UInt64 = 0
-    private var exitIPCooldownUntil: Date = .distantPast
-    private var lastVerifiedNodeID: UUID?
+    @Published internal(set) var exitIPState: ExitIPState = .idle
+    nonisolated(unsafe) var activeExitIPTask: Task<Void, Never>?
+    var exitIPGeneration: UInt64 = 0
+    var exitIPCooldownUntil: Date = .distantPast
+    var lastVerifiedNodeID: UUID?
 
     // MARK: - Leak Test, Reachability, Unlock Checker, MTU Probe & WARP Diagnostics State
     @Published private(set) var isRunningLeakTest = false
     @Published private(set) var leakResult: LeakTestResult?
     @Published private(set) var isCheckingReachability = false
     @Published private(set) var reachabilityResults: [ReachabilityCheckItem] = []
-    @Published private(set) var isCheckingUnlocks = false
-    @Published private(set) var unlockResults: [UnlockCheckItem] = []
+    @Published internal(set) var isCheckingUnlocks = false
+    @Published internal(set) var unlockResults: [UnlockCheckItem] = []
     @Published private(set) var isProbingMTU = false
     @Published private(set) var lastRecommendedMTU: Int?
     @Published private(set) var lastMTUProbeSummary: String?
@@ -311,7 +271,7 @@ final class NetworkDiagnosticsService: ObservableObject {
     private var warpScanToken: UInt64 = 0
     nonisolated(unsafe) private var leakTask: Task<Void, Never>?
     nonisolated(unsafe) private var reachabilityTask: Task<Void, Never>?
-    nonisolated(unsafe) private var unlockTask: Task<Void, Never>?
+    nonisolated(unsafe) var unlockTask: Task<Void, Never>?
     nonisolated(unsafe) private var mtuTask: Task<(Int, String), Never>?
 
     // MARK: - Pure Swift Apple-style Network Quality Test (RPM)
@@ -361,12 +321,22 @@ final class NetworkDiagnosticsService: ObservableObject {
     nonisolated(unsafe) private var quickSpeedTask: Task<Void, Never>?
     private var quickSpeedToken: UInt64 = 0
 
+    // MARK: - Loaded Bufferbloat Test
+    @Published internal(set) var isRunningBufferbloat = false
+    @Published internal(set) var bufferbloatProgress: Double = 0
+    @Published internal(set) var bufferbloatPhaseLabel = "Measures latency jump under a 5-second loaded download burst."
+    @Published internal(set) var bufferbloatResult: BufferbloatResult?
+    @Published internal(set) var bufferbloatError: String?
+    nonisolated(unsafe) var bufferbloatTask: Task<Void, Never>?
+    var bufferbloatGeneration: UInt64 = 0
+
     deinit {
         activeExitIPTask?.cancel()
         nqSessionRegistry?.cancelAll()
         nqTask?.cancel()
         stunTask?.cancel()
         quickSpeedTask?.cancel()
+        bufferbloatTask?.cancel()
         warpScanTask?.cancel()
         leakTask?.cancel()
         reachabilityTask?.cancel()
@@ -379,6 +349,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         cancelNetworkQualityTest()
         cancelSTUNTest()
         cancelQuickSpeedTest()
+        cancelBufferbloatTest()
         cancelWARPEndpointScan()
         leakTask?.cancel()
         leakTask = nil
@@ -563,99 +534,9 @@ final class NetworkDiagnosticsService: ObservableObject {
         }
     }
 
-    // MARK: - Sequential Auto-Verify Exit IP Engine ([0.1])
+    // MARK: - Shared Ephemeral Session & Parsing Helpers
 
-    /// Verifies the active tunnel's public Exit IP through a single-flight state machine.
-    /// Guarantees `exitIPState` can never remain stuck on `.verifying` across cancellations,
-    /// generation changes, or tunnel status bounces.
-    func verifyExitIP(
-        force: Bool = false,
-        waitForTunnelSettle: Bool = true,
-        nodeID: UUID? = nil,
-        isWARPExit: Bool = false,
-        isTunnelConnected: @MainActor @escaping () -> Bool
-    ) async {
-        guard isTunnelConnected() else {
-            cancelAndReset()
-            return
-        }
-
-        if let existing = activeExitIPTask {
-            if !force {
-                await existing.value
-                return
-            }
-            existing.cancel()
-            activeExitIPTask = nil
-        }
-
-        if !force,
-           lastVerifiedNodeID == nodeID,
-           Date() < exitIPCooldownUntil,
-           case .verified = exitIPState
-        {
-            return
-        }
-
-        exitIPGeneration &+= 1
-        let expectedGeneration = exitIPGeneration
-        exitIPState = .verifying
-
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                if self.exitIPGeneration == expectedGeneration {
-                    self.activeExitIPTask = nil
-                    if self.exitIPState == .verifying {
-                        self.exitIPState = .idle
-                    }
-                }
-            }
-
-            if waitForTunnelSettle {
-                try? await Task.sleep(nanoseconds: Self.exitIPSettleDelayNs)
-            }
-            guard !Task.isCancelled, self.exitIPGeneration == expectedGeneration, isTunnelConnected() else {
-                return
-            }
-
-            let result = await Self.probeExitIPSequential(isWARPExit: isWARPExit)
-
-            guard !Task.isCancelled, self.exitIPGeneration == expectedGeneration, isTunnelConnected() else {
-                return
-            }
-
-            if let result {
-                self.exitIPState = .verified(result)
-                self.lastVerifiedNodeID = nodeID
-                self.exitIPCooldownUntil = Date().addingTimeInterval(Self.exitIPCooldownSeconds)
-            } else {
-                self.exitIPState = .failed("Could not reach IP verification servers. Tap Retry.")
-            }
-        }
-        activeExitIPTask = task
-        await withTaskCancellationHandler {
-            await task.value
-        } onCancel: {
-            task.cancel()
-        }
-    }
-
-    func cancelAndReset() {
-        exitIPGeneration &+= 1
-        activeExitIPTask?.cancel()
-        activeExitIPTask = nil
-        exitIPCooldownUntil = .distantPast
-        lastVerifiedNodeID = nil
-        exitIPState = .idle
-    }
-
-    func resetExitIPCooldown() {
-        exitIPCooldownUntil = .distantPast
-        lastVerifiedNodeID = nil
-    }
-
-    nonisolated private static func makeExitIPRequest(
+    nonisolated static func makeExitIPRequest(
         url: URL,
         timeout: TimeInterval,
         accept: String = "application/json"
@@ -669,7 +550,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         return request
     }
 
-    nonisolated private static func makeExitIPSessionConfig(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSessionConfiguration {
+    nonisolated static func makeExitIPSessionConfig(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -683,68 +564,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         return config
     }
 
-    /// Strictly sequential multi-cloud Exit IP probe:
-    /// `ipwho.is` -> `api.ip.sb/geoip` -> `api4.ipify.org` (primary, clears location/ISP metadata),
-    /// followed by non-Cloudflare safety-net fallbacks `ipinfo.io/json` and `checkip.amazonaws.com`
-    /// (clears location/ISP metadata).
-    /// Uses fresh ephemeral delegate-backed URLSessions (`TLS 1.2+`, HTTP/3 off, `waitsForConnectivity = false`),
-    /// always invalidating sessions in `defer`, under a hard monotonic budget with immediate skip on
-    /// HTTP 403/429 and across distinct fallback hosts so dead nodes fail cleanly.
-    nonisolated static func probeExitIPSequential(
-        isWARPExit: Bool = false,
-        totalBudgetSeconds: TimeInterval = 18.5
-    ) async -> ExitIPResult? {
-        let deadline = ProcessInfo.processInfo.systemUptime + max(3.0, totalBudgetSeconds)
-        let providers: [(url: String, kind: ExitIPProviderKind, accept: String)] = [
-            ("https://ipwho.is/", .ipWhois, "application/json"),
-            ("https://api.ip.sb/geoip", .ipSB, "application/json"),
-            ("https://api4.ipify.org?format=json", .ipify, "application/json"),
-            ("https://ipinfo.io/json", .ipInfo, "application/json"),
-            ("https://checkip.amazonaws.com/", .plainTextIP, "text/plain, */*;q=0.8"),
-        ]
-
-        for provider in providers {
-            let remaining = deadline - ProcessInfo.processInfo.systemUptime
-            if Task.isCancelled || remaining < 1.0 { return nil }
-            guard let url = URL(string: provider.url) else { continue }
-
-            let reqTimeout = min(5.0, remaining)
-            let resTimeout = min(6.0, remaining)
-            let request = makeExitIPRequest(url: url, timeout: reqTimeout, accept: provider.accept)
-
-            do {
-                let (data, http) = try await fetchExitIPResponse(
-                    request: request,
-                    requestTimeout: reqTimeout,
-                    resourceTimeout: resTimeout,
-                    maxBytes: 64 * 1024
-                )
-                guard let http, (200...299).contains(http.statusCode) else {
-                    continue
-                }
-                if let parsed = parseExitIPResponse(kind: provider.kind, data: data, isWARPExit: isWARPExit) {
-                    return parsed
-                }
-            } catch is CancellationError {
-                return nil
-            } catch {
-                if Task.isCancelled {
-                    return nil
-                }
-            }
-        }
-        return nil
-    }
-
-    private enum ExitIPProviderKind: Sendable {
-        case ipWhois
-        case ipSB
-        case ipify
-        case ipInfo
-        case plainTextIP
-    }
-
-    nonisolated private static func isValidExitIP(_ candidate: String) -> Bool {
+    nonisolated static func isValidExitIP(_ candidate: String) -> Bool {
         let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         var ipv4 = in_addr()
@@ -754,34 +574,13 @@ final class NetworkDiagnosticsService: ObservableObject {
         return false
     }
 
-    nonisolated private static func numericDouble(_ value: Any?) -> Double? {
-        if value is Bool { return nil }
-        if let d = value as? Double { return d.isFinite ? d : nil }
-        if let n = value as? NSNumber {
-            let d = n.doubleValue
-            return d.isFinite ? d : nil
-        }
-        if let s = value as? String, let d = Double(s), d.isFinite { return d }
-        return nil
-    }
-
-    nonisolated private static func validLatitude(_ value: Double?) -> Double? {
-        guard let value, value.isFinite, (-90.0...90.0).contains(value) else { return nil }
-        return value
-    }
-
-    nonisolated private static func validLongitude(_ value: Double?) -> Double? {
-        guard let value, value.isFinite, (-180.0...180.0).contains(value) else { return nil }
-        return value
-    }
-
-    nonisolated private static func trimmedNonEmpty(_ value: Any?) -> String? {
+    nonisolated static func trimmedNonEmpty(_ value: Any?) -> String? {
         guard let str = value as? String else { return nil }
         let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    nonisolated private static func resolvedCountry(rawCountry: String?, countryCode: String?) -> String {
+    nonisolated static func resolvedCountry(rawCountry: String?, countryCode: String?) -> String {
         if let rawCountry, rawCountry.count > 2 {
             return rawCountry
         }
@@ -826,138 +625,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         return (ip, country, isp)
     }
 
-    nonisolated private static func parseExitIPResponse(
-        kind: ExitIPProviderKind,
-        data: Data,
-        isWARPExit: Bool
-    ) -> ExitIPResult? {
-        if kind == .plainTextIP {
-            guard let text = String(data: data, encoding: .utf8) else { return nil }
-            let firstLine = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
-            let ip = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard isValidExitIP(ip) else { return nil }
-            return ExitIPResult(
-                ip: ip,
-                country: nil,
-                countryCode: nil,
-                city: nil,
-                isp: nil,
-                latitude: nil,
-                longitude: nil,
-                isWARPExit: isWARPExit,
-                checkedAt: Date()
-            )
-        }
-
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return nil
-        }
-
-        guard let ip = trimmedNonEmpty(json["ip"]),
-              isValidExitIP(ip)
-        else {
-            return nil
-        }
-
-        switch kind {
-        case .ipInfo:
-            let rawCountry = trimmedNonEmpty(json["country"])
-            let countryCode: String? = rawCountry.flatMap { code in
-                code.count == 2 ? code.uppercased() : nil
-            }
-            let resolved = resolvedCountry(rawCountry: rawCountry, countryCode: countryCode)
-            let country: String? = resolved.isEmpty ? nil : resolved
-            let city = trimmedNonEmpty(json["city"])
-            let isp = trimmedNonEmpty(json["org"])
-            var latitude: Double?
-            var longitude: Double?
-            if let loc = trimmedNonEmpty(json["loc"]) {
-                let coords = loc.split(separator: ",", maxSplits: 1)
-                if coords.count == 2 {
-                    let latStr = coords[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                    let lonStr = coords[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                    latitude = validLatitude(Double(latStr))
-                    longitude = validLongitude(Double(lonStr))
-                }
-            }
-            return ExitIPResult(
-                ip: ip,
-                country: country,
-                countryCode: countryCode,
-                city: city,
-                isp: isp,
-                latitude: latitude,
-                longitude: longitude,
-                isWARPExit: isWARPExit,
-                checkedAt: Date()
-            )
-
-        case .ipWhois:
-            guard (json["success"] as? Bool) != false else { return nil }
-            let rawCode = trimmedNonEmpty(json["country_code"])
-            let countryCode = rawCode?.uppercased()
-            let rawCountry = trimmedNonEmpty(json["country"])
-            let resolved = resolvedCountry(rawCountry: rawCountry, countryCode: countryCode)
-            let country: String? = resolved.isEmpty ? nil : resolved
-            let conn = json["connection"] as? [String: Any]
-            let isp = trimmedNonEmpty(conn?["isp"])
-                ?? trimmedNonEmpty(conn?["org"])
-                ?? trimmedNonEmpty(json["isp"])
-            let city = trimmedNonEmpty(json["city"])
-            return ExitIPResult(
-                ip: ip,
-                country: country,
-                countryCode: countryCode,
-                city: city,
-                isp: isp,
-                latitude: validLatitude(numericDouble(json["latitude"])),
-                longitude: validLongitude(numericDouble(json["longitude"])),
-                isWARPExit: isWARPExit,
-                checkedAt: Date()
-            )
-
-        case .ipSB:
-            let rawCode = trimmedNonEmpty(json["country_code"])
-            let countryCode = rawCode?.uppercased()
-            let rawCountry = trimmedNonEmpty(json["country"])
-            let resolved = resolvedCountry(rawCountry: rawCountry, countryCode: countryCode)
-            let country: String? = resolved.isEmpty ? nil : resolved
-            let isp = trimmedNonEmpty(json["isp"])
-                ?? trimmedNonEmpty(json["organization"])
-                ?? trimmedNonEmpty(json["asn_organization"])
-            let city = trimmedNonEmpty(json["city"])
-            return ExitIPResult(
-                ip: ip,
-                country: country,
-                countryCode: countryCode,
-                city: city,
-                isp: isp,
-                latitude: validLatitude(numericDouble(json["latitude"])),
-                longitude: validLongitude(numericDouble(json["longitude"])),
-                isWARPExit: isWARPExit,
-                checkedAt: Date()
-            )
-
-        case .ipify:
-            // Explicitly clear location & ISP metadata so stale fields from a previous node never remain.
-            return ExitIPResult(
-                ip: ip,
-                country: nil,
-                countryCode: nil,
-                city: nil,
-                isp: nil,
-                latitude: nil,
-                longitude: nil,
-                isWARPExit: isWARPExit,
-                checkedAt: Date()
-            )
-
-        case .plainTextIP:
-            return nil
-        }
-    }
-
-    nonisolated private static func fetchExitIPResponse(
+    nonisolated static func fetchExitIPResponse(
         request: URLRequest,
         requestTimeout: TimeInterval,
         resourceTimeout: TimeInterval,
@@ -970,7 +638,7 @@ final class NetworkDiagnosticsService: ObservableObject {
         return try await delegate.fetch(session: session, request: request)
     }
 
-    nonisolated private static func fetchBoundedBytes(
+    nonisolated static func fetchBoundedBytes(
         session: URLSession,
         request: URLRequest,
         maxBytes: Int
@@ -991,6 +659,19 @@ final class NetworkDiagnosticsService: ObservableObject {
             }
         }
         return (data, response)
+    }
+
+    nonisolated static func makeUnlockSession(timeout: TimeInterval = 7) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout + 2
+        return URLSession(configuration: config)
     }
 
     // MARK: - DNS / IP / ASN / WebRTC-style Leak Check
@@ -2763,504 +2444,6 @@ final class NetworkDiagnosticsService: ObservableObject {
         isRunningQuickSpeed = false
     }
 
-    // MARK: - Media & AI Unlock Checker (Section 6.6)
-
-    func runUnlockChecks() async {
-        guard !isCheckingUnlocks else { return }
-        isCheckingUnlocks = true
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                self.isCheckingUnlocks = false
-                self.unlockTask = nil
-            }
-
-            let order = ["chatgpt", "gemini", "netflix", "youtube", "tiktok", "disneyplus"]
-            let results = await withTaskGroup(of: UnlockCheckItem.self) { group in
-                group.addTask { await Self.probeChatGPTUnlock() }
-                group.addTask { await Self.probeGeminiUnlock() }
-                group.addTask { await Self.probeNetflixUnlock() }
-                group.addTask { await Self.probeYouTubeUnlock() }
-                group.addTask { await Self.probeTikTokUnlock() }
-                group.addTask { await Self.probeDisneyPlusUnlock() }
-
-                var items: [UnlockCheckItem] = []
-                for await item in group {
-                    items.append(item)
-                }
-                return items.sorted { lhs, rhs in
-                    (order.firstIndex(of: lhs.id) ?? 99) < (order.firstIndex(of: rhs.id) ?? 99)
-                }
-            }
-            guard !Task.isCancelled else { return }
-            self.unlockResults = results
-        }
-        unlockTask = task
-        await withTaskCancellationHandler {
-            await task.value
-        } onCancel: {
-            task.cancel()
-        }
-    }
-
-    nonisolated private static func makeUnlockSession(timeout: TimeInterval = 7) -> URLSession {
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.tlsMinimumSupportedProtocolVersion = .TLSv12
-        config.waitsForConnectivity = false
-        config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = timeout + 2
-        return URLSession(configuration: config)
-    }
-
-    nonisolated private static func fetchUnlockProbe(
-        urlString: String,
-        timeout: TimeInterval = 7
-    ) async -> (statusCode: Int, finalURL: URL?, body: String, headers: [String: String], latencyMs: Int)? {
-        guard let url = URL(string: urlString) else { return nil }
-        let session = makeUnlockSession(timeout: timeout)
-        defer { session.invalidateAndCancel() }
-
-        var request = URLRequest(url: url, timeoutInterval: timeout)
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        request.assumesHTTP3Capable = false
-        request.setValue(
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
-            forHTTPHeaderField: "User-Agent"
-        )
-        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-
-        let start = CFAbsoluteTimeGetCurrent()
-        guard let (data, response) = try? await fetchBoundedBytes(session: session, request: request, maxBytes: 48_000),
-              let http = response as? HTTPURLResponse
-        else {
-            return nil
-        }
-        let ms = max(1, Int((CFAbsoluteTimeGetCurrent() - start) * 1000))
-        let body = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-        var normalizedHeaders: [String: String] = [:]
-        for (key, value) in http.allHeaderFields {
-            normalizedHeaders[String(describing: key).lowercased()] = String(describing: value)
-        }
-        return (http.statusCode, http.url, body, normalizedHeaders, ms)
-    }
-
-    nonisolated private static func parseTraceField(_ key: String, in body: String) -> String? {
-        for line in body.split(whereSeparator: \.isNewline) {
-            let parts = line.split(separator: "=", maxSplits: 1)
-            guard parts.count == 2 else { continue }
-            if parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key {
-                let value = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
-                return value.isEmpty ? nil : value
-            }
-        }
-        return nil
-    }
-
-    nonisolated private static func probeChatGPTUnlock() async -> UnlockCheckItem {
-        let blockedRegions: Set<String> = ["CN", "HK", "MO", "RU", "BY", "IR", "KP", "SY", "CU", "VE", "AF"]
-        var detectedRegion: String?
-
-        if let trace = await fetchUnlockProbe(urlString: "https://chatgpt.com/cdn-cgi/trace", timeout: 6) {
-            detectedRegion = parseTraceField("loc", in: trace.body)?.uppercased()
-        }
-
-        var fetchedResp = await fetchUnlockProbe(urlString: "https://api.openai.com/v1/models", timeout: 7)
-        if fetchedResp == nil {
-            fetchedResp = await fetchUnlockProbe(urlString: "https://chatgpt.com/", timeout: 7)
-        }
-        guard let resp = fetchedResp else {
-            return UnlockCheckItem(
-                id: "chatgpt",
-                name: "ChatGPT",
-                category: "AI",
-                status: .unknown,
-                region: detectedRegion,
-                detail: "Connection timed out",
-                latencyMs: nil
-            )
-        }
-
-        let lower = resp.body.lowercased()
-        if lower.contains("unsupported_country") || lower.contains("not available in your country") {
-            return UnlockCheckItem(
-                id: "chatgpt",
-                name: "ChatGPT",
-                category: "AI",
-                status: .regionLocked,
-                region: detectedRegion,
-                detail: "Region unsupported by OpenAI",
-                latencyMs: resp.latencyMs
-            )
-        }
-        if let region = detectedRegion, blockedRegions.contains(region) {
-            return UnlockCheckItem(
-                id: "chatgpt",
-                name: "ChatGPT",
-                category: "AI",
-                status: .regionLocked,
-                region: region,
-                detail: "Exit region (\(region)) restricted",
-                latencyMs: resp.latencyMs
-            )
-        }
-        if resp.statusCode == 403 {
-            return UnlockCheckItem(
-                id: "chatgpt",
-                name: "ChatGPT",
-                category: "AI",
-                status: .blocked,
-                region: detectedRegion,
-                detail: "HTTP 403 (IP/WAF blocked)",
-                latencyMs: resp.latencyMs
-            )
-        }
-        // api.openai.com/v1/models returns 401 when reachable without an API key; chatgpt.com returns 200.
-        if (200...399).contains(resp.statusCode) || resp.statusCode == 401 {
-            let regionLabel = detectedRegion.map { "Region \($0)" } ?? "API & Web reachable"
-            return UnlockCheckItem(
-                id: "chatgpt",
-                name: "ChatGPT",
-                category: "AI",
-                status: .unlocked,
-                region: detectedRegion,
-                detail: regionLabel,
-                latencyMs: resp.latencyMs
-            )
-        }
-        return UnlockCheckItem(
-            id: "chatgpt",
-            name: "ChatGPT",
-            category: "AI",
-            status: .blocked,
-            region: detectedRegion,
-            detail: "HTTP \(resp.statusCode)",
-            latencyMs: resp.latencyMs
-        )
-    }
-
-    nonisolated private static func probeGeminiUnlock() async -> UnlockCheckItem {
-        guard let resp = await fetchUnlockProbe(urlString: "https://gemini.google.com/app", timeout: 7) else {
-            return UnlockCheckItem(
-                id: "gemini",
-                name: "Gemini",
-                category: "AI",
-                status: .unknown,
-                region: nil,
-                detail: "Connection timed out",
-                latencyMs: nil
-            )
-        }
-
-        let lower = resp.body.lowercased()
-        let finalPath = resp.finalURL?.path.lowercased() ?? ""
-        if finalPath.contains("faq") || lower.contains("not available in your country") || lower.contains("isn’t supported in your country") || lower.contains("isn't supported in your country") {
-            return UnlockCheckItem(
-                id: "gemini",
-                name: "Gemini",
-                category: "AI",
-                status: .regionLocked,
-                region: nil,
-                detail: "Region not supported",
-                latencyMs: resp.latencyMs
-            )
-        }
-        if resp.statusCode == 403 || resp.statusCode == 451 {
-            return UnlockCheckItem(
-                id: "gemini",
-                name: "Gemini",
-                category: "AI",
-                status: .blocked,
-                region: nil,
-                detail: "HTTP \(resp.statusCode)",
-                latencyMs: resp.latencyMs
-            )
-        }
-        if (200...399).contains(resp.statusCode) {
-            return UnlockCheckItem(
-                id: "gemini",
-                name: "Gemini",
-                category: "AI",
-                status: .unlocked,
-                region: nil,
-                detail: "Available (HTTP \(resp.statusCode))",
-                latencyMs: resp.latencyMs
-            )
-        }
-        return UnlockCheckItem(
-            id: "gemini",
-            name: "Gemini",
-            category: "AI",
-            status: .unknown,
-            region: nil,
-            detail: "HTTP \(resp.statusCode)",
-            latencyMs: resp.latencyMs
-        )
-    }
-
-    nonisolated private static func probeNetflixUnlock() async -> UnlockCheckItem {
-        guard let resp = await fetchUnlockProbe(urlString: "https://www.netflix.com/title/81280792", timeout: 7) else {
-            return UnlockCheckItem(
-                id: "netflix",
-                name: "Netflix",
-                category: "Streaming",
-                status: .unknown,
-                region: nil,
-                detail: "Connection timed out",
-                latencyMs: nil
-            )
-        }
-
-        let region = extractNetflixRegion(from: resp.headers, finalURL: resp.finalURL)
-        if resp.statusCode == 200 {
-            let detail = region.map { "Full Catalog (\($0))" } ?? "Full Catalog"
-            return UnlockCheckItem(
-                id: "netflix",
-                name: "Netflix",
-                category: "Streaming",
-                status: .unlocked,
-                region: region,
-                detail: detail,
-                latencyMs: resp.latencyMs
-            )
-        }
-        if resp.statusCode == 404 {
-            return UnlockCheckItem(
-                id: "netflix",
-                name: "Netflix",
-                category: "Streaming",
-                status: .regionLocked,
-                region: region,
-                detail: "Originals Only (Proxy/VPN catalog)",
-                latencyMs: resp.latencyMs
-            )
-        }
-        if resp.statusCode == 403 {
-            return UnlockCheckItem(
-                id: "netflix",
-                name: "Netflix",
-                category: "Streaming",
-                status: .blocked,
-                region: region,
-                detail: "Blocked (HTTP 403)",
-                latencyMs: resp.latencyMs
-            )
-        }
-        return UnlockCheckItem(
-            id: "netflix",
-            name: "Netflix",
-            category: "Streaming",
-            status: .unknown,
-            region: region,
-            detail: "HTTP \(resp.statusCode)",
-            latencyMs: resp.latencyMs
-        )
-    }
-
-    nonisolated private static func extractNetflixRegion(from headers: [String: String], finalURL: URL?) -> String? {
-        if let str = headers["x-originating-url"],
-           let parsed = URL(string: str)
-        {
-            let comps = parsed.pathComponents.filter { $0 != "/" }
-            if let first = comps.first, first.contains("-") {
-                let parts = first.split(separator: "-")
-                if let region = parts.first, region.count == 2 {
-                    return region.uppercased()
-                }
-            }
-        }
-        if let path = finalURL?.pathComponents.filter({ $0 != "/" }).first, path.contains("-") {
-            let parts = path.split(separator: "-")
-            if let region = parts.first, region.count == 2 {
-                return region.uppercased()
-            }
-        }
-        return nil
-    }
-
-    nonisolated private static func probeYouTubeUnlock() async -> UnlockCheckItem {
-        guard let resp = await fetchUnlockProbe(urlString: "https://www.youtube.com/premium", timeout: 7) else {
-            return UnlockCheckItem(
-                id: "youtube",
-                name: "YouTube",
-                category: "Streaming",
-                status: .unknown,
-                region: nil,
-                detail: "Connection timed out",
-                latencyMs: nil
-            )
-        }
-
-        let region = firstRegexCapture(pattern: #""INNERTUBE_CONTEXT_GL"\s*:\s*"([A-Z]{2})""#, in: resp.body)
-            ?? firstRegexCapture(pattern: #""gl"\s*:\s*"([A-Z]{2})""#, in: resp.body)
-        let lower = resp.body.lowercased()
-        if resp.statusCode == 403 || resp.statusCode == 451 {
-            return UnlockCheckItem(
-                id: "youtube",
-                name: "YouTube",
-                category: "Streaming",
-                status: .blocked,
-                region: region,
-                detail: "HTTP \(resp.statusCode)",
-                latencyMs: resp.latencyMs
-            )
-        }
-        if lower.contains("youtube premium is not available in your country") {
-            return UnlockCheckItem(
-                id: "youtube",
-                name: "YouTube",
-                category: "Streaming",
-                status: .regionLocked,
-                region: region,
-                detail: region.map { "Video OK • Premium unavailable (\($0))" } ?? "Premium unavailable in region",
-                latencyMs: resp.latencyMs
-            )
-        }
-        if (200...399).contains(resp.statusCode) {
-            return UnlockCheckItem(
-                id: "youtube",
-                name: "YouTube",
-                category: "Streaming",
-                status: .unlocked,
-                region: region,
-                detail: region.map { "Unlocked (\($0))" } ?? "Unlocked",
-                latencyMs: resp.latencyMs
-            )
-        }
-        return UnlockCheckItem(
-            id: "youtube",
-            name: "YouTube",
-            category: "Streaming",
-            status: .unknown,
-            region: region,
-            detail: "HTTP \(resp.statusCode)",
-            latencyMs: resp.latencyMs
-        )
-    }
-
-    nonisolated private static func probeTikTokUnlock() async -> UnlockCheckItem {
-        guard let resp = await fetchUnlockProbe(urlString: "https://www.tiktok.com/", timeout: 7) else {
-            return UnlockCheckItem(
-                id: "tiktok",
-                name: "TikTok",
-                category: "Social",
-                status: .unknown,
-                region: nil,
-                detail: "Connection timed out",
-                latencyMs: nil
-            )
-        }
-
-        let region = firstRegexCapture(pattern: #""region"\s*:\s*"([A-Z]{2})""#, in: resp.body)
-        if resp.statusCode == 403 || resp.statusCode == 451 {
-            return UnlockCheckItem(
-                id: "tiktok",
-                name: "TikTok",
-                category: "Social",
-                status: .blocked,
-                region: region,
-                detail: "Blocked (HTTP \(resp.statusCode))",
-                latencyMs: resp.latencyMs
-            )
-        }
-        if (200...399).contains(resp.statusCode) {
-            return UnlockCheckItem(
-                id: "tiktok",
-                name: "TikTok",
-                category: "Social",
-                status: .unlocked,
-                region: region,
-                detail: region.map { "Unlocked (\($0))" } ?? "Accessible",
-                latencyMs: resp.latencyMs
-            )
-        }
-        return UnlockCheckItem(
-            id: "tiktok",
-            name: "TikTok",
-            category: "Social",
-            status: .unknown,
-            region: region,
-            detail: "HTTP \(resp.statusCode)",
-            latencyMs: resp.latencyMs
-        )
-    }
-
-    nonisolated private static func probeDisneyPlusUnlock() async -> UnlockCheckItem {
-        guard let resp = await fetchUnlockProbe(urlString: "https://www.disneyplus.com/", timeout: 7) else {
-            return UnlockCheckItem(
-                id: "disneyplus",
-                name: "Disney+",
-                category: "Streaming",
-                status: .unknown,
-                region: nil,
-                detail: "Connection timed out",
-                latencyMs: nil
-            )
-        }
-
-        let finalStr = resp.finalURL?.absoluteString.lowercased() ?? ""
-        let lower = resp.body.lowercased()
-        let region = firstRegexCapture(pattern: #"/([a-z]{2}-[a-z]{2})/"#, in: finalStr)?.split(separator: "-").last.map { String($0).uppercased() }
-
-        if finalStr.contains("unavailable") || lower.contains("not available in your region") || lower.contains("sorry, disney+ is not available") {
-            return UnlockCheckItem(
-                id: "disneyplus",
-                name: "Disney+",
-                category: "Streaming",
-                status: .regionLocked,
-                region: region,
-                detail: "Unavailable in exit region",
-                latencyMs: resp.latencyMs
-            )
-        }
-        if resp.statusCode == 403 || resp.statusCode == 451 {
-            return UnlockCheckItem(
-                id: "disneyplus",
-                name: "Disney+",
-                category: "Streaming",
-                status: .blocked,
-                region: region,
-                detail: "Blocked (HTTP \(resp.statusCode))",
-                latencyMs: resp.latencyMs
-            )
-        }
-        if (200...399).contains(resp.statusCode) {
-            return UnlockCheckItem(
-                id: "disneyplus",
-                name: "Disney+",
-                category: "Streaming",
-                status: .unlocked,
-                region: region,
-                detail: region.map { "Unlocked (\($0))" } ?? "Accessible",
-                latencyMs: resp.latencyMs
-            )
-        }
-        return UnlockCheckItem(
-            id: "disneyplus",
-            name: "Disney+",
-            category: "Streaming",
-            status: .unknown,
-            region: region,
-            detail: "HTTP \(resp.statusCode)",
-            latencyMs: resp.latencyMs
-        )
-    }
-
-    nonisolated private static func firstRegexCapture(pattern: String, in text: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
-        let range = NSRange(text.startIndex..., in: text)
-        guard let match = regex.firstMatch(in: text, options: [], range: range),
-              match.numberOfRanges >= 2,
-              let swiftRange = Range(match.range(at: 1), in: text)
-        else {
-            return nil
-        }
-        return String(text[swiftRange])
-    }
-
     // MARK: - Quick MTU Path Probe (Section 3.6)
 
     /// Probes path fragmentation tolerance & TLS payload responsiveness, recommending
@@ -3390,171 +2573,5 @@ final class NetworkDiagnosticsService: ObservableObject {
             return nil
         }
         return max(1, Int((CFAbsoluteTimeGetCurrent() - start) * 1000))
-    }
-
-    // MARK: - Redacted Diagnostic Bundle Export (Section 6.11)
-
-    /// Builds a redacted, secret-free diagnostic bundle file in `temporaryDirectory` ready for `ShareLink`.
-    func buildRedactedDiagnosticBundle(
-        activeConfigJSON: String = "",
-        logs: [TunnelLogItem] = [],
-        vpnStatus: String = "Unknown",
-        activeServer: String? = nil,
-        routingMode: String = "rule",
-        additionalNotes: String? = nil
-    ) -> URL? {
-        let store = SharedContainerStore.shared
-        let profile = store.provisioningProfile
-        let hw = DeviceHardwareInfo.current()
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.1"
-        let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "21"
-        let iso = ISO8601DateFormatter()
-        let now = Date()
-
-        var sections: [String] = []
-        sections.append("""
-        ========================================
-        XenZVPN Diagnostic Bundle (Redacted)
-        ========================================
-        Generated: \(iso.string(from: now))
-        App Version: \(appVersion) (Build \(buildNumber))
-        Xray-core: \(LibXrayVersion())
-        Go Runtime: \(LibXrayGoVersion())
-        VPN Status: \(vpnStatus)
-        Routing Mode: \(routingMode)
-        Active Server: \(Self.redactFreeformSecrets(activeServer ?? "None"))
-        """)
-
-        sections.append("""
-        [Device & Hardware]
-        Device: \(hw.marketingName) (\(hw.machineIdentifier))
-        Chip: \(hw.chipName) (\(hw.architecture))
-        CPU: \(hw.cpuSummary)
-        RAM: \(hw.physicalMemoryBytes / (1024 * 1024)) MB
-        Crypto: \(hw.cryptoSummary)
-        Thermal: \(hw.thermalLabel) | Low Power: \(hw.isLowPowerMode)
-        Display: \(hw.displaySummary)
-        """)
-
-        sections.append("""
-        [App Group & Signing]
-        Bundle ID: \(store.baseBundleIdentifier)
-        Tunnel ID: \(store.tunnelBundleIdentifier)
-        Tunnel Bundled: \(store.isTunnelExtensionBundled)
-        Using App Group: \(store.isUsingAppGroup) | Loopback IPC: \(store.usesLoopbackIPC)
-        Provisioning Present: \(profile.isPresent)
-        Packet Tunnel Entitlement: \(profile.hasPacketTunnelEntitlement)
-        iCloud KVS Entitlement: \(profile.hasICloudKVSEntitlement)
-        """)
-
-        if let leak = leakResult {
-            sections.append("""
-            [Leak Test]
-            Verdict: \(leak.verdict.title)
-            IPv4: \(leak.ipv4 ?? "-") | IPv6: \(leak.ipv6 ?? "-")
-            Country: \(leak.country ?? "-") | ISP: \(leak.isp ?? "-") | ASN: \(leak.asn ?? "-")
-            DNS Resolver: \(leak.dnsIP ?? "-") (\(leak.dnsGeo ?? "-")) | Protocol: \(leak.dnsProtocol)
-            Summary: \(leak.explanation)
-            """)
-        }
-
-        if !unlockResults.isEmpty {
-            let lines = unlockResults.map { item in
-                let regionPart = item.region.map { " [\($0)]" } ?? ""
-                let msPart = item.latencyMs.map { " (\($0) ms)" } ?? ""
-                return "- \(item.name): \(item.status.rawValue)\(regionPart)\(msPart) — \(item.detail)"
-            }
-            sections.append("[Media & AI Unlock Checks]\n" + lines.joined(separator: "\n"))
-        }
-
-        if let mtu = lastRecommendedMTU, let mtuSummary = lastMTUProbeSummary {
-            sections.append("[MTU Path Probe]\nRecommended MTU: \(mtu)\n\(mtuSummary)")
-        }
-
-        if let warp = warpChainHealth {
-            sections.append("""
-            [WARP Chain Health]
-            Status: \(warp.status.rawValue)
-            Exit: \(warp.exitLabel) | Entry: \(warp.entryNodeName ?? "Direct")
-            Detail: \(Self.redactFreeformSecrets(warp.detail))
-            """)
-        }
-
-        if nqDownloadMbps > 0 || nqUploadMbps > 0 || nqIdleLatencyMs > 0 {
-            sections.append("""
-            [Network Quality (RPM)]
-            Download: \(String(format: "%.2f", nqDownloadMbps)) Mbps (RPM \(nqDownloadRPM))
-            Upload: \(String(format: "%.2f", nqUploadMbps)) Mbps (RPM \(nqUploadRPM))
-            Idle Latency: \(nqIdleLatencyMs) ms
-            """)
-        }
-
-        if let stunAddr = stunExternalAddr {
-            sections.append("""
-            [STUN / NAT]
-            External: \(stunAddr) (\(stunLatencyMs) ms)
-            Mapping: \(stunNATMapping ?? "-") | Filtering: \(stunNATFiltering ?? "-")
-            """)
-        }
-
-        if let notes = additionalNotes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
-            sections.append("[Additional Diagnostics]\n" + Self.redactFreeformSecrets(notes))
-        }
-
-        if let lastTunnelErr = store.loadLastTunnelError(), !lastTunnelErr.isEmpty {
-            sections.append("[Last Tunnel Error]\n" + Self.redactFreeformSecrets(lastTunnelErr))
-        }
-
-        if let crashTail = store.loadCrashReportTail(), !crashTail.isEmpty {
-            sections.append("[Tunnel Crash Log Tail]\n" + Self.redactFreeformSecrets(crashTail))
-        }
-
-        if !logs.isEmpty {
-            let recentLines = logs.suffix(200).map { entry in
-                "[\(iso.string(from: entry.timestamp))] [\(entry.levelLabel)] \(Self.redactFreeformSecrets(entry.message))"
-            }
-            sections.append("[Recent Tunnel Logs (\(recentLines.count))]\n" + recentLines.joined(separator: "\n"))
-        }
-
-        let trimmedConfig = activeConfigJSON.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedConfig.isEmpty {
-            let redactedConfig = XrayConfigGenerator.redactSecrets(in: trimmedConfig)
-            sections.append("[Active Xray Config (Redacted)]\n" + redactedConfig)
-        }
-
-        let reportText = sections.joined(separator: "\n\n") + "\n"
-        let tmpDir = FileManager.default.temporaryDirectory
-        // Prune previous diagnostic bundles so tmp/ does not accumulate exports.
-        if let existing = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
-            for item in existing where item.lastPathComponent.hasPrefix("XenZVPN-Diagnostics-") && item.pathExtension == "txt" {
-                try? FileManager.default.removeItem(at: item)
-            }
-        }
-        let stamp = Int(now.timeIntervalSince1970)
-        let fileURL = tmpDir.appendingPathComponent("XenZVPN-Diagnostics-\(stamp).txt")
-        do {
-            try Data(reportText.utf8).write(to: fileURL, options: [.atomic])
-            return fileURL
-        } catch {
-            return nil
-        }
-    }
-
-    nonisolated private static func redactFreeformSecrets(_ input: String) -> String {
-        var output = XrayConfigGenerator.redactSecrets(in: input)
-        let patterns: [(String, String)] = [
-            (#"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"#, "$1<REDACTED>"),
-            (#"(?i)((?:vless|vmess|trojan|ss|hy2|hysteria2|hysteria|tuic|wg|wireguard|anytls|shadowtls|socks|socks5|ssh)://)[^\s\"']+"#, "$1<REDACTED>"),
-            (#"(?i)(https?://)[^@\s/]+:[^@\s/]+@"#, "$1<CRED-REDACTED>@"),
-            (#"(?i)([?&](?:token|key|secret|auth|password|pass|uuid)=)[^&\s\"']+"#, "$1<REDACTED>"),
-            (#"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"#, "<UUID-REDACTED>"),
-        ]
-        for (pattern, replacement) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
-                let range = NSRange(output.startIndex..., in: output)
-                output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: replacement)
-            }
-        }
-        return output
     }
 }

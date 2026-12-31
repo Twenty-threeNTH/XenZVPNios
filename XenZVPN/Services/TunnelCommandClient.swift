@@ -415,14 +415,14 @@ final class TunnelCommandClient: ObservableObject {
     private var isClearingLogs = false
     private var needsLogResetOnNextConnect = false
     private var logObserversCount = 0
-    private let maxLogCount = 350
+    private let maxLogCount = 400
 
     private var modeGeneration: UInt64 = 0
     private var urlTestActiveCount = 0
 
     private var connectionObserversCount = 0
     private var hasConnectionsSnapshot = false
-    private let maxConnections = 250
+    private let maxConnections = 300
     private var lastTelemetryPublishAt: Date = .distantPast
     nonisolated(unsafe) private var lifecycleObservers: [NSObjectProtocol] = []
 

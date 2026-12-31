@@ -1,10 +1,27 @@
-# XenZVPN (`XenZVPN.ipa`) — v2.1.1 (Build 21)
+# XenZVPN (`XenZVPN.ipa`) — v2.1.1 (Build 22)
 
-Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict concurrency) powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension — featuring kernel-level Apple APNs push reliability, Anti-DPI `finalmask`, Live DNS Query Inspector, Share Extension import, 30-day Traffic Analytics, Khmer & Chinese localization, adaptive Light/Dark themes, and hardened zero-trust local IPC & encryption.
+Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict concurrency) powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension — featuring kernel-level Apple APNs push reliability, Anti-DPI `finalmask`, Live DNS Query Inspector with one-tap remediation, Loaded Bufferbloat Grading (`A+`–`F`), Share Extension import, 30-day Traffic Analytics, Khmer & Chinese localization, adaptive Light/Dark themes, and hardened zero-trust local IPC & encryption.
 
 ---
 
-## What's New in v2.1.1 (Build 21)
+## What's New in v2.1.1 (Build 22)
+
+### Modularization, Performance & New Diagnostics Tools
+- **Codebase Decomposition for Faster Builds & 120 Hz UI**:
+  - Split `NetworkDiagnosticsService.swift` (`3,560` → `2,577` lines) into focused extensions: `ExitIPVerifier.swift`, `UnlockProbeService.swift`, `DiagnosticBundleExporter.swift`, and `BufferbloatTester.swift`.
+  - Split `SettingsView.swift` (`1,821` → `715` lines) into a compact searchable 5-section hub with 6 modular sub-views (`SettingsAppearanceView`, `SettingsNetworkView`, `SettingsDNSPrivacyView`, `SettingsAntiDPIView`, `SettingsSharingSyncView`, `SettingsDiagnosticsView`) and 200ms debounced keyword search. Also aligned the Log Level picker `.tag("warning")` with `VPNSettings.logLevel`'s default and used iOS 13+ SF Symbol `"wifi"`.
+  - Extracted `DashboardLiveCards.swift` (with isolated `DashboardUptimeTickerView` throttling to 1 Hz normal / 0.5 Hz power-saving and `.monospacedDigit()`) and `ExitLocationMapCard.swift` from `DashboardView.swift` (`2,186` → `1,738` lines).
+  - Split `XenZCoreTests.swift` (`4,116` lines, 33 tests) into 5 domain suites (`ParserTests`, `DNSTests`, `RoutingTests`, `OutboundTests`, `CoreModelsAndStorageTests`) + `TestHelpers.swift`, adding 4 regression tests (**37 total tests**).
+- **Loaded Bufferbloat Grade (`A+`–`F`)**: New test card in `NetworkToolsView` comparing unloaded `HEAD` baseline RTT against a 5-second zero-buffering `URLSessionDataDelegate` multi-mirror download burst (`Apple CDN → OVH → Cloudflare → CacheFly`) with actionable tuning advice.
+- **One-Tap "Fix Broken App / Domain"**: New `FixBrokenDomainSheet` wired into `DNSInspectorView` (context menu, trailing swipe, and inline `Fix` pill on blocked/dropped/error rows) and `ConnectionsView` (context menu + leading swipe) showing live `simulateRouteMatch` diagnostics and offering instant hot-reloaded Bypass Direct, 3-Layer AdBlock Allowlist, or Force Proxy rules.
+- **Protocol & Memory Hardening**:
+  - Added `VPNNode.hasMissingRealitySNI` and `VPNNode.hasXHTTPDownloadSettings` with non-blocking warnings/badges, 1-tap `www.microsoft.com` quick-fill in `NodeEditorSheet`, never emitting raw IP literals as `realitySettings.serverName`, and auto-forcing XHTTP `mode: "auto"` when `downloadSettings` is present.
+  - Polished the custom Multi-Hop Relay Builder (`dialerProxy`) with clear Entry → Exit labeling and a quick `Clear Entry` control for chaining any two saved nodes.
+  - Aligned `policy.levels["0"]` (`handshake: 4`, `connIdle: 90`, `uplinkOnly: 2`, `downlinkOnly: 5`, `bufferSize: 64` standard / `256` high-memory) across generated, single-node test, and normalized raw configs; capped `LatencyTester.measureAll` concurrency to `4` max; and tuned `TunnelCommandClient` ring buffers to `400` logs / `300` connections.
+
+---
+
+## Previous Highlight: v2.1.1 (Build 21)
 
 ### 1. Core Reliability, Exit IP Verification & Push Notifications
 - **Multi-Cloud Single-Flight Exit IP & Leak Test**: Single-flight `ExitIPState` machine (`VPNConnectionManager` + `NetworkDiagnosticsService` + `DashboardView`) with 15s same-node cooldown, foreground/handoff re-verification, and a 7-provider, 4-cloud sequential fallback chain (`ipinfo.io` [GCP] → `api.ipapi.is` [Hetzner/Akamai SG] → `ipwho.is` → `api.ip.sb` → `checkip.amazonaws.com` [AWS] → `ifconfig.me` [GCP] → `api4.ipify.org`) so Cloudflare Worker VLESS nodes verify reliably without getting stuck on `Verifying…`.
@@ -22,7 +39,7 @@ Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict c
 
 ### 3. Performance & 50 MiB Jetsam Engineering
 - **Zero-STW Go Memory & Lazy Routing Telemetry**: Replaced STW `runtime.ReadMemStats` with lock-free `runtime/metrics`; eliminated duplicate hot-path `PickRoute` calls via lazy, epoch-aware `ruleTag` memoization (`SkipDNSResolve = true`).
-- **Tuned 50 MiB Jetsam Headroom**: Lowered Go soft memory limit to **30 MiB** (`GCPercent = 30`), added a 15-second `phys_footprint` watchdog (`>= 36 MiB` proactive `LibXrayFreeMemory()`, `>= 42 MiB` critical reset), isolated `TunnelLogStore` & 1Hz `TunnelTelemetryStore` updates, and added **Zombie Tunnel Auto-Heal**, **MTU Path Probe**, **Node Quality Score** (median RTT, jitter, loss), and **Adaptive Battery & Thermal Saver**.
+- **Tuned 50 MiB Jetsam Headroom**: Lowered Go soft memory limit to **28 MiB** (`GCPercent = 25`), added a 15-second `phys_footprint` watchdog (`>= 36 MiB` proactive `LibXrayFreeMemory()`, `>= 42 MiB` critical reset), isolated `TunnelLogStore` & 1Hz `TunnelTelemetryStore` updates, and added **Zombie Tunnel Auto-Heal**, **MTU Path Probe**, **Node Quality Score** (median RTT, jitter, loss), and **Adaptive Battery & Thermal Saver**.
 
 ### 4. Security, Privacy & App Store Readiness
 - **Hardened IPC (`4.12`)**: Mandatory `Authorization: Bearer <secret>` (`subtle.ConstantTimeCompare`) on **both** `0600` Unix domain socket and loopback TCP, strict `127.0.0.1:<port>` / `localhost:<port>` `Host` header check (`403 Forbidden` against DNS-rebinding), and per-client 401 rate-limiting (`429 Too Many Requests`, `Retry-After: 5` after 5 consecutive failures in 30s).
@@ -102,13 +119,13 @@ swift test --package-path Packages/XenZCore
 ## Repository Layout
 
 ```text
-Config/Base.xcconfig                     # Bundle ID, App Group, v2.1.1 / Build 21, Swift 6.0 complete concurrency
+Config/Base.xcconfig                     # Bundle ID, App Group, v2.1.1 / Build 22, Swift 6.0 complete concurrency
 Config/AppStore.xcconfig                 # App Store override (APP_STORE flag + XenZVPN-AppStore.entitlements)
 project.yml                              # XcodeGen spec (XenZVPN, XenZVPNTunnel, XenZVPNWidget, XenZVPNShare + 4 PrivacyInfo.xcprivacy)
 GoXrayBridge/                            # Zero-fork Go Xray-core v26.12.22 bridge (IPC hardening, DNS inspector, TestNode, runtime/metrics)
-Packages/XenZCore/                       # Shared Swift 6.0 package (models, universal links, BackupCrypto v2, At-Rest crypto, Xray v26 generator)
-XenZVPN/                                 # Main SwiftUI iOS app (Theme, Localizable.xcstrings, Services, Views, Intents, PrivacyInfo.xcprivacy)
-XenZVPNTunnel/                           # NEPacketTunnelProvider Network Extension (APNs bypass, IPv6 sinkhole, 30 MiB Jetsam guard)
+Packages/XenZCore/                       # Shared Swift 6.0 package (models, universal links, BackupCrypto v2, At-Rest crypto, Xray v26 generator, 5 domain test suites)
+XenZVPN/                                 # Main SwiftUI iOS app (Theme, Localizable.xcstrings, modular Services & Settings/Dashboard Views, Intents, PrivacyInfo.xcprivacy)
+XenZVPNTunnel/                           # NEPacketTunnelProvider Network Extension (APNs bypass, IPv6 sinkhole, 28 MiB Go / 50 MiB Jetsam guard)
 XenZVPNWidget/                           # Home/Lock Screen Widgets, Live Activity, Control Center toggle, Localizable.xcstrings
 XenZVPNShare/                            # iOS Share Extension for links & QR screenshot handoff (App Group only)
 Scripts/                                 # build_libxray.sh, go_ios_cpu_features.patch, package_ipa.sh, TrollStore entitlement templates

@@ -27,6 +27,8 @@ private enum DNSQueryFilter: String, CaseIterable, Identifiable {
 struct DNSInspectorView: View {
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var commandClient: TunnelCommandClient
+    @EnvironmentObject private var subscriptionService: SubscriptionService
+    @EnvironmentObject private var vpnManager: VPNConnectionManager
 
     @State private var queries: [DNSQueryRecord] = []
     @State private var lastSeq: Int64 = 0
@@ -36,6 +38,7 @@ struct DNSInspectorView: View {
     @State private var debouncedSearchText = ""
     @State private var isLive = true
     @State private var isClearing = false
+    @State private var domainToFix: DNSQueryRecord?
 
     private static let maxDisplayedQueries = 500
 
@@ -116,7 +119,24 @@ struct DNSInspectorView: View {
                     ForEach(items) { item in
                         queryRow(item)
                             .listRowBackground(XenZTheme.card)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                if !item.domain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Button {
+                                        domainToFix = item
+                                    } label: {
+                                        Label("Fix Broken App / Domain", systemImage: "wrench.and.screwdriver.fill")
+                                    }
+                                    .tint(XenZTheme.amber)
+                                }
+                            }
                             .contextMenu {
+                                if !item.domain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Button {
+                                        domainToFix = item
+                                    } label: {
+                                        Label("Fix Broken App / Domain", systemImage: "wrench.and.screwdriver.fill")
+                                    }
+                                }
                                 Button {
                                     ClipboardPrivacyHelper.copyPlain(item.domain)
                                 } label: {
@@ -191,6 +211,14 @@ struct DNSInspectorView: View {
                     await pollOnce()
                 }
             }
+        }
+        .sheet(item: $domainToFix) { record in
+            FixBrokenDomainSheet(
+                targetDomain: record.domain,
+                observedAction: record.action.uppercased(),
+                observedRule: nil,
+                observedResolver: record.resolver.isEmpty ? nil : record.resolver
+            )
         }
     }
 
@@ -282,6 +310,24 @@ struct DNSInspectorView: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(XenZTheme.textSecondary)
                 }
+                if isFixableAction(item.action) && !item.domain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        domainToFix = item
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "wrench.and.screwdriver.fill")
+                                .font(.system(size: 8, weight: .bold))
+                            Text("Fix")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundStyle(XenZTheme.onAccent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(XenZTheme.amber, in: Capsule())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Fix \(item.domain)")
+                }
             }
 
             if !item.answer.isEmpty || !item.resolver.isEmpty {
@@ -303,6 +349,15 @@ struct DNSInspectorView: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    private func isFixableAction(_ rawAction: String) -> Bool {
+        switch rawAction.lowercased() {
+        case "blocked", "dropped", "error":
+            return true
+        default:
+            return false
+        }
     }
 
     private func pill(_ text: String, color: Color) -> some View {

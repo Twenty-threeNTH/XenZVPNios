@@ -756,8 +756,8 @@ public enum XrayConfigGenerator {
                     "0": [
                         "handshake": 4,
                         "connIdle": 90,
-                        "uplinkOnly": 1,
-                        "downlinkOnly": 2,
+                        "uplinkOnly": 2,
+                        "downlinkOnly": 5,
                         "bufferSize": bufferSize,
                     ] as [String: Any],
                     "1": [
@@ -890,8 +890,8 @@ public enum XrayConfigGenerator {
         let levelPolicy: [String: Any] = [
             "handshake": handshakeTimeout,
             "connIdle": 30,
-            "uplinkOnly": 1,
-            "downlinkOnly": 2,
+            "uplinkOnly": 2,
+            "downlinkOnly": 5,
         ]
         let root: [String: Any] = [
             "policy": [
@@ -996,8 +996,8 @@ public enum XrayConfigGenerator {
         levels["0"] = normalizePolicyLevel(
             levels["0"] as? [String: Any],
             defaultConnIdle: 90,
-            defaultUplinkOnly: 1,
-            defaultDownlinkOnly: 2
+            defaultUplinkOnly: 2,
+            defaultDownlinkOnly: 5
         )
         levels["1"] = normalizePolicyLevel(
             levels["1"] as? [String: Any],
@@ -1842,8 +1842,9 @@ public enum XrayConfigGenerator {
         return stripped.trimmingCharacters(in: .whitespaces)
     }
 
-    internal static func isIPAddress(_ value: String) -> Bool {
-        let cleaned = cleanHost(value)
+    public static func isIPAddress(_ raw: String) -> Bool {
+        let cleaned = cleanHost(raw)
+        guard !cleaned.isEmpty else { return false }
         var ipv4 = in_addr()
         if inet_pton(AF_INET, cleaned, &ipv4) == 1 { return true }
         var ipv6 = in6_addr()

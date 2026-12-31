@@ -694,7 +694,41 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
             return "Unverified TLS"
         }
 
+        if hasMissingRealitySNI {
+            return "Missing REALITY SNI"
+        }
+
         return nil
+    }
+
+    public var hasMissingRealitySNI: Bool {
+        guard let tls, tls.enabled else { return false }
+        let pbk = tls.realityPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !pbk.isEmpty else { return false }
+        let realitySupportedTransport = transport == nil
+            || transport?.type == .tcp
+            || transport?.type == .xhttp
+            || transport?.type == .grpc
+        guard realitySupportedTransport else { return false }
+        let sni = Self.normalizeHost(tls.serverName ?? "")
+        if !sni.isEmpty {
+            return XrayConfigGenerator.isIPAddress(sni)
+        }
+        let cleanHost = Self.normalizeHost(server)
+        return cleanHost.isEmpty || XrayConfigGenerator.isIPAddress(cleanHost)
+    }
+
+    public var hasXHTTPDownloadSettings: Bool {
+        guard transport?.type == .xhttp,
+              let raw = transport?.xhttpExtra?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let data = raw.data(using: .utf8),
+              let extra = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let downloadSettings = extra["downloadSettings"] as? [String: Any]
+        else {
+            return false
+        }
+        return !downloadSettings.isEmpty
     }
 
     public var isPostQuantum: Bool {
@@ -839,6 +873,9 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
             if ver == "4" || ver == "4a" {
                 return "Xray-core's SOCKS outbound uses SOCKS5 (SOCKS4/4a version flag is ignored)."
             }
+        }
+        if hasMissingRealitySNI {
+            return "REALITY SNI (serverName) is missing or an IP address. Modern DPI detectors flag REALITY connections without a valid domain SNI."
         }
         return nil
     }

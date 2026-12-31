@@ -171,6 +171,34 @@ struct NodeEditorSheet: View {
         selectedProtocol == .vless && transportType == .tcp && tlsEnabled
     }
 
+    private var hasRealitySNIWarning: Bool {
+        guard supportsReality,
+              tlsEnabled || requiresTLS,
+              !realityPublicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return false
+        }
+        let trimmedSNI = VPNNode.normalizeHost(sni)
+        if !trimmedSNI.isEmpty {
+            return XrayConfigGenerator.isIPAddress(trimmedSNI)
+        }
+        let trimmedServer = VPNNode.normalizeHost(server)
+        return trimmedServer.isEmpty || XrayConfigGenerator.isIPAddress(trimmedServer)
+    }
+
+    private var hasXHTTPDownloadSettingsHint: Bool {
+        guard transportType == .xhttp else { return false }
+        let raw = xhttpExtra.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty,
+              let data = raw.data(using: .utf8),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let downloadSettings = json["downloadSettings"] as? [String: Any]
+        else {
+            return false
+        }
+        return !downloadSettings.isEmpty
+    }
+
     private func transportLabel(_ type: VPNTransportType) -> String {
         switch type {
         case .tcp: return "TCP (RAW)"
@@ -528,6 +556,35 @@ struct NodeEditorSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .font(.caption.monospaced())
+                        if hasRealitySNIWarning {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(XenZTheme.amber)
+                                        .padding(.top, 1)
+                                    Text("REALITY requires a domain SNI (e.g. www.microsoft.com). Empty or IP SNI is flagged by modern DPI detectors.")
+                                        .font(.caption2)
+                                        .foregroundStyle(XenZTheme.textPrimary.opacity(0.92))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Button {
+                                    sni = "www.microsoft.com"
+                                } label: {
+                                    Label("Use www.microsoft.com", systemImage: "wand.and.stars")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(XenZTheme.onAccent)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(XenZTheme.amber, in: Capsule())
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(XenZTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(XenZTheme.amber.opacity(0.45), lineWidth: 1))
+                        }
                     }
                 }
             } label: {
@@ -572,6 +629,14 @@ struct NodeEditorSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.caption.monospaced())
+                    if hasXHTTPDownloadSettingsHint {
+                        Label(
+                            "downloadSettings detected — XHTTP mode will automatically use 'auto' for split upload/download.",
+                            systemImage: "info.circle.fill"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(accent)
+                    }
                 } else if transportType == .ws || transportType == .http || transportType == .httpupgrade {
                     TextField("Path (/)", text: $transportPath)
                         .textInputAutocapitalization(.never)
@@ -713,6 +778,21 @@ struct NodeEditorSheet: View {
                             .tag(Optional(candidate.id))
                     }
                 }
+
+                if detourNodeID != nil {
+                    Button {
+                        detourNodeID = nil
+                    } label: {
+                        Label("Clear Entry", systemImage: "xmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(XenZTheme.rose)
+                    }
+                    .buttonStyle(.borderless)
+                }
+
+                Text("Any saved node can be chained as Entry → Exit via Xray dialerProxy (not limited to WARP).")
+                    .font(.caption2)
+                    .foregroundStyle(XenZTheme.textSecondary)
             } label: {
                 HStack {
                     Text("Visual Multi-Hop / Proxy Chain")

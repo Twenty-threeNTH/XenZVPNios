@@ -997,7 +997,7 @@ enum LatencyTester {
         settings: VPNSettings = VPNSettings(),
         ipv4Only: Bool = true,
         bypassVPN: Bool = true,
-        maxConcurrency: Int = 6
+        maxConcurrency: Int = 4
     ) async -> (latencies: [UUID: Int], probedIDs: Set<UUID>) {
         var probedIDs = Set<UUID>()
         var hostnamesToResolve: [String] = []
@@ -1088,7 +1088,7 @@ enum LatencyTester {
         var pendingTargets = Array(groups.values)
 
         if !pendingTargets.isEmpty {
-            let concurrency = min(8, max(1, maxConcurrency))
+            let concurrency = min(4, max(1, maxConcurrency))
             let maxPerHost = 2
             var activePerHost: [String: Int] = [:]
             var inFlight = 0

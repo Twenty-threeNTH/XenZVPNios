@@ -91,6 +91,7 @@ private struct ConnectionsStoreContentView: View {
     let debouncedSearchText: String
     @State private var filter: ConnectionStateFilter = .active
     @State private var sortMode: ConnectionSortMode = .newest
+    @State private var connectionToFix: ActiveConnectionItem?
 
     private var displayedConnections: [ActiveConnectionItem] {
         let filtered = connectionsStore.connections.filter { item in
@@ -171,6 +172,14 @@ private struct ConnectionsStoreContentView: View {
         .onDisappear {
             commandClient.endObservingConnections()
         }
+        .sheet(item: $connectionToFix) { item in
+            FixBrokenDomainSheet(
+                targetDomain: item.hostOnly,
+                observedAction: item.outbound.isEmpty ? nil : item.outbound,
+                observedRule: item.rule.isEmpty ? nil : item.rule,
+                observedResolver: nil
+            )
+        }
     }
 
     private func connectionsList(_ items: [ActiveConnectionItem]) -> some View {
@@ -192,6 +201,15 @@ private struct ConnectionsStoreContentView: View {
                             Label("Always Proxy", systemImage: "bolt.shield")
                         }
                         .tint(accent)
+
+                        if !item.hostOnly.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button {
+                                connectionToFix = item
+                            } label: {
+                                Label("Fix Broken App / Domain", systemImage: "wrench.and.screwdriver.fill")
+                            }
+                            .tint(XenZTheme.violet)
+                        }
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if item.isActive {
@@ -216,6 +234,13 @@ private struct ConnectionsStoreContentView: View {
                                 HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
                             } label: {
                                 Label("Close Connection", systemImage: "xmark.circle")
+                            }
+                        }
+                        if !item.hostOnly.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button {
+                                connectionToFix = item
+                            } label: {
+                                Label("Fix Broken App / Domain", systemImage: "wrench.and.screwdriver.fill")
                             }
                         }
                         Button {
