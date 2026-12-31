@@ -156,11 +156,29 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 )
                 completionBox.value(nil)
             } catch {
-                store.saveLastTunnelError(error.localizedDescription)
-                Self.logger.error("startTunnel failed: \(error.localizedDescription, privacy: .public)")
+                persistTunnelError(error.localizedDescription)
                 completionBox.value(error)
             }
         }
+    }
+
+    private func persistTunnelError(_ message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let engineDetail = engine.lastError().trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalMessage: String
+        if trimmed.isEmpty {
+            finalMessage = engineDetail.isEmpty ? "Tunnel failed to start." : engineDetail
+        } else if !engineDetail.isEmpty,
+                  !trimmed.localizedCaseInsensitiveContains(engineDetail),
+                  !engineDetail.localizedCaseInsensitiveContains(trimmed)
+        {
+            finalMessage = "\(trimmed) (\(engineDetail))"
+        } else {
+            finalMessage = trimmed
+        }
+        store.saveLastTunnelError(finalMessage)
+        writeMessage("(XenZVPN) \(finalMessage)", level: 2)
+        Self.logger.error("\(finalMessage, privacy: .public)")
     }
 
     private func startTunnelAsync(
@@ -278,7 +296,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 if isCrashLoopFallbackAttempt {
                     Self.logger.error("\(crashLoopMessage, privacy: .public)")
                     postCrashLoopNotification(message: crashLoopMessage)
-                    throw makeError(crashLoopMessage)
+                    throw makeError("\(crashLoopMessage) Last error: \(error.localizedDescription)")
                 }
                 throw makeError("LibXray setup failed: \(error.localizedDescription)")
             }
@@ -327,7 +345,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     iface.reset()
                     Self.logger.error("\(crashLoopMessage, privacy: .public)")
                     postCrashLoopNotification(message: crashLoopMessage)
-                    throw makeError(crashLoopMessage)
+                    throw makeError("\(crashLoopMessage) Last error: \(error.localizedDescription)")
                 }
                 if let fallbackProto = protoConfigContent,
                    !fallbackProto.isEmpty,
@@ -366,7 +384,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 if isCrashLoopFallbackAttempt {
                     Self.logger.error("\(crashLoopMessage, privacy: .public)")
                     postCrashLoopNotification(message: crashLoopMessage)
-                    throw makeError(crashLoopMessage)
+                    throw makeError("\(crashLoopMessage) Last error: \(error.localizedDescription)")
                 }
                 throw makeError("Failed to start Xray IPC server: \(error.localizedDescription)")
             }
@@ -394,7 +412,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 if isCrashLoopFallbackAttempt {
                     Self.logger.error("\(crashLoopMessage, privacy: .public)")
                     postCrashLoopNotification(message: crashLoopMessage)
-                    throw makeError(crashLoopMessage)
+                    throw makeError("\(crashLoopMessage) Last error: \(error.localizedDescription)")
                 }
                 throw makeError("Failed to configure tunnel network settings: \(error.localizedDescription)")
             }
@@ -424,7 +442,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 if isCrashLoopFallbackAttempt {
                     Self.logger.error("\(crashLoopMessage, privacy: .public)")
                     postCrashLoopNotification(message: crashLoopMessage)
-                    throw makeError(crashLoopMessage)
+                    throw makeError("\(crashLoopMessage) Last error: \(error.localizedDescription)")
                 }
                 throw makeError("Failed to start Xray-core service: \(error.localizedDescription)")
             }
@@ -434,6 +452,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             }
             // Record last-known-good config ONLY after engine.start(...) succeeds.
             store.saveLastKnownGoodConfig(baseSelectedConfig)
+            store.clearLastTunnelError()
 
             state.withLock { state in
                 state.hasStartedSession = true
@@ -634,7 +653,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             do {
                 try engine.checkConfig(configContent)
             } catch {
-                throw makeError("Invalid Xray configuration for reload: \(error.localizedDescription)")
+                let wrapped = makeError("Invalid Xray configuration for reload: \(error.localizedDescription)")
+                persistTunnelError(wrapped.localizedDescription)
+                throw wrapped
             }
 
             let desired = extractTunnelParameters(from: configContent, networkHasIPv4: detectedIPv4)
@@ -688,6 +709,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     }
                 } catch {
                     let wrapped = makeError("Failed to configure tunnel network settings: \(error.localizedDescription)")
+                    persistTunnelError(wrapped.localizedDescription)
                     if !engine.isRunning() {
                         Self.logger.error("Xray-core is stopped after failed network reconfigure; cancelling tunnel to avoid blackhole.")
                         state.withLock { state in
@@ -730,6 +752,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 try engine.reload(configJSON: runtimeConfig, tunFD: targetTunFD)
             } catch {
                 let wrapped = makeError("Failed to reload Xray-core service: \(error.localizedDescription)")
+                persistTunnelError(wrapped.localizedDescription)
                 if !engine.isRunning() {
                     Self.logger.error("Xray-core stopped after failed reload; cancelling tunnel to avoid blackhole.")
                     state.withLock { state in

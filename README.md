@@ -1,10 +1,20 @@
-# XenZVPN (`XenZVPN.ipa`) — v2.1.1 (Build 24)
+# XenZVPN (`XenZVPN.ipa`) — v2.1.1 (Build 25)
 
-Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict concurrency) powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension — featuring hardened Cloudflare WARP / WARP+ standalone & multi-hop `dialerProxy` chaining, one-shot Exit IP verification latch, Multi-Node Policy Groups, Silent Backup 1/2 Auto-Failover, RFC1918 LAN Proxy Gateway with QR & PAC snippet, Post-Quantum & Stealth Health Inspector, 2-concurrent Batch Unlock Matrix, Loaded Bufferbloat Grading (`A+`–`F`) with jitter delta, and hardened zero-trust local IPC & encryption.
+Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict concurrency) powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension — featuring hardened Xray-core 26.12.22 flat outbound schemas & legacy normalizer, exact startup/reload error reporting (`LibXrayLastError()`), Cloudflare WARP / WARP+ standalone & multi-hop `dialerProxy` chaining, one-shot Exit IP verification latch, Multi-Node Policy Groups, Silent Backup 1/2 Auto-Failover, RFC1918 LAN Proxy Gateway with QR & PAC snippet, Post-Quantum & Stealth Health Inspector, 2-concurrent Batch Unlock Matrix, Loaded Bufferbloat Grading (`A+`–`F`) with jitter delta, and hardened zero-trust local IPC & encryption.
 
 ---
 
-## What's New in v2.1.1 (Build 24)
+## What's New in v2.1.1 (Build 25)
+
+### Xray-core 26.12.22 Connection Failure Fixes & Exact Error Reporting
+- **Complete Flat Outbound Migration & Raw JSON Normalizer (`XrayConfigGenerator.swift`, `SubscriptionParser.swift`)**: Strips all case-insensitive removed keys (`vnext`, `servers`, `transport`, `reverse`, `proxySettings`, `mux`, `allowInsecure`, `allowInsecureIfPinnedPeerCertificate`, freedom `blockDelay`/`noise`/`noises`/`fragment`/`ipsBlocked`/`proxyProtocol`), even when `vnext`/`servers` arrays are empty `[]`. Preserves `multiplex`/`experiments`/`uot`/`ivCheck`, migrates `finalRules` → `firewall` and `wireguard.domainStrategy` → `sockopt`, enforces `wireguard.noKernelTun = true`, strips removed VLESS flows outside `xtls-rprx-vision`, upgrades `security: "xtls"` → `"tls"` and `network: "h2"/"h3"/"http"` → `"xhttp"` (`mode: "stream-one"`, including nested `downloadSettings`), and drops removed `"quic"` outbounds (throwing a clear error if QUIC was the sole proxy). `SubscriptionParser` now handles empty `vnext`/`servers`, parses `xtls`/`xtlsSettings` as TLS, extracts `echConfigList`/`echForceQuery`, and skips removed `"quic"` outbounds.
+- **DNS Bootstrap Deadlock Prevention (`XrayConfigGenerator.swift`, `VPNConnectionManager.swift`)**: Expands `wellKnownDNSBootstrapHosts` with 9 additional DoH resolvers (`dns.adguard.com`, `family.cloudflare-dns.com`, `mozilla.cloudflare-dns.com`, `doh.dns.sb`, `dns.mullvad.net`, `doh.opendns.com`, `dns.alidns.com`, `doh.pub`, `doh.cleanbrowsing.org`), pre-resolves custom DoH hostnames in `VPNConnectionManager.preResolveNodes` (including raw configs), pins them into `dns.hosts`, auto-injects a scoped direct-IP `dns-bootstrap` entry for any unpinned DoH hostname in raw JSON, and enforces UDP-only `network: "udp"` on port-53 rules targeting any `protocol: "dns"` outbound tag.
+- **Exact Tunnel Startup & Reload Error Reporting (`GoXrayBridge`, `PacketTunnelProvider.swift`, `VPNConnectionManager.swift`)**: Exports `LibXrayLastError()` (`LastError() string`), logs and atomically persists exact Xray validation/startup/reload errors to `last_xray_error.txt` (`0o600`), clears them on successful `Start`/`Reload`, persists errors in `PacketTunnelProvider` on `startTunnel`/`reloadService`/crash-loop failures, captures fast `<50ms` connect failures before `.connecting`, and surfaces exact Xray errors first instead of generic Apple `NEVPNConnectionErrorDomain` wrappers. Also eliminates the deprecated `String(cString:)` warning in `VPNConnectionManager.swift`.
+- **Unit Test Coverage**: Added 3 Go bridge tests (`61` total Go test/subtest passes with `-race`) and 4 new `XenZCore` tests (`51` total `XenZCore` tests).
+
+---
+
+## Previous Highlight: v2.1.1 (Build 24)
 
 ### Cloudflare WARP / WARP+ & Multi-Hop `dialerProxy` Fixes
 - **Multi-Hop Mux Suppression & Clean WireGuard Transport**: Automatically disables outbound `multiplex` on VLESS and VMess entry hops inside WireGuard `dialerProxy` chains (in both `generate(...)` and `generateSingleNodeTestConfig(...)`) so WireGuard UDP handshakes are never broken by Mux framing, and omits `finalmask.udp` noise when WireGuard is detoured through an encrypted entry proxy.

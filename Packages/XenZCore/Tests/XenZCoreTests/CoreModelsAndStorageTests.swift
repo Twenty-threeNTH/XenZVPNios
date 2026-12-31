@@ -1253,4 +1253,342 @@ final class CoreModelsAndStorageTests: XCTestCase {
         XCTAssertNotNil(legacyInsecure.preConnectStealthWarning)
         XCTAssertTrue(legacyInsecure.preConnectStealthWarning?.contains("allowInsecure") == true)
     }
+
+    func testNormalizeRawXrayConfigMigratesAllXray26BreakingFields() throws {
+        func findKeysCaseInsensitive(matching targets: Set<String>, in value: Any, path: String = "$") -> [String] {
+            var hits: [String] = []
+            if let dict = value as? [String: Any] {
+                for (key, child) in dict {
+                    let childPath = "\(path).\(key)"
+                    if targets.contains(key.lowercased()) {
+                        hits.append(childPath)
+                    }
+                    hits.append(contentsOf: findKeysCaseInsensitive(matching: targets, in: child, path: childPath))
+                }
+            } else if let array = value as? [Any] {
+                for (index, element) in array.enumerated() {
+                    hits.append(contentsOf: findKeysCaseInsensitive(matching: targets, in: element, path: "\(path)[\(index)]"))
+                }
+            }
+            return hits
+        }
+
+        let rawConfig = """
+        {
+          "transport": {
+            "tcpSettings": { "header": { "type": "none" } }
+          },
+          "reverse": {
+            "bridges": [{ "tag": "bridge", "domain": "rev.example.com" }]
+          },
+          "dns": {
+            "servers": [
+              { "tag": "dns-custom", "address": "https://custom-doh.example.com/dns-query" }
+            ]
+          },
+          "outbounds": [
+            {
+              "tag": "vless-mixed",
+              "protocol": "vless",
+              "settings": {
+                "Vnext": [
+                  {
+                    "address": "vmixed.example.com",
+                    "port": 443,
+                    "users": [
+                      {
+                        "id": "11111111-1111-4111-8111-111111111111",
+                        "encryption": "none",
+                        "flow": "xtls-rprx-direct"
+                      }
+                    ]
+                  }
+                ]
+              },
+              "streamSettings": {
+                "network": "tcp",
+                "security": "xtls",
+                "xtlsSettings": {
+                  "serverName": "vmixed.example.com",
+                  "allowInsecure": true
+                }
+              },
+              "proxySettings": { "tag": "direct" },
+              "mux": { "enabled": true }
+            },
+            {
+              "tag": "vless-empty-vnext",
+              "protocol": "vless",
+              "settings": {
+                "address": "vflat.example.com",
+                "port": 8443,
+                "id": "22222222-2222-4222-8222-222222222222",
+                "encryption": "none",
+                "vnext": []
+              },
+              "streamSettings": {
+                "network": "tcp",
+                "security": "tls",
+                "tlsSettings": { "serverName": "vflat.example.com" }
+              }
+            },
+            {
+              "tag": "vmess-h2",
+              "protocol": "vmess",
+              "settings": {
+                "Vnext": [
+                  {
+                    "address": "vmh2.example.com",
+                    "port": 443,
+                    "users": [
+                      {
+                        "id": "33333333-3333-4333-8333-333333333333",
+                        "security": "auto"
+                      }
+                    ]
+                  }
+                ]
+              },
+              "streamSettings": {
+                "network": "h2",
+                "security": "tls",
+                "tlsSettings": { "serverName": "h2.example.com", "allowInsecure": true },
+                "httpSettings": {
+                  "path": ["/h2"],
+                  "host": ["h2.example.com"]
+                },
+                "xhttpSettings": {
+                  "downloadSettings": {
+                    "tlsSettings": {
+                      "serverName": "dl-h2.example.com",
+                      "allowInsecure": true
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "tag": "trojan-mixed",
+              "protocol": "trojan",
+              "settings": {
+                "Servers": [
+                  {
+                    "address": "trm.example.com",
+                    "port": 443,
+                    "password": "tr-mixed-password"
+                  }
+                ]
+              },
+              "streamSettings": {
+                "security": "tls",
+                "tlsSettings": { "serverName": "trm.example.com" }
+              }
+            },
+            {
+              "tag": "ss-legacy",
+              "protocol": "shadowsocks",
+              "settings": {
+                "servers": [
+                  {
+                    "address": "ss.example.com",
+                    "port": 8388,
+                    "method": "aes-256-gcm",
+                    "password": "ss-legacy-password",
+                    "uot": true,
+                    "ivCheck": true
+                  }
+                ]
+              }
+            },
+            {
+              "tag": "wg-nokernel",
+              "protocol": "wireguard",
+              "settings": {
+                "secretKey": "wg-secret",
+                "domainStrategy": "UseIP",
+                "peers": [
+                  {
+                    "publicKey": "wg-public",
+                    "endpoint": "162.159.192.1:2408"
+                  }
+                ]
+              }
+            },
+            {
+              "tag": "freedom-legacy",
+              "protocol": "freedom",
+              "settings": {
+                "noise": "legacy-noise",
+                "noises": [{ "type": "rand" }],
+                "fragment": { "packets": "tlshello" },
+                "ipsBlocked": ["198.51.100.0/24"],
+                "proxyProtocol": 1,
+                "finalRules": [{ "action": "block", "delay": "100ms" }]
+              }
+            },
+            {
+              "tag": "dns",
+              "protocol": "dns",
+              "settings": {}
+            },
+            {
+              "tag": "quic-drop",
+              "protocol": "vless",
+              "settings": {
+                "address": "quic.example.com",
+                "port": 443,
+                "id": "44444444-4444-4444-8444-444444444444"
+              },
+              "streamSettings": {
+                "network": "quic",
+                "security": "tls"
+              }
+            }
+          ],
+          "routing": {
+            "rules": [
+              { "domain": ["domain:quic.example.com"], "outboundTag": "quic-drop" },
+              { "inboundTag": ["tun-in"], "port": 53, "network": "tcp,udp", "outboundTag": "dns" }
+            ]
+          }
+        }
+        """
+
+        // Case A: With preResolvedHosts for custom DoH host
+        let normalizedA = try XrayConfigGenerator.normalizeRawXrayConfig(
+            rawConfig,
+            settings: VPNSettings(),
+            preResolvedHosts: ["custom-doh.example.com": ["203.0.113.53"]]
+        )
+        let rootA = try parseJSONObject(normalizedA)
+        let outboundsA = try XCTUnwrap(rootA["outbounds"] as? [[String: Any]])
+
+        XCTAssertEqual(findKeysCaseInsensitive(matching: ["vnext"], in: rootA), [])
+        XCTAssertEqual(findKeysCaseInsensitive(matching: ["servers"], in: outboundsA, path: "$.outbounds"), [])
+        XCTAssertEqual(findKeysCaseInsensitive(matching: ["allowinsecure"], in: rootA), [])
+        XCTAssertNil(rootA["transport"])
+        XCTAssertNil(rootA["reverse"])
+
+        // freedom-legacy deprecated keys removed and finalRules migrated to firewall
+        let freedomOB = try findOutbound(in: rootA, tag: "freedom-legacy")
+        let freedomSettings = try XCTUnwrap(freedomOB["settings"] as? [String: Any])
+        for legacyKey in ["noise", "noises", "fragment", "ipsBlocked", "proxyProtocol", "finalRules"] {
+            XCTAssertNil(freedomSettings[legacyKey], "Expected freedom legacy key '\(legacyKey)' to be removed")
+        }
+        let firewall = try XCTUnwrap(freedomSettings["firewall"] as? [[String: Any]])
+        XCTAssertEqual(firewall.first?["action"] as? String, "block")
+        XCTAssertEqual(firewall.first?["delay"] as? String, "0")
+        XCTAssertEqual(firewall.first?["logLevel"] as? String, "none")
+
+        // quic-drop outbound and routing rule removed
+        XCTAssertNil(outboundsA.first(where: { $0["tag"] as? String == "quic-drop" }))
+        let rulesA = try XCTUnwrap((rootA["routing"] as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertNil(rulesA.first(where: { $0["outboundTag"] as? String == "quic-drop" }))
+
+        // vless-mixed migrated cleanly
+        let vlessMixed = try findOutbound(in: rootA, tag: "vless-mixed")
+        XCTAssertNil(vlessMixed["mux"])
+        XCTAssertNil(vlessMixed["proxySettings"])
+        let vlessMixedSettings = try XCTUnwrap(vlessMixed["settings"] as? [String: Any])
+        XCTAssertEqual(vlessMixedSettings["address"] as? String, "vmixed.example.com")
+        XCTAssertEqual(vlessMixedSettings["port"] as? Int, 443)
+        XCTAssertEqual(vlessMixedSettings["id"] as? String, "11111111-1111-4111-8111-111111111111")
+        XCTAssertNil(vlessMixedSettings["flow"])
+        let vlessMixedStream = try XCTUnwrap(vlessMixed["streamSettings"] as? [String: Any])
+        XCTAssertEqual(vlessMixedStream["security"] as? String, "tls")
+        XCTAssertNil(vlessMixedStream["xtlsSettings"])
+        XCTAssertEqual((vlessMixedStream["tlsSettings"] as? [String: Any])?["serverName"] as? String, "vmixed.example.com")
+        XCTAssertEqual((vlessMixedStream["sockopt"] as? [String: Any])?["dialerProxy"] as? String, "direct")
+
+        // vless-empty-vnext retains flat fields without vnext
+        let vlessEmptySettings = try XCTUnwrap(try findOutbound(in: rootA, tag: "vless-empty-vnext")["settings"] as? [String: Any])
+        XCTAssertEqual(vlessEmptySettings["address"] as? String, "vflat.example.com")
+        XCTAssertEqual(vlessEmptySettings["port"] as? Int, 8443)
+        XCTAssertEqual(vlessEmptySettings["id"] as? String, "22222222-2222-4222-8222-222222222222")
+        XCTAssertNil(vlessEmptySettings["vnext"])
+
+        // vmess-h2 upgraded to xhttp (stream-one) with migrated path & host and removed httpSettings
+        let vmessH2 = try findOutbound(in: rootA, tag: "vmess-h2")
+        let vmessH2Settings = try XCTUnwrap(vmessH2["settings"] as? [String: Any])
+        XCTAssertEqual(vmessH2Settings["address"] as? String, "vmh2.example.com")
+        XCTAssertEqual(vmessH2Settings["port"] as? Int, 443)
+        XCTAssertEqual(vmessH2Settings["id"] as? String, "33333333-3333-4333-8333-333333333333")
+        let vmessH2Stream = try XCTUnwrap(vmessH2["streamSettings"] as? [String: Any])
+        XCTAssertEqual(vmessH2Stream["network"] as? String, "xhttp")
+        XCTAssertNil(vmessH2Stream["httpSettings"])
+        let vmessH2XHTTP = try XCTUnwrap(vmessH2Stream["xhttpSettings"] as? [String: Any])
+        XCTAssertEqual(vmessH2XHTTP["mode"] as? String, "stream-one")
+        XCTAssertEqual(vmessH2XHTTP["path"] as? String, "/h2")
+        XCTAssertEqual(vmessH2XHTTP["host"] as? String, "h2.example.com")
+
+        // trojan-mixed flattened
+        let trojanMixedSettings = try XCTUnwrap(try findOutbound(in: rootA, tag: "trojan-mixed")["settings"] as? [String: Any])
+        XCTAssertEqual(trojanMixedSettings["address"] as? String, "trm.example.com")
+        XCTAssertEqual(trojanMixedSettings["port"] as? Int, 443)
+        XCTAssertEqual(trojanMixedSettings["password"] as? String, "tr-mixed-password")
+
+        // ss-legacy preserves uot and ivCheck
+        let ssLegacySettings = try XCTUnwrap(try findOutbound(in: rootA, tag: "ss-legacy")["settings"] as? [String: Any])
+        XCTAssertEqual(ssLegacySettings["address"] as? String, "ss.example.com")
+        XCTAssertEqual(ssLegacySettings["port"] as? Int, 8388)
+        XCTAssertEqual(ssLegacySettings["uot"] as? Bool, true)
+        XCTAssertEqual(ssLegacySettings["ivCheck"] as? Bool, true)
+
+        // wg-nokernel sets noKernelTun: true and moves domainStrategy to sockopt
+        let wgOB = try findOutbound(in: rootA, tag: "wg-nokernel")
+        let wgSettings = try XCTUnwrap(wgOB["settings"] as? [String: Any])
+        XCTAssertEqual(wgSettings["noKernelTun"] as? Bool, true)
+        XCTAssertNil(wgSettings["domainStrategy"])
+        let wgSockopt = try XCTUnwrap((wgOB["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any])
+        XCTAssertEqual(wgSockopt["domainStrategy"] as? String, "UseIP")
+
+        // Port-53 rule targeting custom "dns" outbound forced to UDP
+        let dnsRule = try XCTUnwrap(rulesA.first(where: { $0["outboundTag"] as? String == "dns" }))
+        XCTAssertEqual(dnsRule["network"] as? String, "udp")
+
+        // Pre-resolved custom DoH host pinned in dns.hosts
+        let dnsHostsA = try XCTUnwrap((rootA["dns"] as? [String: Any])?["hosts"] as? [String: [String]])
+        XCTAssertEqual(dnsHostsA["custom-doh.example.com"], ["203.0.113.53"])
+
+        // Case B: Without preResolvedHosts, dns-bootstrap is prepended for custom-doh.example.com
+        let normalizedB = try XrayConfigGenerator.normalizeRawXrayConfig(
+            rawConfig,
+            settings: VPNSettings()
+        )
+        let rootB = try parseJSONObject(normalizedB)
+        let dnsServersB = try XCTUnwrap((rootB["dns"] as? [String: Any])?["servers"] as? [[String: Any]])
+        let bootstrapB = try XCTUnwrap(dnsServersB.first)
+        XCTAssertEqual(bootstrapB["tag"] as? String, "dns-bootstrap")
+        XCTAssertEqual(bootstrapB["address"] as? String, "udp+local://1.1.1.1:53")
+        XCTAssertEqual(bootstrapB["skipFallback"] as? Bool, true)
+        let bootstrapDomainsB = try XCTUnwrap(bootstrapB["domains"] as? [String])
+        XCTAssertTrue(bootstrapDomainsB.contains("full:custom-doh.example.com"))
+
+        // Case C: Sole "quic" proxy outbound throws .noSupportedNodes
+        let soleQUICConfig = """
+        {
+          "outbounds": [
+            {
+              "tag": "only-quic",
+              "protocol": "vless",
+              "settings": {
+                "address": "quic.example.com",
+                "port": 443,
+                "id": "55555555-5555-4555-8555-555555555555"
+              },
+              "streamSettings": {
+                "network": "quic",
+                "security": "tls"
+              }
+            }
+          ]
+        }
+        """
+        XCTAssertThrowsError(try XrayConfigGenerator.normalizeRawXrayConfig(soleQUICConfig, settings: VPNSettings())) { error in
+            guard case XrayConfigGenerator.GeneratorError.noSupportedNodes = error else {
+                XCTFail("Expected GeneratorError.noSupportedNodes, got \(error)")
+                return
+            }
+        }
+    }
 }

@@ -247,13 +247,20 @@ public enum SubscriptionParser {
             let rawTag = nonEmpty(stringValue(outbound["tag"]))
             let settings = outbound["settings"] as? [String: Any] ?? [:]
             let stream = outbound["streamSettings"] as? [String: Any]
+            if let rawNet = stringValue(stream?.first(where: { $0.key.lowercased() == "network" })?.value)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+               rawNet == "quic"
+            {
+                continue
+            }
             let sockopt = stream?["sockopt"] as? [String: Any]
             let proxySettings = outbound["proxySettings"] as? [String: Any]
             let detourTag = nonEmpty(stringValue(sockopt?["dialerProxy"]) ?? stringValue(proxySettings?["tag"]))
 
             switch proto {
             case "vless":
-                let vnextList = settings["vnext"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
+                let vnextList = extractFlatOrLegacyEntries(from: settings, legacyKey: "vnext")
                 for vnext in vnextList {
                     guard let rawServer = nonEmpty(stringValue(vnext["address"])),
                           let server = nonEmpty(cleanIPv6Host(rawServer)),
@@ -269,6 +276,8 @@ public enum SubscriptionParser {
                     }
                     let rawEnc = nonEmpty(stringValue(user["encryption"]) ?? stringValue(vnext["encryption"]))
                     let vlessEnc = (rawEnc?.lowercased() == "none") ? nil : rawEnc
+                    let rawFlow = nonEmpty(stringValue(user["flow"]) ?? stringValue(vnext["flow"]))
+                    let flow = rawFlow.flatMap { VPNNode.supportedVLESSFlows.contains($0) ? $0 : nil }
                     let transport = parseXrayTransport(stream)
                     let tls = parseXrayTLS(stream, defaultServer: server, hostFallback: transport?.host, forceTLS: false)
                     let useSystemCA = (stream?["tlsSettings"] as? [String: Any]).flatMap { $0["useSystemCA"] != nil ? boolValue($0["useSystemCA"]) : nil }
@@ -280,7 +289,7 @@ public enum SubscriptionParser {
                         server: server,
                         port: port,
                         uuid: uuid,
-                        flow: nonEmpty(stringValue(user["flow"]) ?? stringValue(vnext["flow"])),
+                        flow: flow,
                         vlessEncryption: vlessEnc,
                         useSystemCA: useSystemCA,
                         wsEarlyData: transport?.type == .ws ? transport?.maxEarlyData : nil,
@@ -292,7 +301,7 @@ public enum SubscriptionParser {
                 }
 
             case "vmess":
-                let vnextList = settings["vnext"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
+                let vnextList = extractFlatOrLegacyEntries(from: settings, legacyKey: "vnext")
                 for vnext in vnextList {
                     guard let rawServer = nonEmpty(stringValue(vnext["address"])),
                           let server = nonEmpty(cleanIPv6Host(rawServer)),
@@ -329,7 +338,7 @@ public enum SubscriptionParser {
                 }
 
             case "trojan":
-                let servers = settings["servers"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
+                let servers = extractFlatOrLegacyEntries(from: settings, legacyKey: "servers")
                 for srv in servers {
                     guard let rawServer = nonEmpty(stringValue(srv["address"])),
                           let server = nonEmpty(cleanIPv6Host(rawServer)),
@@ -365,7 +374,7 @@ public enum SubscriptionParser {
                 }
 
             case "shadowsocks", "ss":
-                let servers = settings["servers"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
+                let servers = extractFlatOrLegacyEntries(from: settings, legacyKey: "servers")
                 for srv in servers {
                     guard let rawServer = nonEmpty(stringValue(srv["address"])),
                           let server = nonEmpty(cleanIPv6Host(rawServer)),
@@ -438,7 +447,7 @@ public enum SubscriptionParser {
                 ), originalTag: rawTag, detourTag: detourTag)
 
             case "socks", "socks5", "socks4", "socks4a", "socks5h":
-                let servers = settings["servers"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
+                let servers = extractFlatOrLegacyEntries(from: settings, legacyKey: "servers")
                 let socksVersion: String?
                 switch proto {
                 case "socks4": socksVersion = "4"
@@ -470,7 +479,7 @@ public enum SubscriptionParser {
                 }
 
             case "http", "https":
-                let servers = settings["servers"] as? [[String: Any]] ?? (settings["address"] != nil ? [settings] : [])
+                let servers = extractFlatOrLegacyEntries(from: settings, legacyKey: "servers")
                 for srv in servers {
                     guard let rawServer = nonEmpty(stringValue(srv["address"])),
                           let server = nonEmpty(cleanIPv6Host(rawServer)),
@@ -582,7 +591,8 @@ public enum SubscriptionParser {
     ) -> VPNTLSConfig? {
         let security = (stream?["security"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "none"
         let realitySettings = stream?["realitySettings"] as? [String: Any]
-        let tlsSettings = stream?["tlsSettings"] as? [String: Any]
+        let tlsSettings = (stream?["tlsSettings"] as? [String: Any])
+            ?? (stream?["xtlsSettings"] as? [String: Any])
         let realityPubKey = nonEmpty(stringValue(realitySettings?["publicKey"]) ?? stringValue(realitySettings?["pbk"]))
 
         if security == "reality" || realityPubKey != nil {
@@ -599,7 +609,7 @@ public enum SubscriptionParser {
             )
         }
 
-        if security == "tls" || forceTLS {
+        if security == "tls" || security == "xtls" || forceTLS {
             let pin = nonEmpty(stringValue(tlsSettings?["pinnedPeerCertSha256"]) ?? stringValue(tlsSettings?["pinnedPeerCertificateChainSha256"]))
             let insecure = pin == nil && boolValue(tlsSettings?["allowInsecure"])
             return VPNTLSConfig(
@@ -609,7 +619,9 @@ public enum SubscriptionParser {
                 alpn: stringArray(tlsSettings?["alpn"]),
                 fingerprint: nonEmpty(stringValue(tlsSettings?["fingerprint"])),
                 pinnedPeerCertSha256: pin,
-                verifyPeerCertByName: nonEmpty(stringValue(tlsSettings?["verifyPeerCertByName"]))
+                verifyPeerCertByName: nonEmpty(stringValue(tlsSettings?["verifyPeerCertByName"])),
+                echConfigList: nonEmpty(stringValue(tlsSettings?["echConfigList"])),
+                echForceQuery: nonEmpty(stringValue(tlsSettings?["echForceQuery"]))
             )
         }
 
@@ -689,7 +701,7 @@ public enum SubscriptionParser {
                 serviceName: nonEmpty(stringValue(grpc?["serviceName"])) ?? ""
             )
 
-        case "h2", "http":
+        case "h2", "h3", "http":
             let http = stream["httpSettings"] as? [String: Any]
             let pathVal = (http?["path"] as? [Any]).flatMap { stringValue($0.first) }
                 ?? stringValue(http?["path"])
@@ -1009,6 +1021,21 @@ public enum SubscriptionParser {
     }
 
     // MARK: - Helpers
+
+    private static func extractFlatOrLegacyEntries(from settings: [String: Any], legacyKey: String) -> [[String: Any]] {
+        let targetLower = legacyKey.lowercased()
+        for (k, v) in settings where k.lowercased() == targetLower {
+            if let legacyList = v as? [[String: Any]], !legacyList.isEmpty {
+                return legacyList
+            }
+        }
+        for (k, v) in settings where k.lowercased() == "address" {
+            if nonEmpty(stringValue(v)) != nil {
+                return [settings]
+            }
+        }
+        return []
+    }
 
     private static func stripBOM(_ text: String) -> String {
         UniversalLinkResolver.stripInvisibleCharacters(text)

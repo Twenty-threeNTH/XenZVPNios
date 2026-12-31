@@ -190,6 +190,15 @@ public enum XrayConfigGenerator {
         "d.adguard-dns.com": ["94.140.14.14", "94.140.15.15"],
         "dns.nextdns.io": ["45.90.28.0", "45.90.30.0"],
         "freedns.controld.com": ["76.76.2.2", "76.76.10.2"],
+        "dns.adguard.com": ["94.140.14.14", "94.140.15.15"],
+        "family.cloudflare-dns.com": ["1.1.1.3", "1.0.0.3"],
+        "mozilla.cloudflare-dns.com": ["104.16.248.249", "104.16.249.249"],
+        "doh.dns.sb": ["185.222.222.222", "45.11.45.11"],
+        "dns.mullvad.net": ["194.242.2.2"],
+        "doh.opendns.com": ["208.67.222.222", "208.67.220.220"],
+        "dns.alidns.com": ["223.5.5.5", "223.6.6.6"],
+        "doh.pub": ["1.12.12.12", "120.53.53.53"],
+        "doh.cleanbrowsing.org": ["185.228.168.9", "185.228.169.9"],
     ]
 
     internal static let wellKnownDNSBootstrapIPv6Hosts: [String: [String]] = [
@@ -204,6 +213,14 @@ public enum XrayConfigGenerator {
         "d.adguard-dns.com": ["2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"],
         "dns.nextdns.io": ["2a07:a8c0::", "2a07:a8c1::"],
         "freedns.controld.com": ["2606:1a40::", "2606:1a40:1::"],
+        "dns.adguard.com": ["2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"],
+        "family.cloudflare-dns.com": ["2606:4700:4700::1113", "2606:4700:4700::1003"],
+        "mozilla.cloudflare-dns.com": ["2606:4700::6810:f8f9", "2606:4700::6810:f9f9"],
+        "doh.dns.sb": ["2a09::", "2a11::"],
+        "dns.mullvad.net": ["2a07:e340::2"],
+        "doh.opendns.com": ["2620:119:35::35", "2620:119:53::53"],
+        "dns.alidns.com": ["2400:3200::1", "2400:3200:baba::1"],
+        "doh.cleanbrowsing.org": ["2a0d:2a00:1::2", "2a0d:2a00:2::2"],
     ]
 
     internal static func wellKnownDNSBootstrapHostsForNetwork(
@@ -660,13 +677,23 @@ public enum XrayConfigGenerator {
             if let embeddedIP = extractEmbeddedIP(from: key) {
                 bootstrapHosts[key] = [embeddedIP]
             } else if let resolved = normalizedPreResolved[key] {
-                let filtered = resolved.filter { addr in
-                    let trimmed = addr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard isIPAddress(trimmed) else { return false }
-                    return (settings.enableIPv6 || !networkHasIPv4) || !trimmed.contains(":")
-                }
+                let filtered = filterPreResolvedIPs(resolved, includeIPv6: settings.enableIPv6 || !networkHasIPv4)
                 if !filtered.isEmpty {
-                    bootstrapHosts[key] = deduplicated(filtered)
+                    bootstrapHosts[key] = filtered
+                }
+            }
+        }
+        let dnsBootstrapHostCandidates = [
+            normalizeDNSAddress(settings.effectiveRemoteDNS, isDirect: false, fallback: VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4).host,
+            normalizeDNSAddress(settings.directDNS, isDirect: true, fallback: "local", networkHasIPv4: networkHasIPv4).host,
+        ].compactMap { $0 }
+        for rawDNSHost in dnsBootstrapHostCandidates {
+            let key = cleanHost(rawDNSHost).lowercased()
+            guard !key.isEmpty, !isIPAddress(key), bootstrapHosts[key] == nil else { continue }
+            if let resolved = normalizedPreResolved[key] {
+                let filtered = filterPreResolvedIPs(resolved, includeIPv6: settings.enableIPv6 || !networkHasIPv4)
+                if !filtered.isEmpty {
+                    bootstrapHosts[key] = filtered
                 }
             }
         }
@@ -1032,6 +1059,7 @@ public enum XrayConfigGenerator {
     public static func normalizeRawXrayConfig(
         _ rawJSON: String,
         settings: VPNSettings,
+        preResolvedHosts: [String: [String]] = [:],
         geoAssets: GeoAssetAvailability = .none,
         networkHasIPv4: Bool = true,
         highMemoryProfile: Bool = false
@@ -1186,18 +1214,89 @@ public enum XrayConfigGenerator {
             }
         }
 
-        // 4. Upgrade legacy Xray outbounds to v26.12.22 schema
-        if let rawOutbounds = root["outbounds"] as? [[String: Any]] {
-            root["outbounds"] = rawOutbounds.map {
-                normalizeRawOutbound($0, geoAssets: geoAssets, networkHasIPv4: networkHasIPv4, activeLevel: activeLevel)
+        // Strip removed top-level transport and reverse sections (case-insensitive)
+        for key in Array(root.keys) {
+            let lower = key.lowercased()
+            if lower == "transport" || lower == "reverse" {
+                root.removeValue(forKey: key)
             }
         }
 
-        if let transport = root["transport"] {
-            root["transport"] = sanitizeTLSAndTransportTree(transport)
+        // 4. Upgrade legacy Xray outbounds to v26.12.22 schema and drop removed QUIC transport outbounds
+        let builtInProtocols: Set<String> = ["freedom", "blackhole", "dns", "loopback"]
+        var droppedQUICTags: Set<String> = []
+        var dnsOutboundTags: Set<String> = ["dns-out"]
+        var proxyServerHostnames: [String] = []
+        var hasRemainingProxyOutbound = false
+
+        if let rawOutbounds = root["outbounds"] as? [[String: Any]] {
+            var normalizedOutbounds: [[String: Any]] = []
+            normalizedOutbounds.reserveCapacity(rawOutbounds.count)
+            for rawOutbound in rawOutbounds {
+                let rawProto = (rawOutbound["protocol"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased() ?? ""
+                let rawTag = (rawOutbound["tag"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let rawStream = lookupCaseInsensitive(forKey: "streamsettings", in: rawOutbound) as? [String: Any]
+                let rawNetwork = (rawStream.flatMap { lookupCaseInsensitive(forKey: "network", in: $0) } as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased() ?? ""
+
+                if !builtInProtocols.contains(rawProto) && rawNetwork == "quic" {
+                    if !rawTag.isEmpty {
+                        droppedQUICTags.insert(rawTag.lowercased())
+                    }
+                    continue
+                }
+
+                if rawProto == "dns" && !rawTag.isEmpty {
+                    dnsOutboundTags.insert(rawTag.lowercased())
+                }
+
+                let normalized = normalizeRawOutbound(
+                    rawOutbound,
+                    geoAssets: geoAssets,
+                    networkHasIPv4: networkHasIPv4,
+                    activeLevel: activeLevel
+                )
+                normalizedOutbounds.append(normalized)
+
+                if !builtInProtocols.contains(rawProto) {
+                    hasRemainingProxyOutbound = true
+                    let normSettings = (normalized["settings"] as? [String: Any]) ?? [:]
+                    if rawProto == "wireguard" {
+                        if let peers = lookupCaseInsensitive(forKey: "peers", in: normSettings) as? [[String: Any]] {
+                            for peer in peers {
+                                if let endpoint = lookupCaseInsensitive(forKey: "endpoint", in: peer) as? String,
+                                   let host = extractHostFromEndpoint(endpoint)
+                                {
+                                    let key = cleanHost(host).lowercased()
+                                    if !key.isEmpty && !isIPAddress(key) && !proxyServerHostnames.contains(key) {
+                                        proxyServerHostnames.append(key)
+                                    }
+                                }
+                            }
+                        }
+                    } else if let rawAddr = lookupCaseInsensitive(forKey: "address", in: normSettings) as? String {
+                        let key = cleanHost(rawAddr).lowercased()
+                        if !key.isEmpty && !isIPAddress(key) && !proxyServerHostnames.contains(key) {
+                            proxyServerHostnames.append(key)
+                        }
+                    }
+                }
+            }
+            if !droppedQUICTags.isEmpty && !hasRemainingProxyOutbound {
+                throw GeneratorError.noSupportedNodes("Legacy QUIC transport was removed in Xray-core 26.12.22. Switch to XHTTP (stream-one H3), VLESS REALITY, or Hysteria2.")
+            }
+            root["outbounds"] = normalizedOutbounds
         }
 
-        // 5. Normalize DNS config (relax UseIPv4 when !networkHasIPv4, strip localhost & unavailable geo references, deduplicate tags, pin DoH hosts)
+        // 5. Normalize DNS config (relax UseIPv4 when !networkHasIPv4, strip localhost & unavailable geo references, deduplicate tags, pin DoH & pre-resolved hosts)
+        let normalizedPreResolved = Dictionary(
+            preResolvedHosts.map { (cleanHost($0.key).lowercased(), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
         if var dns = root["dns"] as? [String: Any] {
             if !networkHasIPv4,
                let qs = dns["queryStrategy"] as? String,
@@ -1276,22 +1375,83 @@ public enum XrayConfigGenerator {
                         cleanedServers.append(entry)
                     }
                 }
-                if !pinnedDNSNames.isEmpty {
+
+                let includeIPv6 = settings.enableIPv6 || !networkHasIPv4
+                let uniquePinnedDNSNames = deduplicated(
+                    pinnedDNSNames.map { cleanHost($0).lowercased() }.filter { !$0.isEmpty && !isIPAddress($0) }
+                )
+                let uniqueProxyHosts = deduplicated(
+                    proxyServerHostnames.map { cleanHost($0).lowercased() }.filter { !$0.isEmpty && !isIPAddress($0) }
+                )
+                let pinnedDNSSet = Set(uniquePinnedDNSNames)
+                let hostCandidates = deduplicated(uniquePinnedDNSNames + uniqueProxyHosts)
+
+                if !hostCandidates.isEmpty {
                     var hosts = (dns["hosts"] as? [String: Any]) ?? [:]
-                    let includeIPv6 = settings.enableIPv6 || !networkHasIPv4
-                    for dnsHost in deduplicated(pinnedDNSNames) {
-                        if hosts[dnsHost] == nil,
+                    for host in hostCandidates {
+                        if let existing = lookupCaseInsensitive(forKey: host, in: hosts), !(existing is NSNull) {
+                            continue
+                        }
+                        if let resolved = normalizedPreResolved[host] {
+                            let filtered = filterPreResolvedIPs(resolved, includeIPv6: includeIPv6)
+                            if !filtered.isEmpty {
+                                hosts[host] = filtered
+                                continue
+                            }
+                        }
+                        if pinnedDNSSet.contains(host),
                            let knownIPs = wellKnownDNSBootstrapHostsForNetwork(
-                               dnsHost,
+                               host,
                                includeIPv6: includeIPv6,
                                networkHasIPv4: networkHasIPv4
                            )
                         {
-                            hosts[dnsHost] = knownIPs
+                            hosts[host] = knownIPs
                         }
                     }
                     if !hosts.isEmpty {
                         dns["hosts"] = hosts
+                    }
+
+                    let finalHosts = (dns["hosts"] as? [String: Any]) ?? [:]
+                    var coveredFullHosts: Set<String> = []
+                    for server in cleanedServers {
+                        guard let dict = server as? [String: Any] else { continue }
+                        let tagLower = (dict["tag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                        let addr = (dict["address"] as? String) ?? ""
+                        let isDirectBootstrapServer = tagLower == "dns-bootstrap"
+                            || tagLower.hasPrefix("dns-bootstrap-")
+                            || isDirectIPDNSAddress(addr)
+                        guard isDirectBootstrapServer, let domains = dict["domains"] as? [String] else { continue }
+                        for domain in domains {
+                            let dl = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if dl.hasPrefix("full:") {
+                                coveredFullHosts.insert(String(dl.dropFirst(5)))
+                            }
+                        }
+                    }
+
+                    let unpinnedHosts = uniquePinnedDNSNames.filter { host in
+                        if let existing = lookupCaseInsensitive(forKey: host, in: finalHosts), !(existing is NSNull) {
+                            return false
+                        }
+                        return !coveredFullHosts.contains(host)
+                    }
+                    if !unpinnedHosts.isEmpty {
+                        var bootstrapTag = "dns-bootstrap"
+                        var idx = 2
+                        while seenTags.contains(bootstrapTag) {
+                            bootstrapTag = "dns-bootstrap-\(idx)"
+                            idx += 1
+                        }
+                        seenTags.insert(bootstrapTag)
+                        let bootstrapServer: [String: Any] = [
+                            "address": networkHasIPv4 ? "udp+local://1.1.1.1:53" : defaultDirectIPv6UDPAddress,
+                            "tag": bootstrapTag,
+                            "domains": unpinnedHosts.map { "full:\($0)" },
+                            "skipFallback": true,
+                        ]
+                        cleanedServers.insert(bootstrapServer, at: 0)
                     }
                 }
                 dns["servers"] = cleanedServers
@@ -1299,74 +1459,96 @@ public enum XrayConfigGenerator {
             root["dns"] = dns
         }
 
-        // 6. Enforce UDP-only dns-hijack, relax block-ipv6-leak when !networkHasIPv4, replace geoip:private/geoip:kh, drop geosite:category-ads-all
-        if var routing = root["routing"] as? [String: Any],
-           let rules = routing["rules"] as? [[String: Any]]
-        {
-            var cleanedRules: [[String: Any]] = []
-            for var rule in rules {
-                let ruleTag = (rule["ruleTag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-                let outboundTag = (rule["outboundTag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-                let portStr: String? = {
-                    if let p = rule["port"] as? String {
-                        return p.trimmingCharacters(in: .whitespacesAndNewlines)
-                    } else if !(rule["port"] is Bool), let pInt = rule["port"] as? Int {
-                        return String(pInt)
+        // 6. Enforce UDP-only dns-hijack, drop references to removed QUIC tags, relax block-ipv6-leak when !networkHasIPv4, replace geoip:private/geoip:kh, drop geosite:category-ads-all
+        if var routing = root["routing"] as? [String: Any] {
+            if !droppedQUICTags.isEmpty,
+               let balancers = routing["balancers"] as? [[String: Any]]
+            {
+                var cleanedBalancers: [[String: Any]] = []
+                for var balancer in balancers {
+                    if let selector = balancer["selector"] as? [String] {
+                        balancer["selector"] = selector.filter {
+                            !droppedQUICTags.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                        }
                     }
-                    return nil
-                }()
-
-                if !networkHasIPv4 && outboundTag == "block" {
-                    if let rawIPs = rule["ip"] as? [String] {
-                        let remainingIPs = rawIPs.filter { entry in
-                            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
-                            return trimmed != "::/0" && trimmed != "0::/0"
-                        }
-                        if !rawIPs.isEmpty && remainingIPs.isEmpty {
-                            continue
-                        }
-                        if remainingIPs.count != rawIPs.count {
-                            rule["ip"] = remainingIPs
-                        }
-                    } else if ruleTag == "block-ipv6-leak" {
+                    if let fallback = balancer["fallbackTag"] as? String,
+                       droppedQUICTags.contains(fallback.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                    {
+                        balancer.removeValue(forKey: "fallbackTag")
+                    }
+                    cleanedBalancers.append(balancer)
+                }
+                routing["balancers"] = cleanedBalancers
+            }
+            if let rules = routing["rules"] as? [[String: Any]] {
+                var cleanedRules: [[String: Any]] = []
+                for var rule in rules {
+                    let ruleTag = (rule["ruleTag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                    let outboundTag = (rule["outboundTag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                    if !droppedQUICTags.isEmpty && droppedQUICTags.contains(outboundTag) {
                         continue
                     }
-                }
+                    let portStr: String? = {
+                        if let p = rule["port"] as? String {
+                            return p.trimmingCharacters(in: .whitespacesAndNewlines)
+                        } else if !(rule["port"] is Bool), let pInt = rule["port"] as? Int {
+                            return String(pInt)
+                        }
+                        return nil
+                    }()
 
-                if outboundTag == "dns-out" && (ruleTag == "dns-hijack" || portStr == "53") {
-                    rule["network"] = "udp"
-                }
-
-                if let ipList = rule["ip"] as? [String] {
-                    var expanded: [String] = []
-                    for entry in ipList {
-                        let lower = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        if lower == "geoip:private" && !geoAssets.hasGeoIP {
-                            expanded.append(contentsOf: privateNetworkCIDRs)
-                        } else if lower == "geoip:kh" {
-                            expanded.append(contentsOf: RegionalBypassCountry.cambodiaIPv4CIDRs)
-                        } else if lower.hasPrefix("geoip:") && !geoAssets.hasGeoIP {
+                    if !networkHasIPv4 && outboundTag == "block" {
+                        if let rawIPs = rule["ip"] as? [String] {
+                            let remainingIPs = rawIPs.filter { entry in
+                                let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+                                return trimmed != "::/0" && trimmed != "0::/0"
+                            }
+                            if !rawIPs.isEmpty && remainingIPs.isEmpty {
+                                continue
+                            }
+                            if remainingIPs.count != rawIPs.count {
+                                rule["ip"] = remainingIPs
+                            }
+                        } else if ruleTag == "block-ipv6-leak" {
                             continue
-                        } else {
-                            expanded.append(entry)
                         }
                     }
-                    if !ipList.isEmpty && expanded.isEmpty { continue }
-                    rule["ip"] = deduplicated(expanded)
-                }
-                if let domainList = rule["domain"] as? [String] {
-                    let filtered = domainList.filter { entry in
-                        let lower = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        if lower == "geosite:category-ads-all" { return false }
-                        if lower.hasPrefix("geosite:") && !geoAssets.hasGeoSite { return false }
-                        return true
+
+                    if dnsOutboundTags.contains(outboundTag) && (ruleTag == "dns-hijack" || portStr == "53" || portStr == "53-53") {
+                        rule["network"] = "udp"
                     }
-                    if !domainList.isEmpty && filtered.isEmpty { continue }
-                    rule["domain"] = filtered
+
+                    if let ipList = rule["ip"] as? [String] {
+                        var expanded: [String] = []
+                        for entry in ipList {
+                            let lower = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if lower == "geoip:private" && !geoAssets.hasGeoIP {
+                                expanded.append(contentsOf: privateNetworkCIDRs)
+                            } else if lower == "geoip:kh" {
+                                expanded.append(contentsOf: RegionalBypassCountry.cambodiaIPv4CIDRs)
+                            } else if lower.hasPrefix("geoip:") && !geoAssets.hasGeoIP {
+                                continue
+                            } else {
+                                expanded.append(entry)
+                            }
+                        }
+                        if !ipList.isEmpty && expanded.isEmpty { continue }
+                        rule["ip"] = deduplicated(expanded)
+                    }
+                    if let domainList = rule["domain"] as? [String] {
+                        let filtered = domainList.filter { entry in
+                            let lower = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if lower == "geosite:category-ads-all" { return false }
+                            if lower.hasPrefix("geosite:") && !geoAssets.hasGeoSite { return false }
+                            return true
+                        }
+                        if !domainList.isEmpty && filtered.isEmpty { continue }
+                        rule["domain"] = filtered
+                    }
+                    cleanedRules.append(rule)
                 }
-                cleanedRules.append(rule)
+                routing["rules"] = cleanedRules
             }
-            routing["rules"] = cleanedRules
             root["routing"] = routing
         }
 
@@ -1444,6 +1626,93 @@ public enum XrayConfigGenerator {
         return (raw, false)
     }
 
+    private static func filterPreResolvedIPs(_ resolved: [String], includeIPv6: Bool) -> [String] {
+        let filtered = resolved.compactMap { addr -> String? in
+            let trimmed = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isIPAddress(trimmed) else { return nil }
+            return (includeIPv6 || !trimmed.contains(":")) ? trimmed : nil
+        }
+        return deduplicated(filtered)
+    }
+
+    private static func isDirectIPDNSAddress(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host,
+              !host.isEmpty
+        else {
+            return false
+        }
+        return scheme.hasSuffix("+local") && isIPAddress(cleanHost(host))
+    }
+
+    private static func extractHostFromEndpoint(_ endpoint: String) -> String? {
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("["), let closeIdx = trimmed.firstIndex(of: "]") {
+            return String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
+        }
+        if let colonIdx = trimmed.lastIndex(of: ":") {
+            let hostPart = String(trimmed[..<colonIdx])
+            if !hostPart.contains(":") {
+                return hostPart
+            }
+        }
+        return trimmed
+    }
+
+    private static func sortedCaseInsensitiveKeys(_ targetLower: String, in dict: [String: Any]) -> [String] {
+        dict.keys.filter { $0.lowercased() == targetLower }.sorted { lhs, rhs in
+            let lhsExact = (lhs == targetLower)
+            let rhsExact = (rhs == targetLower)
+            if lhsExact != rhsExact { return lhsExact }
+            return lhs < rhs
+        }
+    }
+
+    private static func lookupCaseInsensitive(forKey targetLower: String, in dict: [String: Any]) -> Any? {
+        let keys = sortedCaseInsensitiveKeys(targetLower, in: dict)
+        for key in keys {
+            if let value = dict[key], !(value is NSNull) {
+                return value
+            }
+        }
+        return keys.first.flatMap { dict[$0] }
+    }
+
+    private static func extractCaseInsensitive(forKey targetLower: String, from dict: inout [String: Any]) -> Any? {
+        let keys = sortedCaseInsensitiveKeys(targetLower, in: dict)
+        var result: Any?
+        for key in keys {
+            let value = dict.removeValue(forKey: key)
+            if result == nil || result is NSNull {
+                result = value
+            }
+        }
+        return result
+    }
+
+    private static func isEmptySettingValue(_ value: Any?) -> Bool {
+        guard let value, !(value is NSNull) else { return true }
+        if let str = value as? String {
+            return str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return false
+    }
+
+    private static func setIfAbsentOrEmpty(_ key: String, value: Any?, in dict: inout [String: Any]) {
+        guard let value, !(value is NSNull) else { return }
+        let existingKeys = sortedCaseInsensitiveKeys(key.lowercased(), in: dict)
+        if let existingKey = existingKeys.first, !isEmptySettingValue(dict[existingKey]) {
+            return
+        }
+        for existingKey in existingKeys {
+            dict.removeValue(forKey: existingKey)
+        }
+        dict[key] = value
+    }
+
     private static func normalizeRawOutbound(
         _ outbound: [String: Any],
         geoAssets: GeoAssetAvailability = .none,
@@ -1460,74 +1729,108 @@ public enum XrayConfigGenerator {
                     ["action": "block", "delay": "0", "logLevel": "none"] as [String: Any],
                 ],
             ]
-            copy.removeValue(forKey: "streamSettings")
-            copy.removeValue(forKey: "proxySettings")
+            _ = extractCaseInsensitive(forKey: "streamsettings", from: &copy)
+            _ = extractCaseInsensitive(forKey: "proxysettings", from: &copy)
+            _ = extractCaseInsensitive(forKey: "mux", from: &copy)
             return copy
         }
 
-        var settings = (copy["settings"] as? [String: Any]) ?? [:]
-        var stream = (copy["streamSettings"] as? [String: Any]) ?? [:]
-        var sockopt = (stream["sockopt"] as? [String: Any]) ?? [:]
+        var settings = (extractCaseInsensitive(forKey: "settings", from: &copy) as? [String: Any]) ?? [:]
+        var stream = (extractCaseInsensitive(forKey: "streamsettings", from: &copy) as? [String: Any]) ?? [:]
+        var sockopt = (extractCaseInsensitive(forKey: "sockopt", from: &stream) as? [String: Any]) ?? [:]
 
-        // Migrate removed proxySettings.tag -> streamSettings.sockopt.dialerProxy
-        if let proxySettings = copy["proxySettings"] as? [String: Any],
-           let detourTag = proxySettings["tag"] as? String,
+        // Migrate removed proxySettings.tag -> streamSettings.sockopt.dialerProxy (case-insensitive)
+        if let proxySettings = extractCaseInsensitive(forKey: "proxysettings", from: &copy) as? [String: Any],
+           let detourTag = (lookupCaseInsensitive(forKey: "tag", in: proxySettings) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !detourTag.isEmpty
         {
-            if sockopt["dialerProxy"] == nil {
+            if lookupCaseInsensitive(forKey: "dialerproxy", in: sockopt) == nil {
                 sockopt["dialerProxy"] = detourTag
             }
         }
-        copy.removeValue(forKey: "proxySettings")
+        // Remove ALL case-insensitive legacy mux keys
+        _ = extractCaseInsensitive(forKey: "mux", from: &copy)
 
-        // Flatten removed vnext / servers arrays and strip deprecated dns/freedom fields
+        // Flatten removed vnext / servers arrays (preserving existing flat keys) and strip deprecated fields
         switch proto {
         case "vless", "vmess":
-            if let vnext = (settings["vnext"] as? [[String: Any]])?.first {
-                var flat: [String: Any] = [:]
-                if let addr = vnext["address"] { flat["address"] = addr }
-                if let port = vnext["port"] { flat["port"] = port }
-                if let user = (vnext["users"] as? [[String: Any]])?.first {
-                    if let id = user["id"] { flat["id"] = id }
+            let rawVnext = extractCaseInsensitive(forKey: "vnext", from: &settings)
+            _ = extractCaseInsensitive(forKey: "servers", from: &settings)
+            if let vnext = (rawVnext as? [[String: Any]])?.first {
+                setIfAbsentOrEmpty("address", value: lookupCaseInsensitive(forKey: "address", in: vnext), in: &settings)
+                setIfAbsentOrEmpty("port", value: lookupCaseInsensitive(forKey: "port", in: vnext), in: &settings)
+                setIfAbsentOrEmpty("multiplex", value: lookupCaseInsensitive(forKey: "multiplex", in: vnext), in: &settings)
+                if proto == "vmess" {
+                    setIfAbsentOrEmpty("experiments", value: lookupCaseInsensitive(forKey: "experiments", in: vnext), in: &settings)
+                }
+                if let user = (lookupCaseInsensitive(forKey: "users", in: vnext) as? [[String: Any]])?.first {
+                    setIfAbsentOrEmpty("id", value: lookupCaseInsensitive(forKey: "id", in: user), in: &settings)
                     if proto == "vless" {
-                        flat["encryption"] = (user["encryption"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "none"
-                        if let flow = user["flow"] as? String, !flow.isEmpty { flat["flow"] = flow }
+                        let enc = (lookupCaseInsensitive(forKey: "encryption", in: user) as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "none"
+                        setIfAbsentOrEmpty("encryption", value: enc, in: &settings)
+                        if let flow = lookupCaseInsensitive(forKey: "flow", in: user) as? String, !flow.isEmpty {
+                            setIfAbsentOrEmpty("flow", value: flow, in: &settings)
+                        }
                     } else {
-                        flat["security"] = (user["security"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "auto"
+                        let sec = (lookupCaseInsensitive(forKey: "security", in: user) as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "auto"
+                        setIfAbsentOrEmpty("security", value: sec, in: &settings)
                     }
                 }
-                settings = flat
+            }
+            if proto == "vless" {
+                let flowKeys = sortedCaseInsensitiveKeys("flow", in: settings)
+                if let fk = flowKeys.first {
+                    let rawFlow = (settings[fk] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if rawFlow.isEmpty || !VPNNode.supportedVLESSFlows.contains(rawFlow) {
+                        for k in flowKeys { settings.removeValue(forKey: k) }
+                    } else if fk != "flow" {
+                        for k in flowKeys { settings.removeValue(forKey: k) }
+                        settings["flow"] = rawFlow
+                    }
+                }
             }
         case "trojan":
-            if let srv = (settings["servers"] as? [[String: Any]])?.first {
-                var flat: [String: Any] = [:]
-                if let addr = srv["address"] { flat["address"] = addr }
-                if let port = srv["port"] { flat["port"] = port }
-                if let pw = srv["password"] { flat["password"] = pw }
-                settings = flat
+            _ = extractCaseInsensitive(forKey: "vnext", from: &settings)
+            let rawServers = extractCaseInsensitive(forKey: "servers", from: &settings)
+            if let srv = (rawServers as? [[String: Any]])?.first {
+                setIfAbsentOrEmpty("address", value: lookupCaseInsensitive(forKey: "address", in: srv), in: &settings)
+                setIfAbsentOrEmpty("port", value: lookupCaseInsensitive(forKey: "port", in: srv), in: &settings)
+                setIfAbsentOrEmpty("password", value: lookupCaseInsensitive(forKey: "password", in: srv), in: &settings)
             }
         case "shadowsocks":
-            if let srv = (settings["servers"] as? [[String: Any]])?.first {
-                var flat: [String: Any] = [:]
-                if let addr = srv["address"] { flat["address"] = addr }
-                if let port = srv["port"] { flat["port"] = port }
-                if let method = srv["method"] { flat["method"] = method }
-                if let pw = srv["password"] { flat["password"] = pw }
-                settings = flat
+            _ = extractCaseInsensitive(forKey: "vnext", from: &settings)
+            let rawServers = extractCaseInsensitive(forKey: "servers", from: &settings)
+            if let srv = (rawServers as? [[String: Any]])?.first {
+                setIfAbsentOrEmpty("address", value: lookupCaseInsensitive(forKey: "address", in: srv), in: &settings)
+                setIfAbsentOrEmpty("port", value: lookupCaseInsensitive(forKey: "port", in: srv), in: &settings)
+                setIfAbsentOrEmpty("method", value: lookupCaseInsensitive(forKey: "method", in: srv), in: &settings)
+                setIfAbsentOrEmpty("password", value: lookupCaseInsensitive(forKey: "password", in: srv), in: &settings)
+                setIfAbsentOrEmpty("uot", value: lookupCaseInsensitive(forKey: "uot", in: srv), in: &settings)
+                setIfAbsentOrEmpty("ivCheck", value: lookupCaseInsensitive(forKey: "ivcheck", in: srv), in: &settings)
             }
         case "socks", "http":
-            if let srv = (settings["servers"] as? [[String: Any]])?.first {
-                var flat: [String: Any] = [:]
-                if let addr = srv["address"] { flat["address"] = addr }
-                if let port = srv["port"] { flat["port"] = port }
-                if let user = (srv["users"] as? [[String: Any]])?.first {
-                    if let u = user["user"] as? String, !u.isEmpty { flat["user"] = u }
-                    if let p = user["pass"] as? String, !p.isEmpty { flat["pass"] = p }
+            _ = extractCaseInsensitive(forKey: "vnext", from: &settings)
+            let rawServers = extractCaseInsensitive(forKey: "servers", from: &settings)
+            if let srv = (rawServers as? [[String: Any]])?.first {
+                setIfAbsentOrEmpty("address", value: lookupCaseInsensitive(forKey: "address", in: srv), in: &settings)
+                setIfAbsentOrEmpty("port", value: lookupCaseInsensitive(forKey: "port", in: srv), in: &settings)
+                if let user = (lookupCaseInsensitive(forKey: "users", in: srv) as? [[String: Any]])?.first {
+                    if let u = lookupCaseInsensitive(forKey: "user", in: user) as? String, !u.isEmpty {
+                        setIfAbsentOrEmpty("user", value: u, in: &settings)
+                    }
+                    if let p = lookupCaseInsensitive(forKey: "pass", in: user) as? String, !p.isEmpty {
+                        setIfAbsentOrEmpty("pass", value: p, in: &settings)
+                    }
                 }
-                settings = flat
             }
         case "wireguard":
             settings["noKernelTun"] = true
+            if let ds = extractCaseInsensitive(forKey: "domainstrategy", from: &settings) as? String {
+                let trimmed = ds.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, lookupCaseInsensitive(forKey: "domainstrategy", in: sockopt) == nil {
+                    sockopt["domainStrategy"] = trimmed
+                }
+            }
         case "dns":
             let hadLegacy = settings["nonIPQuery"] != nil || settings["blockTypes"] != nil
             let legacyNonIP = (settings["nonIPQuery"] as? String)?.lowercased()
@@ -1584,36 +1887,54 @@ public enum XrayConfigGenerator {
                 settings["rules"] = cleanedDNSRules
             }
         case "freedom":
-            settings.removeValue(forKey: "blockDelay")
-            if let ds = settings["domainStrategy"] as? String, !ds.isEmpty {
-                settings.removeValue(forKey: "domainStrategy")
-                if sockopt["domainStrategy"] == nil {
+            for legacyKey in ["blockdelay", "noise", "noises", "fragment", "ipsblocked", "proxyprotocol"] {
+                _ = extractCaseInsensitive(forKey: legacyKey, from: &settings)
+            }
+            if let migratedFinalRules = extractCaseInsensitive(forKey: "finalrules", from: &settings),
+               !(migratedFinalRules is NSNull)
+            {
+                let existingFW = lookupCaseInsensitive(forKey: "firewall", in: settings)
+                if existingFW == nil || existingFW is NSNull {
+                    for k in sortedCaseInsensitiveKeys("firewall", in: settings) {
+                        settings.removeValue(forKey: k)
+                    }
+                    settings["firewall"] = migratedFinalRules
+                }
+            }
+            if let ds = extractCaseInsensitive(forKey: "domainstrategy", from: &settings) as? String, !ds.isEmpty {
+                if lookupCaseInsensitive(forKey: "domainstrategy", in: sockopt) == nil {
                     sockopt["domainStrategy"] = ds
                 }
             }
-            if var firewall = settings["firewall"] as? [[String: Any]] {
+            if let fwKey = sortedCaseInsensitiveKeys("firewall", in: settings).first,
+               var firewall = settings[fwKey] as? [[String: Any]]
+            {
                 for idx in firewall.indices {
                     var rule = firewall[idx]
-                    if let blockDelay = rule.removeValue(forKey: "blockDelay"), rule["delay"] == nil {
-                        rule["delay"] = blockDelay
-                    }
-                    let action = (rule["action"] as? String)?.lowercased() ?? ""
+                    let legacyBlockDelay = extractCaseInsensitive(forKey: "blockdelay", from: &rule)
+                    let existingDelay = extractCaseInsensitive(forKey: "delay", from: &rule)
+                    let rawDelay = (existingDelay is NSNull ? nil : existingDelay) ?? legacyBlockDelay
+                    let action = (lookupCaseInsensitive(forKey: "action", in: rule) as? String)?.lowercased() ?? ""
                     if action == "block" {
-                        rule["delay"] = coerceFirewallDelayRange(rule["delay"])
-                        if rule["logLevel"] == nil { rule["logLevel"] = "none" }
+                        rule["delay"] = coerceFirewallDelayRange(rawDelay)
+                        if lookupCaseInsensitive(forKey: "loglevel", in: rule) == nil {
+                            rule["logLevel"] = "none"
+                        }
                     } else {
-                        rule.removeValue(forKey: "delay")
-                        rule.removeValue(forKey: "logLevel")
-                        rule.removeValue(forKey: "reply")
+                        _ = extractCaseInsensitive(forKey: "loglevel", from: &rule)
+                        _ = extractCaseInsensitive(forKey: "reply", from: &rule)
                     }
                     firewall[idx] = rule
+                }
+                for k in sortedCaseInsensitiveKeys("firewall", in: settings) {
+                    settings.removeValue(forKey: k)
                 }
                 settings["firewall"] = firewall
             }
         default:
             break
         }
-        settings.removeValue(forKey: "blockDelay")
+        _ = extractCaseInsensitive(forKey: "blockdelay", from: &settings)
         settings.removeValue(forKey: "nonIPQuery")
         settings.removeValue(forKey: "blockTypes")
         switch proto {
@@ -1633,18 +1954,19 @@ public enum XrayConfigGenerator {
         copy["settings"] = settings
 
         // Strip removed allowInsecure/allowInsecureIfPinnedPeerCertificate, nested extra JSON flags,
-        // unsupported iOS tcpMptcp, and hoist wsSettings/httpupgradeSettings headers.Host recursively.
+        // unsupported iOS tcpMptcp, upgrade xtls/h2/h3/http, and hoist wsSettings/httpupgradeSettings headers.Host recursively.
+        let dsKeys = sortedCaseInsensitiveKeys("domainstrategy", in: sockopt)
         if !networkHasIPv4,
-           let ds = sockopt["domainStrategy"] as? String,
+           let dsKey = dsKeys.first,
+           let ds = sockopt[dsKey] as? String,
            ds.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("UseIPv4") == .orderedSame
         {
+            for k in dsKeys { sockopt.removeValue(forKey: k) }
             sockopt["domainStrategy"] = "UseIP"
         }
 
         if !sockopt.isEmpty {
             stream["sockopt"] = sockopt
-        } else {
-            stream.removeValue(forKey: "sockopt")
         }
         stream = sanitizeTLSAndTransportDict(stream, parentKeyLower: "streamsettings")
         if let sanitizedSockopt = stream["sockopt"] as? [String: Any], sanitizedSockopt.isEmpty {
@@ -1652,12 +1974,8 @@ public enum XrayConfigGenerator {
         }
         if !stream.isEmpty {
             copy["streamSettings"] = stream
-        } else {
-            copy.removeValue(forKey: "streamSettings")
         }
 
-        // Remove legacy ignored top-level mux block
-        copy.removeValue(forKey: "mux")
         return copy
     }
 
@@ -1669,8 +1987,8 @@ public enum XrayConfigGenerator {
     ]
 
     /// Recursively strips removed Xray-core v26 TLS keys (`allowInsecure`, `allowInsecureIfPinnedPeerCertificate`)
-    /// and `sockopt.tcpMptcp`, sanitizes JSON-object strings under any `extra` key, and promotes
-    /// `wsSettings`/`httpupgradeSettings` `headers.Host` to top-level `host`.
+    /// and `sockopt.tcpMptcp`, upgrades legacy `xtls` -> `tls` and `h2`/`h3`/`http` -> `xhttp` (`stream-one`),
+    /// sanitizes JSON-object strings under any `extra` key, and promotes `wsSettings`/`httpupgradeSettings` `headers.Host`.
     internal static func sanitizeTLSAndTransportTree(_ value: Any) -> Any {
         if let dict = value as? [String: Any] {
             return sanitizeTLSAndTransportDict(dict, parentKeyLower: nil)
@@ -1711,6 +2029,71 @@ public enum XrayConfigGenerator {
                 }
             } else {
                 result[rawKey] = rawVal
+            }
+        }
+
+        if parentKeyLower == "streamsettings" || parentKeyLower == "downloadsettings" {
+            let secKeys = sortedCaseInsensitiveKeys("security", in: result)
+            if let secKey = secKeys.first,
+               let secVal = result[secKey] as? String,
+               secVal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "xtls"
+            {
+                for k in secKeys { result.removeValue(forKey: k) }
+                result["security"] = "tls"
+            }
+            if let xtlsSettings = extractCaseInsensitive(forKey: "xtlssettings", from: &result),
+               !(xtlsSettings is NSNull)
+            {
+                let existingTLS = lookupCaseInsensitive(forKey: "tlssettings", in: result)
+                if existingTLS == nil || existingTLS is NSNull {
+                    for k in sortedCaseInsensitiveKeys("tlssettings", in: result) {
+                        result.removeValue(forKey: k)
+                    }
+                    result["tlsSettings"] = xtlsSettings
+                }
+            }
+
+            let netKeys = sortedCaseInsensitiveKeys("network", in: result)
+            if let netKey = netKeys.first,
+               let netVal = (result[netKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               netVal == "h2" || netVal == "h3" || netVal == "http"
+            {
+                for k in netKeys { result.removeValue(forKey: k) }
+                result["network"] = "xhttp"
+                let httpSettingsRaw = extractCaseInsensitive(forKey: "httpsettings", from: &result)
+                let xhttpKeys = sortedCaseInsensitiveKeys("xhttpsettings", in: result)
+                var xhttpSettings = (xhttpKeys.first.flatMap { result[$0] as? [String: Any] }) ?? [:]
+                for k in xhttpKeys { result.removeValue(forKey: k) }
+                for k in sortedCaseInsensitiveKeys("mode", in: xhttpSettings) {
+                    xhttpSettings.removeValue(forKey: k)
+                }
+                xhttpSettings["mode"] = "stream-one"
+
+                if let httpDict = httpSettingsRaw as? [String: Any] {
+                    if let rawPath = lookupCaseInsensitive(forKey: "path", in: httpDict) {
+                        let pathStr: String?
+                        if let arr = rawPath as? [Any] {
+                            pathStr = (arr.first as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        } else {
+                            pathStr = (rawPath as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                        if let pathStr, !pathStr.isEmpty {
+                            setIfAbsentOrEmpty("path", value: pathStr, in: &xhttpSettings)
+                        }
+                    }
+                    if let rawHost = lookupCaseInsensitive(forKey: "host", in: httpDict) {
+                        let hostStr: String?
+                        if let arr = rawHost as? [Any] {
+                            hostStr = (arr.first as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        } else {
+                            hostStr = (rawHost as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                        if let hostStr, !hostStr.isEmpty {
+                            setIfAbsentOrEmpty("host", value: hostStr, in: &xhttpSettings)
+                        }
+                    }
+                }
+                result["xhttpSettings"] = xhttpSettings
             }
         }
 

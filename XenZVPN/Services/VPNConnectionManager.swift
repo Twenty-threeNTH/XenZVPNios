@@ -614,6 +614,7 @@ final class VPNConnectionManager: ObservableObject {
             return try XrayConfigGenerator.normalizeRawXrayConfig(
                 raw,
                 settings: settings,
+                preResolvedHosts: preResolvedHosts,
                 geoAssets: store.geoAssetAvailability,
                 networkHasIPv4: networkHasIPv4
             )
@@ -658,7 +659,7 @@ final class VPNConnectionManager: ObservableObject {
                 return inet_ntop(AF_INET, &sinAddr, &hostBuffer, socklen_t(hostBuffer.count))
             }
             guard converted != nil else { continue }
-            let ipString = String(cString: hostBuffer)
+            let ipString = String(decoding: hostBuffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
             if XrayConfigGenerator.isRFC1918IPv4(ipString) {
                 return ipString
             }
@@ -671,8 +672,19 @@ final class VPNConnectionManager: ObservableObject {
             var error: NSError?
             let ok = LibXrayCheckConfig(json, &error)
             if !ok || error != nil {
+                let directDetail = error?.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let engineDetail = LibXrayLastError().trimmingCharacters(in: .whitespacesAndNewlines)
+                let message: String
+                if !directDetail.isEmpty {
+                    message = directDetail
+                } else if !engineDetail.isEmpty {
+                    message = engineDetail
+                } else {
+                    message = "Configuration validation failed."
+                }
+                SharedContainerStore.shared.saveLastTunnelError(message)
                 throw NSError(domain: "XenZVPNConfig", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: error?.localizedDescription ?? "Configuration validation failed.",
+                    NSLocalizedDescriptionKey: message,
                 ])
             }
         }.value
@@ -762,7 +774,12 @@ final class VPNConnectionManager: ObservableObject {
                 }
 
                 self.stageText = "Resolving server…"
-                let preResolvedHosts = await self.preResolveNodes(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
+                let preResolvedHosts = await self.preResolveNodes(
+                    nodes: nodes,
+                    activeNodeID: activeNodeID,
+                    settings: settings,
+                    activeSubscription: activeSubscription
+                )
                 guard !Task.isCancelled, self.connectGeneration == gen else { return }
 
                 self.stageText = "Generating config…"
@@ -1174,7 +1191,12 @@ final class VPNConnectionManager: ObservableObject {
                 resolvedActiveNodeID = nodes.first(where: \.isXraySupported)?.id ?? nodes.first?.id
             }
 
-            let preResolvedHosts = await preResolveNodes(nodes: nodes, activeNodeID: resolvedActiveNodeID, settings: settings)
+            let preResolvedHosts = await preResolveNodes(
+                nodes: nodes,
+                activeNodeID: resolvedActiveNodeID,
+                settings: settings,
+                activeSubscription: activeSubscription
+            )
             guard tunnelUpdateGeneration == generation, status == .connected else { return false }
 
             let configJSON = try generateConfig(
@@ -2547,14 +2569,118 @@ final class VPNConnectionManager: ObservableObject {
         updateWARPExitMetadata(nodes: activeNodes, activeNodeID: appState.activeNodeID, settings: appState.settings)
     }
 
+    /// Mirrors `XrayConfigGenerator.wellKnownDNSBootstrapHosts` (which is `internal` to `XenZCore`)
+    /// so offline-pinned DoH hosts are skipped during the 500ms pre-resolve pass.
+    private static let wellKnownDNSHosts: Set<String> = [
+        "dns.google",
+        "cloudflare-dns.com",
+        "one.one.one.one",
+        "security.cloudflare-dns.com",
+        "family.cloudflare-dns.com",
+        "mozilla.cloudflare-dns.com",
+        "dns.quad9.net",
+        "dns.adguard-dns.com",
+        "family.adguard-dns.com",
+        "unfiltered.adguard-dns.com",
+        "d.adguard-dns.com",
+        "dns.adguard.com",
+        "dns.nextdns.io",
+        "freedns.controld.com",
+        "doh.dns.sb",
+        "dns.mullvad.net",
+        "doh.opendns.com",
+        "dns.alidns.com",
+        "doh.pub",
+        "doh.cleanbrowsing.org",
+    ]
+
     /// Resolves ONLY priority hosts (active node + detour chain in manual mode; top 4-5 in Auto mode)
-    /// under a hard 500ms wall-clock budget backed by a 60s lock-protected in-memory DNS cache.
+    /// plus custom non-well-known DoH hostnames under a hard 500ms wall-clock budget backed by a 60s
+    /// lock-protected in-memory DNS cache.
     private func preResolveNodes(
         nodes: [VPNNode],
         activeNodeID: UUID?,
-        settings: VPNSettings
+        settings: VPNSettings,
+        activeSubscription: SubscriptionProfile? = nil
     ) async -> [String: [String]] {
-        guard !nodes.isEmpty else { return [:] }
+        let hasRawConfig = activeSubscription?.useRawConfig == true
+            && !(activeSubscription?.rawXrayConfig?.isEmpty ?? true)
+        guard !nodes.isEmpty || hasRawConfig else { return [:] }
+
+        let networkHasIPv4 = NetworkInterfaceProbe.hasActiveIPv4()
+        let ipv4Only = !settings.enableIPv6 && networkHasIPv4
+
+        var rawDNSHostCandidates: [String] = []
+        if let remoteHost = XrayConfigGenerator.normalizeDNSAddress(
+            settings.effectiveRemoteDNS,
+            isDirect: false,
+            fallback: VPNSettings.defaultRemoteDNS,
+            networkHasIPv4: networkHasIPv4
+        ).host {
+            rawDNSHostCandidates.append(remoteHost)
+        }
+        if let directHost = XrayConfigGenerator.normalizeDNSAddress(
+            settings.directDNS,
+            isDirect: true,
+            fallback: "local",
+            networkHasIPv4: networkHasIPv4
+        ).host {
+            rawDNSHostCandidates.append(directHost)
+        }
+        if hasRawConfig,
+           let raw = activeSubscription?.rawXrayConfig,
+           let data = raw.data(using: .utf8),
+           let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let dns = root["dns"] as? [String: Any],
+           let rawServers = dns["servers"] as? [Any]
+        {
+            for entry in rawServers {
+                if let str = entry as? String {
+                    let lower = str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !lower.isEmpty, lower != "fakedns" else { continue }
+                    let isDirect = lower == "local" || lower == "localhost"
+                    if let host = XrayConfigGenerator.normalizeDNSAddress(
+                        str,
+                        isDirect: isDirect,
+                        fallback: isDirect ? "local" : VPNSettings.defaultRemoteDNS,
+                        networkHasIPv4: networkHasIPv4
+                    ).host {
+                        rawDNSHostCandidates.append(host)
+                    }
+                } else if let dict = entry as? [String: Any], let addr = dict["address"] as? String {
+                    let lower = addr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !lower.isEmpty, lower != "fakedns" else { continue }
+                    let tagLower = (dict["tag"] as? String)?.lowercased() ?? ""
+                    let isDirect = tagLower.contains("direct")
+                        || tagLower.contains("bootstrap")
+                        || lower == "local"
+                        || lower == "localhost"
+                    if let host = XrayConfigGenerator.normalizeDNSAddress(
+                        addr,
+                        isDirect: isDirect,
+                        fallback: isDirect ? "local" : VPNSettings.defaultRemoteDNS,
+                        networkHasIPv4: networkHasIPv4
+                    ).host {
+                        rawDNSHostCandidates.append(host)
+                    }
+                }
+            }
+        }
+
+        var customDNSHosts: [String] = []
+        for rawHost in rawDNSHostCandidates {
+            let trimmed = VPNNode.normalizeHost(rawHost)
+            let key = trimmed.lowercased()
+            guard !key.isEmpty,
+                  !Self.wellKnownDNSHosts.contains(key),
+                  XrayConfigGenerator.extractEmbeddedIP(from: key) == nil,
+                  !VPNNode.isIPLiteral(trimmed),
+                  !customDNSHosts.contains(key)
+            else {
+                continue
+            }
+            customDNSHosts.append(key)
+        }
 
         var priorityRoots: [VPNNode] = []
         if settings.autoSelectFastest {
@@ -2586,9 +2712,21 @@ final class VPNConnectionManager: ObservableObject {
             appendWithDetours(root)
         }
 
-        let maxHosts = settings.autoSelectFastest ? 5 : 4
+        let baseMaxHosts = settings.autoSelectFastest ? 5 : 4
+        let maxHosts = customDNSHosts.isEmpty ? baseMaxHosts : min(6, baseMaxHosts + 2)
         var result: [String: [String]] = [:]
         var uncachedHosts: [String] = []
+
+        // Queue up to 2 custom non-well-known DoH hosts first so bootstrap IPs are never starved by node entries.
+        for key in customDNSHosts.prefix(2) {
+            if uncachedHosts.count + result.count >= maxHosts { break }
+            guard result[key] == nil, !uncachedHosts.contains(key) else { continue }
+            if let cached = dnsCache.get(key), !cached.isEmpty {
+                result[key] = cached
+            } else {
+                uncachedHosts.append(key)
+            }
+        }
 
         for node in orderedTargets {
             if uncachedHosts.count + result.count >= maxHosts { break }
@@ -2614,7 +2752,6 @@ final class VPNConnectionManager: ObservableObject {
 
         guard !uncachedHosts.isEmpty else { return result }
 
-        let ipv4Only = !settings.enableIPv6 && NetworkInterfaceProbe.hasActiveIPv4()
         let cacheBox = dnsCache
         let resolvedFresh: [String: [String]] = await withTaskGroup(of: (String, [String])?.self) { group in
             for host in uncachedHosts {
@@ -2942,6 +3079,7 @@ final class VPNConnectionManager: ObservableObject {
                     self.lastObservedConnectedDate = nil
                     self.cancelIPCheck(clearCache: false)
                 } else if newStatus == .disconnected || newStatus == .invalid {
+                    let wasArmed = self.armedForConnectVerification
                     self.armedForConnectVerification = false
                     self.lastObservedConnectedDate = nil
                     let wasUserStop = self.userInitiatedStop
@@ -2962,7 +3100,7 @@ final class VPNConnectionManager: ObservableObject {
                     self.loadedAutoSelectFastest = nil
                     self.refreshCrashLoopState()
                     if !wasUserStop,
-                       (oldStatus == .connecting || oldStatus == .reasserting || oldStatus == .connected),
+                       (wasArmed || oldStatus == .connecting || oldStatus == .reasserting || oldStatus == .connected),
                        let liveConnection = self.manager?.connection
                     {
                         Task { @MainActor [weak self] in
@@ -2974,21 +3112,65 @@ final class VPNConnectionManager: ObservableObject {
         }
     }
 
+    private static func isGenericNEDisconnectWrapper(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("internal error occurred")
+            || lower.contains("vpn session failed")
+            || lower.contains("connection failed")
+    }
+
+    private func loadFallbackXrayError() -> String? {
+        let xrayErrURL = store.workingDirectory.appendingPathComponent("last_xray_error.txt")
+        guard let data = try? Data(contentsOf: xrayErrURL),
+              let raw = String(data: data, encoding: .utf8)
+        else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return trimmed.count > 2048 ? String(trimmed.prefix(2045)) + "..." : trimmed
+    }
+
     private func captureDisconnectError(from connection: NEVPNConnection, expectedConnectGen: UInt64) async {
-        var details: [String] = []
+        var tunnelErr = store.loadLastTunnelError()?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if tunnelErr?.isEmpty ?? true {
+            try? await Task.sleep(nanoseconds: 150 * NSEC_PER_MSEC)
+            guard connectGeneration == expectedConnectGen,
+                  status == .disconnected || status == .invalid
+            else {
+                return
+            }
+            tunnelErr = store.loadLastTunnelError()?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if tunnelErr?.isEmpty ?? true {
+            tunnelErr = loadFallbackXrayError()
+        }
+
+        var neErrorDetail: String?
         do {
             try await connection.fetchLastDisconnectError()
         } catch {
-            details.append(describeError(error, context: "Tunnel disconnected"))
+            neErrorDetail = describeError(error, context: "Tunnel disconnected")
         }
         guard connectGeneration == expectedConnectGen,
               status == .disconnected || status == .invalid
         else {
             return
         }
+        if tunnelErr?.isEmpty ?? true {
+            let rechecked = store.loadLastTunnelError()?.trimmingCharacters(in: .whitespacesAndNewlines)
+            tunnelErr = (rechecked?.isEmpty == false) ? rechecked : loadFallbackXrayError()
+        }
         refreshCrashLoopState()
-        if let tunnelErr = store.loadLastTunnelError(), !tunnelErr.isEmpty {
-            details.append(tunnelErr)
+
+        var details: [String] = []
+        if let primary = tunnelErr, !primary.isEmpty {
+            details.append(primary)
+            if let ne = neErrorDetail, !Self.isGenericNEDisconnectWrapper(ne) {
+                details.append(ne)
+            }
+        } else if let ne = neErrorDetail {
+            details.append(ne)
         }
         if details.isEmpty {
             details.append("Tunnel disconnected before becoming ready. Open Diagnostics for signing/entitlement details.")

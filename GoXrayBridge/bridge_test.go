@@ -2815,3 +2815,282 @@ func TestNestedXHTTPDownloadSettingsAllowInsecureRejected(t *testing.T) {
 		t.Fatalf("TestNode(sanitizedCfg) unexpectedly failed config/startup validation: %+v", sanitizedRes)
 	}
 }
+
+func TestFormatXrayErrorHelpers(t *testing.T) {
+	multi := errors.New("xray config validation:\n  line1\t\tline2\n   line3")
+	if got := formatXrayError("xray config validation", multi); got != "xray config validation: line1 line2 line3" {
+		t.Fatalf("formatXrayError(already prefixed) = %q", got)
+	}
+
+	unprefixed := errors.New("  bad\n\tfield   value ")
+	if got := formatXrayError("xray start", unprefixed); got != "xray start: bad field value" {
+		t.Fatalf("formatXrayError(unprefixed) = %q", got)
+	}
+
+	longMsg := "prefix " + strings.Repeat("é", maxLastXrayErrorBytes)
+	got := formatXrayError("xray start", errors.New(longMsg))
+	if len(got) > maxLastXrayErrorBytes {
+		t.Fatalf("len(formatXrayError(long)) = %d, want <= %d", len(got), maxLastXrayErrorBytes)
+	}
+	if !strings.HasSuffix(got, "...") {
+		t.Fatalf("truncated error missing ellipsis suffix: %q", got[len(got)-10:])
+	}
+	if len(got) == 0 || !strings.HasPrefix(got, "xray start: prefix ") {
+		t.Fatalf("truncated error lost prefix: %q", got[:min(30, len(got))])
+	}
+}
+
+func TestLastErrorPersistenceAndLegacyRejection(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("/tmp", "xz-err-")
+	if err != nil {
+		t.Fatalf("MkdirTemp(/tmp): %v", err)
+	}
+	workDir := filepath.Join(tmpDir, "working")
+	prevOpts := globalEngine.getOptions()
+	prevTmpDir, hadTmpDir := os.LookupEnv("TMPDIR")
+	prevAsset, hadAsset := os.LookupEnv("XRAY_LOCATION_ASSET")
+	t.Cleanup(func() {
+		_ = Stop()
+		globalEngine.clearLastError()
+		globalEngine.setOptions(prevOpts)
+		if hadTmpDir {
+			_ = os.Setenv("TMPDIR", prevTmpDir)
+		} else {
+			_ = os.Unsetenv("TMPDIR")
+		}
+		if hadAsset {
+			_ = os.Setenv("XRAY_LOCATION_ASSET", prevAsset)
+		} else {
+			_ = os.Unsetenv("XRAY_LOCATION_ASSET")
+		}
+		_ = os.RemoveAll(tmpDir)
+	})
+
+	if err := Setup(&SetupOptions{
+		BasePath:    tmpDir,
+		WorkingPath: workDir,
+		TempPath:    filepath.Join(tmpDir, "temp"),
+		AssetPath:   workDir,
+		LogMaxLines: 100,
+	}); err != nil {
+		t.Fatalf("Setup(): %v", err)
+	}
+	globalEngine.clearLastError()
+
+	errFile := filepath.Join(workDir, lastXrayErrorFilename)
+	if got := LastError(); got != "" {
+		t.Fatalf("initial LastError() = %q, want empty", got)
+	}
+
+	legacyCases := []struct {
+		name     string
+		cfg      string
+		wantSub  []string
+	}{
+		{
+			name:    "vless_vnext",
+			cfg:     `{"outbounds":[{"tag":"vless-legacy","protocol":"vless","settings":{"vnext":[{"address":"example.com","port":443,"users":[{"id":"11111111-2222-3333-4444-555555555555","encryption":"none"}]}]}}]}`,
+			wantSub: []string{"xray config validation:", "vnext"},
+		},
+		{
+			name:    "vmess_vnext",
+			cfg:     `{"outbounds":[{"tag":"vmess-legacy","protocol":"vmess","settings":{"vnext":[{"address":"example.com","port":443,"users":[{"id":"11111111-2222-3333-4444-555555555555","security":"auto"}]}]}}]}`,
+			wantSub: []string{"xray config validation:", "vnext"},
+		},
+		{
+			name:    "trojan_servers",
+			cfg:     `{"outbounds":[{"tag":"trojan-legacy","protocol":"trojan","settings":{"servers":[{"address":"example.com","port":443,"password":"secret"}]}}]}`,
+			wantSub: []string{"xray config validation:", "servers"},
+		},
+		{
+			name:    "shadowsocks_servers",
+			cfg:     `{"outbounds":[{"tag":"ss-legacy","protocol":"shadowsocks","settings":{"servers":[{"address":"example.com","port":8388,"method":"aes-256-gcm","password":"secret"}]}}]}`,
+			wantSub: []string{"xray config validation:", "servers"},
+		},
+		{
+			name:    "allowInsecure_top_level",
+			cfg:     `{"outbounds":[{"tag":"tls-insecure","protocol":"vless","settings":{"address":"example.com","port":443,"id":"11111111-2222-3333-4444-555555555555","encryption":"none"},"streamSettings":{"network":"raw","security":"tls","tlsSettings":{"serverName":"example.com","allowInsecure":true}}}]}`,
+			wantSub: []string{"xray config validation:", "allowInsecure"},
+		},
+		{
+			name:    "allowInsecure_xhttp_downloadSettings",
+			cfg:     `{"outbounds":[{"tag":"xhttp-insecure","protocol":"vless","settings":{"address":"example.com","port":443,"id":"11111111-2222-3333-4444-555555555555","encryption":"none"},"streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com"},"xhttpSettings":{"path":"/xhttp","mode":"auto","extra":{"downloadSettings":{"address":"example.com","port":443,"network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com","allowInsecure":true},"xhttpSettings":{"path":"/xhttp","mode":"auto"}}}}}}]}`,
+			wantSub: []string{"xray config validation:", "allowInsecure"},
+		},
+		{
+			name:    "allowInsecure_xhttp_direct_downloadSettings",
+			cfg:     `{"outbounds":[{"tag":"xhttp-direct-insecure","protocol":"vless","settings":{"address":"example.com","port":443,"id":"11111111-2222-3333-4444-555555555555","encryption":"none"},"streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com"},"xhttpSettings":{"path":"/xhttp","mode":"auto","downloadSettings":{"address":"example.com","port":443,"network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com","allowInsecure":true},"xhttpSettings":{"path":"/xhttp","mode":"auto"}}}}}]}`,
+			wantSub: []string{"xray config validation:", "allowInsecure"},
+		},
+		{
+			name:    "network_h2",
+			cfg:     `{"outbounds":[{"tag":"h2-legacy","protocol":"vless","settings":{"address":"example.com","port":443,"id":"11111111-2222-3333-4444-555555555555","encryption":"none"},"streamSettings":{"network":"h2","security":"tls","tlsSettings":{"serverName":"example.com"}}}]}`,
+			wantSub: []string{"xray config validation:", "h2"},
+		},
+		{
+			name:    "network_quic",
+			cfg:     `{"outbounds":[{"tag":"quic-legacy","protocol":"vless","settings":{"address":"example.com","port":443,"id":"11111111-2222-3333-4444-555555555555","encryption":"none"},"streamSettings":{"network":"quic","security":"tls","tlsSettings":{"serverName":"example.com"}}}]}`,
+			wantSub: []string{"xray config validation:", "quic"},
+		},
+	}
+
+	for _, tc := range legacyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, cursorBefore := globalLogBuffer.Since(0)
+			err := CheckConfig(tc.cfg)
+			if err == nil {
+				t.Fatalf("CheckConfig(%s) expected error, got nil", tc.name)
+			}
+			t.Logf("%s => %s", tc.name, err.Error())
+
+			gotErr := err.Error()
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(strings.ToLower(gotErr), strings.ToLower(sub)) {
+					t.Errorf("CheckConfig(%s) error %q missing substring %q", tc.name, gotErr, sub)
+				}
+			}
+
+			if last := LastError(); last != gotErr {
+				t.Fatalf("LastError() = %q, want %q", last, gotErr)
+			}
+
+			diskBytes, readErr := os.ReadFile(errFile)
+			if readErr != nil {
+				t.Fatalf("read %s: %v", errFile, readErr)
+			}
+			if string(diskBytes) != gotErr {
+				t.Fatalf("%s content = %q, want %q", errFile, string(diskBytes), gotErr)
+			}
+			if fi, statErr := os.Stat(errFile); statErr != nil {
+				t.Fatalf("stat %s: %v", errFile, statErr)
+			} else if fi.Mode().Perm() != 0o600 {
+				t.Fatalf("%s mode = %o, want 0600", errFile, fi.Mode().Perm())
+			}
+
+			entries, _ := globalLogBuffer.Since(cursorBefore)
+			found := false
+			for _, e := range entries {
+				if e.Level == logLevelError && e.Message == "(Xray) "+gotErr {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("globalLogBuffer missing error entry %q (got %+v)", "(Xray) "+gotErr, entries)
+			}
+		})
+	}
+
+	lastBeforePassingCheck := LastError()
+	if lastBeforePassingCheck == "" {
+		t.Fatalf("expected non-empty LastError() before passing CheckConfig")
+	}
+
+	// Simulate fresh process restart: clear only in-memory string and ensure LastError() reads disk.
+	globalEngine.lastErrorMu.Lock()
+	globalEngine.lastError = ""
+	globalEngine.lastErrorMu.Unlock()
+	if fromDisk := LastError(); fromDisk != lastBeforePassingCheck {
+		t.Fatalf("LastError() from disk = %q, want %q", fromDisk, lastBeforePassingCheck)
+	}
+
+	// Passing CheckConfig MUST NOT erase LastError() or remove last_xray_error.txt.
+	validEngineCfg := testEngineConfigJSON()
+	if err := CheckConfig(validEngineCfg); err != nil {
+		t.Fatalf("CheckConfig(validEngineCfg): %v", err)
+	}
+	if still := LastError(); still != lastBeforePassingCheck {
+		t.Fatalf("passing CheckConfig erased LastError(): got %q, want %q", still, lastBeforePassingCheck)
+	}
+	if _, statErr := os.Stat(errFile); statErr != nil {
+		t.Fatalf("passing CheckConfig unexpectedly removed %s: %v", errFile, statErr)
+	}
+
+	// Successful Start MUST clear LastError() and remove last_xray_error.txt.
+	if err := Start(validEngineCfg, -1); err != nil {
+		t.Fatalf("Start(validEngineCfg): %v", err)
+	}
+	if got := LastError(); got != "" {
+		t.Fatalf("LastError() after Start = %q, want empty", got)
+	}
+	if _, statErr := os.Stat(errFile); !os.IsNotExist(statErr) {
+		t.Fatalf("expected %s removed after Start, statErr = %v", errFile, statErr)
+	}
+
+	// Failed Reload records exact error without stopping active instance, then successful Reload clears it.
+	_, cursorReload := globalLogBuffer.Since(0)
+	if err := Reload("{bad-reload-json", -1); err == nil {
+		t.Fatalf("Reload(invalid) expected error, got nil")
+	} else {
+		if LastError() != err.Error() {
+			t.Fatalf("LastError() after failed Reload = %q, want %q", LastError(), err.Error())
+		}
+		reloadLogs, _ := globalLogBuffer.Since(cursorReload)
+		errLogCount := 0
+		for _, e := range reloadLogs {
+			if e.Level == logLevelError && strings.HasPrefix(e.Message, "(Xray) ") {
+				errLogCount++
+			}
+		}
+		if errLogCount != 1 {
+			t.Fatalf("expected exactly 1 (Xray) error log line on failed Reload, got %d (%+v)", errLogCount, reloadLogs)
+		}
+	}
+	if !IsRunning() {
+		t.Fatalf("expected engine still running after failed Reload")
+	}
+	if err := Reload(validEngineCfg, -1); err != nil {
+		t.Fatalf("Reload(valid): %v", err)
+	}
+	if got := LastError(); got != "" {
+		t.Fatalf("LastError() after successful Reload = %q, want empty", got)
+	}
+	if _, statErr := os.Stat(errFile); !os.IsNotExist(statErr) {
+		t.Fatalf("expected %s removed after successful Reload, statErr = %v", errFile, statErr)
+	}
+}
+
+func TestCheckConfigAcceptsFlatOutbounds(t *testing.T) {
+	flatCases := []struct {
+		name string
+		cfg  string
+	}{
+		{
+			name: "vless_flat",
+			cfg:  `{"outbounds":[{"tag":"vless-flat","protocol":"vless","settings":{"address":"example.com","port":443,"id":"11111111-2222-3333-4444-555555555555","encryption":"none"},"streamSettings":{"network":"raw","security":"tls","tlsSettings":{"serverName":"example.com"}}}]}`,
+		},
+		{
+			name: "vmess_flat",
+			cfg:  `{"outbounds":[{"tag":"vmess-flat","protocol":"vmess","settings":{"address":"example.com","port":443,"id":"11111111-2222-3333-4444-555555555555","security":"auto"},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"example.com"},"wsSettings":{"path":"/vmess"}}}]}`,
+		},
+		{
+			name: "trojan_flat",
+			cfg:  `{"outbounds":[{"tag":"trojan-flat","protocol":"trojan","settings":{"address":"example.com","port":443,"password":"secret"},"streamSettings":{"network":"raw","security":"tls","tlsSettings":{"serverName":"example.com"}}}]}`,
+		},
+		{
+			name: "shadowsocks_flat",
+			cfg:  `{"outbounds":[{"tag":"ss-flat","protocol":"shadowsocks","settings":{"address":"example.com","port":8388,"method":"aes-256-gcm","password":"secret"}}]}`,
+		},
+		{
+			name: "socks_flat",
+			cfg:  `{"outbounds":[{"tag":"socks-flat","protocol":"socks","settings":{"address":"127.0.0.1","port":1080,"user":"u","pass":"p"}}]}`,
+		},
+		{
+			name: "http_flat",
+			cfg:  `{"outbounds":[{"tag":"http-flat","protocol":"http","settings":{"address":"127.0.0.1","port":8080,"user":"u","pass":"p"}}]}`,
+		},
+		{
+			name: "wireguard_noKernelTun",
+			cfg:  `{"outbounds":[{"tag":"wg-flat","protocol":"wireguard","settings":{"noKernelTun":true,"secretKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","address":["172.16.0.2/32"],"mtu":1280,"peers":[{"publicKey":"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=","endpoint":"162.159.192.1:2408","allowedIPs":["0.0.0.0/0"],"keepAlive":25}]}}]}`,
+		},
+	}
+
+	for _, tc := range flatCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := CheckConfig(tc.cfg); err != nil {
+				t.Fatalf("CheckConfig(%s) failed: %v", tc.name, err)
+			}
+		})
+	}
+}
+

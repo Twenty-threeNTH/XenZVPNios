@@ -767,4 +767,269 @@ final class ParserTests: XCTestCase {
         XCTAssertEqual((genPQStream["grpcSettings"] as? [String: Any])?["serviceName"] as? String, "mySvc")
         XCTAssertEqual((genPQStream["realitySettings"] as? [String: Any])?["shortId"] as? String, "01ab")
     }
+
+    func testSubscriptionParserHandlesFlatAndLegacyEmptyVnextXTLSAndSkipsQUIC() throws {
+        let payload = """
+        {
+          "outbounds": [
+            {
+              "tag": "Flat-VLESS-Empty-vnext",
+              "protocol": "vless",
+              "settings": {
+                "address": "v1.example.com",
+                "port": 443,
+                "id": "11111111-1111-4111-8111-111111111111",
+                "encryption": "none",
+                "vnext": []
+              },
+              "streamSettings": {
+                "network": "tcp",
+                "security": "tls",
+                "tlsSettings": {
+                  "serverName": "v1.example.com",
+                  "echConfigList": "ECH_BASE64_CONFIG",
+                  "echForceQuery": "full"
+                }
+              }
+            },
+            {
+              "tag": "Flat-VLESS-Mixed-Vnext",
+              "protocol": "vless",
+              "settings": {
+                "address": "v2.example.com",
+                "port": 443,
+                "id": "22222222-2222-4222-8222-222222222222",
+                "encryption": "none",
+                "Vnext": []
+              },
+              "streamSettings": {
+                "network": "tcp",
+                "security": "tls",
+                "tlsSettings": { "serverName": "v2.example.com" }
+              }
+            },
+            {
+              "tag": "Legacy-VLESS-Mixed-Vnext",
+              "protocol": "vless",
+              "settings": {
+                "Vnext": [
+                  {
+                    "address": "v3.example.com",
+                    "port": 443,
+                    "users": [{ "id": "33333333-3333-4333-8333-333333333333", "encryption": "none" }]
+                  }
+                ]
+              },
+              "streamSettings": {
+                "network": "tcp",
+                "security": "tls",
+                "tlsSettings": { "serverName": "v3.example.com" }
+              }
+            },
+            {
+              "tag": "Flat-Trojan-Empty-servers",
+              "protocol": "trojan",
+              "settings": {
+                "address": "t1.example.com",
+                "port": 443,
+                "password": "pw1",
+                "servers": []
+              },
+              "streamSettings": {
+                "security": "tls",
+                "tlsSettings": { "serverName": "t1.example.com" }
+              }
+            },
+            {
+              "tag": "Flat-Trojan-Mixed-Servers",
+              "protocol": "trojan",
+              "settings": {
+                "address": "t2.example.com",
+                "port": 443,
+                "password": "pw2",
+                "Servers": []
+              },
+              "streamSettings": {
+                "security": "tls",
+                "tlsSettings": { "serverName": "t2.example.com" }
+              }
+            },
+            {
+              "tag": "Legacy-Trojan-Mixed-Servers",
+              "protocol": "trojan",
+              "settings": {
+                "Servers": [
+                  {
+                    "address": "t3.example.com",
+                    "port": 443,
+                    "password": "pw3"
+                  }
+                ]
+              },
+              "streamSettings": {
+                "security": "tls",
+                "tlsSettings": { "serverName": "t3.example.com" }
+              }
+            },
+            {
+              "tag": "XTLS-Direct",
+              "protocol": "vless",
+              "settings": {
+                "address": "xtls1.example.com",
+                "port": 443,
+                "id": "44444444-4444-4444-8444-444444444444",
+                "flow": "xtls-rprx-direct"
+              },
+              "streamSettings": {
+                "network": "tcp",
+                "security": "xtls",
+                "xtlsSettings": { "serverName": "xtls1.example.com", "alpn": ["h2"] }
+              }
+            },
+            {
+              "tag": "XTLS-Vision",
+              "protocol": "vless",
+              "settings": {
+                "address": "xtls2.example.com",
+                "port": 443,
+                "id": "55555555-5555-4555-8555-555555555555",
+                "flow": "xtls-rprx-vision"
+              },
+              "streamSettings": {
+                "network": "tcp",
+                "security": "xtls",
+                "xtlsSettings": { "serverName": "xtls2.example.com" }
+              }
+            },
+            {
+              "tag": "QUIC-Skip",
+              "protocol": "vless",
+              "settings": {
+                "address": "quic.example.com",
+                "port": 443,
+                "id": "66666666-6666-4666-8666-666666666666"
+              },
+              "streamSettings": {
+                "network": "quic",
+                "security": "tls"
+              }
+            },
+            {
+              "tag": "Legacy-H2",
+              "protocol": "vless",
+              "settings": {
+                "address": "h2.example.com",
+                "port": 443,
+                "id": "77777777-7777-4777-8777-777777777777"
+              },
+              "streamSettings": {
+                "network": "h2",
+                "security": "tls",
+                "httpSettings": { "path": ["/h2"], "host": ["h2.example.com"] }
+              }
+            },
+            {
+              "tag": "Legacy-H3",
+              "protocol": "vless",
+              "settings": {
+                "address": "h3.example.com",
+                "port": 443,
+                "id": "88888888-8888-4888-8888-888888888888"
+              },
+              "streamSettings": {
+                "network": "h3",
+                "security": "tls",
+                "httpSettings": { "path": ["/h3"], "host": ["h3.example.com"] }
+              }
+            },
+            {
+              "tag": "Legacy-HTTP",
+              "protocol": "vless",
+              "settings": {
+                "address": "http.example.com",
+                "port": 443,
+                "id": "99999999-9999-4999-8999-999999999999"
+              },
+              "streamSettings": {
+                "network": "http",
+                "security": "tls",
+                "httpSettings": { "path": ["/http"], "host": ["http.example.com"] }
+              }
+            }
+          ]
+        }
+        """
+
+        let result = try SubscriptionParser.parse(rawPayload: payload)
+        XCTAssertEqual(result.format, .xrayJSON)
+        func node(_ name: String) throws -> VPNNode {
+            try XCTUnwrap(result.nodes.first(where: { $0.name == name }), "Missing parsed node '\(name)'")
+        }
+
+        // Flat & mixed-case empty/non-empty vnext / servers
+        let v1 = try node("Flat-VLESS-Empty-vnext")
+        XCTAssertEqual(v1.server, "v1.example.com")
+        XCTAssertEqual(v1.port, 443)
+        XCTAssertEqual(v1.uuid, "11111111-1111-4111-8111-111111111111")
+        XCTAssertEqual(v1.tls?.echConfigList, "ECH_BASE64_CONFIG")
+        XCTAssertEqual(v1.tls?.echForceQuery, "full")
+
+        XCTAssertEqual((try node("Flat-VLESS-Mixed-Vnext")).server, "v2.example.com")
+        XCTAssertEqual((try node("Legacy-VLESS-Mixed-Vnext")).server, "v3.example.com")
+        XCTAssertEqual((try node("Flat-Trojan-Empty-servers")).password, "pw1")
+        XCTAssertEqual((try node("Flat-Trojan-Mixed-Servers")).password, "pw2")
+        XCTAssertEqual((try node("Legacy-Trojan-Mixed-Servers")).password, "pw3")
+
+        // XTLS parsed as enabled TLS; xtls-rprx-direct stripped, xtls-rprx-vision kept
+        let xtlsDirect = try node("XTLS-Direct")
+        XCTAssertEqual(xtlsDirect.tls?.enabled, true)
+        XCTAssertEqual(xtlsDirect.tls?.serverName, "xtls1.example.com")
+        XCTAssertEqual(xtlsDirect.tls?.alpn, ["h2"])
+        XCTAssertNil(xtlsDirect.flow)
+
+        let xtlsVision = try node("XTLS-Vision")
+        XCTAssertEqual(xtlsVision.tls?.enabled, true)
+        XCTAssertEqual(xtlsVision.tls?.serverName, "xtls2.example.com")
+        XCTAssertEqual(xtlsVision.flow, "xtls-rprx-vision")
+
+        // QUIC outbound skipped while valid siblings are preserved
+        XCTAssertNil(result.nodes.first(where: { $0.name == "QUIC-Skip" }))
+
+        // Legacy h2 / h3 / http map to .http (unsupported by Xray)
+        for (tag, expectedPath, expectedHost) in [
+            ("Legacy-H2", "/h2", "h2.example.com"),
+            ("Legacy-H3", "/h3", "h3.example.com"),
+            ("Legacy-HTTP", "/http", "http.example.com"),
+        ] {
+            let legacy = try node(tag)
+            XCTAssertEqual(legacy.transport?.type, .http, "Expected .http transport for \(tag)")
+            XCTAssertEqual(legacy.transport?.path, expectedPath)
+            XCTAssertEqual(legacy.transport?.host, expectedHost)
+            XCTAssertFalse(legacy.isXraySupported, "Expected \(tag) to be marked unsupported in Xray")
+        }
+
+        // Sole QUIC outbound throws ParserError.noValidNodes
+        let soleQUIC = """
+        {
+          "outbounds": [
+            {
+              "tag": "Only-QUIC",
+              "protocol": "vless",
+              "settings": {
+                "address": "quic.example.com",
+                "port": 443,
+                "id": "66666666-6666-4666-8666-666666666666"
+              },
+              "streamSettings": {
+                "network": "quic",
+                "security": "tls"
+              }
+            }
+          ]
+        }
+        """
+        XCTAssertThrowsError(try SubscriptionParser.parse(rawPayload: soleQUIC)) { error in
+            XCTAssertEqual(error as? SubscriptionParser.ParserError, .noValidNodes)
+        }
+    }
 }

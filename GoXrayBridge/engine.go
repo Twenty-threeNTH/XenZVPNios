@@ -7,12 +7,14 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/core"
@@ -52,6 +54,11 @@ type statusSnapshot struct {
 	GroupDelays     map[string]int `json:"groupDelays"`
 }
 
+const (
+	lastXrayErrorFilename = "last_xray_error.txt"
+	maxLastXrayErrorBytes = 2048
+)
+
 type xrayEngine struct {
 	mu                sync.Mutex
 	opts              SetupOptions
@@ -73,6 +80,12 @@ type xrayEngine struct {
 	lastUpBps      int64
 	lastDownBps    int64
 	measuredDelays map[string]int
+
+	// lastErrorMu is a leaf lock (never acquires e.mu) so LastError() and
+	// CheckConfig() never contend with long-running Start/Reload operations.
+	lastErrorMu  sync.Mutex
+	lastError    string
+	lastErrorDir string
 }
 
 var globalEngine = &xrayEngine{
@@ -84,6 +97,9 @@ var globalEngine = &xrayEngine{
 func (e *xrayEngine) setOptions(opts SetupOptions) {
 	e.mu.Lock()
 	e.opts = opts
+	e.lastErrorMu.Lock()
+	e.lastErrorDir = strings.TrimSpace(opts.WorkingPath)
+	e.lastErrorMu.Unlock()
 	e.mu.Unlock()
 }
 
@@ -91,6 +107,99 @@ func (e *xrayEngine) getOptions() SetupOptions {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.opts
+}
+
+func truncateXrayError(msg string, maxBytes int) string {
+	if maxBytes <= 0 || len(msg) <= maxBytes {
+		return msg
+	}
+	const ellipsis = "..."
+	if maxBytes <= len(ellipsis) {
+		return ellipsis[:maxBytes]
+	}
+	limit := maxBytes - len(ellipsis)
+	for limit > 0 && !utf8.RuneStart(msg[limit]) {
+		limit--
+	}
+	return strings.TrimRight(msg[:limit], " ") + ellipsis
+}
+
+func formatXrayError(stage string, err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.Join(strings.Fields(err.Error()), " ")
+	if msg == "" {
+		msg = "unknown error"
+	}
+	stage = strings.TrimSpace(stage)
+	if stage != "" {
+		prefix := stage + ": "
+		if !strings.HasPrefix(msg, prefix) {
+			msg = prefix + msg
+		}
+	}
+	return truncateXrayError(msg, maxLastXrayErrorBytes)
+}
+
+func (e *xrayEngine) lastErrorFilePathLocked() string {
+	if e.lastErrorDir == "" {
+		return ""
+	}
+	return filepath.Join(e.lastErrorDir, lastXrayErrorFilename)
+}
+
+func (e *xrayEngine) lastErrorFilePath() string {
+	e.lastErrorMu.Lock()
+	defer e.lastErrorMu.Unlock()
+	return e.lastErrorFilePathLocked()
+}
+
+func (e *xrayEngine) recordError(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	formatted := formatXrayError(stage, err)
+
+	e.lastErrorMu.Lock()
+	e.lastError = formatted
+	if path := e.lastErrorFilePathLocked(); path != "" {
+		tmpPath := path + ".tmp"
+		if writeErr := os.WriteFile(tmpPath, []byte(formatted), 0o600); writeErr == nil {
+			if renameErr := os.Rename(tmpPath, path); renameErr != nil {
+				_ = os.Remove(tmpPath)
+			}
+		} else {
+			_ = os.Remove(tmpPath)
+		}
+	}
+	e.lastErrorMu.Unlock()
+
+	globalLogBuffer.Append(logLevelError, "(Xray) "+formatted)
+	return fmt.Errorf("%s", formatted)
+}
+
+func (e *xrayEngine) clearLastError() {
+	e.lastErrorMu.Lock()
+	e.lastError = ""
+	if path := e.lastErrorFilePathLocked(); path != "" {
+		_ = os.Remove(path)
+	}
+	e.lastErrorMu.Unlock()
+}
+
+func (e *xrayEngine) getLastError() string {
+	e.lastErrorMu.Lock()
+	defer e.lastErrorMu.Unlock()
+	if e.lastError != "" {
+		return e.lastError
+	}
+	if path := e.lastErrorFilePathLocked(); path != "" {
+		if data, err := os.ReadFile(path); err == nil {
+			return truncateXrayError(strings.TrimSpace(string(data)), maxLastXrayErrorBytes)
+		}
+	}
+	return ""
 }
 
 func validateXrayConfig(configJSON string) error {
@@ -397,17 +506,17 @@ func (e *xrayEngine) reload(configJSON string, tunFD int32) error {
 
 	trimmed := strings.TrimSpace(configJSON)
 	if trimmed == "" {
-		return fmt.Errorf("xray start: config JSON is empty")
+		return e.recordError("xray start", fmt.Errorf("config JSON is empty"))
 	}
 
 	// Build and validate config BEFORE mutating or tearing down an active instance.
 	pbConfig, err := serial.LoadJSONConfig(strings.NewReader(trimmed))
 	if err != nil {
-		return fmt.Errorf("xray start: load config: %w", err)
+		return e.recordError("xray start", fmt.Errorf("load config: %w", err))
 	}
 	meta, err := parseConfigMetadata(trimmed)
 	if err != nil {
-		return fmt.Errorf("xray start: parse metadata: %w", err)
+		return e.recordError("xray start", fmt.Errorf("parse metadata: %w", err))
 	}
 	newSig, sigErr := computeStructuralSignature(trimmed)
 	if sigErr != nil {
@@ -424,7 +533,7 @@ func (e *xrayEngine) reload(configJSON string, tunFD int32) error {
 			return nil
 		}
 		if !mutated {
-			return err
+			return e.recordError("xray reload", err)
 		}
 		globalLogBuffer.Append(logLevelWarning, fmt.Sprintf("(XenZVPN) in-place reload failed mid-mutation (%v); falling back to full reload", err))
 	}
@@ -630,24 +739,25 @@ func (e *xrayEngine) reloadInPlaceLocked(trimmed string, tunFD int32, pbConfig *
 	e.lastConfigJSON = trimmed
 	e.lastTunFD = tunFD
 	e.lastStructuralSig = newSig
+	e.clearLastError()
 	return true, nil
 }
 
 func (e *xrayEngine) startLocked(configJSON string, tunFD int32) error {
 	trimmed := strings.TrimSpace(configJSON)
 	if trimmed == "" {
-		return fmt.Errorf("xray start: config JSON is empty")
+		return e.recordError("xray start", fmt.Errorf("config JSON is empty"))
 	}
 
 	// Build and validate config BEFORE tearing down an active instance so bad
 	// configs leave the running tunnel intact on Reload().
 	pbConfig, err := serial.LoadJSONConfig(strings.NewReader(trimmed))
 	if err != nil {
-		return fmt.Errorf("xray start: load config: %w", err)
+		return e.recordError("xray start", fmt.Errorf("load config: %w", err))
 	}
 	meta, err := parseConfigMetadata(trimmed)
 	if err != nil {
-		return fmt.Errorf("xray start: parse metadata: %w", err)
+		return e.recordError("xray start", fmt.Errorf("parse metadata: %w", err))
 	}
 	newSig, sigErr := computeStructuralSignature(trimmed)
 	if sigErr != nil {
@@ -668,6 +778,9 @@ func (e *xrayEngine) startPreparedLocked(trimmed string, tunFD int32, pbConfig *
 
 	origErr := e.bootInstanceLocked(trimmed, tunFD, pbConfig, meta, newSig)
 	if origErr == nil {
+		// Clear only on a requested Start/Reload success (not inside
+		// bootInstanceLocked, which also runs during rollback).
+		e.clearLastError()
 		return nil
 	}
 
@@ -679,10 +792,10 @@ func (e *xrayEngine) startPreparedLocked(trimmed string, tunFD int32, pbConfig *
 		globalLogBuffer.Append(logLevelWarning, fmt.Sprintf("(XenZVPN) start/reload failed (%v); rolling back to previous config", origErr))
 		if rbErr := e.restoreConfigLocked(prevConfigJSON, rollbackTunFD); rbErr != nil {
 			globalLogBuffer.Append(logLevelError, fmt.Sprintf("(XenZVPN) rollback failed: %v", rbErr))
-			return fmt.Errorf("%w (rollback failed: %v)", origErr, rbErr)
+			return e.recordError("xray start", fmt.Errorf("%s (rollback failed: %v)", origErr.Error(), rbErr))
 		}
 	}
-	return origErr
+	return e.recordError("xray start", origErr)
 }
 
 func (e *xrayEngine) restoreConfigLocked(configJSON string, tunFD int32) error {

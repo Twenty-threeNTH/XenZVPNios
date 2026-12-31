@@ -23,6 +23,7 @@ public protocol ProxyEngineProtocol: Sendable {
     func version() -> String
     func goVersion() -> String
     func getTunnelFileDescriptor() -> Int32
+    func lastError() -> String
 }
 
 public struct LibXrayProxyEngine: ProxyEngineProtocol {
@@ -116,6 +117,10 @@ public struct LibXrayProxyEngine: ProxyEngineProtocol {
 
     public func getTunnelFileDescriptor() -> Int32 {
         LibXrayGetTunnelFileDescriptor()
+    }
+
+    public func lastError() -> String {
+        LibXrayLastError()
     }
 }
 

@@ -1410,4 +1410,216 @@ final class OutboundTests: XCTestCase {
         let testDetour = try findOutbound(in: testRoot, tag: "test-detour-1")
         XCTAssertNil((testDetour["settings"] as? [String: Any])?["multiplex"])
     }
+
+    func testAllProtocolsEmitFlatXray26SettingsWithZeroVnextServersOrAllowInsecure() throws {
+        func findKeysCaseInsensitive(matching targets: Set<String>, in value: Any, path: String = "$") -> [String] {
+            var hits: [String] = []
+            if let dict = value as? [String: Any] {
+                for (key, child) in dict {
+                    let childPath = "\(path).\(key)"
+                    if targets.contains(key.lowercased()) {
+                        hits.append(childPath)
+                    }
+                    hits.append(contentsOf: findKeysCaseInsensitive(matching: targets, in: child, path: childPath))
+                }
+            } else if let array = value as? [Any] {
+                for (index, element) in array.enumerated() {
+                    hits.append(contentsOf: findKeysCaseInsensitive(matching: targets, in: element, path: "\(path)[\(index)]"))
+                }
+            }
+            return hits
+        }
+
+        let xhttpExtra = #"{"downloadSettings":{"address":"dl.example.com","port":443,"network":"h2","security":"tls","tlsSettings":{"serverName":"dl.example.com","allowInsecure":true,"allowInsecureIfPinnedPeerCertificate":true}}}"#
+        let nodes: [VPNNode] = [
+            VPNNode(
+                name: "VLESS-REALITY",
+                protocol: .vless,
+                server: "reality.example.com",
+                port: 443,
+                uuid: "11111111-1111-4111-8111-111111111111",
+                flow: "xtls-rprx-vision",
+                transport: VPNTransportConfig(type: .tcp),
+                tls: VPNTLSConfig(
+                    enabled: true,
+                    serverName: "www.apple.com",
+                    fingerprint: "chrome",
+                    realityPublicKey: "pbk-reality-key",
+                    realityShortId: "a1b2"
+                )
+            ),
+            VPNNode(
+                name: "VLESS-TLS-XHTTP",
+                protocol: .vless,
+                server: "xhttp.example.com",
+                port: 443,
+                uuid: "22222222-2222-4222-8222-222222222222",
+                transport: VPNTransportConfig(
+                    type: .xhttp,
+                    path: "/xhttp",
+                    host: "cdn.example.com",
+                    xhttpMode: "packet-up",
+                    xhttpExtra: xhttpExtra
+                ),
+                tls: VPNTLSConfig(
+                    enabled: true,
+                    serverName: "xhttp.example.com",
+                    insecure: true
+                )
+            ),
+            VPNNode(
+                name: "VMess-WS",
+                protocol: .vmess,
+                server: "vmess.example.com",
+                port: 443,
+                uuid: "33333333-3333-4333-8333-333333333333",
+                security: "auto",
+                transport: VPNTransportConfig(type: .ws, path: "/ws", host: "vmess.example.com"),
+                tls: VPNTLSConfig(enabled: true, serverName: "vmess.example.com", insecure: true)
+            ),
+            VPNNode(
+                name: "Trojan-TCP",
+                protocol: .trojan,
+                server: "trojan.example.com",
+                port: 443,
+                password: "trojan-password",
+                transport: VPNTransportConfig(type: .tcp),
+                tls: VPNTLSConfig(enabled: true, serverName: "trojan.example.com", insecure: true)
+            ),
+            VPNNode(
+                name: "Shadowsocks-AEAD",
+                protocol: .shadowsocks,
+                server: "ss.example.com",
+                port: 8388,
+                password: "ss-password",
+                method: "aes-256-gcm"
+            ),
+            VPNNode(
+                name: "SOCKS5-Auth",
+                protocol: .socks,
+                server: "socks.example.com",
+                port: 1080,
+                password: "socks-password",
+                username: "socks-user"
+            ),
+            VPNNode(
+                name: "HTTP-TLS",
+                protocol: .http,
+                server: "http.example.com",
+                port: 8443,
+                password: "http-password",
+                username: "http-user",
+                tls: VPNTLSConfig(enabled: true, serverName: "http.example.com", insecure: true)
+            ),
+            VPNNode(
+                name: "Hysteria2-TLS",
+                protocol: .hysteria2,
+                server: "hy2.example.com",
+                port: 8443,
+                password: "hy2-password",
+                tls: VPNTLSConfig(enabled: true, serverName: "hy2.example.com", insecure: true)
+            ),
+            VPNNode(
+                name: "WireGuard-WARP",
+                protocol: .wireguard,
+                server: "162.159.192.1",
+                port: 2408,
+                privateKey: "wg-privkey",
+                publicKey: "wg-pubkey",
+                reserved: [1, 2, 3]
+            ),
+        ]
+
+        let json = try XrayConfigGenerator.generate(
+            nodes: nodes,
+            activeNodeID: nodes[0].id,
+            settings: VPNSettings()
+        )
+        let root = try parseJSONObject(json)
+        let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
+
+        // Recursive case-insensitive key assertions across generated config
+        XCTAssertEqual(findKeysCaseInsensitive(matching: ["vnext"], in: root), [])
+        XCTAssertEqual(findKeysCaseInsensitive(matching: ["servers"], in: outbounds, path: "$.outbounds"), [])
+        XCTAssertEqual(
+            findKeysCaseInsensitive(
+                matching: ["allowinsecure", "allowinsecureifpinnedpeercertificate"],
+                in: root
+            ),
+            []
+        )
+
+        // Flat settings assertions for VLESS, VMess, Trojan, Shadowsocks, SOCKS5, and HTTP
+        let vlessRealitySettings = try XCTUnwrap(try findOutbound(in: root, tag: "VLESS-REALITY")["settings"] as? [String: Any])
+        XCTAssertEqual(vlessRealitySettings["address"] as? String, "reality.example.com")
+        XCTAssertEqual(vlessRealitySettings["port"] as? Int, 443)
+        XCTAssertEqual(vlessRealitySettings["id"] as? String, "11111111-1111-4111-8111-111111111111")
+        XCTAssertEqual(vlessRealitySettings["flow"] as? String, "xtls-rprx-vision")
+
+        let vlessXHTTPOB = try findOutbound(in: root, tag: "VLESS-TLS-XHTTP")
+        let vlessXHTTPSettings = try XCTUnwrap(vlessXHTTPOB["settings"] as? [String: Any])
+        XCTAssertEqual(vlessXHTTPSettings["address"] as? String, "xhttp.example.com")
+        XCTAssertEqual(vlessXHTTPSettings["port"] as? Int, 443)
+        XCTAssertEqual(vlessXHTTPSettings["id"] as? String, "22222222-2222-4222-8222-222222222222")
+
+        let vmessSettings = try XCTUnwrap(try findOutbound(in: root, tag: "VMess-WS")["settings"] as? [String: Any])
+        XCTAssertEqual(vmessSettings["address"] as? String, "vmess.example.com")
+        XCTAssertEqual(vmessSettings["port"] as? Int, 443)
+        XCTAssertEqual(vmessSettings["id"] as? String, "33333333-3333-4333-8333-333333333333")
+
+        let trojanSettings = try XCTUnwrap(try findOutbound(in: root, tag: "Trojan-TCP")["settings"] as? [String: Any])
+        XCTAssertEqual(trojanSettings["address"] as? String, "trojan.example.com")
+        XCTAssertEqual(trojanSettings["port"] as? Int, 443)
+        XCTAssertEqual(trojanSettings["password"] as? String, "trojan-password")
+
+        let ssSettings = try XCTUnwrap(try findOutbound(in: root, tag: "Shadowsocks-AEAD")["settings"] as? [String: Any])
+        XCTAssertEqual(ssSettings["address"] as? String, "ss.example.com")
+        XCTAssertEqual(ssSettings["port"] as? Int, 8388)
+        XCTAssertEqual(ssSettings["method"] as? String, "aes-256-gcm")
+        XCTAssertEqual(ssSettings["password"] as? String, "ss-password")
+
+        let socksSettings = try XCTUnwrap(try findOutbound(in: root, tag: "SOCKS5-Auth")["settings"] as? [String: Any])
+        XCTAssertEqual(socksSettings["address"] as? String, "socks.example.com")
+        XCTAssertEqual(socksSettings["port"] as? Int, 1080)
+        XCTAssertEqual(socksSettings["user"] as? String, "socks-user")
+        XCTAssertEqual(socksSettings["pass"] as? String, "socks-password")
+
+        let httpSettings = try XCTUnwrap(try findOutbound(in: root, tag: "HTTP-TLS")["settings"] as? [String: Any])
+        XCTAssertEqual(httpSettings["address"] as? String, "http.example.com")
+        XCTAssertEqual(httpSettings["port"] as? Int, 8443)
+        XCTAssertEqual(httpSettings["user"] as? String, "http-user")
+        XCTAssertEqual(httpSettings["pass"] as? String, "http-password")
+
+        // Hysteria2 v2 flat endpoint + hysteriaSettings.auth
+        let hy2OB = try findOutbound(in: root, tag: "Hysteria2-TLS")
+        let hy2Settings = try XCTUnwrap(hy2OB["settings"] as? [String: Any])
+        XCTAssertEqual(hy2Settings["version"] as? Int, 2)
+        XCTAssertEqual(hy2Settings["address"] as? String, "hy2.example.com")
+        XCTAssertEqual(hy2Settings["port"] as? Int, 8443)
+        let hy2Stream = try XCTUnwrap(hy2OB["streamSettings"] as? [String: Any])
+        XCTAssertEqual((hy2Stream["hysteriaSettings"] as? [String: Any])?["auth"] as? String, "hy2-password")
+
+        // WireGuard / WARP requires noKernelTun: true
+        let wgSettings = try XCTUnwrap(try findOutbound(in: root, tag: "WireGuard-WARP")["settings"] as? [String: Any])
+        XCTAssertEqual(wgSettings["noKernelTun"] as? Bool, true)
+        XCTAssertEqual(wgSettings["reserved"] as? [Int], [1, 2, 3])
+
+        // VLESS-TLS-XHTTP downloadSettings upgraded h2 -> xhttp (stream-one) with zero allowInsecure
+        let xhttpStream = try XCTUnwrap(vlessXHTTPOB["streamSettings"] as? [String: Any])
+        let xhttpTransport = try XCTUnwrap(xhttpStream["xhttpSettings"] as? [String: Any])
+        XCTAssertEqual(xhttpTransport["mode"] as? String, "auto")
+        let xhttpExtraObj = try XCTUnwrap(xhttpTransport["extra"] as? [String: Any])
+        let downloadSettings = try XCTUnwrap(xhttpExtraObj["downloadSettings"] as? [String: Any])
+        XCTAssertEqual(downloadSettings["network"] as? String, "xhttp")
+        let dlXHTTP = try XCTUnwrap(downloadSettings["xhttpSettings"] as? [String: Any])
+        XCTAssertEqual(dlXHTTP["mode"] as? String, "stream-one")
+        XCTAssertEqual(
+            findKeysCaseInsensitive(
+                matching: ["allowinsecure", "allowinsecureifpinnedpeercertificate"],
+                in: downloadSettings,
+                path: "$.downloadSettings"
+            ),
+            []
+        )
+    }
 }

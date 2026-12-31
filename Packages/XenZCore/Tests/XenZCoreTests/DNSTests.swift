@@ -579,4 +579,89 @@ final class DNSTests: XCTestCase {
         XCTAssertLessThan(selectiveIdx, try XCTUnwrap(warpIdxByTag["service-ai-proxy"]))
         XCTAssertLessThan(selectiveIdx, try XCTUnwrap(warpIdxByTag["block-ipv6-leak"]))
     }
+
+    func testCustomDoHPreResolvedPinningAndExpandedBootstrapHosts() throws {
+        let node = makeSampleVLESSNode(name: "DNS-Bootstrap-Node")
+
+        // 1. Expanded well-known DoH hosts pin automatically when configured as remoteDNS / directDNS
+        let pairs: [(remote: String, remoteHost: String, expectedRemoteV4: [String], direct: String, directHost: String, expectedDirectV4: [String])] = [
+            (
+                remote: "https://dns.mullvad.net/dns-query",
+                remoteHost: "dns.mullvad.net",
+                expectedRemoteV4: ["194.242.2.2"],
+                direct: "https://doh.dns.sb/dns-query",
+                directHost: "doh.dns.sb",
+                expectedDirectV4: ["185.222.222.222", "45.11.45.11"]
+            ),
+            (
+                remote: "https://family.cloudflare-dns.com/dns-query",
+                remoteHost: "family.cloudflare-dns.com",
+                expectedRemoteV4: ["1.1.1.3", "1.0.0.3"],
+                direct: "https://dns.adguard.com/dns-query",
+                directHost: "dns.adguard.com",
+                expectedDirectV4: ["94.140.14.14", "94.140.15.15"]
+            ),
+        ]
+
+        for pair in pairs {
+            var settings = VPNSettings()
+            settings.dnsPreset = .custom
+            settings.enableIPv6 = false
+            settings.remoteDNS = pair.remote
+            settings.directDNS = pair.direct
+
+            let json = try XrayConfigGenerator.generate(
+                nodes: [node],
+                activeNodeID: node.id,
+                settings: settings,
+                networkHasIPv4: true
+            )
+            let root = try parseJSONObject(json)
+            let hosts = try XCTUnwrap((root["dns"] as? [String: Any])?["hosts"] as? [String: [String]])
+            XCTAssertEqual(hosts[pair.remoteHost], pair.expectedRemoteV4)
+            XCTAssertEqual(hosts[pair.directHost], pair.expectedDirectV4)
+
+            let hijack = try XCTUnwrap(findRoutingRule(in: root, ruleTag: "dns-hijack"))
+            XCTAssertEqual(hijack["network"] as? String, "udp")
+            XCTAssertEqual(hijack["port"] as? String, "53")
+        }
+
+        // 2. Custom DoH host pre-resolved pinning respects enableIPv6 filtering
+        var customSettings = VPNSettings()
+        customSettings.dnsPreset = .custom
+        customSettings.remoteDNS = "https://my-private-doh.example.com/dns-query"
+        let customPreResolved = [
+            "my-private-doh.example.com": ["198.51.100.10", "2001:db8::10"],
+        ]
+
+        customSettings.enableIPv6 = false
+        let v4OnlyJSON = try XrayConfigGenerator.generate(
+            nodes: [node],
+            activeNodeID: node.id,
+            settings: customSettings,
+            preResolvedHosts: customPreResolved,
+            networkHasIPv4: true
+        )
+        let v4OnlyRoot = try parseJSONObject(v4OnlyJSON)
+        let v4OnlyHosts = try XCTUnwrap((v4OnlyRoot["dns"] as? [String: Any])?["hosts"] as? [String: [String]])
+        XCTAssertEqual(v4OnlyHosts["my-private-doh.example.com"], ["198.51.100.10"])
+        let v4Hijack = try XCTUnwrap(findRoutingRule(in: v4OnlyRoot, ruleTag: "dns-hijack"))
+        XCTAssertEqual(v4Hijack["network"] as? String, "udp")
+        XCTAssertEqual(v4Hijack["port"] as? String, "53")
+
+        customSettings.enableIPv6 = true
+        let dualStackJSON = try XrayConfigGenerator.generate(
+            nodes: [node],
+            activeNodeID: node.id,
+            settings: customSettings,
+            preResolvedHosts: customPreResolved,
+            networkHasIPv4: true
+        )
+        let dualStackRoot = try parseJSONObject(dualStackJSON)
+        let dualStackHosts = try XCTUnwrap((dualStackRoot["dns"] as? [String: Any])?["hosts"] as? [String: [String]])
+        XCTAssertEqual(dualStackHosts["my-private-doh.example.com"], ["198.51.100.10", "2001:db8::10"])
+        let dualHijack = try XCTUnwrap(findRoutingRule(in: dualStackRoot, ruleTag: "dns-hijack"))
+        XCTAssertEqual(dualHijack["network"] as? String, "udp")
+        XCTAssertEqual(dualHijack["port"] as? String, "53")
+    }
 }

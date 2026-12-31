@@ -97,7 +97,16 @@ func GoVersion() string {
 // CheckConfig validates an Xray JSON configuration via Xray-core's loader and
 // protobuf builder without starting or disturbing any running Xray instance.
 func CheckConfig(configJSON string) error {
-	return validateXrayConfig(configJSON)
+	if err := validateXrayConfig(configJSON); err != nil {
+		return globalEngine.recordError("xray config validation", err)
+	}
+	return nil
+}
+
+// LastError returns the most recent Xray-core validation, startup, or reload
+// error message (persisted in WorkingPath when configured).
+func LastError() string {
+	return globalEngine.getLastError()
 }
 
 // Start boots Xray-core with the supplied JSON configuration and iOS utun file
