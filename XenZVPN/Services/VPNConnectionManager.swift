@@ -622,9 +622,16 @@ final class VPNConnectionManager: ObservableObject {
         return plan.primaryConfigJSON
     }
 
-    private func preloadManagersIfNeeded(_ needed: Bool) async -> [NETunnelProviderManager]? {
+    private struct ManagerListBox: @unchecked Sendable {
+        let managers: [NETunnelProviderManager]
+    }
+
+    nonisolated private static func preloadManagersIfNeeded(_ needed: Bool) async -> ManagerListBox? {
         guard needed else { return nil }
-        return try? await NETunnelProviderManager.loadAllFromPreferences()
+        guard let managers = try? await NETunnelProviderManager.loadAllFromPreferences() else {
+            return nil
+        }
+        return ManagerListBox(managers: managers)
     }
 
     private static func configSHA256Hex(for plan: DualCorePlan) -> String {
@@ -802,12 +809,15 @@ final class VPNConnectionManager: ObservableObject {
                     activeSubscription: activeSubscription
                 )
                 async let bridgeSetupTask: Void = self.applyAppBridgeSetupOffMain(secret: sharedSecret)
-                async let preloadedManagersTask = self.preloadManagersIfNeeded(needsManagerPreload)
+                async let preloadedManagersTask = Self.preloadManagersIfNeeded(needsManagerPreload)
 
-                let (preResolvedHosts, _, preloadedManagers) = await (dnsWarmupTask, bridgeSetupTask, preloadedManagersTask)
+                let (preResolvedHosts, _, preloadedManagersBox) = await (dnsWarmupTask, bridgeSetupTask, preloadedManagersTask)
                 guard !Task.isCancelled, self.connectGeneration == gen else { return }
 
-                if self.manager == nil, let preloadedManagers, let existing = self.findMatchingManager(in: preloadedManagers) {
+                if self.manager == nil,
+                   let preloadedManagers = preloadedManagersBox?.managers,
+                   let existing = self.findMatchingManager(in: preloadedManagers)
+                {
                     self.manager = existing
                     self.hasInstalledProfile = true
                     self.observe(existing)
