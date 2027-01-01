@@ -654,13 +654,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             store.saveLastKnownGoodConfig(baseSelectedConfig)
             store.clearLastTunnelError()
 
+            let committedConfig = baseSelectedConfig
+            let committedCore = selectedCore
+            let committedSidecarActive = sidecarStarted
+            let committedSidecarConfig = activeSidecarJSON
+            let committedSidecarEndpoint = sidecarEndpoint
             state.withLock { state in
                 state.hasStartedSession = true
-                state.activeConfigContent = baseSelectedConfig
-                state.activeCore = selectedCore
-                state.sidecarActive = sidecarStarted
-                state.activeSidecarConfig = activeSidecarJSON
-                state.activeSidecarEndpoint = sidecarEndpoint
+                state.activeConfigContent = committedConfig
+                state.activeCore = committedCore
+                state.sidecarActive = committedSidecarActive
+                state.activeSidecarConfig = committedSidecarConfig
+                state.activeSidecarEndpoint = committedSidecarEndpoint
                 state.activeTunFD = tunFD
                 state.activeMTU = desired.mtu
                 state.activeIPv6 = desired.enableIPv6
@@ -1219,13 +1224,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             } else {
                 storedActiveConfig = configContent
             }
+            let committedSidecarActiveAfter = sidecarActiveAfter
+            let committedSidecarConfigAfter = sidecarConfigAfter
+            let committedSidecarEndpointAfter = sidecarEndpointAfter
             state.withLock { state in
                 guard state.sessionGeneration == generation else { return }
                 state.activeConfigContent = storedActiveConfig
                 state.activeCore = primaryCore
-                state.sidecarActive = sidecarActiveAfter
-                state.activeSidecarConfig = sidecarConfigAfter
-                state.activeSidecarEndpoint = sidecarEndpointAfter
+                state.sidecarActive = committedSidecarActiveAfter
+                state.activeSidecarConfig = committedSidecarConfigAfter
+                state.activeSidecarEndpoint = committedSidecarEndpointAfter
                 state.activeTunFD = targetTunFD
                 state.activeMTU = desired.mtu
                 state.activeIPv6 = desired.enableIPv6
