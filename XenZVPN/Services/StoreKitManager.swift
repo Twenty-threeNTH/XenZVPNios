@@ -10,13 +10,8 @@ final class StoreKitManager: ObservableObject {
         "com.xenzvpn.ios.pro.yearly",
     ]
 
-#if APP_STORE
-    static let proUnlockedByDefault = false
-#elseif PRO_UNLOCKED_BY_DEFAULT || DEBUG
+    /// Pro-Only Edition (v2.2.0): all Pro features are unlocked in every build configuration.
     static let proUnlockedByDefault = true
-#else
-    static let proUnlockedByDefault = false
-#endif
 
     private struct CachedEntitlement: Codable, Sendable {
         let productID: String
@@ -34,9 +29,16 @@ final class StoreKitManager: ObservableObject {
 
     var planDescription: String {
         if Self.proUnlockedByDefault {
-            return "Lifetime Pro (Unlocked)"
+            return "XenZVPN Pro"
         }
         return isPro ? "Active Subscription" : "Free"
+    }
+
+    var renewalStatusDescription: String {
+        if Self.proUnlockedByDefault {
+            return "Unlocked"
+        }
+        return isPro ? "Managed in App Store" : "Inactive"
     }
 
     nonisolated(unsafe) private var updatesTask: Task<Void, Never>?
@@ -45,7 +47,10 @@ final class StoreKitManager: ObservableObject {
     private var isTransactionInFlight = false
 
     init() {
-        guard !Self.proUnlockedByDefault else { return }
+        if Self.proUnlockedByDefault {
+            isPro = true
+            return
+        }
         if let cached = Self.loadCachedEntitlement(),
            cached.expirationDate.map({ $0 > Date() }) ?? true
         {

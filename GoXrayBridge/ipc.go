@@ -359,7 +359,11 @@ func (s *ipcServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, globalEngine.status())
+	if globalSingBox.isRunning() {
+		writeJSONPooled(w, http.StatusOK, globalSingBox.status())
+		return
+	}
+	writeJSONPooled(w, http.StatusOK, globalEngine.status())
 }
 
 func (s *ipcServer) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -374,7 +378,7 @@ func (s *ipcServer) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	entries, lastSeq := globalLogBuffer.Since(since)
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeJSONPooled(w, http.StatusOK, map[string]any{
 		"entries": entries,
 		"lastSeq": lastSeq,
 	})
@@ -401,7 +405,7 @@ func (s *ipcServer) handleDNSQueries(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	queries, lastSeq := globalDNSQueryBuffer.Since(since)
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeJSONPooled(w, http.StatusOK, map[string]any{
 		"queries": queries,
 		"lastSeq": lastSeq,
 	})
@@ -421,8 +425,16 @@ func (s *ipcServer) handleConnections(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w)
 		return
 	}
-	conns, activeCount := globalEngine.connections()
-	writeJSON(w, http.StatusOK, map[string]any{
+	var (
+		conns       []connectionDTO
+		activeCount int
+	)
+	if globalSingBox.isRunning() {
+		conns, activeCount = globalSingBox.connections()
+	} else {
+		conns, activeCount = globalEngine.connections()
+	}
+	writeJSONPooled(w, http.StatusOK, map[string]any{
 		"connections": conns,
 		"activeCount": activeCount,
 	})
@@ -444,7 +456,7 @@ func (s *ipcServer) handleConnectionsClose(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "id is required"})
 		return
 	}
-	ok := globalEngine.closeConnection(req.ID)
+	ok := globalEngine.closeConnection(req.ID) || globalSingBox.closeConnection(req.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": ok})
 }
 
@@ -453,10 +465,11 @@ func (s *ipcServer) handleConnectionsCloseAll(w http.ResponseWriter, r *http.Req
 		writeMethodNotAllowed(w)
 		return
 	}
-	closed, canceled := globalEngine.closeAllConnections()
+	closedX, canceledX := globalEngine.closeAllConnections()
+	closedS, canceledS := globalSingBox.closeAllConnections()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"closed":   closed,
-		"canceled": canceled,
+		"closed":   closedX + closedS,
+		"canceled": canceledX + canceledS,
 	})
 }
 
@@ -472,7 +485,15 @@ func (s *ipcServer) handleSelect(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err)
 		return
 	}
-	selected, err := globalEngine.selectOutbound(req.Tag)
+	var (
+		selected string
+		err      error
+	)
+	if globalSingBox.isRunning() {
+		selected, err = globalSingBox.selectOutbound(req.Tag)
+	} else {
+		selected, err = globalEngine.selectOutbound(req.Tag)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -557,7 +578,7 @@ func (s *ipcServer) handleNetworkReset(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w)
 		return
 	}
-	if err := globalEngine.resetNetwork(); err != nil {
+	if err := ResetNetwork(); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -711,6 +732,39 @@ func writeDecodeError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+}
+
+const (
+	ipcPooledBufferInitBytes = 8 << 10   // 8 KiB
+	ipcPooledBufferMaxBytes  = 256 << 10 // 256 KiB
+)
+
+var ipcJSONBufferPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, ipcPooledBufferInitBytes))
+	},
+}
+
+func writeJSONPooled(w http.ResponseWriter, status int, payload any) {
+	buf := ipcJSONBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	err := json.NewEncoder(buf).Encode(payload)
+	if err != nil {
+		if buf.Cap() <= ipcPooledBufferMaxBytes {
+			buf.Reset()
+			ipcJSONBufferPool.Put(buf)
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "json encode failed"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.WriteHeader(status)
+	_, _ = w.Write(buf.Bytes())
+	if buf.Cap() <= ipcPooledBufferMaxBytes {
+		buf.Reset()
+		ipcJSONBufferPool.Put(buf)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

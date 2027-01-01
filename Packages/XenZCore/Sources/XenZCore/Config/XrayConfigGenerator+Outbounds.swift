@@ -392,8 +392,8 @@ extension XrayConfigGenerator {
             }
             return outbound
 
-        case .tuic, .anytls, .shadowtls, .ssh:
-            // Unsupported legacy protocols are filtered out before buildOutbound is called.
+        case .tuic, .anytls, .shadowtls, .ssh, .naive, .tailscale:
+            // Unsupported legacy / sing-box-only protocols are filtered out before buildOutbound is called.
             return [
                 "tag": tag,
                 "protocol": "freedom",

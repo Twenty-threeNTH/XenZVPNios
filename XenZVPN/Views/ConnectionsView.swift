@@ -92,6 +92,7 @@ private struct ConnectionsStoreContentView: View {
     @State private var filter: ConnectionStateFilter = .active
     @State private var sortMode: ConnectionSortMode = .newest
     @State private var connectionToFix: ActiveConnectionItem?
+    @State private var selectedConnection: ActiveConnectionItem?
 
     private var displayedConnections: [ActiveConnectionItem] {
         let filtered = connectionsStore.connections.filter { item in
@@ -106,7 +107,8 @@ private struct ConnectionsStoreContentView: View {
             return item.displayHost.localizedCaseInsensitiveContains(debouncedSearchText) ||
                 item.outbound.localizedCaseInsensitiveContains(debouncedSearchText) ||
                 item.rule.localizedCaseInsensitiveContains(debouncedSearchText) ||
-                item.protocolName.localizedCaseInsensitiveContains(debouncedSearchText)
+                item.protocolName.localizedCaseInsensitiveContains(debouncedSearchText) ||
+                item.chain.contains(where: { $0.localizedCaseInsensitiveContains(debouncedSearchText) })
         }
         switch sortMode {
         case .newest:
@@ -145,7 +147,9 @@ private struct ConnectionsStoreContentView: View {
                     Image(systemName: "arrow.up.arrow.down.circle")
                         .font(.title3)
                         .foregroundStyle(accent)
+                        .frame(minWidth: 44, minHeight: 44)
                 }
+                .accessibilityLabel("Sort Connections")
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
@@ -180,92 +184,126 @@ private struct ConnectionsStoreContentView: View {
                 observedResolver: nil
             )
         }
+        .sheet(item: $selectedConnection) { snapshot in
+            let liveItem = connectionsStore.connections.first(where: { $0.id == snapshot.id }) ?? snapshot
+            ConnectionDetailSheet(
+                item: liveItem,
+                activeCore: commandClient.activeCore,
+                redactHosts: subscriptionService.settings.screenshotRedactionEnabled,
+                onAddRule: { action in
+                    addRule(for: liveItem, action: action)
+                },
+                onCopyHost: {
+                    ClipboardPrivacyHelper.copyPlain(liveItem.hostOnly)
+                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                    subscriptionService.showToast("Host copied")
+                },
+                onCloseConnection: {
+                    commandClient.closeConnection(id: liveItem.id)
+                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                },
+                onFixDomain: {
+                    selectedConnection = nil
+                    connectionToFix = liveItem
+                }
+            )
+        }
     }
 
     private func connectionsList(_ items: [ActiveConnectionItem]) -> some View {
         List {
             ForEach(items) { item in
-                connectionRow(item)
-                    .listRowBackground(XenZTheme.card)
-                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                        Button {
-                            addRule(for: item, action: .direct)
-                        } label: {
-                            Label("Always Direct", systemImage: "arrow.uturn.right")
-                        }
-                        .tint(XenZTheme.amber)
-
-                        Button {
-                            addRule(for: item, action: .proxy)
-                        } label: {
-                            Label("Always Proxy", systemImage: "bolt.shield")
-                        }
-                        .tint(accent)
-
-                        if !item.hostOnly.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Button {
-                                connectionToFix = item
-                            } label: {
-                                Label("Fix Broken App / Domain", systemImage: "wrench.and.screwdriver.fill")
-                            }
-                            .tint(XenZTheme.violet)
-                        }
+                Button {
+                    selectedConnection = item
+                } label: {
+                    connectionRow(item)
+                }
+                .buttonStyle(.plain)
+                .listRowBackground(XenZTheme.card)
+                .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                    Button {
+                        addRule(for: item, action: .direct)
+                    } label: {
+                        Label("Always Direct", systemImage: "arrow.uturn.right")
                     }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        if item.isActive {
-                            Button(role: .destructive) {
-                                commandClient.closeConnection(id: item.id)
-                                HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
-                            } label: {
-                                Label("Close", systemImage: "xmark.circle")
-                            }
-                        }
-                        Button {
-                            addRule(for: item, action: .block)
-                        } label: {
-                            Label("Block Domain", systemImage: "hand.raised.fill")
-                        }
-                        .tint(XenZTheme.rose)
+                    .tint(XenZTheme.amber)
+
+                    Button {
+                        addRule(for: item, action: .proxy)
+                    } label: {
+                        Label("Always Proxy", systemImage: "bolt.shield")
                     }
-                    .contextMenu {
-                        if item.isActive {
-                            Button(role: .destructive) {
-                                commandClient.closeConnection(id: item.id)
-                                HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
-                            } label: {
-                                Label("Close Connection", systemImage: "xmark.circle")
-                            }
-                        }
-                        if !item.hostOnly.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Button {
-                                connectionToFix = item
-                            } label: {
-                                Label("Fix Broken App / Domain", systemImage: "wrench.and.screwdriver.fill")
-                            }
-                        }
+                    .tint(accent)
+
+                    if !item.hostOnly.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Button {
-                            addRule(for: item, action: .direct)
+                            connectionToFix = item
                         } label: {
-                            Label("Always Direct", systemImage: "arrow.uturn.right")
+                            Label("Fix Broken App / Domain", systemImage: "wrench.and.screwdriver.fill")
                         }
-                        Button {
-                            addRule(for: item, action: .proxy)
-                        } label: {
-                            Label("Always Proxy", systemImage: "bolt.shield")
-                        }
-                        Button {
-                            addRule(for: item, action: .block)
-                        } label: {
-                            Label("Block Domain", systemImage: "hand.raised.fill")
-                        }
-                        Button {
-                            ClipboardPrivacyHelper.copyPlain(item.hostOnly)
+                        .tint(XenZTheme.violet)
+                    }
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    if item.isActive {
+                        Button(role: .destructive) {
+                            commandClient.closeConnection(id: item.id)
                             HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
-                            subscriptionService.showToast("Host copied")
                         } label: {
-                            Label("Copy Host", systemImage: "doc.on.doc")
+                            Label("Close", systemImage: "xmark.circle")
                         }
                     }
+                    Button {
+                        addRule(for: item, action: .block)
+                    } label: {
+                        Label("Block Domain", systemImage: "hand.raised.fill")
+                    }
+                    .tint(XenZTheme.rose)
+                }
+                .contextMenu {
+                    Button {
+                        selectedConnection = item
+                    } label: {
+                        Label("Inspect Hop Chain", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    if item.isActive {
+                        Button(role: .destructive) {
+                            commandClient.closeConnection(id: item.id)
+                            HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                        } label: {
+                            Label("Close Connection", systemImage: "xmark.circle")
+                        }
+                    }
+                    if !item.hostOnly.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            connectionToFix = item
+                        } label: {
+                            Label("Fix Broken App / Domain", systemImage: "wrench.and.screwdriver.fill")
+                        }
+                    }
+                    Button {
+                        addRule(for: item, action: .direct)
+                    } label: {
+                        Label("Always Direct", systemImage: "arrow.uturn.right")
+                    }
+                    Button {
+                        addRule(for: item, action: .proxy)
+                    } label: {
+                        Label("Always Proxy", systemImage: "bolt.shield")
+                    }
+                    Button {
+                        addRule(for: item, action: .block)
+                    } label: {
+                        Label("Block Domain", systemImage: "hand.raised.fill")
+                    }
+                    Button {
+                        ClipboardPrivacyHelper.copyPlain(item.hostOnly)
+                        HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                        subscriptionService.showToast("Host copied")
+                    } label: {
+                        Label("Copy Host", systemImage: "doc.on.doc")
+                    }
+                }
             }
         }
         .listStyle(.insetGrouped)
@@ -273,20 +311,30 @@ private struct ConnectionsStoreContentView: View {
     }
 
     private func connectionRow(_ item: ActiveConnectionItem) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
+        let redact = subscriptionService.settings.screenshotRedactionEnabled
+        let isDualChain = item.chain.contains { $0.localizedCaseInsensitiveContains("sing-box") }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(item.displayHost)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(item.isActive ? XenZTheme.textPrimary : XenZTheme.textSecondary)
                     .lineLimit(1)
+                    .blur(radius: redact ? 6 : 0)
+                    .accessibilityLabel(redact ? "Redacted host" : item.displayHost)
                 Spacer(minLength: 8)
                 ConnectionDurationText(item: item)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(XenZTheme.textSecondary.opacity(0.65))
             }
 
             HStack(spacing: 6) {
                 pill(item.network.uppercased(), color: XenZTheme.textSecondary)
                 if !item.protocolName.isEmpty {
                     pill(item.protocolName.uppercased(), color: accent)
+                }
+                if isDualChain {
+                    pill("XRAY→SB", color: XenZTheme.violet)
                 }
                 pill(item.outbound.isEmpty ? "direct" : item.outbound, color: item.outbound.lowercased() == "direct" ? XenZTheme.amber : XenZTheme.emerald)
                 Spacer()
@@ -314,7 +362,9 @@ private struct ConnectionsStoreContentView: View {
             }
             .font(.caption2.monospacedDigit())
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 4)
+        .frame(minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
     }
 
     private func pill(_ text: String, color: Color) -> some View {
@@ -361,6 +411,315 @@ private struct ConnectionsStoreContentView: View {
             }
         } else {
             subscriptionService.showToast("\(actionLabel): \(host)")
+        }
+    }
+}
+
+private struct ConnectionHopStep: Identifiable {
+    let id: String
+    let label: String
+    let subtitle: String
+    let icon: String
+    let color: Color
+    let shouldRedact: Bool
+}
+
+private struct ConnectionDetailSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.xenZAccent) private var accent
+
+    let item: ActiveConnectionItem
+    let activeCore: ActiveCoreEngine
+    let redactHosts: Bool
+    let onAddRule: (CustomRuleAction) -> Void
+    let onCopyHost: () -> Void
+    let onCloseConnection: () -> Void
+    let onFixDomain: () -> Void
+
+    private var isDualCoreChain: Bool {
+        item.chain.contains { $0.localizedCaseInsensitiveContains("sing-box") }
+    }
+
+    private var resolvedNodeLabel: String {
+        if let sbIndex = item.chain.firstIndex(where: { $0.localizedCaseInsensitiveContains("sing-box") }),
+           sbIndex + 1 < item.chain.count
+        {
+            let tail = item.chain[(sbIndex + 1)...].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !tail.isEmpty {
+                return tail.joined(separator: " → ")
+            }
+        }
+        if let last = item.chain.last?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !last.isEmpty,
+           !["xray", "sing-box", "singbox"].contains(last.lowercased())
+        {
+            return last
+        }
+        return item.outbound.isEmpty ? "direct" : item.outbound
+    }
+
+    private var hopSteps: [ConnectionHopStep] {
+        var steps: [ConnectionHopStep] = [
+            ConnectionHopStep(
+                id: "device",
+                label: "Device",
+                subtitle: item.inbound.isEmpty ? "App" : item.inbound,
+                icon: "iphone",
+                color: XenZTheme.textSecondary,
+                shouldRedact: false
+            ),
+            ConnectionHopStep(
+                id: "utun",
+                label: "utun",
+                subtitle: item.network.uppercased(),
+                icon: "network",
+                color: XenZTheme.cyan,
+                shouldRedact: false
+            ),
+            ConnectionHopStep(
+                id: "rule",
+                label: "Rule",
+                subtitle: item.rule.isEmpty ? "Default" : item.rule,
+                icon: "line.3.horizontal.decrease.circle",
+                color: XenZTheme.amber,
+                shouldRedact: false
+            ),
+        ]
+
+        let nodeName = resolvedNodeLabel
+        let isWARP = nodeName.localizedCaseInsensitiveContains("warp") || item.outboundType.lowercased() == "wireguard"
+
+        if isDualCoreChain {
+            steps.append(ConnectionHopStep(
+                id: "core-xray",
+                label: "Xray",
+                subtitle: "Primary Core",
+                icon: "cpu",
+                color: accent,
+                shouldRedact: false
+            ))
+            steps.append(ConnectionHopStep(
+                id: "core-singbox",
+                label: "sing-box",
+                subtitle: "Sidecar Hop",
+                icon: "shippingbox.fill",
+                color: XenZTheme.violet,
+                shouldRedact: false
+            ))
+            steps.append(ConnectionHopStep(
+                id: "node",
+                label: nodeName,
+                subtitle: isWARP ? "WARP+" : (item.outboundType.isEmpty ? "Bridge Exit" : item.outboundType.uppercased()),
+                icon: isWARP ? "bolt.shield.fill" : "server.rack",
+                color: XenZTheme.emerald,
+                shouldRedact: false
+            ))
+        } else {
+            let coreLabel: String = {
+                if let first = item.chain.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   first.localizedCaseInsensitiveContains("sing-box") || first.localizedCaseInsensitiveContains("singbox")
+                {
+                    return "sing-box"
+                }
+                if activeCore == .singbox {
+                    return "sing-box"
+                }
+                return "Xray"
+            }()
+            steps.append(ConnectionHopStep(
+                id: "core",
+                label: coreLabel,
+                subtitle: "Core Engine",
+                icon: "cpu",
+                color: coreLabel == "sing-box" ? XenZTheme.violet : accent,
+                shouldRedact: false
+            ))
+            steps.append(ConnectionHopStep(
+                id: "node",
+                label: nodeName,
+                subtitle: isWARP ? "WARP+" : (item.outbound.lowercased() == "direct" ? "Direct Egress" : (item.outboundType.isEmpty ? "Outbound" : item.outboundType.uppercased())),
+                icon: isWARP ? "bolt.shield.fill" : (item.outbound.lowercased() == "direct" ? "arrow.uturn.right" : "server.rack"),
+                color: item.outbound.lowercased() == "direct" ? XenZTheme.amber : XenZTheme.emerald,
+                shouldRedact: false
+            ))
+        }
+
+        steps.append(ConnectionHopStep(
+            id: "host",
+            label: item.displayHost.isEmpty ? "Destination" : item.displayHost,
+            subtitle: item.protocolName.isEmpty ? item.network.uppercased() : item.protocolName.uppercased(),
+            icon: "globe",
+            color: XenZTheme.cyan,
+            shouldRedact: redactHosts
+        ))
+        return steps
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Visual Hop Chain") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(hopSteps.enumerated()), id: \.element.id) { index, step in
+                                VStack(spacing: 4) {
+                                    Image(systemName: step.icon)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(step.color)
+                                        .frame(width: 28, height: 28)
+                                        .background(step.color.opacity(0.16), in: Circle())
+                                    Text(step.label)
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(XenZTheme.textPrimary)
+                                        .lineLimit(1)
+                                        .blur(radius: step.shouldRedact ? 5 : 0)
+                                    Text(step.subtitle)
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(XenZTheme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 8)
+                                .frame(minWidth: 74)
+                                .background(XenZTheme.background.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(step.color.opacity(0.35), lineWidth: 1))
+
+                                if index + 1 < hopSteps.count {
+                                    Image(systemName: "arrow.right")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(XenZTheme.textSecondary)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+
+                    if !item.chain.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("Raw Chain")
+                                .font(.caption2)
+                                .foregroundStyle(XenZTheme.textSecondary)
+                            Spacer()
+                            Text(item.chain.joined(separator: " → "))
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(isDualCoreChain ? XenZTheme.violet : XenZTheme.textPrimary)
+                                .multilineTextAlignment(.trailing)
+                        }
+                    }
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("Quick Actions") {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                        actionTile(title: "Force Direct", icon: "arrow.uturn.right", color: XenZTheme.amber) {
+                            onAddRule(.direct)
+                        }
+                        actionTile(title: "Force Proxy", icon: "bolt.shield.fill", color: accent) {
+                            onAddRule(.proxy)
+                        }
+                        actionTile(title: "Block Domain", icon: "hand.raised.fill", color: XenZTheme.rose) {
+                            onAddRule(.block)
+                        }
+                        actionTile(title: "Copy Host", icon: "doc.on.doc", color: XenZTheme.cyan) {
+                            onCopyHost()
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+
+                    if !item.hostOnly.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            onFixDomain()
+                        } label: {
+                            Label("Fix Broken App / Domain", systemImage: "wrench.and.screwdriver.fill")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(XenZTheme.violet)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                    }
+
+                    Button(role: .destructive) {
+                        onCloseConnection()
+                        dismiss()
+                    } label: {
+                        Label("Close Connection", systemImage: "xmark.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    }
+                    .disabled(!item.isActive)
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("Connection Metadata") {
+                    metadataRow("Status", item.isActive ? "ACTIVE" : "CLOSED", valueColor: item.isActive ? XenZTheme.emerald : XenZTheme.rose)
+                    metadataRow("Host", item.displayHost.isEmpty ? "-" : item.displayHost, redact: redactHosts)
+                    metadataRow("Network", item.network.uppercased())
+                    if !item.protocolName.isEmpty {
+                        metadataRow("Protocol", item.protocolName.uppercased())
+                    }
+                    metadataRow("Inbound", item.inbound.isEmpty ? "-" : item.inbound)
+                    metadataRow("Outbound", item.outbound.isEmpty ? "direct" : item.outbound)
+                    if !item.outboundType.isEmpty {
+                        metadataRow("Outbound Type", item.outboundType.uppercased())
+                    }
+                    if !item.rule.isEmpty {
+                        metadataRow("Matched Rule", item.rule)
+                    }
+                    if !item.source.isEmpty {
+                        metadataRow("Source", item.source, redact: redactHosts)
+                    }
+                    if !item.destination.isEmpty {
+                        metadataRow("Destination", item.destination, redact: redactHosts)
+                    }
+                    metadataRow("Duration", item.durationText())
+                    if item.isActive {
+                        metadataRow("Live Rate", "↓ \(SubscriptionUserInfo.formatRate(item.downlinkBps))  ↑ \(SubscriptionUserInfo.formatRate(item.uplinkBps))")
+                    }
+                    metadataRow("Total Transfer", "↓ \(SubscriptionUserInfo.formatBytes(item.downlinkTotal))  ↑ \(SubscriptionUserInfo.formatBytes(item.uplinkTotal))")
+                }
+                .listRowBackground(XenZTheme.card)
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(XenZTheme.background)
+            .navigationTitle("Connection Details")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func actionTile(title: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.bold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(color)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(color.opacity(0.32), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func metadataRow(_ label: String, _ value: String, valueColor: Color = XenZTheme.textPrimary, redact: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(XenZTheme.textSecondary)
+            Spacer()
+            Text(value)
+                .font(.caption.monospaced())
+                .foregroundStyle(valueColor)
+                .multilineTextAlignment(.trailing)
+                .blur(radius: redact ? 6 : 0)
         }
     }
 }

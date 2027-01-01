@@ -1,3 +1,4 @@
+import CoreLocation
 @preconcurrency import LibXray
 import NetworkExtension
 import SwiftUI
@@ -6,37 +7,52 @@ import XenZCore
 
 private enum DashboardSheet: String, Identifiable {
     case nodePicker
+    case qrScanner
     case proSheet
     case diagnostics
     case quickSetup
     case connections
     case networkTools
+    case privacyAudit
     case routingRules
+    case securityScanner
     case trafficAnalytics
-    case dnsInspector
+    case rawConfigEditor
     case vpnPrivacyConsent
 
     var id: String { rawValue }
 }
 
 struct DashboardView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var commandClient: TunnelCommandClient
     @EnvironmentObject private var storeKitManager: StoreKitManager
 
+    @Namespace private var routingNamespace
     @State private var activeSheet: DashboardSheet?
     @State private var isClearingCrashLoop = false
     @State private var detectedWS1008Failure = false
-    @State private var pulseExpanded = false
-    @State private var spinDegrees: Double = 0
+    @State private var isExitMapExpanded = false
+    @State private var timedPauseTotalSeconds: TimeInterval = 300
+    @State private var showPanicWipeConfirmation = false
+    @State private var pendingScannedCode: String?
+    @State private var pendingInsecureImport: (raw: String, source: ImportSource, url: String)?
 
-    private var qualityGaugeSymbolName: String {
-        if #available(iOS 17.0, *) {
-            return "gauge.with.dots.needle.67percent"
-        }
-        return "gauge.medium"
+    private var activeCoreEngine: ActiveCoreEngine {
+        vpnManager.isConnected ? commandClient.activeCore : vpnManager.activeCoreEngine
+    }
+
+    private var activeCoreColor: Color {
+        XenZTheme.coreBadgeColor(activeCoreEngine)
+    }
+
+    private var isTimedPaused: Bool {
+        guard let end = vpnManager.timedPauseEndDate else { return false }
+        return end > Date()
     }
 
     private var currentQuotaSummary: String? {
@@ -47,14 +63,75 @@ struct DashboardView: View {
         return SubscriptionUserInfo.formatBytes(info.usedBytes)
     }
 
+    private var resolvedExitMapLocation: (result: ExitIPResult, coordinate: ExitMapResolvedLocation)? {
+        guard vpnManager.isConnected,
+              case .verified(let result) = vpnManager.exitIPState,
+              result.country != nil || result.latitude != nil || result.longitude != nil,
+              let resolved = ExitLocationCoordinateResolver.resolve(from: result)
+        else {
+            return nil
+        }
+        return (result: result, coordinate: ExitMapResolvedLocation(coordinate: resolved.coordinate, label: resolved.label))
+    }
+
     var body: some View {
+        let mapData = resolvedExitMapLocation
+
         NavigationStack {
             ScrollView {
-                VStack(spacing: 20) {
-                    headerStatusPill
-                    powerButton
-                    uptimeAndStatusText
+                VStack(spacing: 16) {
+                    // Above-the-fold Hero Power Ring
+                    VStack(spacing: 10) {
+                        headerStatusPill
 
+                        DashboardPowerRingView(
+                            telemetryStore: commandClient.telemetryStore,
+                            status: vpnManager.status,
+                            isBusy: vpnManager.isBusy,
+                            isPowerSaving: vpnManager.isPowerSavingActive,
+                            hasServers: !subscriptionService.activeNodesForConfig.isEmpty,
+                            timedPauseEndDate: vpnManager.timedPauseEndDate,
+                            timedPauseTotalSeconds: timedPauseTotalSeconds,
+                            stageText: vpnManager.stageText,
+                            onTap: { handlePowerRingTap() },
+                            onPauseMinutes: { minutes in
+                                timedPauseTotalSeconds = TimeInterval(minutes * 60)
+                                vpnManager.pauseTunnel(
+                                    forMinutes: minutes,
+                                    nodes: subscriptionService.activeNodesForConfig,
+                                    activeNodeID: subscriptionService.activeNodeID,
+                                    activeSubscription: subscriptionService.activeSubscription,
+                                    settings: subscriptionService.settings
+                                )
+                                subscriptionService.showToast("Paused VPN for \(minutes) min")
+                            },
+                            onResumePauseNow: {
+                                Task { await vpnManager.resumeFromTimedPauseNow() }
+                            },
+                            onCancelPause: {
+                                vpnManager.cancelTimedPause()
+                                subscriptionService.showToast("Timed pause cancelled")
+                            },
+                            onResetSockets: {
+                                Task {
+                                    let ok = await vpnManager.resetTunnelNetworkSockets()
+                                    subscriptionService.showToast(
+                                        ok
+                                            ? String(localized: "Tunnel sockets reset")
+                                            : String(localized: "Could not reset sockets right now")
+                                    )
+                                }
+                            },
+                            onRequestPanicWipe: {
+                                showPanicWipeConfirmation = true
+                            }
+                        )
+
+                        uptimeAndStatusText
+                    }
+                    .padding(.top, 2)
+
+                    // Contextual Status & Self-Healing Banners
                     if vpnManager.isCrashLoopTripped {
                         crashLoopBanner
                     }
@@ -63,113 +140,71 @@ struct DashboardView: View {
                         captivePortalBanner
                     }
 
+                    if let geoMessage = vpnManager.geoAssetFallbackBannerMessage {
+                        geoAssetFallbackBanner(geoMessage)
+                    }
+
                     if let error = vpnManager.lastError {
                         errorBanner(error)
                     }
 
-                    quickToolsBar
-
-                    if vpnManager.isConnected {
-                        ipVerifyCard
-
-                        if case .verified(let result) = vpnManager.exitIPState,
-                           result.country != nil || result.latitude != nil || result.longitude != nil,
-                           let resolved = ExitLocationCoordinateResolver.resolve(from: result)
-                        {
-                            ExitLocationMapCard(
-                                result: result,
-                                coordinate: resolved.coordinate,
-                                placeLabel: resolved.label,
-                                accent: accent,
-                                isPowerSaving: vpnManager.isPowerSavingActive
-                            )
-                        }
-                    }
-
+                    // Active Server Quick-Switch Card
                     activeServerCard
 
-                    if !subscriptionService.settings.autoSelectFastest,
-                       let node = subscriptionService.activeNode
-                    {
-                        if let compatWarning = node.xrayCompatibilityWarning {
-                            let tint: Color = node.isXraySupported ? XenZTheme.amber : XenZTheme.rose
-                            HStack(alignment: .top, spacing: 10) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(tint)
-                                Text(compatWarning)
-                                    .font(.caption)
-                                    .foregroundStyle(XenZTheme.textPrimary.opacity(0.9))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(12)
-                            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.45), lineWidth: 1))
-                        }
+                    // Compatibility / Stealth / WARP Detour Inline Notices
+                    nodeWarningsStack
 
-                        if let stealthWarning = node.preConnectStealthWarning,
-                           stealthWarning != node.xrayCompatibilityWarning
-                        {
-                            let tint: Color = stealthWarning.lowercased().contains("allowinsecure")
-                                ? XenZTheme.rose
-                                : XenZTheme.amber
-                            HStack(alignment: .top, spacing: 10) {
-                                Image(systemName: "shield.slash.fill")
-                                    .foregroundStyle(tint)
-                                Text(stealthWarning)
-                                    .font(.caption)
-                                    .foregroundStyle(XenZTheme.textPrimary.opacity(0.9))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(12)
-                            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.45), lineWidth: 1))
-                        }
+                    // Spring-animated Rule / Global / Direct Segmented Pill
+                    routingModeSegmentedPill
 
-                        if node.protocol == .wireguard,
-                           let detourID = node.detourNodeID,
-                           let entryNode = subscriptionService.allNodes.first(where: { $0.id == detourID }),
-                           let warpChainWarning = node.warpDetourCompatibilityWarning(entryNode: entryNode)
-                        {
-                            let tint: Color = (entryNode.protocol == .http || entryNode.isLikelyCloudflareWorkerOrCDN)
-                                ? XenZTheme.rose
-                                : XenZTheme.amber
-                            HStack(alignment: .top, spacing: 10) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(tint)
-                                Text(warpChainWarning)
-                                    .font(.caption)
-                                    .foregroundStyle(XenZTheme.textPrimary.opacity(0.9))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(12)
-                            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.45), lineWidth: 1))
-                        }
-                    }
-
-                    routingModeCard
-                    LiveTelemetryCardView(
+                    // Unified Live Speed + Exit IP Card
+                    DashboardLiveSpeedAndExitCard(
                         telemetryStore: commandClient.telemetryStore,
-                        isPowerSaving: vpnManager.isPowerSavingActive
-                    ) {
-                        activeSheet = .connections
+                        isConnected: vpnManager.isConnected,
+                        isPowerSaving: vpnManager.isPowerSavingActive,
+                        exitIPState: vpnManager.exitIPState,
+                        ipInfo: vpnManager.ipInfo,
+                        exitNodeLabel: vpnManager.exitNodeLabel,
+                        isWARPExitActive: vpnManager.isWARPExitActive,
+                        detectedWS1008Failure: detectedWS1008Failure,
+                        screenshotRedactionEnabled: subscriptionService.settings.screenshotRedactionEnabled,
+                        canExpandMap: mapData != nil,
+                        isMapExpanded: $isExitMapExpanded,
+                        onVerifyExitIP: {
+                            Task { await vpnManager.verifyExitIP(trigger: .manualRefresh) }
+                        },
+                        onOpenConnections: {
+                            activeSheet = .connections
+                        },
+                        onOpenNetworkTools: {
+                            activeSheet = .networkTools
+                        }
+                    )
+
+                    if isExitMapExpanded, let mapData {
+                        ExitLocationMapCard(
+                            result: mapData.result,
+                            coordinate: mapData.coordinate.coordinate,
+                            placeLabel: mapData.coordinate.label,
+                            accent: accent,
+                            isPowerSaving: vpnManager.isPowerSavingActive
+                        )
+                        .blur(radius: subscriptionService.settings.screenshotRedactionEnabled ? 8 : 0)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
                     }
 
                     if let sub = subscriptionService.activeSubscription, let userInfo = sub.userInfo {
                         subscriptionUsageCard(subName: sub.name, userInfo: userInfo)
                     }
 
-                    HStack(spacing: 6) {
-                        Image(systemName: "cpu")
-                            .font(.caption2)
-                        Text("Xray-core \(LibXrayVersion())")
-                            .font(.caption2.monospaced())
-                    }
-                    .foregroundStyle(.secondary.opacity(0.8))
-                    .padding(.top, 2)
+                    // Below-the-fold 2-Column Bento Grid
+                    bentoSection
+
+                    // Core version footer
+                    coreFooter
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 12)
+                .padding(.top, 8)
                 .padding(.bottom, 28)
             }
             .background(
@@ -180,41 +215,25 @@ struct DashboardView: View {
                 )
                 .ignoresSafeArea()
             )
-            .navigationTitle("XenZVPN")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .principal) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     HStack(spacing: 8) {
                         Image("AppLogo")
                             .resizable()
                             .scaledToFit()
                             .frame(width: 26, height: 26)
                             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        Text("XenZVPN")
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(XenZTheme.textPrimary)
-                    }
-                }
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button {
-                        activeSheet = .diagnostics
-                    } label: {
-                        Image(systemName: "stethoscope")
-                            .foregroundStyle(accent)
-                    }
-                    .accessibilityLabel(String(localized: "Diagnostics"))
-                    .accessibilityHint(String(localized: "Opens connection diagnostics and health checks."))
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    if storeKitManager.isPro {
+
                         Button {
+                            HapticsManager.selection()
                             activeSheet = .proSheet
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 3.5) {
                                 Image(systemName: "crown.fill")
-                                    .font(.caption2.weight(.bold))
+                                    .font(.system(size: 9.5, weight: .bold))
                                 Text("PRO")
-                                    .font(.caption2.weight(.bold))
+                                    .font(.system(size: 10.5, weight: .heavy))
                             }
                             .foregroundStyle(XenZTheme.onAccent)
                             .padding(.horizontal, 8)
@@ -224,11 +243,105 @@ struct DashboardView: View {
                         .accessibilityLabel(String(localized: "XenZVPN Pro"))
                     }
                 }
+
+                ToolbarItem(placement: .principal) {
+                    Button {
+                        HapticsManager.selection()
+                        let sbSuffix = (!commandClient.singBoxVersion.isEmpty && commandClient.singBoxVersion != "unknown")
+                            ? " • sing-box \(commandClient.singBoxVersion)"
+                            : ""
+                        subscriptionService.showToast("Active core: \(activeCoreEngine.displayName)\(sbSuffix)")
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(commandClient.sidecarActive ? XenZTheme.emerald : activeCoreColor)
+                                .frame(width: 6, height: 6)
+                            Text("[\(activeCoreEngine.shortTag)]")
+                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(activeCoreColor)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(activeCoreColor.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().stroke(activeCoreColor.opacity(0.38), lineWidth: 0.85))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(String(localized: "Active Proxy Core"))
+                    .accessibilityValue(activeCoreEngine.displayName)
+                }
+
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    HStack(spacing: 12) {
+                        Button {
+                            HapticsManager.selection()
+                            activeSheet = .diagnostics
+                        } label: {
+                            Image(systemName: "stethoscope")
+                                .foregroundStyle(XenZTheme.textSecondary)
+                        }
+                        .accessibilityLabel(String(localized: "Diagnostics"))
+
+                        Button {
+                            HapticsManager.selection()
+                            activeSheet = .qrScanner
+                        } label: {
+                            Image(systemName: "qrcode.viewfinder")
+                                .foregroundStyle(accent)
+                        }
+                        .accessibilityLabel(String(localized: "Scan QR Code"))
+                    }
+                }
             }
-            .sheet(item: $activeSheet) { sheet in
+            .confirmationDialog(
+                "Panic Disconnect & Wipe?",
+                isPresented: $showPanicWipeConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Disconnect & Wipe Traces", role: .destructive) {
+                    HapticsManager.warning()
+                    Task {
+                        await vpnManager.panicDisconnectAndWipe(
+                            commandClient: commandClient,
+                            subscriptionService: subscriptionService
+                        )
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Immediately stops the tunnel, disables On-Demand, clears logs, DNS history, cached Exit IP, and temporary session files.")
+            }
+            .alert(
+                "Unencrypted HTTP Subscription",
+                isPresented: Binding(
+                    get: { pendingInsecureImport != nil },
+                    set: { if !$0 { pendingInsecureImport = nil } }
+                )
+            ) {
+                Button("Cancel", role: .cancel) {
+                    pendingInsecureImport = nil
+                }
+                Button("Proceed Over HTTP", role: .destructive) {
+                    guard let pending = pendingInsecureImport else { return }
+                    pendingInsecureImport = nil
+                    importScannedCode(pending.raw, allowInsecureHTTP: true)
+                }
+            } message: {
+                Text("This subscription uses cleartext http:// (\(pendingInsecureImport?.url ?? "http://")), which could be intercepted or modified in transit. Continue anyway?")
+            }
+            .sheet(item: $activeSheet, onDismiss: {
+                if let code = pendingScannedCode {
+                    pendingScannedCode = nil
+                    importScannedCode(code, allowInsecureHTTP: false)
+                }
+            }) { sheet in
                 switch sheet {
                 case .nodePicker:
                     QuickNodePickerSheet()
+                case .qrScanner:
+                    QRScannerSheet { code in
+                        pendingScannedCode = code
+                    }
                 case .proSheet:
                     PaywallView()
                 case .diagnostics:
@@ -239,9 +352,27 @@ struct DashboardView: View {
                     ConnectionsView()
                 case .networkTools:
                     NetworkToolsView()
+                case .privacyAudit:
+                    NavigationStack {
+                        PrivacyLeakAuditView()
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Close") { activeSheet = nil }
+                                }
+                            }
+                    }
                 case .routingRules:
                     NavigationStack {
                         RoutingRulesView()
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Close") { activeSheet = nil }
+                                }
+                            }
+                    }
+                case .securityScanner:
+                    NavigationStack {
+                        NodeSecurityScannerView()
                             .toolbar {
                                 ToolbarItem(placement: .cancellationAction) {
                                     Button("Close") { activeSheet = nil }
@@ -257,15 +388,8 @@ struct DashboardView: View {
                                 }
                             }
                     }
-                case .dnsInspector:
-                    NavigationStack {
-                        DNSInspectorView()
-                            .toolbar {
-                                ToolbarItem(placement: .cancellationAction) {
-                                    Button("Close") { activeSheet = nil }
-                                }
-                            }
-                    }
+                case .rawConfigEditor:
+                    RawConfigEditorSheet()
                 case .vpnPrivacyConsent:
                     VPNPrivacyConsentSheet {
                         subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
@@ -284,14 +408,23 @@ struct DashboardView: View {
                 }
             }
             .onAppear {
-                updateAnimations(for: vpnManager.status)
+                vpnManager.refreshGeoAssetFallbackBanner()
                 consumePrivacyConsentRequestIfNeeded()
+                if let end = vpnManager.timedPauseEndDate, end > Date() {
+                    let remaining = end.timeIntervalSinceNow
+                    timedPauseTotalSeconds = max(timedPauseTotalSeconds, remaining)
+                }
             }
-            .onChange(of: vpnManager.status) { newStatus in
-                updateAnimations(for: newStatus)
+            .onChange(of: vpnManager.timedPauseEndDate) { newEnd in
+                if let newEnd, newEnd > Date() {
+                    let remaining = newEnd.timeIntervalSinceNow
+                    timedPauseTotalSeconds = max(60, remaining)
+                }
             }
-            .onChange(of: vpnManager.isPowerSavingActive) { _ in
-                updateAnimations(for: vpnManager.status)
+            .onChange(of: vpnManager.isConnected) { connected in
+                if !connected {
+                    isExitMapExpanded = false
+                }
             }
             .onChange(of: vpnManager.shouldPresentPrivacyConsent) { _ in
                 Task { @MainActor in
@@ -316,58 +449,24 @@ struct DashboardView: View {
         }
     }
 
-    private func consumePrivacyConsentRequestIfNeeded() {
-        guard vpnManager.shouldPresentPrivacyConsent else { return }
-        vpnManager.shouldPresentPrivacyConsent = false
-        activeSheet = .vpnPrivacyConsent
-    }
-
-    private func updateAnimations(for status: NEVPNStatus) {
-        if vpnManager.isPowerSavingActive {
-            withAnimation(.easeOut(duration: 0.2)) {
-                pulseExpanded = false
-                spinDegrees = 0
-            }
-            return
-        }
-        if status == .connected {
-            withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
-                pulseExpanded = true
-            }
-            withAnimation(.easeOut(duration: 0.2)) {
-                spinDegrees = 0
-            }
-        } else if status == .connecting || status == .reasserting || status == .disconnecting {
-            withAnimation(.easeOut(duration: 0.2)) {
-                pulseExpanded = false
-            }
-            withAnimation(.linear(duration: 1.2).repeatForever(autoreverses: false)) {
-                spinDegrees = 360
-            }
-        } else {
-            withAnimation(.easeOut(duration: 0.3)) {
-                pulseExpanded = false
-                spinDegrees = 0
-            }
-        }
-    }
+    // MARK: - Header Status & Uptime
 
     private var headerStatusPill: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 Circle()
                     .fill(statusColor)
                     .frame(width: 8, height: 8)
                     .shadow(color: statusColor.opacity(0.75), radius: 4)
-                Text(vpnManager.statusText.uppercased())
+                Text(isTimedPaused ? String(localized: "PAUSED") : vpnManager.statusText.uppercased())
                     .font(.caption.weight(.semibold))
                     .tracking(1.1)
                     .foregroundStyle(XenZTheme.textPrimary.opacity(0.92))
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 5.5)
             .background(XenZTheme.card, in: Capsule())
-            .overlay(Capsule().stroke(statusColor.opacity(0.4), lineWidth: 1))
+            .overlay(Capsule().stroke(statusColor.opacity(isAMOLED ? 0.55 : 0.4), lineWidth: 1))
 
             if vpnManager.isPowerSavingActive {
                 HStack(spacing: 4) {
@@ -378,110 +477,25 @@ struct DashboardView: View {
                 }
                 .foregroundStyle(XenZTheme.amber)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .padding(.vertical, 5.5)
                 .background(XenZTheme.amber.opacity(0.14), in: Capsule())
                 .overlay(Capsule().stroke(XenZTheme.amber.opacity(0.4), lineWidth: 1))
             }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(String(localized: "VPN Status"))
-        .accessibilityValue(vpnManager.statusText)
-    }
-
-    private var powerButton: some View {
-        Button {
-            toggleConnection()
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(statusColor.opacity(vpnManager.isConnected ? 0.22 : 0.08))
-                    .frame(width: 196, height: 196)
-                    .scaleEffect(pulseExpanded && !vpnManager.isPowerSavingActive ? 1.07 : 0.96)
-                    .blur(radius: vpnManager.isConnected ? 20 : 8)
-
-                Circle()
-                    .stroke(
-                        AngularGradient(
-                            colors: [statusColor.opacity(0.2), statusColor, statusColor.opacity(0.2)],
-                            center: .center
-                        ),
-                        lineWidth: vpnManager.isTransitioning ? 4 : 3
-                    )
-                    .frame(width: 170, height: 170)
-                    .rotationEffect(.degrees(vpnManager.isTransitioning && !vpnManager.isPowerSavingActive ? spinDegrees : 0))
-
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [XenZTheme.card, XenZTheme.surfaceInset],
-                            center: .top,
-                            startRadius: 10,
-                            endRadius: 110
-                        )
-                    )
-                    .frame(width: 152, height: 152)
-                    .overlay(Circle().stroke(XenZTheme.cardBorder, lineWidth: 1))
-
-                VStack(spacing: 10) {
-                    if vpnManager.isBusy || vpnManager.isTransitioning {
-                        ProgressView()
-                            .tint(statusColor)
-                            .scaleEffect(1.25)
-                    } else {
-                        Image(systemName: "power")
-                            .font(.system(size: 46, weight: .light))
-                            .foregroundStyle(statusColor)
-                            .shadow(color: statusColor.opacity(0.55), radius: 8)
-                    }
-                    Text(powerButtonLabel)
-                        .font(.caption2.weight(.bold))
-                        .tracking(1.0)
-                        .foregroundStyle(XenZTheme.textPrimary.opacity(0.8))
-                        .minimumScaleFactor(0.75)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 12)
-            }
-            .frame(width: 196, height: 196)
-            .contentShape(Circle())
-        }
-        .buttonStyle(PowerButtonStyle())
-        .disabled(vpnManager.isBusy)
-        .padding(.vertical, 6)
-        .accessibilityLabel(powerButtonAccessibilityLabel)
-        .accessibilityValue(vpnManager.statusText)
-        .accessibilityHint(powerButtonAccessibilityHint)
-    }
-
-    private var powerButtonAccessibilityLabel: String {
-        if vpnManager.isConnected { return String(localized: "Disconnect VPN") }
-        if vpnManager.isTransitioning { return String(localized: "Cancel VPN Connection") }
-        if subscriptionService.activeNodesForConfig.isEmpty { return String(localized: "Set Up VPN") }
-        return String(localized: "Connect VPN")
-    }
-
-    private var powerButtonAccessibilityHint: String {
-        if vpnManager.isConnected {
-            return String(localized: "Double tap to stop the encrypted VPN tunnel.")
-        }
-        if subscriptionService.activeNodesForConfig.isEmpty {
-            return String(localized: "Double tap to import a subscription or add your first server.")
-        }
-        return String(localized: "Double tap to connect to \(activeServerTitle).")
-    }
-
-    private var powerButtonLabel: String {
-        if vpnManager.isConnected { return String(localized: "TAP TO STOP") }
-        if vpnManager.isTransitioning { return String(localized: "TAP TO CANCEL") }
-        if subscriptionService.activeNodesForConfig.isEmpty { return String(localized: "SETUP VPN") }
-        return String(localized: "TAP TO CONNECT")
+        .accessibilityValue(isTimedPaused ? String(localized: "Paused") : vpnManager.statusText)
     }
 
     private var uptimeAndStatusText: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 3) {
             if let stage = vpnManager.stageText {
                 Text(stage)
                     .font(.subheadline.weight(.medium))
+                    .foregroundStyle(XenZTheme.amber)
+            } else if isTimedPaused, let endDate = vpnManager.timedPauseEndDate {
+                Text("Resuming in \(Text(timerInterval: Date()...max(Date(), endDate), countsDown: true, showsHours: false).monospacedDigit())")
+                    .font(.subheadline.monospacedDigit().weight(.medium))
                     .foregroundStyle(XenZTheme.amber)
             } else if vpnManager.isConnected, let connectedDate = vpnManager.connectedDate {
                 DashboardUptimeTickerView(
@@ -493,13 +507,16 @@ struct DashboardView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                    .xenZLineSpacing(compact: true)
             } else {
-                Text("Ready to connect")
-                    .font(.subheadline)
+                Text("Ready • Long-press ring for Pause & Panic Wipe")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
     }
+
+    // MARK: - Banners
 
     private var crashLoopBanner: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -530,8 +547,7 @@ struct DashboardView: View {
                 } label: {
                     HStack(spacing: 6) {
                         if isClearingCrashLoop {
-                            ProgressView()
-                                .tint(XenZTheme.onAccent)
+                            ProgressView().tint(XenZTheme.onAccent)
                         } else {
                             Image(systemName: "arrow.counterclockwise.circle.fill")
                         }
@@ -548,9 +564,8 @@ struct DashboardView: View {
             }
         }
         .padding(12)
-        .background(XenZTheme.rose.opacity(0.14), in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(XenZTheme.rose.opacity(0.45), lineWidth: 1))
-        .accessibilityElement(children: .contain)
+        .background(XenZTheme.rose.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.tileRadius + 2, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: XenZTheme.tileRadius + 2, style: .continuous).stroke(XenZTheme.rose.opacity(0.45), lineWidth: 1))
     }
 
     private var captivePortalBanner: some View {
@@ -584,6 +599,7 @@ struct DashboardView: View {
                         Image(systemName: "xmark")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
                     }
                     .accessibilityLabel(String(localized: "Dismiss captive portal notice"))
                 }
@@ -592,7 +608,7 @@ struct DashboardView: View {
             HStack {
                 if isPaused {
                     Button {
-                        HapticsManager.selection()
+                        HapticsManager.connectTap()
                         Task { await vpnManager.resumeFromCaptivePause() }
                     } label: {
                         Label("Reconnect Now", systemImage: "bolt.shield.fill")
@@ -604,7 +620,7 @@ struct DashboardView: View {
                     }
                 } else {
                     Button {
-                        HapticsManager.selection()
+                        HapticsManager.longPressPause()
                         vpnManager.pauseForCaptivePortal(
                             seconds: 120,
                             nodes: subscriptionService.activeNodesForConfig,
@@ -625,9 +641,80 @@ struct DashboardView: View {
             }
         }
         .padding(12)
-        .background(XenZTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(XenZTheme.amber.opacity(0.45), lineWidth: 1))
-        .accessibilityElement(children: .contain)
+        .background(XenZTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.tileRadius + 2, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: XenZTheme.tileRadius + 2, style: .continuous).stroke(XenZTheme.amber.opacity(0.45), lineWidth: 1))
+    }
+
+    private func geoAssetFallbackBanner(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "externaldrive.badge.exclamationmark")
+                    .font(.title3)
+                    .foregroundStyle(XenZTheme.amber)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Geo Assets Fallback Active")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .xenZLineSpacing(compact: true)
+                }
+                Spacer()
+                Button {
+                    vpnManager.dismissGeoAssetFallbackBanner()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                }
+                .accessibilityLabel(String(localized: "Dismiss Geo Assets Banner"))
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    HapticsManager.selection()
+                    Task {
+                        let result = await subscriptionService.downloadGeoAssets()
+                        if case .success = result {
+                            vpnManager.dismissGeoAssetFallbackBanner()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if subscriptionService.isDownloadingGeoAssets {
+                            ProgressView()
+                                .tint(XenZTheme.onAccent)
+                                .scaleEffect(0.8)
+                        } else {
+                            Image(systemName: "arrow.down.circle.fill")
+                        }
+                        Text(subscriptionService.isDownloadingGeoAssets ? "Downloading…" : "Re-Download")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(XenZTheme.onAccent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(XenZTheme.amber, in: Capsule())
+                }
+                .disabled(subscriptionService.isDownloadingGeoAssets)
+
+                Button {
+                    vpnManager.dismissGeoAssetFallbackBanner()
+                } label: {
+                    Text("Dismiss")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(XenZTheme.textSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                }
+                Spacer()
+            }
+        }
+        .padding(12)
+        .background(XenZTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.tileRadius + 2, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: XenZTheme.tileRadius + 2, style: .continuous).stroke(XenZTheme.amber.opacity(0.45), lineWidth: 1))
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -645,6 +732,7 @@ struct DashboardView: View {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
                 }
                 .accessibilityLabel(String(localized: "Dismiss error"))
             }
@@ -663,76 +751,326 @@ struct DashboardView: View {
             }
         }
         .padding(12)
-        .background(XenZTheme.rose.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.rose.opacity(0.45), lineWidth: 1))
+        .background(XenZTheme.rose.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.tileRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: XenZTheme.tileRadius, style: .continuous).stroke(XenZTheme.rose.opacity(0.45), lineWidth: 1))
     }
 
-    private var quickToolsBar: some View {
-        let isGaming = subscriptionService.settings.gamingModeEnabled
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                quickToolButton(
-                    title: String(localized: "Quality"),
-                    icon: qualityGaugeSymbolName,
-                    color: accent,
-                    accessibilityHint: String(localized: "Run DNS leak, streaming unlock, MTU, and speed tests.")
+    // MARK: - Active Server Quick-Switch Card
+
+    private var activeServerCard: some View {
+        let redact = subscriptionService.settings.screenshotRedactionEnabled
+        let resolvedNodeCore: ActiveCoreEngine? = {
+            if subscriptionService.settings.autoSelectFastest { return activeCoreEngine }
+            return subscriptionService.activeNode?.resolvedCore(
+                preference: subscriptionService.settings.coreEnginePreference,
+                antiDPI: subscriptionService.settings.antiDPI,
+                gamingMode: subscriptionService.settings.gamingModeEnabled
+            )
+        }()
+        let flagText: String = {
+            if subscriptionService.settings.autoSelectFastest { return "⚡️" }
+            guard let node = subscriptionService.activeNode else { return "🌐" }
+            let flag = NodeCountryResolver.resolve(for: node).flag
+            return flag.isEmpty ? "🌐" : flag
+        }()
+
+        return Button {
+            HapticsManager.selection()
+            if subscriptionService.activeNodesForConfig.isEmpty {
+                activeSheet = .quickSetup
+            } else {
+                activeSheet = .nodePicker
+            }
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: XenZTheme.tileRadius, style: .continuous)
+                        .fill(accent.opacity(0.14))
+                        .frame(width: 44, height: 44)
+                    Text(flagText)
+                        .font(.title3)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(activeServerTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                            .lineLimit(1)
+                        if let core = resolvedNodeCore, !subscriptionService.activeNodesForConfig.isEmpty {
+                            let c = XenZTheme.coreBadgeColor(core)
+                            Text(core.shortTag)
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(c)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(c.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+                    }
+
+                    Group {
+                        if redact && !subscriptionService.settings.autoSelectFastest && subscriptionService.activeNode != nil {
+                            Text(activeServerSubtitle)
+                                .redacted(reason: .privacy)
+                                .blur(radius: 5)
+                        } else {
+                            Text(activeServerSubtitle)
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                if let ms = displayedLatencyMs, ms > 0 {
+                    let lColor = latencyColor(ms)
+                    if #available(iOS 17.0, *) {
+                        Text("\(ms) ms")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .contentTransition(.numericText())
+                            .foregroundStyle(lColor)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(lColor.opacity(0.15), in: Capsule())
+                    } else {
+                        Text("\(ms) ms")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(lColor)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(lColor.opacity(0.15), in: Capsule())
+                    }
+                }
+
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(12)
+            .frame(minHeight: 62)
+            .xenZCard(cornerRadius: XenZTheme.cardRadius)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(String(localized: "Active Server"))
+        .accessibilityValue(activeServerTitle)
+        .accessibilityHint(String(localized: "Opens quick server switcher."))
+    }
+
+    @ViewBuilder
+    private var nodeWarningsStack: some View {
+        if !subscriptionService.settings.autoSelectFastest,
+           let node = subscriptionService.activeNode
+        {
+            if let compatWarning = node.xrayCompatibilityWarning {
+                let tint: Color = node.isXraySupported ? XenZTheme.amber : XenZTheme.rose
+                inlineWarningCard(icon: "exclamationmark.triangle.fill", text: compatWarning, tint: tint)
+            }
+
+            if let stealthWarning = node.preConnectStealthWarning,
+               stealthWarning != node.xrayCompatibilityWarning
+            {
+                let tint: Color = stealthWarning.lowercased().contains("allowinsecure")
+                    ? XenZTheme.rose
+                    : XenZTheme.amber
+                inlineWarningCard(icon: "shield.slash.fill", text: stealthWarning, tint: tint)
+            }
+
+            if node.protocol == .wireguard,
+               let detourID = node.detourNodeID,
+               let entryNode = subscriptionService.allNodes.first(where: { $0.id == detourID }),
+               let warpChainWarning = node.warpDetourCompatibilityWarning(entryNode: entryNode)
+            {
+                let tint: Color = (entryNode.protocol == .http || entryNode.isLikelyCloudflareWorkerOrCDN)
+                    ? XenZTheme.rose
+                    : XenZTheme.amber
+                inlineWarningCard(icon: "exclamationmark.triangle.fill", text: warpChainWarning, tint: tint)
+            }
+        }
+    }
+
+    private func inlineWarningCard(icon: String, text: String, tint: Color) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(XenZTheme.textPrimary.opacity(0.9))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .xenZLineSpacing(compact: true)
+        }
+        .padding(12)
+        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.tileRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: XenZTheme.tileRadius, style: .continuous).stroke(tint.opacity(0.45), lineWidth: 1))
+    }
+
+    // MARK: - Spring-Animated Routing Mode Segmented Pill
+
+    private var routingModeSegmentedPill: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 4) {
+                ForEach(RoutingMode.allCases) { mode in
+                    let isSelected = subscriptionService.settings.routingMode == mode
+                    Button {
+                        guard !isSelected else { return }
+                        applyRoutingMode(mode)
+                    } label: {
+                        Text(mode.displayName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isSelected ? XenZTheme.onAccent : XenZTheme.textSecondary)
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                            .contentShape(Capsule())
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(mode == .global ? XenZTheme.amber : (mode == .direct ? XenZTheme.emerald : accent))
+                                        .matchedGeometryEffect(id: "dashboard_routing_pill", in: routingNamespace)
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(mode.displayName)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(4)
+            .background(XenZTheme.surfaceInset, in: Capsule())
+            .overlay(Capsule().stroke(XenZTheme.cardBorder, lineWidth: 0.9))
+
+            Text(subscriptionService.settings.routingMode.summary)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Subscription Quota Card
+
+    private func subscriptionUsageCard(subName: String, userInfo: SubscriptionUserInfo) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(subName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(XenZTheme.textPrimary)
+                    .lineLimit(1)
+                Spacer()
+                if let days = userInfo.daysRemaining {
+                    Text(userInfo.isExpired ? String(localized: "Expired") : "\(days)d left")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(userInfo.isExpired ? XenZTheme.rose : accent)
+                }
+            }
+            if let progress = userInfo.usageProgress {
+                ProgressView(value: progress)
+                    .tint(progress > 0.9 ? XenZTheme.rose : accent)
+            }
+            HStack {
+                Text("Used: \(SubscriptionUserInfo.formatBytes(userInfo.usedBytes))")
+                Spacer()
+                if userInfo.total > 0 {
+                    Text("Total: \(SubscriptionUserInfo.formatBytes(userInfo.total))")
+                } else {
+                    Text("Unlimited")
+                }
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .xenZCard(cornerRadius: XenZTheme.cardRadius)
+    }
+
+    // MARK: - Below-the-Fold 2-Column Bento Grid
+
+    private var bentoSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Tools & Control")
+                .font(.footnote.weight(.bold))
+                .foregroundStyle(XenZTheme.textSecondary)
+                .padding(.leading, 4)
+
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 12),
+                    GridItem(.flexible(), spacing: 12),
+                ],
+                spacing: 12
+            ) {
+                bentoTile(
+                    title: String(localized: "Network Tools"),
+                    subtitle: String(localized: "Speed, MTU & Unlock"),
+                    icon: "speedometer",
+                    color: accent
                 ) {
                     activeSheet = .networkTools
                 }
-                quickToolButton(
-                    title: String(localized: "Rules"),
-                    icon: "line.3.horizontal.decrease.circle",
-                    color: XenZTheme.emerald,
-                    accessibilityHint: String(localized: "Manage smart routing, service groups, and custom rules.")
+
+                bentoTile(
+                    title: String(localized: "Privacy & Leak Audit"),
+                    subtitle: String(localized: "DNS, IPv6 & Geo score"),
+                    icon: "lock.shield.fill",
+                    color: XenZTheme.emerald
+                ) {
+                    activeSheet = .privacyAudit
+                }
+
+                bentoTile(
+                    title: String(localized: "Smart Routing"),
+                    subtitle: String(localized: "Groups, KH & Split DNS"),
+                    icon: "point.3.connected.trianglepath.dotted",
+                    color: XenZTheme.amber
                 ) {
                     activeSheet = .routingRules
                 }
-                quickToolButton(
-                    title: isGaming ? String(localized: "Gaming ON") : String(localized: "Gaming"),
-                    icon: "gamecontroller.fill",
-                    color: isGaming ? XenZTheme.emerald : XenZTheme.violet,
-                    isHighlighted: isGaming,
-                    accessibilityHint: String(localized: "Toggle one-tap low-latency gaming mode.")
+
+                bentoTile(
+                    title: String(localized: "Security Scanner"),
+                    subtitle: String(localized: "Audit TLS & ciphers"),
+                    icon: "checkmark.shield.fill",
+                    color: XenZTheme.rose
                 ) {
-                    toggleGamingMode()
+                    activeSheet = .securityScanner
                 }
-                quickToolButton(
-                    title: String(localized: "Analytics"),
+
+                bentoTile(
+                    title: String(localized: "Traffic Analytics"),
+                    subtitle: String(localized: "7d & 30d usage trends"),
                     icon: "chart.bar.fill",
-                    color: accent,
-                    accessibilityHint: String(localized: "View 7-day and 30-day VPN traffic analytics.")
+                    color: XenZTheme.violet
                 ) {
                     activeSheet = .trafficAnalytics
                 }
-                quickToolButton(
-                    title: String(localized: "DNS"),
-                    icon: "magnifyingglass.circle.fill",
-                    color: XenZTheme.amber,
-                    accessibilityHint: String(localized: "Inspect live DNS queries and FakeDNS mappings.")
+
+                bentoTile(
+                    title: String(localized: "Raw JSON Editor"),
+                    subtitle: String(localized: "Xray & sing-box config"),
+                    icon: "curlybraces",
+                    color: accent
                 ) {
-                    activeSheet = .dnsInspector
+                    activeSheet = .rawConfigEditor
                 }
-                quickToolButton(
-                    title: subscriptionService.settings.routingMode.displayName,
-                    icon: "point.3.connected.trianglepath.dotted",
-                    color: XenZTheme.amber,
-                    accessibilityHint: String(localized: "Switch between Rule, Global, and Direct routing modes.")
+            }
+
+            // Compact secondary utilities row
+            HStack(spacing: 10) {
+                let isGaming = subscriptionService.settings.gamingModeEnabled
+                utilityPill(
+                    title: isGaming ? String(localized: "Gaming ON") : String(localized: "Gaming"),
+                    icon: "gamecontroller.fill",
+                    color: isGaming ? XenZTheme.emerald : XenZTheme.violet,
+                    isActive: isGaming
                 ) {
-                    cycleRoutingMode()
+                    toggleGamingMode()
                 }
-                QuickConnsToolButton(
-                    connectionsStore: commandClient.connectionsStore
-                ) {
-                    activeSheet = .connections
-                }
-                quickToolButton(
+
+                utilityPill(
                     title: vpnManager.isBusy ? String(localized: "Restarting…") : String(localized: "Restart"),
                     icon: "arrow.clockwise",
-                    color: XenZTheme.rose,
-                    disabled: vpnManager.isBusy,
-                    accessibilityHint: String(localized: "Restart the active VPN tunnel.")
+                    color: XenZTheme.amber,
+                    isActive: false
                 ) {
-                    HapticsManager.selection()
+                    guard !vpnManager.isBusy else { return }
+                    HapticsManager.nodeOrCoreHotSwitch()
                     Task {
                         await vpnManager.restartTunnel(
                             nodes: subscriptionService.activeNodesForConfig,
@@ -743,42 +1081,116 @@ struct DashboardView: View {
                     }
                 }
             }
-            .padding(.horizontal, 2)
+            .padding(.top, 2)
         }
     }
 
-    private func quickToolButton(
+    private func bentoTile(
+        title: String,
+        subtitle: String,
+        icon: String,
+        color: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            HapticsManager.selection()
+            action()
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(color.opacity(0.16))
+                            .frame(width: 34, height: 34)
+                        Image(systemName: icon)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(color)
+                    }
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(XenZTheme.textSecondary.opacity(0.65))
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(XenZTheme.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.88)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
+            .xenZCard(cornerRadius: XenZTheme.cardRadius)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityHint(subtitle)
+    }
+
+    private func utilityPill(
         title: String,
         icon: String,
         color: Color,
-        isHighlighted: Bool = false,
-        disabled: Bool = false,
-        accessibilityHint: String = "",
+        isActive: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(isHighlighted ? XenZTheme.onAccent : color)
                 Text(title)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(isHighlighted ? XenZTheme.onAccent : XenZTheme.textPrimary)
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(isHighlighted ? color : XenZTheme.card, in: Capsule())
-            .overlay(Capsule().stroke(color.opacity(isHighlighted ? 0.0 : 0.38), lineWidth: 1))
-            .opacity(disabled ? 0.55 : 1.0)
+            .foregroundStyle(isActive ? XenZTheme.onAccent : XenZTheme.textPrimary)
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .background {
+                if isActive {
+                    RoundedRectangle(cornerRadius: XenZTheme.tileRadius, style: .continuous).fill(color)
+                } else {
+                    RoundedRectangle(cornerRadius: XenZTheme.tileRadius, style: .continuous).fill(XenZTheme.card)
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: XenZTheme.tileRadius, style: .continuous)
+                    .stroke(isActive ? color : XenZTheme.cardBorder, lineWidth: 1)
+            )
         }
         .buttonStyle(.plain)
-        .disabled(disabled)
-        .accessibilityLabel(title)
-        .accessibilityHint(accessibilityHint)
+    }
+
+    private var coreFooter: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "cpu")
+                .font(.caption2)
+            if !commandClient.singBoxVersion.isEmpty && commandClient.singBoxVersion != "unknown" {
+                Text("Xray-core \(LibXrayVersion()) • sing-box \(commandClient.singBoxVersion)")
+                    .font(.caption2.monospaced())
+            } else {
+                Text("Xray-core \(LibXrayVersion())")
+                    .font(.caption2.monospaced())
+            }
+        }
+        .foregroundStyle(.secondary.opacity(0.8))
+        .padding(.top, 4)
+    }
+
+    // MARK: - Helpers & Actions
+
+    private func consumePrivacyConsentRequestIfNeeded() {
+        guard vpnManager.shouldPresentPrivacyConsent else { return }
+        vpnManager.shouldPresentPrivacyConsent = false
+        activeSheet = .vpnPrivacyConsent
     }
 
     private func toggleGamingMode() {
-        HapticsManager.selection()
+        HapticsManager.nodeOrCoreHotSwitch()
         let next = !subscriptionService.settings.gamingModeEnabled
         subscriptionService.updateSettings { s in
             s.gamingModeEnabled = next
@@ -802,17 +1214,11 @@ struct DashboardView: View {
         }
     }
 
-    private func cycleRoutingMode() {
-        let modes = RoutingMode.allCases
-        let currentIdx = modes.firstIndex(of: subscriptionService.settings.routingMode) ?? 0
-        let next = modes[(currentIdx + 1) % modes.count]
-        applyRoutingMode(next)
-        subscriptionService.showToast("Mode: \(next.displayName)")
-    }
-
     private func applyRoutingMode(_ mode: RoutingMode) {
         HapticsManager.selection()
-        subscriptionService.updateSettings { $0.routingMode = mode }
+        XenZTheme.withMotion(XenZTheme.springInteractive, reduceMotion: reduceMotion) {
+            subscriptionService.updateSettings { $0.routingMode = mode }
+        }
         guard vpnManager.isConnected else { return }
         let quota = currentQuotaSummary
         Task {
@@ -827,267 +1233,28 @@ struct DashboardView: View {
         }
     }
 
-    private var ipVerifyCard: some View {
-        let exitState = vpnManager.exitIPState
-        let isFailed: Bool = {
-            if case .failed = exitState { return true }
-            return false
-        }()
-        let statusAccent: Color = {
-            switch exitState {
-            case .verifying:
-                return accent
-            case .failed:
-                return XenZTheme.amber
-            case .verified, .idle:
-                return XenZTheme.emerald
-            }
-        }()
-
-        let ws1008FailureMessage: String? = {
-            guard isFailed, detectedWS1008Failure else { return nil }
-            return String(localized: "Server rejected tunnel (WebSocket 1008: Unavailable). Check UUID, server quota/status, or switch node.")
-        }()
-
-        let accessibilitySummary: String = {
-            switch exitState {
-            case .verifying:
-                return String(localized: "Verifying exit IP address")
-            case .verified(let result):
-                let exitTag: String = {
-                    if let label = vpnManager.exitNodeLabel, !label.isEmpty {
-                        return label
-                    }
-                    return result.isWARPExit ? String(localized: "WARP Exit") : ""
-                }()
-                let parts = [result.ip, result.country ?? "", result.isp ?? "", exitTag].filter { !$0.isEmpty }
-                return parts.joined(separator: ", ")
-            case .failed(let message):
-                if let ws1008FailureMessage {
-                    return ws1008FailureMessage
+    private func importScannedCode(_ raw: String, allowInsecureHTTP: Bool) {
+        let sanitized = UniversalLinkResolver.sanitizeInput(raw)
+        guard !sanitized.isEmpty else { return }
+        Task { @MainActor in
+            do {
+                try await subscriptionService.importUniversalInput(
+                    sanitized,
+                    customName: nil,
+                    source: .qrCode,
+                    allowInsecureHTTP: allowInsecureHTTP
+                )
+                HapticsManager.connectSuccess()
+            } catch let secErr as SubscriptionSecurityError {
+                switch secErr {
+                case .insecureCleartextHTTP(let detectedURL):
+                    pendingInsecureImport = (raw: sanitized, source: .qrCode, url: detectedURL)
                 }
-                return message.isEmpty ? String(localized: "Exit IP verification failed") : message
-            case .idle:
-                return String(localized: "Tunnel active")
+            } catch {
+                subscriptionService.showToast(error.localizedDescription)
+                HapticsManager.error()
             }
-        }()
-
-        let manualButtonAccessibilityLabel: String = {
-            switch exitState {
-            case .verifying:
-                return String(localized: "Verifying Exit IP")
-            case .verified:
-                return String(localized: "Refresh Exit IP")
-            case .failed:
-                return String(localized: "Retry Exit IP Verification")
-            case .idle:
-                return String(localized: "Verify Exit IP")
-            }
-        }()
-
-        return HStack(spacing: 12) {
-            Image(systemName: isFailed ? "exclamationmark.triangle.fill" : "network.badge.shield.half.filled")
-                .font(.title3)
-                .foregroundStyle(statusAccent)
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2) {
-                switch exitState {
-                case .verifying:
-                    Text("Verifying Exit IP…")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(XenZTheme.textPrimary)
-                    if let info = vpnManager.ipInfo, !info.isError, !info.ip.isEmpty {
-                        Text(info.country.isEmpty ? info.ip : "\(info.ip) • \(info.country)")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else if let exitLabel = vpnManager.exitNodeLabel, !exitLabel.isEmpty {
-                        Text(exitLabel)
-                            .font(.caption2)
-                            .foregroundStyle(vpnManager.isWARPExitActive ? accent : .secondary)
-                            .lineLimit(1)
-                    } else {
-                        Text("Checking public IP & route through active tunnel")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                case .verified(let result):
-                    if let country = result.country, !country.isEmpty {
-                        Text("\(result.ip) • \(country)")
-                            .font(.subheadline.monospaced().weight(.semibold))
-                            .foregroundStyle(XenZTheme.textPrimary)
-                            .lineLimit(1)
-                    } else {
-                        Text(result.ip)
-                            .font(.subheadline.monospaced().weight(.semibold))
-                            .foregroundStyle(XenZTheme.textPrimary)
-                            .lineLimit(1)
-                    }
-                    if let isp = result.isp, !isp.isEmpty {
-                        Text(isp)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else if (result.country ?? "").isEmpty {
-                        Text(String(localized: "Exit IP verified (location unavailable)"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else {
-                        Text(String(localized: "Exit IP verified"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    let resolvedExitLabel: String? = {
-                        if let exitLabel = vpnManager.exitNodeLabel, !exitLabel.isEmpty {
-                            return exitLabel
-                        }
-                        if result.isWARPExit {
-                            return String(localized: "WARP Exit")
-                        }
-                        return nil
-                    }()
-                    if let exitLabel = resolvedExitLabel {
-                        let isWARP = result.isWARPExit || vpnManager.isWARPExitActive
-                        HStack(spacing: 4) {
-                            Image(systemName: isWARP ? "bolt.shield.fill" : "arrow.triangle.branch")
-                                .font(.caption2)
-                                .accessibilityHidden(true)
-                            Text(exitLabel)
-                                .font(.caption2.weight(.medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(isWARP ? accent : .secondary)
-                    }
-                case .failed(let message):
-                    Text(String(localized: "Unavailable"))
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(XenZTheme.amber)
-                        .lineLimit(1)
-                    Text(ws1008FailureMessage ?? (message.isEmpty ? String(localized: "Could not reach IP verification servers. Tap Retry.") : message))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
-                case .idle:
-                    Text("Tunnel Active")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(XenZTheme.textPrimary)
-                    Text("Verify exit IP or run DNS leak & RPM test")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Spacer()
-
-            Button {
-                activeSheet = .networkTools
-            } label: {
-                Image(systemName: qualityGaugeSymbolName)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(accent)
-                    .padding(7)
-                    .background(accent.opacity(0.15), in: Circle())
-            }
-            .accessibilityLabel(String(localized: "Network Quality & Leaks"))
-            .accessibilityHint(String(localized: "Opens network quality, DNS leak, and streaming unlock tests."))
-
-            Button {
-                HapticsManager.selection()
-                Task { await vpnManager.verifyExitIP(trigger: .manualRefresh) }
-            } label: {
-                switch exitState {
-                case .verifying:
-                    ProgressView().tint(accent)
-                case .verified:
-                    Text("Refresh")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(XenZTheme.onAccent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(XenZTheme.emerald, in: Capsule())
-                case .failed:
-                    Text("Retry")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(XenZTheme.onAccent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(XenZTheme.amber, in: Capsule())
-                case .idle:
-                    Text("Verify IP")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(XenZTheme.onAccent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(XenZTheme.emerald, in: Capsule())
-                }
-            }
-            .disabled(vpnManager.exitIPState == .verifying)
-            .accessibilityLabel(manualButtonAccessibilityLabel)
         }
-        .padding(12)
-        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(statusAccent.opacity(isFailed ? 0.5 : 0.35), lineWidth: 1))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(String(localized: "Exit IP Verification"))
-        .accessibilityValue(accessibilitySummary)
-    }
-
-    private var activeServerCard: some View {
-        Button {
-            if subscriptionService.activeNodesForConfig.isEmpty {
-                activeSheet = .quickSetup
-            } else {
-                activeSheet = .nodePicker
-            }
-        } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(accent.opacity(0.15))
-                        .frame(width: 44, height: 44)
-                    Image(systemName: subscriptionService.settings.autoSelectFastest ? "bolt.fill" : "globe.asia.australia.fill")
-                        .font(.title3)
-                        .foregroundStyle(accent)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(activeServerTitle)
-                        .font(.headline)
-                        .foregroundStyle(XenZTheme.textPrimary)
-                        .lineLimit(1)
-                    Text(activeServerSubtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                if let ms = displayedLatencyMs, ms > 0 {
-                    Text("\(ms) ms")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(latencyColor(ms))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(latencyColor(ms).opacity(0.15), in: Capsule())
-                }
-
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(14)
-            .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(String(localized: "Active Server"))
-        .accessibilityValue(activeServerTitle)
-        .accessibilityHint(String(localized: "Double tap to choose another server or subscription."))
     }
 
     private var displayedLatencyMs: Int? {
@@ -1114,71 +1281,8 @@ struct DashboardView: View {
         return subscriptionService.activeNode?.latencyMs
     }
 
-    private var routingModeCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Routing Mode")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(XenZTheme.textPrimary)
-                Spacer()
-                Text(subscriptionService.settings.routingMode.summary)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-
-            Picker("Routing Mode", selection: Binding(
-                get: { subscriptionService.settings.routingMode },
-                set: { mode in
-                    guard mode != subscriptionService.settings.routingMode else { return }
-                    applyRoutingMode(mode)
-                }
-            )) {
-                ForEach(RoutingMode.allCases) { mode in
-                    Text(mode.displayName).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-        }
-        .padding(14)
-        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
-    }
-
-    private func subscriptionUsageCard(subName: String, userInfo: SubscriptionUserInfo) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(subName)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(XenZTheme.textPrimary)
-                Spacer()
-                if let days = userInfo.daysRemaining {
-                    Text(userInfo.isExpired ? String(localized: "Expired") : "\(days)d left")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(userInfo.isExpired ? XenZTheme.rose : accent)
-                }
-            }
-            if let progress = userInfo.usageProgress {
-                ProgressView(value: progress)
-                    .tint(progress > 0.9 ? XenZTheme.rose : accent)
-            }
-            HStack {
-                Text("Used: \(SubscriptionUserInfo.formatBytes(userInfo.usedBytes))")
-                Spacer()
-                if userInfo.total > 0 {
-                    Text("Total: \(SubscriptionUserInfo.formatBytes(userInfo.total))")
-                } else {
-                    Text("Unlimited")
-                }
-            }
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
-        }
-        .padding(14)
-        .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
-    }
-
     private var statusColor: Color {
+        if isTimedPaused { return XenZTheme.amber }
         switch vpnManager.status {
         case .connected: return XenZTheme.emerald
         case .connecting, .reasserting, .disconnecting: return XenZTheme.amber
@@ -1196,7 +1300,7 @@ struct DashboardView: View {
             }
             return String(localized: "Auto (Fastest Server)")
         }
-        return subscriptionService.activeNode?.displayName ?? String(localized: "Add or Select Server")
+        return subscriptionService.activeNode?.autoCleanedDisplayName ?? String(localized: "Add or Select Server")
     }
 
     private var activeServerSubtitle: String {
@@ -1210,14 +1314,20 @@ struct DashboardView: View {
             if let detourID = node.detourNodeID,
                let entry = subscriptionService.activeNodesForConfig.first(where: { $0.id == detourID })
             {
-                return "\(entry.displayName) → \(node.protocol.displayName) Exit"
+                return "\(entry.autoCleanedDisplayName) → \(node.protocol.displayName) Exit"
             }
             return "\(node.protocol.displayName) • \(node.endpointDescription)"
         }
         return String(localized: "Tap to import a subscription or add a server")
     }
 
-    private func toggleConnection() {
+    private func handlePowerRingTap() {
+        if isTimedPaused {
+            HapticsManager.connectTap()
+            Task { await vpnManager.resumeFromTimedPauseNow() }
+            return
+        }
+
         if vpnManager.isConnected || vpnManager.isTransitioning {
             HapticsManager.disconnect()
             vpnManager.disconnect()
@@ -1235,7 +1345,7 @@ struct DashboardView: View {
             return
         }
 
-        HapticsManager.selection()
+        HapticsManager.connectTap()
         Task {
             await vpnManager.connect(
                 nodes: subscriptionService.activeNodesForConfig,
@@ -1256,14 +1366,12 @@ struct DashboardView: View {
     }
 }
 
-private struct PowerButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.93 : 1.0)
-            .opacity(configuration.isPressed ? 0.9 : 1.0)
-            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
-    }
+private struct ExitMapResolvedLocation {
+    let coordinate: CLLocationCoordinate2D
+    let label: String
 }
+
+// MARK: - Quick Setup Sheet
 
 private struct QuickSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -1316,7 +1424,7 @@ private struct QuickSetupSheet: View {
                     .labelStyle(.titleAndIcon)
                     .tint(accent)
                     .disabled(isLoading)
-                    Text("Supports subscription URLs, Xray JSON, Happ, V2Box, AJK, Shadowrocket, Hiddify, WARP, and direct node URIs. Open Subscriptions to scan a QR code, pick a QR photo, or generate Cloudflare WARP.")
+                    Text("Supports subscription URLs, Xray JSON, Happ, V2Box, AJK, Shadowrocket, Hiddify, WARP, and direct node URIs. Open Servers to scan a QR code, pick a QR photo, or generate Cloudflare WARP.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1424,356 +1532,6 @@ private struct QuickSetupSheet: View {
                 errorMessage = error.localizedDescription
                 isLoading = false
             }
-        }
-    }
-}
-
-private struct QuickNodePickerSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.xenZAccent) private var accent
-    @EnvironmentObject private var subscriptionService: SubscriptionService
-    @EnvironmentObject private var vpnManager: VPNConnectionManager
-    @EnvironmentObject private var commandClient: TunnelCommandClient
-
-    private var autoLiveLatency: Int? {
-        guard vpnManager.isConnected else { return nil }
-        let tag = commandClient.autoSelectedNodeTag
-        guard !tag.isEmpty, let live = commandClient.groupItemDelays[tag] else { return nil }
-        if live > 0 && live <= TunnelCommandClient.maxValidDelayMs {
-            return live
-        }
-        return live < 0 ? -1 : nil
-    }
-
-    private func liveLatency(for node: VPNNode, isActiveSub: Bool, activeTagMap: [UUID: String]) -> Int? {
-        if isActiveSub,
-           let tag = activeTagMap[node.id],
-           let live = commandClient.groupItemDelays[tag]
-        {
-            if live > 0 && live <= TunnelCommandClient.maxValidDelayMs {
-                return live
-            }
-            if live < 0 {
-                return -1
-            }
-        }
-        return node.latencyMs
-    }
-
-    private func sortedNodes(_ nodes: [VPNNode], isActiveSub: Bool, activeTagMap: [UUID: String]) -> [VPNNode] {
-        switch subscriptionService.settings.nodeSortOrder {
-        case .default:
-            return nodes
-        case .name:
-            return nodes.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
-        case .latency:
-            return nodes.sorted { lhs, rhs in
-                let l = liveLatency(for: lhs, isActiveSub: isActiveSub, activeTagMap: activeTagMap)
-                let r = liveLatency(for: rhs, isActiveSub: isActiveSub, activeTagMap: activeTagMap)
-                let lRank = latencyRank(l)
-                let rRank = latencyRank(r)
-                if lRank != rRank { return lRank < rRank }
-                return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
-            }
-        }
-    }
-
-    private func latencyRank(_ ms: Int?) -> Int {
-        guard let ms else { return 1_000_000 }
-        if ms > 0 { return ms }
-        return 2_000_000
-    }
-
-    var body: some View {
-        let activeTagMap: [UUID: String] = vpnManager.isConnected
-            ? subscriptionService.activeOutboundTagMap
-            : [:]
-        let favoriteEntries: [(sub: SubscriptionProfile, node: VPNNode)] = subscriptionService.subscriptions.flatMap { sub in
-            let isActiveSub = subscriptionService.activeSubscription?.id == sub.id
-            return sortedNodes(sub.nodes.filter(\.isFavorite), isActiveSub: isActiveSub, activeTagMap: activeTagMap)
-                .map { (sub: sub, node: $0) }
-        }
-
-        NavigationStack {
-            List {
-                Section {
-                    Button {
-                        HapticsManager.nodeSwitched()
-                        subscriptionService.updateSettings { $0.autoSelectFastest = true }
-                        switchIfConnected(targetNode: nil)
-                        dismiss()
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "bolt.fill")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(accent)
-                                .frame(width: 24)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(
-                                    commandClient.autoSelectedNodeTag.isEmpty
-                                        ? String(localized: "Auto (Fastest Server)")
-                                        : "Auto → \(commandClient.autoSelectedNodeTag)"
-                                )
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(XenZTheme.textPrimary)
-                                .lineLimit(1)
-                                if let activeSub = subscriptionService.activeSubscription {
-                                    Text(activeSub.name)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                            Spacer()
-                            latencyBadge(autoLiveLatency)
-                            if subscriptionService.settings.autoSelectFastest {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(accent)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .listRowBackground(XenZTheme.card)
-                }
-
-                if !favoriteEntries.isEmpty {
-                    Section {
-                        ForEach(favoriteEntries, id: \.node.id) { entry in
-                            let isActiveSub = subscriptionService.activeSubscription?.id == entry.sub.id
-                            let liveMs = liveLatency(for: entry.node, isActiveSub: isActiveSub, activeTagMap: activeTagMap)
-                            quickNodeRow(node: entry.node, liveMs: liveMs, subtitlePrefix: entry.sub.name)
-                        }
-                    } header: {
-                        Label("Favorites", systemImage: "star.fill")
-                            .foregroundStyle(XenZTheme.amber)
-                    }
-                }
-
-                ForEach(subscriptionService.subscriptions) { sub in
-                    let isActiveSub = subscriptionService.activeSubscription?.id == sub.id
-                    let orderedNodes = sortedNodes(sub.nodes, isActiveSub: isActiveSub, activeTagMap: activeTagMap)
-                    Section {
-                        ForEach(orderedNodes) { node in
-                            let liveMs = liveLatency(for: node, isActiveSub: isActiveSub, activeTagMap: activeTagMap)
-                            quickNodeRow(node: node, liveMs: liveMs, subtitlePrefix: nil)
-                        }
-                    } header: {
-                        HStack(spacing: 6) {
-                            Text(sub.name)
-                            if isActiveSub {
-                                Text("ACTIVE")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(XenZTheme.onAccent)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(accent, in: Capsule())
-                            }
-                        }
-                    }
-                }
-            }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background(XenZTheme.background)
-            .navigationTitle("Select Server")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }
-                }
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Menu {
-                        ForEach(NodeSortOrder.allCases) { order in
-                            Button {
-                                HapticsManager.selection()
-                                subscriptionService.updateSettings { $0.nodeSortOrder = order }
-                            } label: {
-                                if subscriptionService.settings.nodeSortOrder == order {
-                                    Label(order.displayName, systemImage: "checkmark")
-                                } else {
-                                    Text(order.displayName)
-                                }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "arrow.up.arrow.down")
-                    }
-                    .accessibilityLabel("Sort Nodes")
-
-                    Button {
-                        HapticsManager.selection()
-                        Task {
-                            await subscriptionService.testLatency(
-                                commandClient: commandClient,
-                                vpnConnected: vpnManager.isConnected
-                            )
-                        }
-                    } label: {
-                        if subscriptionService.isTestingLatency {
-                            ProgressView()
-                        } else {
-                            Image(systemName: "speedometer")
-                        }
-                    }
-                    .accessibilityLabel(String(localized: "Test Latency"))
-                }
-            }
-        }
-    }
-
-    private func quickNodeRow(node: VPNNode, liveMs: Int?, subtitlePrefix: String?) -> some View {
-        let isQuarantined = vpnManager.quarantinedNodeIDs.contains(node.id)
-        return Button {
-            HapticsManager.nodeSwitched()
-            subscriptionService.selectNode(node)
-            switchIfConnected(targetNode: node)
-            dismiss()
-        } label: {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        if node.isFavorite {
-                            Image(systemName: "star.fill")
-                                .font(.caption2)
-                                .foregroundStyle(XenZTheme.amber)
-                        }
-                        Text(node.displayName)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(node.isXraySupported ? XenZTheme.textPrimary : .secondary)
-                            .lineLimit(1)
-                        if isQuarantined {
-                            Text("Quarantined")
-                                .font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(XenZTheme.onAccent)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(XenZTheme.rose, in: Capsule())
-                        }
-                        if !node.isXraySupported {
-                            Text("UNSUPPORTED")
-                                .font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(XenZTheme.onAccent)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(XenZTheme.rose, in: Capsule())
-                        } else if node.xrayCompatibilityWarning != nil {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(XenZTheme.amber)
-                        }
-                    }
-                    HStack(spacing: 6) {
-                        Text(node.protocol.shortTag)
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(XenZTheme.onAccent)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(XenZTheme.protocolColor(node.protocol), in: RoundedRectangle(cornerRadius: 4))
-                        if let subtitlePrefix {
-                            Text("\(subtitlePrefix) • \(node.endpointDescription)")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        } else {
-                            Text(node.endpointDescription)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-                Spacer()
-                latencyBadge(liveMs)
-                if !subscriptionService.settings.autoSelectFastest && subscriptionService.activeNode?.id == node.id {
-                    Image(systemName: "checkmark")
-                        .foregroundStyle(accent)
-                }
-            }
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .listRowBackground(XenZTheme.card)
-        .swipeActions(edge: .leading) {
-            Button {
-                HapticsManager.selection()
-                subscriptionService.toggleFavorite(nodeID: node.id)
-            } label: {
-                Label(node.isFavorite ? "Unfavorite" : "Favorite", systemImage: node.isFavorite ? "star.slash" : "star.fill")
-            }
-            .tint(XenZTheme.amber)
-        }
-        .swipeActions(edge: .trailing) {
-            if isQuarantined {
-                Button {
-                    vpnManager.clearQuarantine(for: node.id)
-                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
-                    subscriptionService.showToast("Quarantine cleared for \(node.displayName)")
-                } label: {
-                    Label("Clear Quarantine", systemImage: "arrow.uturn.backward.circle")
-                }
-                .tint(XenZTheme.emerald)
-            }
-        }
-        .contextMenu {
-            if isQuarantined {
-                Button {
-                    vpnManager.clearQuarantine(for: node.id)
-                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
-                    subscriptionService.showToast("Quarantine cleared for \(node.displayName)")
-                } label: {
-                    Label("Clear Quarantine", systemImage: "arrow.uturn.backward.circle")
-                }
-            }
-            Button {
-                HapticsManager.selection()
-                subscriptionService.toggleFavorite(nodeID: node.id)
-            } label: {
-                Label(node.isFavorite ? "Unfavorite" : "Favorite", systemImage: node.isFavorite ? "star.slash" : "star.fill")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func latencyBadge(_ ms: Int?) -> some View {
-        if let ms {
-            if ms < 0 {
-                Text("Timeout")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(XenZTheme.rose)
-            } else {
-                let color: Color = ms < 150 ? XenZTheme.emerald : (ms < 350 ? XenZTheme.amber : XenZTheme.rose)
-                Text("\(ms) ms")
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(color)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(color.opacity(0.14), in: Capsule())
-            }
-        }
-    }
-
-    private func switchIfConnected(targetNode: VPNNode?) {
-        guard vpnManager.isConnected else { return }
-        let quota: String? = {
-            guard let info = subscriptionService.activeSubscription?.userInfo else { return nil }
-            if info.total > 0 {
-                return "\(SubscriptionUserInfo.formatBytes(info.usedBytes)) / \(SubscriptionUserInfo.formatBytes(info.total))"
-            }
-            return SubscriptionUserInfo.formatBytes(info.usedBytes)
-        }()
-        Task {
-            await vpnManager.switchNodeOrReload(
-                targetNode: targetNode,
-                nodes: subscriptionService.activeNodesForConfig,
-                activeNodeID: subscriptionService.activeNodeID,
-                activeSubscription: subscriptionService.activeSubscription,
-                settings: subscriptionService.settings,
-                commandClient: commandClient,
-                quotaSummary: quota
-            )
         }
     }
 }

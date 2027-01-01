@@ -13,15 +13,26 @@ public protocol ProxyEngineProtocol: Sendable {
     func startIPCServer() throws
     func stopIPCServer()
     func checkConfig(_ configJSON: String) throws
+    func checkSingBoxConfig(_ configJSON: String) throws
     func start(configJSON: String, tunFD: Int32) throws
+    func startWithCore(_ core: String, configJSON: String, tunFD: Int32) throws
     func reload(configJSON: String, tunFD: Int32) throws
+    func reloadWithCore(_ core: String, configJSON: String, tunFD: Int32) throws
     func stop() throws
     func isRunning() -> Bool
     func resetNetwork() throws
     func freeMemory()
     func writeLog(level: Int32, message: String)
     func version() -> String
+    func singBoxVersion() -> String
     func goVersion() -> String
+    func activeCore() -> String
+    func startSidecar(configJSON: String) throws -> Data
+    func stopSidecar()
+    func shedSidecar()
+    func sidecarStatus() -> Data?
+    func setPhysicalInterface(_ name: String)
+    func setSidecarAttribution(bridgeTag: String, nodeName: String)
     func getTunnelFileDescriptor() -> Int32
     func lastError() -> String
 }
@@ -63,6 +74,14 @@ public struct LibXrayProxyEngine: ProxyEngineProtocol {
         }
     }
 
+    public func checkSingBoxConfig(_ configJSON: String) throws {
+        var error: NSError?
+        let ok = LibXrayCheckSingBoxConfig(configJSON, &error)
+        if !ok || error != nil {
+            throw error ?? Self.makeBridgeError("invalid sing-box configuration")
+        }
+    }
+
     public func start(configJSON: String, tunFD: Int32) throws {
         var error: NSError?
         let ok = LibXrayStart(configJSON, tunFD, &error)
@@ -71,11 +90,27 @@ public struct LibXrayProxyEngine: ProxyEngineProtocol {
         }
     }
 
+    public func startWithCore(_ core: String, configJSON: String, tunFD: Int32) throws {
+        var error: NSError?
+        let ok = LibXrayStartWithCore(core, configJSON, tunFD, &error)
+        if !ok || error != nil {
+            throw error ?? Self.makeBridgeError("unknown start error for core \(core)")
+        }
+    }
+
     public func reload(configJSON: String, tunFD: Int32) throws {
         var error: NSError?
         let ok = LibXrayReload(configJSON, tunFD, &error)
         if !ok || error != nil {
             throw error ?? Self.makeBridgeError("unknown reload error")
+        }
+    }
+
+    public func reloadWithCore(_ core: String, configJSON: String, tunFD: Int32) throws {
+        var error: NSError?
+        let ok = LibXrayReloadWithCore(core, configJSON, tunFD, &error)
+        if !ok || error != nil {
+            throw error ?? Self.makeBridgeError("unknown reload error for core \(core)")
         }
     }
 
@@ -111,8 +146,49 @@ public struct LibXrayProxyEngine: ProxyEngineProtocol {
         LibXrayVersion()
     }
 
+    public func singBoxVersion() -> String {
+        LibXraySingBoxVersion()
+    }
+
     public func goVersion() -> String {
         LibXrayGoVersion()
+    }
+
+    public func activeCore() -> String {
+        LibXrayActiveCore()
+    }
+
+    public func startSidecar(configJSON: String) throws -> Data {
+        var error: NSError?
+        let data = LibXrayStartSidecar(configJSON, &error)
+        if let error {
+            throw error
+        }
+        guard let data else {
+            throw Self.makeBridgeError("unknown sidecar start error")
+        }
+        return data
+    }
+
+    public func stopSidecar() {
+        LibXrayStopSidecar()
+    }
+
+    public func shedSidecar() {
+        LibXrayShedSidecar()
+    }
+
+    public func sidecarStatus() -> Data? {
+        var error: NSError?
+        return LibXraySidecarStatus(&error)
+    }
+
+    public func setPhysicalInterface(_ name: String) {
+        LibXraySetPhysicalInterface(name)
+    }
+
+    public func setSidecarAttribution(bridgeTag: String, nodeName: String) {
+        LibXraySetSidecarAttribution(bridgeTag, nodeName)
     }
 
     public func getTunnelFileDescriptor() -> Int32 {
@@ -177,8 +253,10 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
         var lastGatewaySignature: String?
         var lastInterfaceIndex: Int32?
         var lastInterfaceType: NWInterface.InterfaceType?
+        var lastInterfaceName: String?
         var currentNetworkHasIPv4 = true
         var currentInterfaceType: NWInterface.InterfaceType?
+        var currentPhysicalInterfaceName: String?
         var hasReceivedInitialPath = false
         var initialPathWaiters: [UUID: CheckedContinuation<Bool?, Never>] = [:]
         var reassertingCount = 0
@@ -194,6 +272,7 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
         let previousStatus: Network.NWPath.Status?
         let previousInterfaceIndex: Int32?
         let previousInterfaceType: NWInterface.InterfaceType?
+        let previousInterfaceName: String?
         let previousGatewaySignature: String?
         let previousHasIPv4: Bool
         let initialPathWaiters: [CheckedContinuation<Bool?, Never>]
@@ -225,6 +304,20 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
 
     public var currentInterfaceType: NWInterface.InterfaceType? {
         state.withLock { $0.currentInterfaceType }
+    }
+
+    public var currentPhysicalInterfaceName: String? {
+        state.withLock { $0.currentPhysicalInterfaceName }
+    }
+
+    static func isPhysicalInterfaceName(_ name: String) -> Bool {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return !lower.hasPrefix("utun")
+            && !lower.hasPrefix("lo")
+            && !lower.hasPrefix("awdl")
+            && !lower.hasPrefix("llw")
+            && !lower.hasPrefix("bridge")
     }
 
     public func recommendedAutoMTU(isWARPMultiHop: Bool) -> Int {
@@ -519,6 +612,8 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
             state.lastGatewaySignature = nil
             state.lastInterfaceIndex = nil
             state.lastInterfaceType = nil
+            state.lastInterfaceName = nil
+            state.currentPhysicalInterfaceName = nil
             state.hasReceivedInitialPath = false
             return true
         }
@@ -586,6 +681,8 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
             state.lastGatewaySignature = nil
             state.lastInterfaceIndex = nil
             state.lastInterfaceType = nil
+            state.lastInterfaceName = nil
+            state.currentPhysicalInterfaceName = nil
             state.hasReceivedInitialPath = false
             let waiters = Array(state.initialPathWaiters.values)
             state.initialPathWaiters.removeAll()
@@ -612,6 +709,9 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
         }
         let currentIndex: Int32 = primaryInterface.map { Int32($0.index) } ?? -1
         let currentType = primaryInterface?.type
+        let currentInterfaceName: String? = primaryInterface.flatMap { iface in
+            Self.isPhysicalInterfaceName(iface.name) ? iface.name : nil
+        }
         let hasIPv4 = (status == .satisfied) ? path.supportsIPv4 : state.withLock { $0.currentNetworkHasIPv4 }
         let gateways = path.gateways.map { "\($0)" }.sorted().joined(separator: ",")
 
@@ -621,6 +721,9 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
             if status == .satisfied {
                 state.currentNetworkHasIPv4 = path.supportsIPv4
                 state.currentInterfaceType = currentType
+                if let currentInterfaceName {
+                    state.currentPhysicalInterfaceName = currentInterfaceName
+                }
                 state.hasReceivedInitialPath = true
                 if !state.initialPathWaiters.isEmpty {
                     waitersToResume = Array(state.initialPathWaiters.values)
@@ -633,6 +736,7 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
                     previousStatus: nil,
                     previousInterfaceIndex: nil,
                     previousInterfaceType: nil,
+                    previousInterfaceName: nil,
                     previousGatewaySignature: nil,
                     previousHasIPv4: prevHasIPv4,
                     initialPathWaiters: waitersToResume
@@ -641,17 +745,22 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
             let prevStatus = state.lastPathStatus
             let prevIndex = state.lastInterfaceIndex
             let prevType = state.lastInterfaceType
+            let prevName = state.lastInterfaceName
             let prevGateway = state.lastGatewaySignature
             state.lastNetworkPath = description
             state.lastPathStatus = status
             state.lastInterfaceIndex = currentIndex
             state.lastInterfaceType = currentType
+            if let currentInterfaceName {
+                state.lastInterfaceName = currentInterfaceName
+            }
             state.lastGatewaySignature = gateways
             return PathTransition(
                 duplicate: false,
                 previousStatus: prevStatus,
                 previousInterfaceIndex: prevIndex,
                 previousInterfaceType: prevType,
+                previousInterfaceName: prevName,
                 previousGatewaySignature: prevGateway,
                 previousHasIPv4: prevHasIPv4,
                 initialPathWaiters: waitersToResume
@@ -664,6 +773,13 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
 
         guard !transition.duplicate else { return }
         Self.logger.debug("Network path updated: \(description, privacy: .public)")
+
+        if status == .satisfied,
+           let ifaceName = currentInterfaceName,
+           ifaceName != transition.previousInterfaceName
+        {
+            engine.setPhysicalInterface(ifaceName)
+        }
 
         // First callback only establishes the baseline; never reset sockets on monitor startup.
         guard let previousStatus = transition.previousStatus else { return }
@@ -843,6 +959,8 @@ public final class TunnelPlatformInterface: NSObject, @unchecked Sendable {
             state.lastGatewaySignature = nil
             state.lastInterfaceIndex = nil
             state.lastInterfaceType = nil
+            state.lastInterfaceName = nil
+            state.currentPhysicalInterfaceName = nil
             state.hasReceivedInitialPath = false
             let pendingWaiters = state.dnsFlushWaiters
             state.dnsFlushWaiters.removeAll()

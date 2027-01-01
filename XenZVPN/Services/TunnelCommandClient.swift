@@ -184,6 +184,10 @@ private struct IPCStatusResponse: Decodable, Sendable {
     let selectedTag: String?
     let autoSelectedTag: String?
     let groupDelays: [String: Int]?
+    let activeCore: String?
+    let singBoxVersion: String?
+    let sidecarActive: Bool?
+    let sidecarPort: Int?
 }
 
 private struct IPCLogEntryDTO: Decodable, Sendable {
@@ -360,6 +364,11 @@ final class TunnelCommandClient: ObservableObject {
     let logStore = TunnelLogStore()
     let connectionsStore = TunnelConnectionsStore()
 
+    enum PollingSurface: Sendable {
+        case dashboard
+        case otherTab
+    }
+
     @Published private(set) var isConnected = false
     @Published private(set) var availableModes: [String] = ["rule", "global", "direct"]
     @Published private(set) var activeMode: String = "rule"
@@ -368,6 +377,31 @@ final class TunnelCommandClient: ObservableObject {
     @Published private(set) var groupItemDelays: [String: Int] = [:]
     @Published private(set) var isRunningURLTest = false
     @Published private(set) var isPowerSavingActive = false
+    @Published private(set) var activeCore: ActiveCoreEngine = .xray
+    @Published private(set) var singBoxVersion: String = ""
+    @Published private(set) var sidecarActive = false
+    @Published private(set) var sidecarPort: Int = 0
+
+    /// Active UI surface driving adaptive polling cadence (`1s` dashboard, `3s` other tab, `5s` power-saving, `0` background).
+    var activeSurface: PollingSurface = .dashboard
+
+    /// Current adaptive status polling interval in seconds (`0` when paused in background).
+    var pollingIntervalSeconds: TimeInterval {
+        if isPausedForBackground {
+            return 0
+        }
+        if isPowerSavingActive {
+            return 5.0
+        }
+        switch activeSurface {
+        case .dashboard: return 1.0
+        case .otherTab: return 3.0
+        }
+    }
+
+    func setActiveSurface(_ surface: PollingSurface) {
+        activeSurface = surface
+    }
 
     /// Updated by the app lifecycle / RootTabView to reflect whether the VPN tunnel itself is connected.
     var shouldAutoReconnect = false
@@ -622,24 +656,24 @@ final class TunnelCommandClient: ObservableObject {
                 }
             }
 
-            // Steady-state 1s (or 2s under Low Power / Serious Thermal) polling loop (paused off-foreground).
+            // Steady-state adaptive polling loop: 1s dashboard, 3s other tab, 5s power-saving, 0 background.
             while !Task.isCancelled {
-                let (stillValid, paused, powerSaving, isForeground) = await MainActor.run {
+                let (stillValid, paused, intervalSeconds, isForeground) = await MainActor.run {
                     (
                         self.connectionToken == token,
                         self.isPausedForBackground,
-                        self.isPowerSavingActive,
+                        self.pollingIntervalSeconds,
                         UIApplication.shared.applicationState != .background
                     )
                 }
-                if !stillValid || paused || !isForeground {
+                if !stillValid || paused || !isForeground || intervalSeconds <= 0 {
                     if !isForeground && stillValid && !paused {
                         await MainActor.run { self.pauseForBackground() }
                     }
                     break
                 }
 
-                let sleepNs: UInt64 = powerSaving ? 2_000_000_000 : 1_000_000_000
+                let sleepNs = UInt64(max(0.25, intervalSeconds) * Double(NSEC_PER_SEC))
                 try? await Task.sleep(nanoseconds: sleepNs)
                 if Task.isCancelled { break }
 
@@ -807,6 +841,20 @@ final class TunnelCommandClient: ObservableObject {
         }
     }
 
+    /// Immediately clears all in-memory logs, connections, telemetry, and delays and stops polling.
+    /// Used by panic disconnect & trace wipe.
+    func wipeLocalStateAndDisconnect() {
+        isPausedForBackground = false
+        reconnectAttempt = 0
+        clearLogsTask?.cancel()
+        clearLogsTask = nil
+        logStore.clear()
+        connectionsStore.clear(fallbackCount: 0)
+        telemetryStore.resetAll()
+        closeInternal(clearRuntimeState: true)
+        needsLogResetOnNextConnect = false
+    }
+
     private func closeInternal(clearRuntimeState: Bool) {
         connectionToken &+= 1
         pollTask?.cancel()
@@ -826,6 +874,9 @@ final class TunnelCommandClient: ObservableObject {
             autoSelectedNodeTag = ""
             selectedGroupTag = ""
             groupItemDelays.removeAll()
+            activeCore = .xray
+            sidecarActive = false
+            sidecarPort = 0
             lastTelemetryPublishAt = .distantPast
             urlTestActiveCount = 0
             isRunningURLTest = false
@@ -1312,6 +1363,11 @@ final class TunnelCommandClient: ObservableObject {
             logFetchEpoch &+= 1
             latestAppliedLogEpoch = logFetchEpoch
         }
+        let store = SharedContainerStore.shared
+        let transport = store.usesLoopbackIPC ? "loopback" : "unix"
+        if store.lastWorkingIPCTransport != transport {
+            store.lastWorkingIPCTransport = transport
+        }
         isConnected = true
         reconnectAttempt = 0
         reconnectTask?.cancel()
@@ -1341,6 +1397,28 @@ final class TunnelCommandClient: ObservableObject {
         if let autoSelected = status.autoSelectedTag, !autoSelected.isEmpty, autoSelectedNodeTag != autoSelected {
             autoSelectedNodeTag = autoSelected
         }
+        if let rawCore = status.activeCore?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawCore.isEmpty,
+           let parsedCore = ActiveCoreEngine(rawValue: rawCore),
+           activeCore != parsedCore
+        {
+            activeCore = parsedCore
+        }
+        if let sbVersion = status.singBoxVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sbVersion.isEmpty,
+           singBoxVersion != sbVersion
+        {
+            singBoxVersion = sbVersion
+        }
+        if let scActive = status.sidecarActive, sidecarActive != scActive {
+            sidecarActive = scActive
+        }
+        if let scPort = status.sidecarPort {
+            let clampedPort = max(0, scPort)
+            if sidecarPort != clampedPort {
+                sidecarPort = clampedPort
+            }
+        }
         if let delays = status.groupDelays, !delays.isEmpty {
             var merged = groupItemDelays
             var changed = false
@@ -1364,7 +1442,7 @@ final class TunnelCommandClient: ObservableObject {
         let currentTelemetry = telemetryStore.telemetry
         let connOut = status.connectionsOut ?? 0
         if !forcePublish && isPowerSavingActive && lastTelemetryPublishAt != .distantPast &&
-            now.timeIntervalSince(lastTelemetryPublishAt) < 2.0
+            now.timeIntervalSince(lastTelemetryPublishAt) < 4.5
         {
             let connEdge = (currentTelemetry.connectionsOut == 0) != (connOut == 0)
             if !connEdge {

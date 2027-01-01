@@ -1,19 +1,26 @@
+import CryptoKit
 import Foundation
 import LocalAuthentication
+import Security
+import UIKit
+import XenZCore
 
 @MainActor
 final class BiometricAuthManager: ObservableObject {
     @Published private(set) var isLocked = false
     @Published private(set) var biometryType: LABiometryType = .none
     @Published private(set) var lastError: String?
+    @Published private(set) var enrollmentChangedWarning = false
 
     /// Convenience alias matching error presentation bindings.
     var authError: String? { lastError }
 
     static let minimumInactiveLockSeconds: TimeInterval = 3.0
+    private static let biometricKeychainService = "com.xenzvpn.ios.biometric"
+    private static let domainStateKeychainAccount = "domain_state_sha256_v1"
 
     private var isAuthenticating = false
-    private var inactiveSince: Date?
+    private var inactiveSinceUptime: TimeInterval?
 
     init() {
         refreshBiometryType()
@@ -70,38 +77,61 @@ final class BiometricAuthManager: ObservableObject {
     }
 
     func noteInactive() {
-        if !isLocked && !isAuthenticating && inactiveSince == nil {
-            inactiveSince = Date()
+        if !isLocked && !isAuthenticating && inactiveSinceUptime == nil {
+            inactiveSinceUptime = ProcessInfo.processInfo.systemUptime
         }
     }
 
-    func lockIfInactiveTooLong(appLockEnabled: Bool) {
-        defer { inactiveSince = nil }
-        guard appLockEnabled, !isLocked, !isAuthenticating, let since = inactiveSince else { return }
-        if Date().timeIntervalSince(since) >= Self.minimumInactiveLockSeconds {
+    func lockIfInactiveTooLong(appLockEnabled: Bool, timeout: AppLockTimeout = .immediate) {
+        defer { inactiveSinceUptime = nil }
+        guard appLockEnabled, !isLocked, !isAuthenticating, let since = inactiveSinceUptime else { return }
+        guard let threshold = timeout.seconds else { return } // .never
+        let elapsed = ProcessInfo.processInfo.systemUptime - since
+        if threshold <= 0 || elapsed >= threshold {
             isLocked = true
             lastError = nil
         }
     }
 
-    func lockIfNeeded(appLockEnabled: Bool) {
-        inactiveSince = nil
-        if appLockEnabled {
+    func lockIfNeeded(appLockEnabled: Bool, timeout: AppLockTimeout = .immediate) {
+        guard appLockEnabled else {
+            inactiveSinceUptime = nil
+            return
+        }
+        guard let threshold = timeout.seconds else {
+            // .never: never auto-lock on background/inactive
+            inactiveSinceUptime = nil
+            return
+        }
+        if threshold <= 0 {
+            inactiveSinceUptime = nil
             isLocked = true
             lastError = nil
+            return
+        }
+        if let since = inactiveSinceUptime {
+            if ProcessInfo.processInfo.systemUptime - since >= threshold {
+                inactiveSinceUptime = nil
+                isLocked = true
+                lastError = nil
+            }
+        } else if !isLocked && !isAuthenticating && UIApplication.shared.applicationState != .active {
+            inactiveSinceUptime = ProcessInfo.processInfo.systemUptime
         }
     }
 
     func unlock() async {
         let ok = await authenticate(reason: "Unlock XenZVPN to access your servers and settings.")
         if ok {
-            inactiveSince = nil
+            inactiveSinceUptime = nil
             isLocked = false
             lastError = nil
         }
     }
 
     /// Always fails CLOSED when `.deviceOwnerAuthentication` cannot be evaluated or fails.
+    /// Verifies biometric enrollment domain state hash against Keychain and requires
+    /// device Passcode re-verification when enrollment has changed.
     func authenticate(reason: String) async -> Bool {
         guard !isAuthenticating else { return false }
         isAuthenticating = true
@@ -115,10 +145,39 @@ final class BiometricAuthManager: ObservableObject {
         }
         biometryType = context.biometryType
 
+        let currentDomainHash = Self.currentBiometricDomainStateHash()
+        let storedDomainHash = Self.loadStoredDomainStateHash()
+        let enrollmentChanged: Bool = {
+            guard let storedDomainHash, let currentDomainHash else { return false }
+            return storedDomainHash != currentDomainHash
+        }()
+
+        let effectiveReason: String
+        if enrollmentChanged {
+            enrollmentChangedWarning = true
+            context.localizedFallbackTitle = "Enter Passcode"
+            context.touchIDAuthenticationAllowableReuseDuration = 0
+            effectiveReason = "Biometric enrollment changed. Enter your device Passcode to confirm."
+        } else {
+            effectiveReason = reason
+        }
+
         do {
-            let success = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
-            lastError = success ? nil : "Authentication failed. Please try again."
-            return success
+            let success = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: effectiveReason)
+            guard success else {
+                lastError = "Authentication failed. Please try again."
+                return false
+            }
+            if let currentDomainHash {
+                if storedDomainHash == nil || enrollmentChanged {
+                    let saved = Self.saveDomainStateHash(currentDomainHash)
+                    if enrollmentChanged && saved {
+                        enrollmentChangedWarning = false
+                    }
+                }
+            }
+            lastError = nil
+            return true
         } catch let laError as LAError {
             lastError = Self.describeLAError(laError, isSetupCheck: false)
             return false
@@ -126,6 +185,61 @@ final class BiometricAuthManager: ObservableObject {
             lastError = error.localizedDescription
             return false
         }
+    }
+
+    // MARK: - Biometric Enrollment Guard (Keychain)
+
+    private static func currentBiometricDomainStateHash() -> String? {
+        let bioContext = LAContext()
+        var bioError: NSError?
+        _ = bioContext.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &bioError)
+        guard let domainState = bioContext.evaluatedPolicyDomainState, !domainState.isEmpty else {
+            return nil
+        }
+        let digest = SHA256.hash(data: domainState)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func domainStateKeychainQuery() -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: biometricKeychainService,
+            kSecAttrAccount as String: domainStateKeychainAccount,
+        ]
+    }
+
+    private static func loadStoredDomainStateHash() -> String? {
+        var query = domainStateKeychainQuery()
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let hash = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              hash.count == 64
+        else {
+            return nil
+        }
+        return hash
+    }
+
+    @discardableResult
+    private static func saveDomainStateHash(_ hash: String) -> Bool {
+        guard let data = hash.data(using: .utf8) else { return false }
+        let query = domainStateKeychainQuery()
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, updateAttrs as CFDictionary)
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        }
+        return updateStatus == errSecSuccess
     }
 
     private static func describeEvaluationError(_ error: NSError?, isSetupCheck: Bool) -> String {

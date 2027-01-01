@@ -626,6 +626,54 @@ public enum XrayConfigGenerator {
         return map
     }
 
+    /// Returns a user-facing warning when `settings.strictTLSVerification` is enabled on a node
+    /// whose `tls.insecure` flag is set without REALITY or a pinned certificate SHA-256.
+    /// Generated and normalized Xray configs never emit `allowInsecure: true`.
+    public static func tlsSecurityWarning(for node: VPNNode, settings: VPNSettings) -> String? {
+        guard settings.strictTLSVerification,
+              let tls = node.tls,
+              tls.enabled,
+              tls.insecure
+        else {
+            return nil
+        }
+        let hasReality = !(tls.realityPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasPin = !(tls.pinnedPeerCertSha256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        guard !hasReality && !hasPin else {
+            return nil
+        }
+        return "Strict TLS verification is enabled for '\(node.displayName)'. Insecure TLS bypass is blocked; add a SHA-256 certificate pin (pcs) or Verify Cert Name (vcn) to connect securely."
+    }
+
+    /// Generates an Xray-core v26.12.22 configuration with all geoip/geosite references disabled
+    /// so missing or corrupt geo assets never prevent startup.
+    public static func generateNonGeoFallbackConfig(
+        nodes: [VPNNode],
+        activeNodeID: UUID?,
+        settings: VPNSettings,
+        preResolvedHosts: [String: [String]] = [:],
+        networkHasIPv4: Bool = true,
+        highMemoryProfile: Bool = false,
+        quarantinedNodeIDs: Set<UUID> = [],
+        lanBindAddress: String? = nil,
+        sidecarBridgeOutbounds: [[String: Any]] = [],
+        enableLoopbackDirectRule: Bool = false
+    ) throws -> String {
+        try generate(
+            nodes: nodes,
+            activeNodeID: activeNodeID,
+            settings: settings,
+            preResolvedHosts: preResolvedHosts,
+            geoAssets: .none,
+            networkHasIPv4: networkHasIPv4,
+            highMemoryProfile: highMemoryProfile,
+            quarantinedNodeIDs: quarantinedNodeIDs,
+            lanBindAddress: lanBindAddress,
+            sidecarBridgeOutbounds: sidecarBridgeOutbounds,
+            enableLoopbackDirectRule: enableLoopbackDirectRule
+        )
+    }
+
     public static func generate(
         nodes: [VPNNode],
         activeNodeID: UUID?,
@@ -635,7 +683,9 @@ public enum XrayConfigGenerator {
         networkHasIPv4: Bool = true,
         highMemoryProfile: Bool = false,
         quarantinedNodeIDs: Set<UUID> = [],
-        lanBindAddress: String? = nil
+        lanBindAddress: String? = nil,
+        sidecarBridgeOutbounds: [[String: Any]] = [],
+        enableLoopbackDirectRule: Bool = false
     ) throws -> String {
         guard !nodes.isEmpty else {
             throw GeneratorError.noNodes
@@ -683,10 +733,15 @@ public enum XrayConfigGenerator {
                 }
             }
         }
-        let dnsBootstrapHostCandidates = [
+        var dnsBootstrapHostCandidates = [
             normalizeDNSAddress(settings.effectiveRemoteDNS, isDirect: false, fallback: VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4).host,
             normalizeDNSAddress(settings.directDNS, isDirect: true, fallback: "local", networkHasIPv4: networkHasIPv4).host,
         ].compactMap { $0 }
+        dnsBootstrapHostCandidates.append(contentsOf: resolvedSplitDNSEntries(
+            settings: settings,
+            networkHasIPv4: networkHasIPv4,
+            forceDirect: settings.routingMode == .direct
+        ).compactMap(\.host))
         for rawDNSHost in dnsBootstrapHostCandidates {
             let key = cleanHost(rawDNSHost).lowercased()
             guard !key.isEmpty, !isIPAddress(key), bootstrapHosts[key] == nil else { continue }
@@ -789,6 +844,24 @@ public enum XrayConfigGenerator {
             networkHasIPv4: networkHasIPv4
         ))
 
+        var usedOutboundTags = Set(outbounds.compactMap { ($0["tag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        var appendedSidecarCount = 0
+        for rawSidecar in sidecarBridgeOutbounds {
+            guard let tag = (rawSidecar["tag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !tag.isEmpty,
+                  let proto = (rawSidecar["protocol"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !proto.isEmpty
+            else {
+                continue
+            }
+            let lowerTag = tag.lowercased()
+            guard !builtInOutboundTags.contains(lowerTag), usedOutboundTags.insert(lowerTag).inserted else {
+                continue
+            }
+            outbounds.append(sanitizeTLSAndTransportDict(rawSidecar, parentKeyLower: nil))
+            appendedSidecarCount += 1
+        }
+
         let dnsConfig = buildDNSConfig(
             settings: settings,
             bootstrapHosts: bootstrapHosts,
@@ -822,7 +895,8 @@ public enum XrayConfigGenerator {
             balancerFallbackTag: balancerFallbackTag,
             serviceNodeTags: serviceNodeTags,
             warpEndpointIPs: warpEndpointIPs,
-            warpEndpointPorts: warpEndpointPorts
+            warpEndpointPorts: warpEndpointPorts,
+            enableLoopbackDirectRule: enableLoopbackDirectRule || appendedSidecarCount > 0
         )
 
         let logLevel = normalizeXrayLogLevel(settings.logLevel)
@@ -2867,6 +2941,41 @@ public enum XrayConfigGenerator {
             comps.port = node.port
             comps.fragment = node.name
             return comps.string ?? "ssh://\(host):\(node.port)#\(fragment)"
+
+        case .naive:
+            var comps = URLComponents()
+            comps.scheme = "naive+https"
+            if let user = node.username, !user.isEmpty {
+                comps.user = user
+                if let pass = node.password, !pass.isEmpty {
+                    comps.password = pass
+                }
+            }
+            setComponentHost(cleanServer, on: &comps)
+            comps.port = node.port
+            var items: [URLQueryItem] = []
+            if let sni = nonEmptyTrimmed(node.tls?.serverName) {
+                items.append(URLQueryItem(name: "sni", value: sni))
+            }
+            if !items.isEmpty { comps.queryItems = items }
+            comps.fragment = node.name
+            return comps.string ?? "naive+https://\(host):\(node.port)#\(fragment)"
+
+        case .tailscale:
+            var comps = URLComponents()
+            comps.scheme = "tailscale"
+            if let user = node.username, !user.isEmpty {
+                comps.user = user
+            }
+            setComponentHost(cleanServer, on: &comps)
+            comps.port = node.port
+            var items: [URLQueryItem] = []
+            if let authKey = nonEmptyTrimmed(node.password) {
+                items.append(URLQueryItem(name: "authkey", value: authKey))
+            }
+            if !items.isEmpty { comps.queryItems = items }
+            comps.fragment = node.name
+            return comps.string ?? "tailscale://\(host):\(node.port)#\(fragment)"
         }
     }
 

@@ -12,9 +12,42 @@ final class SettingsApplyCoordinator: ObservableObject {
     private var lastAppliedFakeIP = false
     private var lastAppliedAdBlockEnabled = false
     private var lastAppliedDNSPreset: DNSPreset = .cloudflare
+    private var lastAppliedTunnelFingerprint: VPNSettings?
+    private var pendingAutoApply = false
+    private nonisolated(unsafe) var autoApplyTask: Task<Void, Never>?
+
+    deinit {
+        autoApplyTask?.cancel()
+    }
+
+    /// Returns a copy of `settings` with purely cosmetic/UI-only fields normalized so theme,
+    /// language, haptic, and view-mode changes never trigger a live tunnel reload.
+    static func tunnelFingerprint(from settings: VPNSettings) -> VPNSettings {
+        var copy = settings
+        copy.appearanceMode = .system
+        copy.accentTheme = .cyan
+        copy.appLanguage = .system
+        copy.hapticFeedbackEnabled = true
+        copy.advancedSettingsMode = false
+        copy.autoApplySettingsLive = true
+        copy.stealthAppIcon = ""
+        copy.screenshotRedactionEnabled = false
+        copy.appLockEnabled = false
+        copy.lockSecretsOnly = false
+        copy.appLockTimeout = .immediate
+        copy.nodeSortOrder = .default
+        copy.groupNodesByCountry = false
+        copy.iCloudSyncEnabled = false
+        copy.autoUpdateOnLaunch = true
+        copy.usageAlertsEnabled = true
+        copy.sendDeviceHWID = false
+        copy.hasAcceptedVPNPrivacyConsent = false
+        copy.hasCompletedOnboarding = false
+        return copy
+    }
 
     func snapshotIfNeeded(from settings: VPNSettings) {
-        if lastAppliedRemoteDNS.isEmpty {
+        if lastAppliedTunnelFingerprint == nil {
             snapshot(from: settings)
         }
     }
@@ -25,6 +58,7 @@ final class SettingsApplyCoordinator: ObservableObject {
         lastAppliedFakeIP = settings.enableFakeIP
         lastAppliedAdBlockEnabled = settings.adBlockEnabled
         lastAppliedDNSPreset = settings.dnsPreset
+        lastAppliedTunnelFingerprint = Self.tunnelFingerprint(from: settings)
     }
 
     func hasUnsyncedDNSSettings(for settings: VPNSettings) -> Bool {
@@ -35,18 +69,106 @@ final class SettingsApplyCoordinator: ObservableObject {
             settings.dnsPreset != lastAppliedDNSPreset
     }
 
-    func applyChangesToActiveTunnel(
+    func scheduleAutoApplyIfEnabled(
         subscriptionService: SubscriptionService,
         vpnManager: VPNConnectionManager
     ) {
-        guard !isApplyingChanges else { return }
+        let settings = subscriptionService.settings
+        let fingerprint = Self.tunnelFingerprint(from: settings)
+
+        guard settings.autoApplySettingsLive, vpnManager.isConnected else {
+            autoApplyTask?.cancel()
+            autoApplyTask = nil
+            pendingAutoApply = false
+            return
+        }
+
+        if lastAppliedTunnelFingerprint == nil {
+            snapshot(from: settings)
+            return
+        }
+
+        guard fingerprint != lastAppliedTunnelFingerprint else {
+            return
+        }
+
+        autoApplyTask?.cancel()
+        autoApplyTask = Task { @MainActor [weak self, weak subscriptionService, weak vpnManager] in
+            do {
+                try await Task.sleep(nanoseconds: 600_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  let subscriptionService,
+                  let vpnManager
+            else {
+                return
+            }
+            self.autoApplyTask = nil
+            guard subscriptionService.settings.autoApplySettingsLive,
+                  vpnManager.isConnected
+            else {
+                return
+            }
+            let currentFingerprint = Self.tunnelFingerprint(from: subscriptionService.settings)
+            guard currentFingerprint != self.lastAppliedTunnelFingerprint else {
+                return
+            }
+            if self.isApplyingChanges {
+                self.pendingAutoApply = true
+                return
+            }
+            self.applyChangesToActiveTunnel(
+                subscriptionService: subscriptionService,
+                vpnManager: vpnManager,
+                isLiveAutoApply: true
+            )
+        }
+    }
+
+    func applyChangesToActiveTunnel(
+        subscriptionService: SubscriptionService,
+        vpnManager: VPNConnectionManager,
+        isLiveAutoApply: Bool = false
+    ) {
+        guard !isApplyingChanges else {
+            if isLiveAutoApply {
+                pendingAutoApply = true
+            }
+            return
+        }
         isApplyingChanges = true
-        HapticsManager.selection()
+        if !isLiveAutoApply {
+            HapticsManager.selection()
+        }
         let settings = subscriptionService.settings
         let dnsChanged = hasUnsyncedDNSSettings(for: settings)
 
-        Task {
-            defer { isApplyingChanges = false }
+        Task { @MainActor [weak self, weak subscriptionService, weak vpnManager] in
+            guard let self else { return }
+            defer {
+                self.isApplyingChanges = false
+                if self.pendingAutoApply {
+                    self.pendingAutoApply = false
+                    if let subscriptionService,
+                       let vpnManager,
+                       subscriptionService.settings.autoApplySettingsLive,
+                       vpnManager.isConnected
+                    {
+                        let latestFingerprint = Self.tunnelFingerprint(from: subscriptionService.settings)
+                        if latestFingerprint != self.lastAppliedTunnelFingerprint {
+                            self.applyChangesToActiveTunnel(
+                                subscriptionService: subscriptionService,
+                                vpnManager: vpnManager,
+                                isLiveAutoApply: true
+                            )
+                        }
+                    }
+                }
+            }
+            guard let subscriptionService, let vpnManager else { return }
             _ = await vpnManager.updateOnDemand(settings: settings)
             let ok = await vpnManager.hotReload(
                 nodes: subscriptionService.activeNodesForConfig,
@@ -56,20 +178,30 @@ final class SettingsApplyCoordinator: ObservableObject {
             )
             if ok && dnsChanged {
                 _ = await vpnManager.flushLiveDNSCache()
-                snapshot(from: settings)
+                self.snapshot(from: settings)
             } else if ok {
-                snapshot(from: settings)
+                self.snapshot(from: settings)
             }
             if ok {
-                HapticsManager.connectSuccess()
+                if !isLiveAutoApply {
+                    HapticsManager.connectSuccess()
+                }
             } else {
                 HapticsManager.error()
             }
-            subscriptionService.showToast(
-                ok
-                    ? (dnsChanged ? String(localized: "Settings applied & DNS cache flushed") : String(localized: "Settings applied to active tunnel"))
-                    : (vpnManager.lastError ?? String(localized: "Reload failed"))
-            )
+            if isLiveAutoApply {
+                subscriptionService.showToast(
+                    ok
+                        ? String(localized: "Applied live")
+                        : (vpnManager.lastError ?? String(localized: "Reload failed"))
+                )
+            } else {
+                subscriptionService.showToast(
+                    ok
+                        ? (dnsChanged ? String(localized: "Settings applied & DNS cache flushed") : String(localized: "Settings applied to active tunnel"))
+                        : (vpnManager.lastError ?? String(localized: "Reload failed"))
+                )
+            }
         }
     }
 
@@ -105,6 +237,84 @@ final class SettingsApplyCoordinator: ObservableObject {
                 ok ? successToast : (vpnManager.lastError ?? String(localized: "Reload failed"))
             )
         }
+    }
+}
+
+struct ScenarioPresetsGridView: View {
+    @Environment(\.xenZAccent) private var accent
+    @EnvironmentObject private var subscriptionService: SubscriptionService
+    @EnvironmentObject private var vpnManager: VPNConnectionManager
+    var onApplied: (() -> Void)? = nil
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10),
+    ]
+
+    private var activePreset: ScenarioPreset? {
+        let current = subscriptionService.settings
+        for preset in ScenarioPreset.allCases {
+            var candidate = current
+            candidate.applyScenarioPreset(preset)
+            if candidate == current {
+                return preset
+            }
+        }
+        return nil
+    }
+
+    var body: some View {
+        let matched = activePreset
+        LazyVGrid(columns: columns, spacing: 10) {
+            ForEach(ScenarioPreset.allCases) { preset in
+                let isSelected = matched == preset
+                Button {
+                    HapticsManager.selection()
+                    subscriptionService.updateSettings { $0.applyScenarioPreset(preset) }
+                    if !vpnManager.isConnected {
+                        _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+                    }
+                    onApplied?()
+                    subscriptionService.showToast(String(localized: "Applied \(preset.displayName)"))
+                } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: preset.iconName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(isSelected ? XenZTheme.onAccent : accent)
+                            Spacer()
+                            if isSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(XenZTheme.onAccent)
+                            }
+                        }
+                        Text(preset.displayName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isSelected ? XenZTheme.onAccent : XenZTheme.textPrimary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Text(preset.summary)
+                            .font(.caption2)
+                            .foregroundStyle(isSelected ? XenZTheme.onAccent.opacity(0.85) : .secondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 88, alignment: .topLeading)
+                    .padding(10)
+                    .background(
+                        isSelected ? accent : XenZTheme.surfaceInset,
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(isSelected ? accent : XenZTheme.cardBorder, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 4)
     }
 }
 
@@ -273,12 +483,12 @@ struct SettingsView: View {
     private static let searchEntries: [SettingsSearchEntry] = [
         SettingsSearchEntry(
             id: "appearance",
-            title: "Appearance, Theme & Accent",
-            subtitle: "System/Light/Dark mode, accent colors, language",
+            title: "Appearance, Theme & Stealth Icon",
+            subtitle: "System/Light/Dark/AMOLED Black, accent colors, icon, language",
             sectionLabel: "Account & Appearance",
             icon: "paintbrush.fill",
             iconColor: XenZTheme.violet,
-            keywords: "appearance dark light theme accent color language onboarding guided setup",
+            keywords: "appearance dark light amoled black theme accent color stealth app icon calculator notes weather language onboarding guided setup",
             destination: .appearance
         ),
         SettingsSearchEntry(
@@ -293,12 +503,22 @@ struct SettingsView: View {
         ),
         SettingsSearchEntry(
             id: "routing-gaming",
-            title: "Routing Mode & Gaming Mode",
-            subtitle: "Rule/Global/Direct, Smart Routing, Mux toggle",
+            title: "Scenario Presets, Routing & Gaming Mode",
+            subtitle: "One-tap presets, Rule/Global/Direct, Smart Routing, Mux toggle",
             sectionLabel: "Connection & Network",
             icon: "gamecontroller.fill",
             iconColor: XenZTheme.emerald,
-            keywords: "routing mode rule global direct smart rules traffic analytics gaming mux multiplex",
+            keywords: "scenario preset daily balanced gaming low ping weak 5g battery saver routing mode rule global direct smart rules traffic analytics mux multiplex",
+            destination: .network
+        ),
+        SettingsSearchEntry(
+            id: "core-engine",
+            title: "Core Engine & Auto-Apply Live",
+            subtitle: "Auto Smart Select, Xray-core, sing-box preference",
+            sectionLabel: "Connection & Network",
+            icon: "cpu.fill",
+            iconColor: XenZTheme.cyan,
+            keywords: "core engine xray sing-box singbox dual-core auto smart select live apply",
             destination: .network
         ),
         SettingsSearchEntry(
@@ -308,7 +528,7 @@ struct SettingsView: View {
             sectionLabel: "Connection & Network",
             icon: "slider.horizontal.3",
             iconColor: XenZTheme.cyan,
-            keywords: "mtu tun stack kqueue ipv6 leak enforce routes bypass lan apns optimize device",
+            keywords: "mtu tun stack kqueue ipv6 leak enforce routes bypass lan apns optimize device hardware",
             destination: .network
         ),
         SettingsSearchEntry(
@@ -328,14 +548,14 @@ struct SettingsView: View {
             sectionLabel: "Connection & Network",
             icon: "shield.lefthalf.filled",
             iconColor: XenZTheme.rose,
-            keywords: "failover auto-failover urltest probe kill switch on-demand includeAllNetworks",
+            keywords: "failover auto-failover urltest probe kill switch on-demand includeAllNetworks reset network",
             destination: .network
         ),
         SettingsSearchEntry(
             id: "dns",
             title: "DNS Presets, DoH/DoT & FakeDNS",
             subtitle: "Cloudflare, Google, AdGuard, NextDNS, custom DNS",
-            sectionLabel: "DNS, Privacy & Anti-DPI",
+            sectionLabel: "DNS & Privacy",
             icon: "globe",
             iconColor: XenZTheme.cyan,
             keywords: "dns doh dot preset adguard nextdns remote direct fakedns fakeip inspector auto-flush",
@@ -345,7 +565,7 @@ struct SettingsView: View {
             id: "adblock",
             title: "AdBlock & Allowlist",
             subtitle: "3-layer allowlist bypass and routing link",
-            sectionLabel: "DNS, Privacy & Anti-DPI",
+            sectionLabel: "DNS & Privacy",
             icon: "shield.slash.fill",
             iconColor: XenZTheme.emerald,
             keywords: "adblock ad block allowlist bypass domain filter",
@@ -353,42 +573,42 @@ struct SettingsView: View {
         ),
         SettingsSearchEntry(
             id: "lock-privacy",
-            title: "Biometric Lock, HWID & Privacy",
-            subtitle: "App Lock, Protect Secrets & QR, Privacy Consent",
-            sectionLabel: "DNS, Privacy & Anti-DPI",
+            title: "Strict TLS, App Lock Timeout & Redaction",
+            subtitle: "Block allowInsecure, biometric timeout, screenshot redaction, HWID",
+            sectionLabel: "DNS & Privacy",
             icon: "lock.shield.fill",
             iconColor: XenZTheme.violet,
-            keywords: "biometric face id touch id app lock secrets qr hwid privacy consent encryption backup",
+            keywords: "strict tls allowinsecure biometric face id touch id app lock timeout immediate 30s 1m 5m never screenshot redaction blur secrets qr hwid privacy consent encryption backup",
             destination: .dnsPrivacy
         ),
         SettingsSearchEntry(
             id: "antidpi",
             title: "Anti-DPI & TLS 1.2 Minimum",
             subtitle: "TLS ClientHello fragment, UDP noise, finalmask",
-            sectionLabel: "DNS, Privacy & Anti-DPI",
+            sectionLabel: "Anti-DPI & TLS Security",
             icon: "waveform.path.ecg",
             iconColor: XenZTheme.amber,
-            keywords: "anti-dpi dpi fragment tlshello clienthello udp noise tls 1.2 finalmask",
+            keywords: "anti-dpi dpi fragment tlshello clienthello udp noise tls 1.2 finalmask reset antidpi",
             destination: .antiDPI
         ),
         SettingsSearchEntry(
             id: "lan-sharing",
             title: "LAN Sharing (Wi-Fi Proxy Hotspot)",
-            subtitle: "SOCKS5/HTTP proxy port and optional credentials",
+            subtitle: "Auto-generated auth, Auto-Off Timer, SOCKS5/HTTP & QR",
             sectionLabel: "Sharing, Sync & Subscriptions",
             icon: "wifi",
             iconColor: XenZTheme.emerald,
-            keywords: "lan sharing wifi wi-fi hotspot proxy socks5 http port username password",
+            keywords: "lan sharing wifi wi-fi hotspot proxy socks5 http port username password credentials regenerate auto-off timer",
             destination: .sharingSync
         ),
         SettingsSearchEntry(
             id: "icloud-backup",
-            title: "iCloud Sync & Encrypted Backup",
-            subtitle: "PBKDF2 + AES-256-GCM snapshot and .xenzbackup",
+            title: "iCloud Sync, CloudKit & Encrypted Backup",
+            subtitle: "PBKDF2 + AES-256-GCM snapshot, CloudKit status & .xenzbackup",
             sectionLabel: "Sharing, Sync & Subscriptions",
             icon: "icloud.fill",
             iconColor: XenZTheme.cyan,
-            keywords: "icloud sync snapshot backup restore xenzbackup export import",
+            keywords: "icloud cloudkit sync snapshot backup restore xenzbackup export import",
             destination: .sharingSync
         ),
         SettingsSearchEntry(
@@ -398,7 +618,7 @@ struct SettingsView: View {
             sectionLabel: "Sharing, Sync & Subscriptions",
             icon: "bell.badge.fill",
             iconColor: XenZTheme.amber,
-            keywords: "subscription auto-update usage alert notification live activity dynamic island log level",
+            keywords: "subscription auto-update usage alert notification live activity dynamic island log level reset sharing",
             destination: .sharingSync
         ),
         SettingsSearchEntry(
@@ -408,17 +628,17 @@ struct SettingsView: View {
             sectionLabel: "Diagnostics & About",
             icon: "stethoscope",
             iconColor: XenZTheme.rose,
-            keywords: "diagnostics health export bundle rule packs geo assets geoip geosite reset defaults",
+            keywords: "diagnostics raw health export bundle rule packs geo assets geoip geosite reset defaults",
             destination: .diagnostics
         ),
         SettingsSearchEntry(
             id: "about-version",
-            title: "Privacy Consent & App Version",
-            subtitle: "Core version, Go runtime, bundle ID, IPC mode",
+            title: "Privacy Consent & Dual-Core Info",
+            subtitle: "App version, Xray-core, active core badge, Go runtime, IPC",
             sectionLabel: "Diagnostics & About",
             icon: "info.circle.fill",
             iconColor: XenZTheme.violet,
-            keywords: "version about xray go runtime bundle tunnel app group ipc privacy consent",
+            keywords: "version about xray sing-box dual-core go runtime bundle tunnel app group ipc privacy consent",
             destination: .diagnostics
         ),
     ]
@@ -433,16 +653,22 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 if !debouncedSearchQuery.isEmpty {
-                    if vpnManager.isConnected {
+                    if vpnManager.isConnected && !subscriptionService.settings.autoApplySettingsLive {
                         SettingsApplyChangesBanner(applyCoordinator: applyCoordinator)
                     }
                     searchResultsSection
                 } else {
-                    accountAndAppearanceSection
-                    connectionAndNetworkSection
-                    dnsPrivacyAndAntiDPISection
-                    sharingSyncAndSubscriptionsSection
-                    diagnosticsAndAboutSection
+                    modeAndLiveApplySection
+                    if subscriptionService.settings.advancedSettingsMode {
+                        accountAndAppearanceSection
+                        connectionAndNetworkSection
+                        dnsAndPrivacySection
+                        antiDPISection
+                        sharingSyncAndSubscriptionsSection
+                        diagnosticsAndAboutSection
+                    } else {
+                        simpleModeContent
+                    }
                 }
             }
             .scrollContentBackground(.hidden)
@@ -467,6 +693,12 @@ struct SettingsView: View {
             .onAppear {
                 applyCoordinator.snapshotIfNeeded(from: subscriptionService.settings)
             }
+            .onChange(of: subscriptionService.settings) { _ in
+                applyCoordinator.scheduleAutoApplyIfEnabled(
+                    subscriptionService: subscriptionService,
+                    vpnManager: vpnManager
+                )
+            }
             .onDisappear {
                 subscriptionService.save()
                 if !vpnManager.isConnected && applyCoordinator.hasUnsyncedDNSSettings(for: subscriptionService.settings) {
@@ -478,6 +710,126 @@ struct SettingsView: View {
                 PaywallView()
             }
         }
+    }
+
+    // MARK: - Mode Switcher & Live Auto-Apply
+
+    private var modeAndLiveApplySection: some View {
+        Section {
+            Picker("Settings Mode", selection: SettingsSharedHelpers.binding(for: subscriptionService, \.advancedSettingsMode)) {
+                Text("Simple").tag(false)
+                Text("Advanced").tag(true)
+            }
+            .pickerStyle(.segmented)
+
+            Toggle(isOn: SettingsSharedHelpers.binding(for: subscriptionService, \.autoApplySettingsLive)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Auto-Apply Changes Live")
+                            .foregroundStyle(XenZTheme.textPrimary)
+                        if applyCoordinator.isApplyingChanges && subscriptionService.settings.autoApplySettingsLive && vpnManager.isConnected {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                                .tint(accent)
+                        }
+                    }
+                    Text(
+                        subscriptionService.settings.autoApplySettingsLive
+                            ? String(localized: "Reloads active tunnel automatically after changes")
+                            : String(localized: "Shows manual Apply Changes banner while connected")
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            if vpnManager.isConnected && !subscriptionService.settings.autoApplySettingsLive {
+                SettingsApplyChangesRow(applyCoordinator: applyCoordinator)
+            }
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    // MARK: - Simple Mode
+
+    @ViewBuilder
+    private var simpleModeContent: some View {
+        Section {
+            proRow
+        }
+        .listRowBackground(XenZTheme.card)
+
+        Section {
+            ScenarioPresetsGridView()
+        } header: {
+            Text("Quick Presets")
+        } footer: {
+            Text("Tap a preset to tune routing, MTU, DNS, and battery behavior for your scenario.")
+        }
+        .listRowBackground(XenZTheme.card)
+
+        Section("Essentials") {
+            Picker("Routing Mode", selection: SettingsSharedHelpers.binding(for: subscriptionService, \.routingMode)) {
+                ForEach(RoutingMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Toggle(
+                "AdBlock",
+                isOn: SettingsSharedHelpers.dnsSettingBinding(for: subscriptionService, vpnManager: vpnManager, \.adBlockEnabled)
+            )
+
+            Picker("DNS Preset", selection: Binding(
+                get: { subscriptionService.settings.dnsPreset },
+                set: { preset in
+                    HapticsManager.selection()
+                    subscriptionService.updateSettings { $0.applyDNSPreset(preset) }
+                    if !vpnManager.isConnected {
+                        _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+                    }
+                }
+            )) {
+                ForEach(DNSPreset.allCases) { preset in
+                    Text(preset.displayName).tag(preset)
+                }
+            }
+        }
+        .listRowBackground(XenZTheme.card)
+
+        Section("More") {
+            NavigationLink {
+                SettingsAppearanceView()
+            } label: {
+                hubRow(
+                    icon: "paintbrush.fill",
+                    color: XenZTheme.violet,
+                    title: "Appearance & Language",
+                    subtitle: "\(subscriptionService.settings.appearanceMode.displayName) • \(subscriptionService.settings.appLanguage.displayName)"
+                )
+            }
+
+            NavigationLink {
+                SettingsSharingSyncView(applyCoordinator: applyCoordinator)
+            } label: {
+                hubRow(
+                    icon: "icloud.fill",
+                    color: XenZTheme.cyan,
+                    title: "iCloud Sync & Backup",
+                    subtitle: "Encrypted backup, iCloud snapshot & LAN sharing"
+                )
+            }
+
+            Button {
+                HapticsManager.selection()
+                subscriptionService.updateSettings { $0.advancedSettingsMode = true }
+            } label: {
+                Label("Open Advanced Mode", systemImage: "slider.horizontal.3")
+                    .foregroundStyle(accent)
+            }
+        }
+        .listRowBackground(XenZTheme.card)
     }
 
     // MARK: - Search Results
@@ -507,15 +859,11 @@ struct SettingsView: View {
         .listRowBackground(XenZTheme.card)
     }
 
-    // MARK: - 5 Hub Sections
+    // MARK: - Advanced Mode: 6-Section Hub
 
     private var accountAndAppearanceSection: some View {
         Section("Account & Appearance") {
             proRow
-
-            if vpnManager.isConnected {
-                SettingsApplyChangesRow(applyCoordinator: applyCoordinator)
-            }
 
             NavigationLink {
                 SettingsAppearanceView()
@@ -523,7 +871,7 @@ struct SettingsView: View {
                 hubRow(
                     icon: "paintbrush.fill",
                     color: XenZTheme.violet,
-                    title: "Appearance, Haptics & Shortcuts",
+                    title: "Appearance, Icon & Shortcuts",
                     subtitle: "\(subscriptionService.settings.appearanceMode.displayName) • \(subscriptionService.settings.accentTheme.displayName) • Siri Shortcuts"
                 )
             }
@@ -539,7 +887,7 @@ struct SettingsView: View {
                 hubRow(
                     icon: "network",
                     color: XenZTheme.emerald,
-                    title: "Routing, MTU, Speed & Kill Switch",
+                    title: "Core Engine, MTU, Presets & Failover",
                     subtitle: networkSubtitle,
                     badge: SettingsSharedHelpers.onDemandBadgeText(for: subscriptionService.settings)
                 )
@@ -548,27 +896,32 @@ struct SettingsView: View {
         .listRowBackground(XenZTheme.card)
     }
 
-    private var dnsPrivacyAndAntiDPISection: some View {
-        Section("DNS, Privacy & Anti-DPI") {
+    private var dnsAndPrivacySection: some View {
+        Section("DNS & Privacy") {
             NavigationLink {
                 SettingsDNSPrivacyView(applyCoordinator: applyCoordinator)
             } label: {
                 hubRow(
                     icon: "lock.shield.fill",
                     color: XenZTheme.cyan,
-                    title: "DNS, AdBlock & Privacy",
-                    subtitle: "\(subscriptionService.settings.dnsPreset.displayName) • Allowlist • App Lock",
+                    title: "DNS, FakeIP, Strict TLS & App Lock",
+                    subtitle: "\(subscriptionService.settings.dnsPreset.displayName) • Allowlist • Redaction",
                     badge: subscriptionService.settings.enableFakeIP ? "FakeDNS" : nil
                 )
             }
+        }
+        .listRowBackground(XenZTheme.card)
+    }
 
+    private var antiDPISection: some View {
+        Section("Anti-DPI & TLS Security") {
             NavigationLink {
                 SettingsAntiDPIView(applyCoordinator: applyCoordinator)
             } label: {
                 hubRow(
                     icon: "waveform.path.ecg",
                     color: XenZTheme.amber,
-                    title: "Anti-DPI & TLS Security",
+                    title: "Anti-DPI & TLS 1.2+",
                     subtitle: subscriptionService.settings.antiDPI.preset.displayName + (subscriptionService.settings.enforceTLS12Minimum ? " • TLS 1.2+" : ""),
                     badge: subscriptionService.settings.antiDPI.preset == .off ? String(localized: "Off") : subscriptionService.settings.antiDPI.preset.displayName
                 )
@@ -585,7 +938,7 @@ struct SettingsView: View {
                 hubRow(
                     icon: "icloud.and.arrow.up",
                     color: XenZTheme.violet,
-                    title: "LAN Sharing, Sync & Alerts",
+                    title: "LAN Proxy Auth, Sync & Alerts",
                     subtitle: sharingSubtitle,
                     badge: subscriptionService.settings.lanSharingEnabled ? "LAN On" : nil
                 )
@@ -602,8 +955,8 @@ struct SettingsView: View {
                 hubRow(
                     icon: "stethoscope",
                     color: XenZTheme.rose,
-                    title: "Diagnostics, Assets & About",
-                    subtitle: "Health bundle, Geo assets, reset defaults, version"
+                    title: "Raw Diagnostics, Geo Assets & About",
+                    subtitle: "Health bundle, Dual-Core info, reset defaults, version"
                 )
             }
         }
@@ -617,26 +970,24 @@ struct SettingsView: View {
             showPaywall = true
         } label: {
             HStack(spacing: 12) {
-                Image(systemName: storeKitManager.isPro ? "crown.fill" : "sparkles")
+                Image(systemName: "crown.fill")
                     .font(.title2)
-                    .foregroundStyle(storeKitManager.isPro ? XenZTheme.amber : accent)
+                    .foregroundStyle(XenZTheme.amber)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(storeKitManager.isPro ? "XenZVPN Pro Unlocked" : "XenZVPN Pro")
+                    Text(storeKitManager.planDescription)
                         .font(.headline)
                         .foregroundStyle(XenZTheme.textPrimary)
-                    Text(storeKitManager.isPro ? "All Pro features enabled • \(storeKitManager.planDescription)" : "Unlock Pro features & encrypted sync")
+                    Text("All Pro features unlocked")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if storeKitManager.isPro {
-                    Text("PRO")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(XenZTheme.onAccent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(XenZTheme.emerald, in: Capsule())
-                }
+                Text("PRO")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(XenZTheme.onAccent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(XenZTheme.emerald, in: Capsule())
                 Image(systemName: "chevron.right")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -702,8 +1053,14 @@ struct SettingsView: View {
     private var networkSubtitle: String {
         let s = subscriptionService.settings
         let mtuText = s.tunMTU == 0 ? "Auto MTU" : "MTU \(s.tunMTU)"
+        let coreTag: String
+        switch s.coreEnginePreference {
+        case .auto: coreTag = "Auto Core"
+        case .preferXray: coreTag = "Xray"
+        case .preferSingBox: coreTag = "sing-box"
+        }
         let gaming = s.gamingModeEnabled ? " • Gaming" : ""
-        return "\(s.routingMode.displayName) • \(mtuText)\(gaming)"
+        return "\(coreTag) • \(s.routingMode.displayName) • \(mtuText)\(gaming)"
     }
 
     private var sharingSubtitle: String {

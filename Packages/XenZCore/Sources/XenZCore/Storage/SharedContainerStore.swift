@@ -14,6 +14,7 @@ public struct ProvisioningProfileInfo: Sendable {
     public let networkExtensionCapabilities: [String]
     public let keychainAccessGroups: [String]
     public let iCloudKVStoreIdentifier: String?
+    public let hasCloudKitEntitlement: Bool
 
     public var hasPacketTunnelEntitlement: Bool {
         networkExtensionCapabilities.contains("packet-tunnel-provider")
@@ -34,7 +35,8 @@ public struct ProvisioningProfileInfo: Sendable {
         applicationGroups: [String] = [],
         networkExtensionCapabilities: [String] = [],
         keychainAccessGroups: [String] = [],
-        iCloudKVStoreIdentifier: String? = nil
+        iCloudKVStoreIdentifier: String? = nil,
+        hasCloudKitEntitlement: Bool = false
     ) {
         self.isPresent = isPresent
         self.name = name
@@ -44,6 +46,7 @@ public struct ProvisioningProfileInfo: Sendable {
         self.networkExtensionCapabilities = networkExtensionCapabilities
         self.keychainAccessGroups = keychainAccessGroups
         self.iCloudKVStoreIdentifier = iCloudKVStoreIdentifier
+        self.hasCloudKitEntitlement = hasCloudKitEntitlement
     }
 }
 
@@ -1031,6 +1034,95 @@ public final class SharedContainerStore: Sendable {
         }
     }
 
+    // MARK: - Runtime Metadata (`runtime_meta.json`)
+
+    private struct RuntimeMetadata: Codable, Sendable {
+        var lastWorkingIPCTransport: String?
+        var geoAssetFallbackNotice: Bool?
+        var activeCoreBadge: String?
+        var lastGeneratedConfigSHA256: String?
+    }
+
+    public var runtimeMetadataURL: URL {
+        baseDirectory.appendingPathComponent("runtime_meta.json")
+    }
+
+    public var lastWorkingIPCTransport: String? {
+        get {
+            lock.withLock { loadRuntimeMetadataLocked().lastWorkingIPCTransport }
+        }
+        set {
+            let trimmed = newValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+            lock.withLock {
+                var meta = loadRuntimeMetadataLocked()
+                meta.lastWorkingIPCTransport = normalized
+                saveRuntimeMetadataLocked(meta)
+            }
+        }
+    }
+
+    public var geoAssetFallbackNotice: Bool {
+        get {
+            lock.withLock { loadRuntimeMetadataLocked().geoAssetFallbackNotice ?? false }
+        }
+        set {
+            lock.withLock {
+                var meta = loadRuntimeMetadataLocked()
+                meta.geoAssetFallbackNotice = newValue
+                saveRuntimeMetadataLocked(meta)
+            }
+        }
+    }
+
+    public var activeCoreBadge: String {
+        get {
+            lock.withLock {
+                let stored = loadRuntimeMetadataLocked().activeCoreBadge?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (stored?.isEmpty == false) ? stored! : ActiveCoreEngine.xray.shortTag
+            }
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = trimmed.isEmpty ? ActiveCoreEngine.xray.shortTag : trimmed
+            lock.withLock {
+                var meta = loadRuntimeMetadataLocked()
+                meta.activeCoreBadge = normalized
+                saveRuntimeMetadataLocked(meta)
+            }
+        }
+    }
+
+    public var lastGeneratedConfigSHA256: String? {
+        get {
+            lock.withLock { loadRuntimeMetadataLocked().lastGeneratedConfigSHA256 }
+        }
+        set {
+            let trimmed = newValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+            lock.withLock {
+                var meta = loadRuntimeMetadataLocked()
+                meta.lastGeneratedConfigSHA256 = normalized
+                saveRuntimeMetadataLocked(meta)
+            }
+        }
+    }
+
+    private func loadRuntimeMetadataLocked() -> RuntimeMetadata {
+        guard let data = coordinatedRead(from: runtimeMetadataURL),
+              let meta = try? Self.makeDecoder().decode(RuntimeMetadata.self, from: data)
+        else {
+            return RuntimeMetadata()
+        }
+        return meta
+    }
+
+    private func saveRuntimeMetadataLocked(_ meta: RuntimeMetadata) {
+        try? ensureDirectoryLocked(baseDirectory)
+        guard let data = try? Self.makeEncoder(pretty: false).encode(meta) else { return }
+        try? coordinatedWrite(data, to: runtimeMetadataURL)
+    }
+
     // MARK: - Share Extension Handoff
 
     public func savePendingShareImport(_ text: String) throws {
@@ -1649,6 +1741,13 @@ public final class SharedContainerStore: Sendable {
         let neCaps = (entitlements?["com.apple.developer.networking.networkextension"] as? [String]) ?? []
         let keychainGroups = (entitlements?["keychain-access-groups"] as? [String]) ?? []
         let kvsID = entitlements?["com.apple.developer.ubiquity-kvstore-identifier"] as? String
+        let iCloudServices = (entitlements?["com.apple.developer.icloud-services"] as? [String]) ?? []
+        let iCloudContainers = (entitlements?["com.apple.developer.icloud-container-identifiers"] as? [String]) ?? []
+        let hasCloudKit = iCloudServices.contains { $0.caseInsensitiveCompare("CloudKit") == .orderedSame }
+            || iCloudContainers.contains {
+                let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !trimmed.isEmpty && !trimmed.contains("$(")
+            }
 
         return ProvisioningProfileInfo(
             isPresent: true,
@@ -1658,7 +1757,8 @@ public final class SharedContainerStore: Sendable {
             applicationGroups: groups,
             networkExtensionCapabilities: neCaps,
             keychainAccessGroups: keychainGroups,
-            iCloudKVStoreIdentifier: kvsID
+            iCloudKVStoreIdentifier: kvsID,
+            hasCloudKitEntitlement: hasCloudKit
         )
     }
 

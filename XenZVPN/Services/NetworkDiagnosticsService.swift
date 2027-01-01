@@ -245,20 +245,46 @@ final class NetworkDiagnosticsService: ObservableObject {
     private static let stunPhaseNATFiltering: Int32 = 2
     private static let stunPhaseDone: Int32 = 3
 
+    // MARK: - Modular Isolated Sub-Stores
+    let exitIPStore = ExitIPStore()
+    let latencyStore = LatencyStore()
+    let bufferbloatStore = BufferbloatStore()
+    let unlockMatrixStore = UnlockMatrixStore()
+
     // MARK: - Exit IP Verification State
-    @Published var exitIPState: ExitIPState = .idle
+    @Published var exitIPState: ExitIPState = .idle {
+        didSet {
+            exitIPStore.syncState(exitIPState)
+        }
+    }
     nonisolated(unsafe) var activeExitIPTask: Task<Void, Never>?
     var exitIPGeneration: UInt64 = 0
-    var exitIPCooldownUntil: Date = .distantPast
-    var lastVerifiedNodeID: UUID?
+    var exitIPCooldownUntil: Date = .distantPast {
+        didSet {
+            exitIPStore.syncCooldownUntil(exitIPCooldownUntil)
+        }
+    }
+    var lastVerifiedNodeID: UUID? {
+        didSet {
+            exitIPStore.syncLastVerifiedNodeID(lastVerifiedNodeID)
+        }
+    }
 
     // MARK: - Leak Test, Reachability, Unlock Checker, MTU Probe & WARP Diagnostics State
     @Published private(set) var isRunningLeakTest = false
     @Published private(set) var leakResult: LeakTestResult?
     @Published private(set) var isCheckingReachability = false
     @Published private(set) var reachabilityResults: [ReachabilityCheckItem] = []
-    @Published var isCheckingUnlocks = false
-    @Published var unlockResults: [UnlockCheckItem] = []
+    @Published var isCheckingUnlocks = false {
+        didSet {
+            unlockMatrixStore.syncIsChecking(isCheckingUnlocks)
+        }
+    }
+    @Published var unlockResults: [UnlockCheckItem] = [] {
+        didSet {
+            unlockMatrixStore.syncResults(unlockResults)
+        }
+    }
     @Published private(set) var isProbingMTU = false
     @Published private(set) var lastRecommendedMTU: Int?
     @Published private(set) var lastMTUProbeSummary: String?
@@ -322,11 +348,31 @@ final class NetworkDiagnosticsService: ObservableObject {
     private var quickSpeedToken: UInt64 = 0
 
     // MARK: - Loaded Bufferbloat Test
-    @Published var isRunningBufferbloat = false
-    @Published var bufferbloatProgress: Double = 0
-    @Published var bufferbloatPhaseLabel = "Measures latency jump under a 5-second loaded download burst."
-    @Published var bufferbloatResult: BufferbloatResult?
-    @Published var bufferbloatError: String?
+    @Published var isRunningBufferbloat = false {
+        didSet {
+            bufferbloatStore.syncIsRunning(isRunningBufferbloat)
+        }
+    }
+    @Published var bufferbloatProgress: Double = 0 {
+        didSet {
+            bufferbloatStore.syncProgress(bufferbloatProgress)
+        }
+    }
+    @Published var bufferbloatPhaseLabel = "Measures latency jump under a 5-second loaded download burst." {
+        didSet {
+            bufferbloatStore.syncPhaseLabel(bufferbloatPhaseLabel)
+        }
+    }
+    @Published var bufferbloatResult: BufferbloatResult? {
+        didSet {
+            bufferbloatStore.syncResult(bufferbloatResult)
+        }
+    }
+    @Published var bufferbloatError: String? {
+        didSet {
+            bufferbloatStore.syncError(bufferbloatError)
+        }
+    }
     nonisolated(unsafe) var bufferbloatTask: Task<Void, Never>?
     var bufferbloatGeneration: UInt64 = 0
 

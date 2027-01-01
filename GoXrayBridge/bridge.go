@@ -112,29 +112,46 @@ func LastError() string {
 // Start boots Xray-core with the supplied JSON configuration and iOS utun file
 // descriptor (pass -1 for non-TUN configurations).
 func Start(configJSON string, tunFD int32) error {
-	return globalEngine.start(configJSON, tunFD)
+	return StartWithCore(coreTypeXray, configJSON, tunFD)
 }
 
 // Reload atomically validates configJSON and replaces the running Xray-core
 // instance on tunFD (Xray duplicates tunFD via F_DUPFD_CLOEXEC so utun stays up).
 func Reload(configJSON string, tunFD int32) error {
-	return globalEngine.reload(configJSON, tunFD)
+	return ReloadWithCore(coreTypeXray, configJSON, tunFD)
 }
 
-// Stop shuts down the active Xray-core instance and returns unused memory to the OS.
+// Stop shuts down the active primary core (Xray or sing-box) before closing any
+// active sing-box sidecar, then returns unused memory to the OS (Safeguard #7).
 func Stop() error {
-	return globalEngine.stop()
+	dualCoreMu.Lock()
+	defer dualCoreMu.Unlock()
+
+	xrayErr := globalEngine.stop()
+	sbErr := globalSingBox.stop()
+	globalSidecar.stop()
+	freeOSMemory()
+
+	if xrayErr != nil {
+		return xrayErr
+	}
+	return sbErr
 }
 
-// IsRunning reports whether an Xray-core instance is currently active.
+// IsRunning reports whether a primary core instance (Xray-core or sing-box) is currently active.
 func IsRunning() bool {
-	return globalEngine.isRunning()
+	return globalEngine.isRunning() || globalSingBox.isRunning()
 }
 
-// ResetNetwork closes tracked outbound TCP/UDP sockets and cancels active flows
-// to recover cleanly across Wi-Fi/Cellular gateway changes or memory pressure.
+// ResetNetwork closes tracked outbound TCP/UDP sockets and clears DNS cache on
+// both Xray-core and any active sing-box instance (primary or sidecar) to recover
+// cleanly across Wi-Fi/Cellular gateway changes or memory pressure (Safeguard #4).
 func ResetNetwork() error {
-	return globalEngine.resetNetwork()
+	err := globalEngine.resetNetwork()
+	globalSingBox.resetNetwork()
+	globalSidecar.resetNetwork()
+	freeOSMemory()
+	return err
 }
 
 // FreeMemory triggers GC and releases unused heap pages back to the iOS kernel.

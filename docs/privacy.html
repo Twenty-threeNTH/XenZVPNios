@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>XenZVPN Privacy Policy</title>
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --card: #ffffff;
+      --border: #dce3ee;
+      --text: #111827;
+      --muted: #4b5563;
+      --accent: #0f766e;
+      --accent-soft: #e6f4f1;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --card: #111a2e;
+        --border: #22304a;
+        --text: #f3f4f6;
+        --muted: #9ca3af;
+        --accent: #2dd4bf;
+        --accent-soft: rgba(45, 212, 191, 0.12);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    main {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 40px 20px 64px;
+    }
+
+    header {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px 28px 24px;
+      margin-bottom: 24px;
+    }
+
+    .badge {
+      display: inline-block;
+      font-size: 0.78rem;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 12px;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: clamp(1.7rem, 3.5vw, 2.2rem);
+      line-height: 1.2;
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.98rem;
+    }
+
+    section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px 28px;
+      margin-bottom: 16px;
+    }
+
+    h2 {
+      margin: 0 0 10px;
+      font-size: 1.18rem;
+      line-height: 1.3;
+    }
+
+    p {
+      margin: 0 0 12px;
+    }
+
+    p:last-child,
+    ul:last-child {
+      margin-bottom: 0;
+    }
+
+    ul {
+      margin: 0 0 12px;
+      padding-left: 20px;
+    }
+
+    li {
+      margin-bottom: 8px;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--accent-soft);
+      color: var(--text);
+      padding: 1px 6px;
+      border-radius: 6px;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover,
+    a:focus-visible {
+      text-decoration: underline;
+    }
+
+    .summary-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin-top: 16px;
+    }
+
+    .summary-item {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      background: var(--bg);
+    }
+
+    .summary-item strong {
+      display: block;
+      font-size: 0.92rem;
+      margin-bottom: 2px;
+    }
+
+    .summary-item span {
+      color: var(--muted);
+      font-size: 0.84rem;
+    }
+
+    footer {
+      margin-top: 24px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+
+    @media (max-width: 520px) {
+      main {
+        padding: 20px 14px 48px;
+      }
+
+      header,
+      section {
+        padding: 20px 18px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="badge">Privacy Policy</div>
+      <h1>XenZVPN for iOS</h1>
+      <p class="subtitle">Effective date: January 1, 2027 &middot; On-device VPN client with zero developer data collection.</p>
+      <div class="summary-grid" aria-label="Privacy highlights">
+        <div class="summary-item">
+          <strong>On-Device Tunnel</strong>
+          <span>Local <code>NEPacketTunnelProvider</code> only</span>
+        </div>
+        <div class="summary-item">
+          <strong>Zero Telemetry</strong>
+          <span>No analytics, ads, or trackers</span>
+        </div>
+        <div class="summary-item">
+          <strong>Encrypted Storage</strong>
+          <span>AES-256-GCM &amp; iOS Keychain</span>
+        </div>
+        <div class="summary-item">
+          <strong>No Developer Servers</strong>
+          <span>User-configured endpoints only</span>
+        </div>
+      </div>
+    </header>
+
+    <section>
+      <h2>1. On-Device Architecture</h2>
+      <p>
+        XenZVPN is a client-side iOS VPN application powered by an on-device Apple
+        <code>NEPacketTunnelProvider</code> Network Extension running Xray-core locally on your device.
+        All packet handling, routing rules, latency checks, and DNS inspection occur locally inside the app
+        and its extensions.
+      </p>
+    </section>
+
+    <section>
+      <h2>2. Zero Developer Servers, Telemetry, Analytics, or Ads</h2>
+      <p>
+        The XenZVPN developers do not operate VPN relay servers, backend databases, user-account systems,
+        or telemetry endpoints. Specifically:
+      </p>
+      <ul>
+        <li>We do not collect, transmit, store, sell, or share personal data, browsing history, DNS queries, connection timestamps, or IP addresses.</li>
+        <li>XenZVPN contains no third-party advertising SDKs, behavioral analytics, crash-reporting trackers, or cross-app tracking identifiers.</li>
+        <li>All four app bundles declare zero tracking and zero collected data types in Apple&rsquo;s <code>PrivacyInfo.xcprivacy</code> privacy manifests.</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>3. User-Configured VPN Servers &amp; DNS Resolvers</h2>
+      <p>
+        When you connect, XenZVPN routes network traffic exclusively to the VPN servers, subscription URLs,
+        and DNS resolvers that you explicitly configure or import. Your relationship with, and any logging
+        performed by, those external server operators or DNS providers is governed by their own privacy policies.
+      </p>
+      <p>
+        When optional features such as captive portal detection (<code>captive.apple.com</code>), rule-set
+        downloads, or exit-IP verification are enabled by you, requests go directly from your device to the
+        corresponding endpoint.
+      </p>
+    </section>
+
+    <section>
+      <h2>4. Local Encrypted Storage &amp; Permissions</h2>
+      <ul>
+        <li><strong>At-Rest Encryption:</strong> Saved server profiles, subscriptions, and active configurations are encrypted locally on your device using <strong>AES-256-GCM</strong>, with encryption keys protected by the iOS <strong>Keychain</strong>.</li>
+        <li><strong>Backup Files:</strong> User-initiated <code>.xenzbackup</code> exports are encrypted client-side with PBKDF2-HMAC-SHA256 key derivation and AES-256-GCM authenticated encryption using a password you supply.</li>
+        <li><strong>Device Permissions:</strong> Camera and Photo Library access are used solely on-device to scan QR codes for profile imports. Face ID / Touch ID is used solely to unlock the app locally. Local Network access is used solely for optional Nearby P2P Sharing and the optional LAN Proxy Gateway.</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>5. Optional Encrypted iCloud Sync</h2>
+      <p>
+        If you choose to use iCloud Key-Value Sync on an entitled build, XenZVPN compresses and encrypts your
+        sanitized configuration snapshot on-device with your backup password before writing only the resulting
+        <strong>AES-256-GCM</strong> ciphertext to your personal iCloud account (<code>NSUbiquitousKeyValueStore</code>).
+        Your sync password is never stored or uploaded, and device-local consent flags are never synced. You
+        may remove the encrypted snapshot from iCloud at any time from within the app.
+      </p>
+    </section>
+
+    <section>
+      <h2>6. Optional Redacted Diagnostic Exports</h2>
+      <p>
+        If you choose to export a diagnostic bundle for troubleshooting, the bundle is generated locally on
+        your device with server credentials, tokens, keys, and secrets redacted before being handed to the
+        iOS share sheet. Nothing is uploaded automatically; you decide whether and where to share the file.
+      </p>
+    </section>
+
+    <section>
+      <h2>7. Changes to This Policy</h2>
+      <p>
+        If this privacy policy changes, the updated version will be published at this URL with a revised
+        effective date. Because XenZVPN is open source, you can also inspect the source code and release
+        history directly on GitHub.
+      </p>
+    </section>
+
+    <section>
+      <h2>8. Contact</h2>
+      <p>
+        Questions, privacy inquiries, or security reports can be submitted via GitHub Issues in the official
+        repository:
+        <a href="https://github.com/Twenty-threeNTH/XenZVPNios">https://github.com/Twenty-threeNTH/XenZVPNios</a>.
+      </p>
+    </section>
+
+    <footer>
+      &copy; 2027 XenZVPN &middot; <a href="https://github.com/Twenty-threeNTH/XenZVPNios/issues">GitHub Issues</a>
+    </footer>
+  </main>
+</body>
+</html>

@@ -10,6 +10,7 @@ private enum SubscriptionsSheet: Identifiable {
     case editSubscription(SubscriptionProfile)
     case manualURI
     case qrScanner
+    case rawConfigEditor
 
     var id: String {
         switch self {
@@ -19,6 +20,7 @@ private enum SubscriptionsSheet: Identifiable {
         case .editSubscription(let sub): return "edit-\(sub.id.uuidString)"
         case .manualURI: return "manualURI"
         case .qrScanner: return "qrScanner"
+        case .rawConfigEditor: return "rawConfigEditor"
         }
     }
 }
@@ -89,37 +91,95 @@ struct SubscriptionsView: View {
                     .listRowBackground(XenZTheme.rose.opacity(0.12))
                 }
 
+                Section("Pro Config & Security") {
+                    HStack(spacing: 10) {
+                        Button {
+                            activeSheet = .rawConfigEditor
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "curlybraces.square.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(accent)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Raw JSON Editor")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(XenZTheme.textPrimary)
+                                    Text("Xray / sing-box")
+                                        .font(.caption2)
+                                        .foregroundStyle(XenZTheme.textSecondary)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                            .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.cardBorder, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open Raw JSON Config Editor")
+
+                        NavigationLink {
+                            NodeSecurityScannerView()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "shield.lefthalf.filled")
+                                    .font(.title3)
+                                    .foregroundStyle(XenZTheme.emerald)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Security Scanner")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(XenZTheme.textPrimary)
+                                    Text("Audit all nodes")
+                                        .font(.caption2)
+                                        .foregroundStyle(XenZTheme.textSecondary)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                            .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.cardBorder, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open Node Security Scanner")
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                }
+                .listRowBackground(Color.clear)
+
                 if subscriptionService.subscriptions.isEmpty {
                     emptyState
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                 } else {
-                    ForEach(subscriptionService.subscriptions) { sub in
-                        NavigationLink {
-                            NodeListView(subscriptionID: sub.id)
-                        } label: {
-                            subscriptionRow(sub)
-                        }
-                        .listRowBackground(XenZTheme.card)
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                deleteSubscription(sub)
+                    Section("Profiles (\(subscriptionService.subscriptions.count))") {
+                        ForEach(subscriptionService.subscriptions) { sub in
+                            NavigationLink {
+                                NodeListView(subscriptionID: sub.id)
                             } label: {
-                                Label("Delete", systemImage: "trash")
+                                subscriptionRow(sub)
                             }
-                            Button {
-                                activeSheet = .editSubscription(sub)
-                            } label: {
-                                Label("Edit", systemImage: "pencil")
-                            }
-                            .tint(XenZTheme.amber)
-                            if sub.isRemote {
-                                Button {
-                                    Task { await subscriptionService.refreshSubscription(sub.id) }
+                            .listRowBackground(XenZTheme.card)
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    deleteSubscription(sub)
                                 } label: {
-                                    Label("Refresh", systemImage: "arrow.clockwise")
+                                    Label("Delete", systemImage: "trash")
                                 }
-                                .tint(accent)
+                                Button {
+                                    activeSheet = .editSubscription(sub)
+                                } label: {
+                                    Label("Edit", systemImage: "pencil")
+                                }
+                                .tint(XenZTheme.amber)
+                                if sub.isRemote {
+                                    Button {
+                                        Task { await subscriptionService.refreshSubscription(sub.id) }
+                                    } label: {
+                                        Label("Refresh", systemImage: "arrow.clockwise")
+                                    }
+                                    .tint(accent)
+                                }
                             }
                         }
                     }
@@ -202,6 +262,11 @@ struct SubscriptionsView: View {
                                 Label("Create Server Manually", systemImage: "server.rack")
                             }
                             Button {
+                                activeSheet = .rawConfigEditor
+                            } label: {
+                                Label("Raw JSON Config Editor", systemImage: "curlybraces.square")
+                            }
+                            Button {
                                 activeSheet = .qrScanner
                             } label: {
                                 Label("Scan QR / Pick QR Photo", systemImage: "qrcode.viewfinder")
@@ -215,6 +280,18 @@ struct SubscriptionsView: View {
                                 activeSheet = .manualURI
                             } label: {
                                 Label("Paste Node URI / Text", systemImage: "square.and.pencil")
+                            }
+                            if !subscriptionService.allNodes.isEmpty {
+                                Divider()
+                                Button {
+                                    let removed = subscriptionService.deduplicateAcrossSubscriptions()
+                                    if removed == 0 {
+                                        subscriptionService.showToast("No duplicate nodes found across profiles")
+                                    }
+                                    HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+                                } label: {
+                                    Label("Deduplicate Across Profiles", systemImage: "rectangle.stack.badge.minus")
+                                }
                             }
                         } label: {
                             Image(systemName: "plus.circle.fill")
@@ -245,6 +322,8 @@ struct SubscriptionsView: View {
                     QRScannerSheet { code in
                         pendingScannedCode = code
                     }
+                case .rawConfigEditor:
+                    RawConfigEditorSheet()
                 }
             }
             .fileImporter(
@@ -364,11 +443,22 @@ struct SubscriptionsView: View {
     }
 
     private func subscriptionRow(_ sub: SubscriptionProfile) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
+        let redact = subscriptionService.settings.screenshotRedactionEnabled
+        let xrayCount = sub.nodes.filter {
+            $0.resolvedCore(
+                preference: subscriptionService.settings.coreEnginePreference,
+                antiDPI: subscriptionService.settings.antiDPI,
+                gamingMode: subscriptionService.settings.gamingModeEnabled
+            ) == .xray
+        }.count
+        let singBoxCount = max(0, sub.nodes.count - xrayCount)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
                 Text(sub.name)
                     .font(.headline)
                     .foregroundStyle(XenZTheme.textPrimary)
+                    .lineLimit(1)
                 if subscriptionService.activeSubscriptionID == sub.id {
                     Text("ACTIVE")
                         .font(.caption2.weight(.bold))
@@ -378,40 +468,64 @@ struct SubscriptionsView: View {
                         .background(accent, in: Capsule())
                 }
                 if sub.useRawConfig, let raw = sub.rawXrayConfig, !raw.isEmpty {
-                    Text("RAW XRAY")
+                    Text("RAW")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(XenZTheme.onAccent)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(XenZTheme.amber, in: Capsule())
                 }
-                Spacer()
+                Spacer(minLength: 6)
                 Text("\(sub.nodes.count) nodes")
-                    .font(.caption.monospacedDigit())
+                    .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(XenZTheme.textSecondary)
+            }
+
+            if !sub.nodes.isEmpty {
+                HStack(spacing: 6) {
+                    if xrayCount > 0 {
+                        coreCountChip(label: "XRAY", count: xrayCount, color: accent)
+                    }
+                    if singBoxCount > 0 {
+                        coreCountChip(label: "SING-BOX", count: singBoxCount, color: XenZTheme.violet)
+                    }
+                    Spacer()
+                    if let userInfo = sub.userInfo, let days = userInfo.daysRemaining {
+                        let expColor: Color = userInfo.isExpired ? XenZTheme.rose : (days <= 7 ? XenZTheme.amber : XenZTheme.textSecondary)
+                        Text(userInfo.isExpired ? "Expired" : "Expires in \(days)d")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(expColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(expColor.opacity(0.14), in: Capsule())
+                    }
+                }
             }
 
             if let userInfo = sub.userInfo {
                 if let progress = userInfo.usageProgress {
-                    ProgressView(value: progress)
-                        .tint(progress > 0.9 ? XenZTheme.rose : accent)
+                    gradientQuotaBar(progress: progress)
                 }
-                HStack {
+                HStack(spacing: 6) {
                     Text(SubscriptionUserInfo.formatBytes(userInfo.usedBytes))
+                        .fontWeight(.semibold)
+                        .foregroundStyle(XenZTheme.textPrimary)
                     if userInfo.total > 0 {
                         Text("/ \(SubscriptionUserInfo.formatBytes(userInfo.total))")
-                    }
-                    Spacer()
-                    if let days = userInfo.daysRemaining {
-                        Text(userInfo.isExpired ? "Expired" : "Expires in \(days)d")
-                            .foregroundStyle(userInfo.isExpired ? XenZTheme.rose : XenZTheme.textSecondary)
+                            .foregroundStyle(XenZTheme.textSecondary)
+                        Spacer()
+                        let pct = Int((min(max(userInfo.usageProgress ?? 0, 0), 1) * 100).rounded())
+                        let remaining = max(Int64(0), userInfo.total - userInfo.usedBytes)
+                        Text("\(SubscriptionUserInfo.formatBytes(remaining)) left • \(pct)%")
+                            .foregroundStyle((userInfo.usageProgress ?? 0) > 0.9 ? XenZTheme.rose : XenZTheme.textSecondary)
+                    } else {
+                        Spacer()
                     }
                 }
                 .font(.caption2.monospacedDigit())
-                .foregroundStyle(XenZTheme.textSecondary)
             }
 
-            HStack {
+            HStack(spacing: 6) {
                 Image(systemName: sub.isRemote ? "cloud.fill" : "internaldrive.fill")
                     .font(.caption2)
                 if let updated = sub.lastUpdated {
@@ -424,12 +538,59 @@ struct SubscriptionsView: View {
                     Text(err)
                         .foregroundStyle(XenZTheme.rose)
                         .lineLimit(1)
+                        .blur(radius: redact ? 5 : 0)
                 }
             }
             .font(.caption2)
             .foregroundStyle(XenZTheme.textSecondary)
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 6)
+    }
+
+    private func coreCountChip(label: String, count: Int, color: Color) -> some View {
+        HStack(spacing: 3) {
+            Text(label)
+            Text("\(count)")
+                .monospacedDigit()
+        }
+        .font(.system(size: 9, weight: .bold))
+        .foregroundStyle(color)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(color.opacity(0.14), in: Capsule())
+    }
+
+    private func gradientQuotaBar(progress: Double) -> some View {
+        let clamped = min(max(progress, 0), 1)
+        let colors: [Color] = {
+            if clamped > 0.9 {
+                return [XenZTheme.amber, XenZTheme.rose]
+            }
+            if clamped > 0.7 {
+                return [accent, XenZTheme.amber]
+            }
+            return [accent, XenZTheme.emerald]
+        }()
+
+        return GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(XenZTheme.surfaceInset)
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: colors,
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(width: max(clamped > 0 ? 8 : 0, geo.size.width * clamped))
+            }
+        }
+        .frame(height: 8)
+        .overlay(Capsule().stroke(XenZTheme.cardBorder.opacity(0.6), lineWidth: 0.5))
+        .accessibilityLabel("Subscription quota usage")
+        .accessibilityValue("\(Int((clamped * 100).rounded())) percent used")
     }
 
     @MainActor

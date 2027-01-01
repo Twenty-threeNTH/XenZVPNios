@@ -50,6 +50,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         OTHER_LDFLAGS:
           - "-ObjC"
@@ -84,6 +85,8 @@ targets:
       - sdk: MapKit.framework
       - sdk: Charts.framework
       - sdk: MetricKit.framework
+      - sdk: CloudKit.framework
+      - sdk: MultipeerConnectivity.framework
       - sdk: libresolv.tbd
 
   XenZVPNTunnel:
@@ -195,3 +198,14 @@ schemes:
       storeKitConfiguration: XenZVPN/Resources/Products.storekit
     archive:
       config: Release
+  XenZVPN-AppStore:
+    build:
+      targets:
+        XenZVPN: all
+        XenZVPNTunnel: all
+        XenZVPNWidget: all
+        XenZVPNShare: all
+    run:
+      config: Debug
+    archive:
+      config: AppStore

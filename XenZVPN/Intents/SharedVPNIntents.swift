@@ -32,8 +32,39 @@ public enum RoutingModeAppEnum: String, AppEnum {
     }
 }
 
+public enum CoreEngineAppEnum: String, AppEnum {
+    case auto
+    case preferXray
+    case preferSingBox
+
+    public static var typeDisplayRepresentation: TypeDisplayRepresentation {
+        "Core Engine"
+    }
+
+    public static var caseDisplayRepresentations: [CoreEngineAppEnum: DisplayRepresentation] {
+        [
+            .auto: "Auto (Smart Select)",
+            .preferXray: "Prefer Xray-core",
+            .preferSingBox: "Prefer sing-box",
+        ]
+    }
+
+    public var corePreference: CoreEnginePreference {
+        switch self {
+        case .auto: return .auto
+        case .preferXray: return .preferXray
+        case .preferSingBox: return .preferSingBox
+        }
+    }
+}
+
 public enum VPNIntentController {
     private static let tcpProbeQueue = DispatchQueue(label: "com.xenzvpn.ios.intents.tcpprobe", qos: .utility)
+
+    private struct BuiltEnvelope: Sendable {
+        let configJSON: String
+        let activeCore: ActiveCoreEngine
+    }
 
     private static func loadManager() async throws -> NETunnelProviderManager {
         let store = SharedContainerStore.shared
@@ -69,35 +100,28 @@ public enum VPNIntentController {
         return statusSnapshot(for: manager.connection.status).isConnected
     }
 
-    private static func buildFreshConfig(from state: PersistedAppState, store: SharedContainerStore) throws -> String {
-        let allNodes = state.subscriptions.flatMap(\.nodes)
+    private static func buildFreshPlan(from state: PersistedAppState, store: SharedContainerStore) throws -> BuiltEnvelope {
         let activeSub = state.activeSubscriptionID.flatMap { id in
             state.subscriptions.first(where: { $0.id == id })
         } ?? state.subscriptions.first
         let networkHasIPv4 = NetworkInterfaceProbe.hasActiveIPv4()
-        if let activeSub, activeSub.useRawConfig, let raw = activeSub.rawXrayConfig, !raw.isEmpty {
-            return try XrayConfigGenerator.normalizeRawXrayConfig(
-                raw,
-                settings: state.settings,
-                geoAssets: store.geoAssetAvailability,
-                networkHasIPv4: networkHasIPv4
-            )
-        }
-        guard !allNodes.isEmpty else {
-            throw XrayConfigGenerator.GeneratorError.noNodes
-        }
         let nodes = state.activeNodesForConfig
-        if !nodes.isEmpty {
-            return try XrayConfigGenerator.generate(
-                nodes: nodes,
-                activeNodeID: state.activeNodeID,
-                settings: state.settings,
-                geoAssets: store.geoAssetAvailability,
-                networkHasIPv4: networkHasIPv4,
-                quarantinedNodeIDs: store.activeQuarantinedNodeIDs()
-            )
-        }
-        throw XrayConfigGenerator.GeneratorError.noNodes
+        let plan = try DualCorePlanner.buildPlan(
+            nodes: nodes,
+            activeNodeID: state.activeNodeID,
+            activeSubscription: activeSub,
+            settings: state.settings,
+            geoAssets: store.geoAssetAvailability,
+            networkHasIPv4: networkHasIPv4,
+            highMemoryProfile: false,
+            quarantinedNodeIDs: store.activeQuarantinedNodeIDs()
+        )
+        let envelopeJSON = try plan.encodedEnvelopeJSON(allowSidecar: false)
+        return BuiltEnvelope(configJSON: envelopeJSON, activeCore: plan.effectiveCoreBadge)
+    }
+
+    private static func buildFreshConfig(from state: PersistedAppState, store: SharedContainerStore) throws -> String {
+        try buildFreshPlan(from: state, store: store).configJSON
     }
 
     private static func reloadSystemSurfaces() {
@@ -111,15 +135,16 @@ public enum VPNIntentController {
         let store = SharedContainerStore.shared
         let manager = try await loadManager()
         let state = store.loadAppState()
-        let configJSON = try buildFreshConfig(from: state, store: store)
+        let built = try buildFreshPlan(from: state, store: store)
 
         store.clearCrashLoopState()
         let options: [String: NSObject] = [
-            "configContent": configJSON as NSString,
+            "configContent": built.configJSON as NSString,
             "ipcSecret": store.loadOrCreateIPCSecret() as NSString,
         ]
         try manager.connection.startVPNTunnel(options: options)
-        try? store.saveActiveConfig(configJSON)
+        try? store.saveActiveConfig(built.configJSON)
+        store.activeCoreBadge = built.activeCore.shortTag
         persistStatus(isConnected: true, statusText: "Connecting…")
     }
 
@@ -145,14 +170,15 @@ public enum VPNIntentController {
         let store = SharedContainerStore.shared
         let state = store.loadAppState()
         // Validate config generation before stopping a live tunnel.
-        let configJSON = try buildFreshConfig(from: state, store: store)
+        let built = try buildFreshPlan(from: state, store: store)
 
         if manager.connection.status == .connected,
            let session = manager.connection as? NETunnelProviderSession,
-           let data = configJSON.data(using: .utf8)
+           let data = built.configJSON.data(using: .utf8)
         {
             try await sendProviderMessageWithTimeout(session: session, data: data, timeoutSeconds: 12)
-            try? store.saveActiveConfig(configJSON)
+            try? store.saveActiveConfig(built.configJSON)
+            store.activeCoreBadge = built.activeCore.shortTag
             persistStatus(isConnected: true, statusText: "Connected")
             return
         }
@@ -270,16 +296,114 @@ public enum VPNIntentController {
         if status == .connected,
            let session = manager.connection as? NETunnelProviderSession
         {
-            let configJSON = try buildFreshConfig(from: state, store: store)
-            guard let data = configJSON.data(using: .utf8) else {
+            let built = try buildFreshPlan(from: state, store: store)
+            guard let data = built.configJSON.data(using: .utf8) else {
                 throw NSError(domain: "XenZVPNIntent", code: 3, userInfo: [
                     NSLocalizedDescriptionKey: "Failed to encode updated VPN configuration.",
                 ])
             }
             try await sendProviderMessageWithTimeout(session: session, data: data, timeoutSeconds: 10)
-            try? store.saveActiveConfig(configJSON)
+            try? store.saveActiveConfig(built.configJSON)
+            store.activeCoreBadge = built.activeCore.shortTag
         }
         return status
+    }
+
+    public static func pause(durationMinutes: Int) async throws -> Int {
+        let clampedMinutes = max(1, min(240, durationMinutes))
+        let manager = try await loadManager()
+        manager.connection.stopVPNTunnel()
+        if manager.isOnDemandEnabled {
+            manager.isOnDemandEnabled = false
+            try? await manager.saveToPreferences()
+        }
+        persistStatus(isConnected: false, statusText: "Paused (\(clampedMinutes)m)")
+        return clampedMinutes
+    }
+
+    public static func cycleRoutingMode() async throws -> RoutingMode {
+        let current = SharedContainerStore.shared.loadAppState().settings.routingMode
+        let next: RoutingMode
+        switch current {
+        case .rule: next = .global
+        case .global: next = .direct
+        case .direct: next = .rule
+        }
+        try await setRoutingMode(next)
+        return next
+    }
+
+    @discardableResult
+    public static func selectFastestNode() async throws -> Bool {
+        let store = SharedContainerStore.shared
+        var state = store.loadAppState()
+        guard !state.subscriptions.flatMap(\.nodes).isEmpty else {
+            throw NSError(domain: "XenZVPNIntents", code: 404, userInfo: [
+                NSLocalizedDescriptionKey: "No VPN servers configured. Import a subscription in XenZVPN first.",
+            ])
+        }
+        state.settings.autoSelectFastest = true
+        let liveStatus = try await hotReloadIfConnected(state: state, store: store)
+        try? store.saveAppState(state)
+        if let liveStatus {
+            let snapshot = statusSnapshot(for: liveStatus)
+            persistStatus(isConnected: snapshot.isConnected, statusText: snapshot.text)
+        } else {
+            let connected = await currentConnectedState()
+            persistStatus(isConnected: connected, statusText: connected ? "Connected" : "Disconnected")
+        }
+        return liveStatus == .connected
+    }
+
+    @discardableResult
+    public static func switchCoreEngine(_ preference: CoreEnginePreference) async throws -> Bool {
+        let store = SharedContainerStore.shared
+        var state = store.loadAppState()
+        state.settings.coreEnginePreference = preference
+        let liveStatus = try await hotReloadIfConnected(state: state, store: store)
+        try? store.saveAppState(state)
+        if let liveStatus {
+            let snapshot = statusSnapshot(for: liveStatus)
+            persistStatus(isConnected: snapshot.isConnected, statusText: snapshot.text)
+        } else {
+            reloadSystemSurfaces()
+        }
+        return liveStatus == .connected
+    }
+
+    public static func panicWipe() async throws {
+        let store = SharedContainerStore.shared
+        if let manager = try? await loadManager() {
+            manager.connection.stopVPNTunnel()
+            if manager.isOnDemandEnabled || !(manager.onDemandRules?.isEmpty ?? true) {
+                manager.isOnDemandEnabled = false
+                manager.onDemandRules = nil
+                try? await manager.saveToPreferences()
+            }
+        }
+        var state = store.loadAppState()
+        if state.settings.onDemandEnabled {
+            state.settings.onDemandEnabled = false
+            try? store.saveAppState(state)
+        }
+        store.clearCrashLoopState()
+        store.clearLastTunnelError()
+        store.clearCachedExitIPSession()
+        store.clearActiveConfig()
+        store.geoAssetFallbackNotice = false
+        store.activeCoreBadge = ActiveCoreEngine.xray.shortTag
+        store.saveWidgetStatus(WidgetVPNStatus(
+            isConnected: false,
+            statusText: "Disconnected",
+            activeServerName: "Not Selected",
+            activeProtocol: "",
+            routingMode: state.settings.routingMode,
+            quotaSummary: nil,
+            updatedAt: Date(),
+            appearanceMode: state.settings.appearanceMode,
+            accentTheme: state.settings.accentTheme
+        ))
+        reloadSystemSurfaces()
     }
 
     public static func setRoutingMode(_ mode: RoutingMode) async throws {
@@ -782,5 +906,106 @@ public struct RunLatencyTestIntent: AppIntent {
     public func perform() async throws -> some IntentResult & ProvidesDialog {
         let summary = await VPNIntentController.runQuickLatencyProbe()
         return .result(dialog: "\(summary)")
+    }
+}
+
+public struct PauseDurationOptionsProvider: DynamicOptionsProvider, Sendable {
+    public init() {}
+
+    public func results() async throws -> [Int] {
+        [5, 15, 30]
+    }
+
+    public func defaultResult() async -> Int? {
+        15
+    }
+}
+
+public struct PauseVPNIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Pause XenZVPN"
+    public static let description = IntentDescription("Temporarily disconnects XenZVPN and pauses On-Demand for the chosen duration.")
+    public static let openAppWhenRun: Bool = false
+
+    @Parameter(title: "Duration (minutes)", default: 15, optionsProvider: PauseDurationOptionsProvider())
+    public var durationMinutes: Int
+
+    public init() {
+        self.durationMinutes = 15
+    }
+
+    public init(durationMinutes: Int) {
+        self.durationMinutes = durationMinutes
+    }
+
+    public func perform() async throws -> some IntentResult & ProvidesDialog {
+        let minutes = try await VPNIntentController.pause(durationMinutes: durationMinutes)
+        return .result(dialog: "Paused XenZVPN for \(minutes) minutes. On-Demand stays paused until you reconnect.")
+    }
+}
+
+public struct CycleRoutingModeIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Cycle Routing Mode"
+    public static let description = IntentDescription("Cycles XenZVPN routing mode through Rule, Global, and Direct.")
+    public static let openAppWhenRun: Bool = false
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult & ProvidesDialog {
+        let next = try await VPNIntentController.cycleRoutingMode()
+        return .result(dialog: "Switched XenZVPN to \(next.displayName) mode.")
+    }
+}
+
+public struct SelectFastestNodeIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Select Fastest Node"
+    public static let description = IntentDescription("Enables automatic fastest server selection and hot-reloads if connected.")
+    public static let openAppWhenRun: Bool = false
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult & ProvidesDialog {
+        let reloaded = try await VPNIntentController.selectFastestNode()
+        if reloaded {
+            return .result(dialog: "Enabled Auto (Fastest) and reloaded XenZVPN.")
+        }
+        return .result(dialog: "Enabled Auto (Fastest) server selection.")
+    }
+}
+
+public struct SwitchCoreEngineIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Switch Core Engine"
+    public static let description = IntentDescription("Switches XenZVPN preferred proxy core between Auto, Xray-core, and sing-box.")
+    public static let openAppWhenRun: Bool = false
+
+    @Parameter(title: "Core Engine", default: .auto)
+    public var engine: CoreEngineAppEnum
+
+    public init() {
+        self.engine = .auto
+    }
+
+    public init(engine: CoreEngineAppEnum) {
+        self.engine = engine
+    }
+
+    public func perform() async throws -> some IntentResult & ProvidesDialog {
+        let reloaded = try await VPNIntentController.switchCoreEngine(engine.corePreference)
+        if reloaded {
+            return .result(dialog: "Switched XenZVPN core to \(engine.corePreference.displayName) and reloaded the tunnel.")
+        }
+        return .result(dialog: "Set XenZVPN core preference to \(engine.corePreference.displayName).")
+    }
+}
+
+public struct PanicWipeIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Panic Wipe XenZVPN"
+    public static let description = IntentDescription("Immediately disconnects XenZVPN, disables On-Demand, and clears cached widget, Exit IP, and temporary error state.")
+    public static let openAppWhenRun: Bool = false
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult & ProvidesDialog {
+        try await VPNIntentController.panicWipe()
+        return .result(dialog: "XenZVPN disconnected, On-Demand disabled, and cached session state cleared.")
     }
 }

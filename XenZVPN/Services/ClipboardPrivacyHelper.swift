@@ -24,6 +24,7 @@ struct PasteableClipboardText: Transferable, Sendable {
 @MainActor
 enum ClipboardPrivacyHelper {
     static let defaultSensitiveExpiration: TimeInterval = 60
+    private static var lastSensitiveChangeCount: Int?
 
     static func copySensitive(_ value: String, expireAfter seconds: TimeInterval = defaultSensitiveExpiration) {
         let clampedSeconds = max(10, min(600, seconds))
@@ -35,9 +36,19 @@ enum ClipboardPrivacyHelper {
             .expirationDate: Date().addingTimeInterval(clampedSeconds),
         ]
         UIPasteboard.general.setItems([item], options: options)
+        lastSensitiveChangeCount = UIPasteboard.general.changeCount
+    }
+
+    static func clearSensitiveOnBackgroundIfNeeded(appLockEnabled: Bool) {
+        guard appLockEnabled, let recorded = lastSensitiveChangeCount else { return }
+        if UIPasteboard.general.changeCount == recorded {
+            UIPasteboard.general.items = []
+        }
+        lastSensitiveChangeCount = nil
     }
 
     static func copyPlain(_ value: String) {
+        lastSensitiveChangeCount = nil
         UIPasteboard.general.string = value
     }
 }

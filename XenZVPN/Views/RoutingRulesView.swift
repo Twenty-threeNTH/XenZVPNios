@@ -4,6 +4,8 @@ import XenZCore
 private enum RoutingRulesSheet: String, Identifiable {
     case addRule
     case addRuleSet
+    case addNetworkProfile
+    case addSplitDNS
 
     var id: String { rawValue }
 }
@@ -105,13 +107,19 @@ struct RoutingRulesView: View {
             }
             .listRowBackground(XenZTheme.card)
 
+            Group {
+                regionalBypassPacksSection
+                networkAutoProfilesSection
+                splitDNSDomainsSection
+            }
+
             Section {
                 if !normalizedQuery.isEmpty && filteredServiceGroups.isEmpty {
                     Text("No matching service groups.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    let assignableNodes = subscriptionService.activeNodesForConfig.filter(\.isXraySupported)
+                    let assignableNodes = subscriptionService.activeNodesForConfig
                     ForEach(filteredServiceGroups) { group in
                         let currentAction = subscriptionService.settings.serviceRoutingOverrides[group.rawValue] ?? .default
                         let pinnedNodeID = (currentAction != .direct && currentAction != .block)
@@ -171,13 +179,14 @@ struct RoutingRulesView: View {
                                     Divider()
                                     Section("Assign Specific Node") {
                                         ForEach(assignableNodes) { node in
+                                            let coreSuffix = node.isXraySupported ? "" : " • SB"
                                             Button {
                                                 setServiceRouting(group: group, action: .proxy, nodeID: node.id)
                                             } label: {
                                                 if pinnedNodeID == node.id {
-                                                    Label("\(node.displayName) (\(node.protocol.shortTag))", systemImage: "checkmark")
+                                                    Label("\(node.displayName) (\(node.protocol.shortTag)\(coreSuffix))", systemImage: "checkmark")
                                                 } else {
-                                                    Text("\(node.displayName) (\(node.protocol.shortTag))")
+                                                    Text("\(node.displayName) (\(node.protocol.shortTag)\(coreSuffix))")
                                                 }
                                             }
                                         }
@@ -203,7 +212,7 @@ struct RoutingRulesView: View {
             } header: {
                 Text("Per-Service Routing Groups")
             } footer: {
-                Text("Override routing for AI, Streaming, Gaming, Banking, Social, Messaging, Apple, Google, or Crypto domains—or pin a group to a specific node. Block overrides apply in both Rule and Global modes.")
+                Text("Override routing for AI, Streaming, Gaming, Banking, Social, Messaging, Apple, Google, or Crypto domains—or pin a group to any Xray-core or sing-box node. Block overrides apply in both Rule and Global modes.")
             }
             .listRowBackground(XenZTheme.card)
 
@@ -532,6 +541,10 @@ struct RoutingRulesView: View {
                 AddRoutingRuleSheet()
             case .addRuleSet:
                 AddRemoteRuleSetSheet()
+            case .addNetworkProfile:
+                AddNetworkAutoProfileSheet()
+            case .addSplitDNS:
+                AddSplitDNSDomainSheet()
             }
         }
         .fileExporter(
@@ -743,7 +756,7 @@ struct RoutingRulesView: View {
     private func runRouteMatchTest() {
         let nodes = subscriptionService.activeNodesForConfig
         let tagMap = XrayConfigGenerator.outboundTagMap(for: nodes)
-        let supportedTagSet = Set(nodes.filter(\.isXraySupported).compactMap { tagMap[$0.id] })
+        let supportedTagSet = Set(nodes.compactMap { tagMap[$0.id] })
         var serviceNodeTags: [String: String] = [:]
         for group in ServiceRoutingGroup.allCases {
             let overrideAction = subscriptionService.settings.serviceRoutingOverrides[group.rawValue]
@@ -1320,3 +1333,518 @@ private struct AddRoutingRuleSheet: View {
         dismiss()
     }
 }
+
+extension RoutingRulesView {
+    private static let seaBypassCountries: [RegionalBypassCountry] = [.vn, .th, .sg, .id]
+
+    private var regionalBypassPacksSection: some View {
+        let khPack = RegionalBypassCountry.kh
+        let activeCountry = subscriptionService.settings.regionalBypass
+
+        return Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text(khPack.flag)
+                        .font(.title3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Cambodia (.kh) Direct Pack")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(XenZTheme.textPrimary)
+                            Text("FEATURED")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(XenZTheme.emerald)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(XenZTheme.emerald.opacity(0.14), in: Capsule())
+                        }
+                        Text("\(khPack.curatedBypassDomains.count) banking, telecom & delivery domains + \(khPack.staticRegionalIPv4CIDRs.count) static IPv4 prefixes")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 6)
+                    Button {
+                        selectRegionalBypassPack(activeCountry == .kh ? .none : .kh)
+                    } label: {
+                        Text(activeCountry == .kh ? "Active" : "Use KH")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(activeCountry == .kh ? XenZTheme.onAccent : accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(activeCountry == .kh ? XenZTheme.emerald : accent.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Text(khPack.curatedBypassDomains.prefix(6).joined(separator: ", ") + "…")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(XenZTheme.textSecondary)
+                    .lineLimit(2)
+            }
+            .padding(.vertical, 2)
+
+            ForEach(Self.seaBypassCountries) { country in
+                let isSelected = activeCountry == country
+                HStack(spacing: 10) {
+                    Text(country.flag)
+                        .font(.body)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("\(country.displayName) (\(country.countryTLDSuffix ?? ""))")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                        Text("\(country.curatedBypassDomains.count) curated direct domains")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        selectRegionalBypassPack(isSelected ? .none : country)
+                    } label: {
+                        Text(isSelected ? "Active" : "Switch")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(isSelected ? XenZTheme.onAccent : accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(isSelected ? XenZTheme.emerald : accent.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if activeCountry != .none && activeCountry != .kh && !Self.seaBypassCountries.contains(activeCountry) {
+                HStack {
+                    Text("\(activeCountry.label) Active")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(XenZTheme.emerald)
+                    Spacer()
+                    Text("\(activeCountry.curatedBypassDomains.count) domains")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Button("Off") {
+                        selectRegionalBypassPack(.none)
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(XenZTheme.rose)
+                }
+            }
+        } header: {
+            Text("Built-In Regional Direct Bypass Packs")
+        } footer: {
+            Text("Pre-bundled offline bypass packs avoid loading monolithic geoip.dat/geosite.dat files while keeping local banking, telecom, and delivery apps fast.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private func selectRegionalBypassPack(_ country: RegionalBypassCountry) {
+        HapticsManager.selection()
+        subscriptionService.updateSettings { $0.regionalBypass = country }
+        let message = country == .none
+            ? String(localized: "Regional direct bypass disabled")
+            : "Regional bypass set to \(country.label)"
+        subscriptionService.showToast(message)
+        if vpnManager.isConnected {
+            let nodes = subscriptionService.activeNodesForConfig
+            let activeNodeID = subscriptionService.activeNodeID
+            let activeSub = subscriptionService.activeSubscription
+            let settings = subscriptionService.settings
+            Task {
+                _ = await vpnManager.hotReload(
+                    nodes: nodes,
+                    activeNodeID: activeNodeID,
+                    activeSubscription: activeSub,
+                    settings: settings
+                )
+            }
+        }
+    }
+
+    private var networkAutoProfilesSection: some View {
+        let profiles = subscriptionService.settings.networkAutoProfiles
+        let allNodes = subscriptionService.activeNodesForConfig
+
+        return Section {
+            if profiles.isEmpty {
+                Text("Automate VPN actions when joining a specific Wi-Fi SSID or switching to Cellular.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(profiles) { profile in
+                    HStack(spacing: 10) {
+                        Toggle("", isOn: Binding(
+                            get: { profile.enabled },
+                            set: { enabled in
+                                HapticsManager.selection()
+                                subscriptionService.updateSettings { s in
+                                    if let idx = s.networkAutoProfiles.firstIndex(where: { $0.id == profile.id }) {
+                                        s.networkAutoProfiles[idx].enabled = enabled
+                                    }
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .tint(accent)
+
+                        Image(systemName: profile.matchType == .wifiSSID ? "wifi" : "antenna.radiowaves.left.and.right")
+                            .font(.caption)
+                            .foregroundStyle(profile.enabled ? accent : .secondary)
+                            .frame(width: 20)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(profile.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(profile.enabled ? XenZTheme.textPrimary : .secondary)
+                                .lineLimit(1)
+                            HStack(spacing: 5) {
+                                Text(profile.matchType == .wifiSSID ? (profile.ssid.isEmpty ? "Any SSID" : profile.ssid) : "Cellular")
+                                    .font(.caption2.monospaced())
+                                if let nodeID = profile.nodeID,
+                                   let node = allNodes.first(where: { $0.id == nodeID })
+                                {
+                                    Text("• \(node.displayName)")
+                                        .font(.caption2)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+
+                        Spacer(minLength: 6)
+
+                        Text(autoProfileActionBadge(profile))
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(XenZTheme.onAccent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(autoProfileActionColor(profile.action), in: Capsule())
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            subscriptionService.updateSettings { s in
+                                s.networkAutoProfiles.removeAll { $0.id == profile.id }
+                            }
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+
+            Button {
+                focusedField = nil
+                activeSheet = .addNetworkProfile
+            } label: {
+                Label("Add Network Auto-Profile", systemImage: "plus.circle.fill")
+                    .foregroundStyle(accent)
+            }
+        } header: {
+            Text("Per-Network Auto-Profiles (\(profiles.count))")
+        } footer: {
+            Text("Trigger Connect, Disconnect, or Routing Mode changes per Wi-Fi SSID or Cellular network. Wi-Fi SSID matching requires Location/Wi-Fi entitlement.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private func autoProfileActionBadge(_ profile: NetworkAutoProfile) -> String {
+        switch profile.action {
+        case .connect: return "CONNECT"
+        case .disconnect: return "DISCONNECT"
+        case .switchMode:
+            if let mode = profile.routingMode {
+                return mode.displayName.uppercased()
+            }
+            return "MODE"
+        }
+    }
+
+    private func autoProfileActionColor(_ action: NetworkAutoProfile.Action) -> Color {
+        switch action {
+        case .connect: return XenZTheme.emerald
+        case .disconnect: return XenZTheme.rose
+        case .switchMode: return accent
+        }
+    }
+
+    private var splitDNSDomainsSection: some View {
+        let pairs = subscriptionService.settings.splitDNSDomains
+            .sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
+
+        return Section {
+            if pairs.isEmpty {
+                Text("Route specific domains (e.g. corp.example.com or .kh) to a dedicated DNS resolver.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(pairs, id: \.key) { domain, dnsServer in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(domain)
+                                .font(.subheadline.monospaced().weight(.medium))
+                                .foregroundStyle(XenZTheme.textPrimary)
+                                .lineLimit(1)
+                            Text(dnsServer)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            subscriptionService.updateSettings { s in
+                                s.splitDNSDomains.removeValue(forKey: domain)
+                            }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                                .foregroundStyle(XenZTheme.rose)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Delete Split DNS \(domain)")
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            subscriptionService.updateSettings { s in
+                                s.splitDNSDomains.removeValue(forKey: domain)
+                            }
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+
+            Button {
+                focusedField = nil
+                activeSheet = .addSplitDNS
+            } label: {
+                Label("Add Split DNS Rule", systemImage: "plus.circle.fill")
+                    .foregroundStyle(accent)
+            }
+        } header: {
+            Text("Split DNS per Domain (\(pairs.count))")
+        } footer: {
+            Text("Overrides DNS server resolution for matching domains on both Xray-core and sing-box (supports local, IP, DoH, and DoT).")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+}
+
+private struct AddNetworkAutoProfileSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var subscriptionService: SubscriptionService
+
+    @State private var name = ""
+    @State private var matchType: NetworkAutoProfile.MatchType = .wifiSSID
+    @State private var ssid = ""
+    @State private var action: NetworkAutoProfile.Action = .connect
+    @State private var routingMode: RoutingMode = .rule
+    @State private var useSpecificMode = false
+    @State private var selectedNodeID: UUID?
+    @State private var enabled = true
+
+    private var canSave: Bool {
+        if matchType == .wifiSSID {
+            return !ssid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return true
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Profile Match") {
+                    TextField("Profile Name (e.g. Home Wi-Fi)", text: $name)
+                    Picker("Network Type", selection: $matchType) {
+                        Text("Wi-Fi SSID").tag(NetworkAutoProfile.MatchType.wifiSSID)
+                        Text("Cellular").tag(NetworkAutoProfile.MatchType.cellular)
+                    }
+                    .pickerStyle(.segmented)
+
+                    if matchType == .wifiSSID {
+                        TextField("Exact Wi-Fi SSID", text: $ssid)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.subheadline.monospaced())
+                    }
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("Action") {
+                    Picker("Action", selection: $action) {
+                        Text("Connect").tag(NetworkAutoProfile.Action.connect)
+                        Text("Disconnect").tag(NetworkAutoProfile.Action.disconnect)
+                        Text("Switch Mode").tag(NetworkAutoProfile.Action.switchMode)
+                    }
+                    .pickerStyle(.segmented)
+
+                    if action == .switchMode {
+                        Picker("Routing Mode", selection: $routingMode) {
+                            ForEach(RoutingMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                    } else if action == .connect {
+                        Toggle("Override Routing Mode", isOn: $useSpecificMode)
+                        if useSpecificMode {
+                            Picker("Routing Mode", selection: $routingMode) {
+                                ForEach(RoutingMode.allCases) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
+                            }
+                        }
+                    }
+
+                    if action != .disconnect && !subscriptionService.activeNodesForConfig.isEmpty {
+                        Picker("Assign Node (Optional)", selection: $selectedNodeID) {
+                            Text("Keep Current Node").tag(UUID?.none)
+                            ForEach(subscriptionService.activeNodesForConfig) { node in
+                                let suffix = node.isXraySupported ? "" : " • SB"
+                                Text("\(node.displayName) (\(node.protocol.shortTag)\(suffix))")
+                                    .tag(Optional(node.id))
+                            }
+                        }
+                    }
+
+                    Toggle("Enabled", isOn: $enabled)
+                }
+                .listRowBackground(XenZTheme.card)
+            }
+            .scrollContentBackground(.hidden)
+            .background(XenZTheme.background)
+            .navigationTitle("Add Network Profile")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        saveProfile()
+                    }
+                    .disabled(!canSave)
+                }
+            }
+        }
+    }
+
+    private func saveProfile() {
+        let trimmedSSID = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackName = matchType == .wifiSSID ? (trimmedSSID.isEmpty ? "Wi-Fi Profile" : trimmedSSID) : "Cellular Profile"
+        let profile = NetworkAutoProfile(
+            name: trimmedName.isEmpty ? fallbackName : trimmedName,
+            matchType: matchType,
+            ssid: matchType == .wifiSSID ? trimmedSSID : "",
+            action: action,
+            routingMode: (action == .switchMode || (action == .connect && useSpecificMode)) ? routingMode : nil,
+            nodeID: action == .disconnect ? nil : selectedNodeID,
+            enabled: enabled
+        )
+        subscriptionService.updateSettings { s in
+            s.networkAutoProfiles.append(profile)
+        }
+        HapticsManager.selection()
+        subscriptionService.showToast("Added auto-profile \"\(profile.name)\"")
+        dismiss()
+    }
+}
+
+private struct AddSplitDNSDomainSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.xenZAccent) private var accent
+    @EnvironmentObject private var subscriptionService: SubscriptionService
+
+    @State private var domainText = ""
+    @State private var dnsServerText = "local"
+
+    private var normalizedDomain: String? {
+        AdBlockRules.normalizeDomain(domainText)
+    }
+
+    private var trimmedDNS: String {
+        dnsServerText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canSave: Bool {
+        normalizedDomain != nil && !trimmedDNS.isEmpty
+    }
+
+    private let quickResolvers: [(label: String, value: String)] = [
+        ("local", "local"),
+        ("1.1.1.1", "1.1.1.1"),
+        ("8.8.8.8", "8.8.8.8"),
+        ("AdGuard DoH", "https://dns.adguard-dns.com/dns-query"),
+    ]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Domain & Resolver") {
+                    TextField("Domain (e.g. corp.example.com or .kh)", text: $domainText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.subheadline.monospaced())
+
+                    if !domainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && normalizedDomain == nil {
+                        Text("Enter a valid domain suffix (without spaces or URL path).")
+                            .font(.caption)
+                            .foregroundStyle(XenZTheme.rose)
+                    }
+
+                    TextField("DNS Server (local, 1.1.1.1, https://…)", text: $dnsServerText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.subheadline.monospaced())
+                }
+                .listRowBackground(XenZTheme.card)
+
+                Section("Quick Resolvers") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(quickResolvers, id: \.value) { item in
+                                Button {
+                                    dnsServerText = item.value
+                                    HapticsManager.selection()
+                                } label: {
+                                    Text(item.label)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(trimmedDNS == item.value ? XenZTheme.onAccent : accent)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(trimmedDNS == item.value ? accent : accent.opacity(0.12), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                .listRowBackground(XenZTheme.card)
+            }
+            .scrollContentBackground(.hidden)
+            .background(XenZTheme.background)
+            .navigationTitle("Add Split DNS Rule")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        saveSplitDNS()
+                    }
+                    .disabled(!canSave)
+                }
+            }
+        }
+    }
+
+    private func saveSplitDNS() {
+        guard let domain = normalizedDomain, !trimmedDNS.isEmpty else { return }
+        subscriptionService.updateSettings { s in
+            s.splitDNSDomains[domain] = trimmedDNS
+        }
+        HapticsManager.selection()
+        subscriptionService.showToast("Split DNS saved for \(domain)")
+        dismiss()
+    }
+}
+

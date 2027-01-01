@@ -1,0 +1,51 @@
+name: XenZVPNTV
+
+options:
+  bundleIdPrefix: com.xenzvpn
+  deploymentTarget:
+    tvOS: "17.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+  createIntermediateGroups: true
+
+packages:
+  XenZCore:
+    path: ../Packages/XenZCore
+
+targets:
+  XenZVPNTV:
+    type: application
+    platform: tvOS
+    sources:
+      - path: XenZVPNTVApp.swift
+    settings:
+      base:
+        PRODUCT_NAME: XenZVPNTV
+        PRODUCT_BUNDLE_IDENTIFIER: com.xenzvpn.tvos
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: XenZVPN TV
+        INFOPLIST_KEY_UIUserInterfaceStyle: Dark
+        MARKETING_VERSION: "2.2.0"
+        CURRENT_PROJECT_VERSION: "27"
+        TVOS_DEPLOYMENT_TARGET: "17.0"
+        TARGETED_DEVICE_FAMILY: "3"
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+    dependencies:
+      - package: XenZCore
+      - sdk: NetworkExtension.framework
+      - sdk: CoreImage.framework
+      - sdk: SwiftUI.framework
+
+schemes:
+  XenZVPNTV:
+    build:
+      targets:
+        XenZVPNTV: all
+    run:
+      config: Debug
+    archive:
+      config: Release

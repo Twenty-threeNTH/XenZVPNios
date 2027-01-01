@@ -1,6 +1,7 @@
 import BackgroundTasks
 @preconcurrency import LibXray
 import SwiftUI
+import UIKit
 import XenZCore
 
 @main
@@ -104,7 +105,10 @@ struct XenZVPNApp: App {
                 case .active:
                     vpnManager.refreshCrashLoopState()
                     MetricKitDiagnosticsService.shared.refreshCounts()
-                    authManager.lockIfInactiveTooLong(appLockEnabled: subscriptionService.settings.appLockEnabled)
+                    authManager.lockIfInactiveTooLong(
+                        appLockEnabled: subscriptionService.settings.appLockEnabled,
+                        timeout: subscriptionService.settings.appLockTimeout
+                    )
                     if !authManager.isLocked {
                         Task {
                             await drainDeferredImportsAndLinks()
@@ -112,10 +116,21 @@ struct XenZVPNApp: App {
                     }
                 case .background:
                     subscriptionService.flushPendingSave()
-                    authManager.lockIfNeeded(appLockEnabled: subscriptionService.settings.appLockEnabled)
+                    ClipboardPrivacyHelper.clearSensitiveOnBackgroundIfNeeded(
+                        appLockEnabled: subscriptionService.settings.appLockEnabled
+                    )
+                    authManager.lockIfNeeded(
+                        appLockEnabled: subscriptionService.settings.appLockEnabled,
+                        timeout: subscriptionService.settings.appLockTimeout
+                    )
                     scheduleNextBackgroundRefresh()
                 default:
                     break
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)) { _ in
+                if subscriptionService.settings.screenshotRedactionEnabled {
+                    subscriptionService.showToast("Screenshot detected — sensitive hosts, keys, and Exit IP are redacted.")
                 }
             }
             .task {
@@ -124,7 +139,10 @@ struct XenZVPNApp: App {
                     guard let manager else { return false }
                     return await manager.resyncIPCSecretFromProfile()
                 }
-                authManager.lockIfNeeded(appLockEnabled: subscriptionService.settings.appLockEnabled)
+                authManager.lockIfNeeded(
+                    appLockEnabled: subscriptionService.settings.appLockEnabled,
+                    timeout: subscriptionService.settings.appLockTimeout
+                )
                 if subscriptionService.settings.usageAlertsEnabled {
                     _ = await SubscriptionAlertService.shared.requestPermissionIfNeeded()
                 }

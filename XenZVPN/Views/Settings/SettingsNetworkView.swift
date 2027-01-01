@@ -43,6 +43,7 @@ struct SettingsNetworkView: View {
     @State private var isOptimizingHardware = false
     @State private var lastCustomMTU: Int = 1360
     @State private var useCustomMTU = false
+    @State private var showResetConfirmation = false
     @FocusState private var isURLTestFocused: Bool
 
     private var activeSpeedPreset: SpeedPreset? {
@@ -51,9 +52,7 @@ struct SettingsNetworkView: View {
             s.blockQUIC == true &&
             s.enableFakeIP == true &&
             s.enableTCPFastOpen == false &&
-            s.enableMultiplex == false &&
-            s.remoteDNS == "https://dns.google/dns-query" &&
-            s.urlTestURL == "https://www.gstatic.com/generate_204"
+            s.enableMultiplex == false
         {
             return .lowLatency
         }
@@ -61,9 +60,7 @@ struct SettingsNetworkView: View {
             s.blockQUIC == true &&
             s.enableFakeIP == false &&
             s.enableTCPFastOpen == false &&
-            s.enableMultiplex == false &&
-            s.remoteDNS == "https://dns.google/dns-query" &&
-            s.urlTestURL == "https://www.gstatic.com/generate_204"
+            s.enableMultiplex == false
         {
             return .balanced
         }
@@ -71,9 +68,7 @@ struct SettingsNetworkView: View {
             s.blockQUIC == false &&
             s.enableFakeIP == false &&
             s.enableTCPFastOpen == false &&
-            s.enableMultiplex == false &&
-            s.remoteDNS == "https://dns.google/dns-query" &&
-            s.urlTestURL == "https://www.gstatic.com/generate_204"
+            s.enableMultiplex == false
         {
             return .compat
         }
@@ -87,13 +82,15 @@ struct SettingsNetworkView: View {
 
     var body: some View {
         Form {
-            if vpnManager.isConnected {
+            if vpnManager.isConnected && !subscriptionService.settings.autoApplySettingsLive {
                 SettingsApplyChangesBanner(applyCoordinator: applyCoordinator)
             }
 
+            scenarioPresetsSection
             networkAndGamingSection
             speedAndProtocolSection
             autoFailoverSection
+            resetSection
         }
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
@@ -111,6 +108,38 @@ struct SettingsNetworkView: View {
                 applyCoordinator.snapshot(from: subscriptionService.settings)
             }
         }
+        .confirmationDialog(
+            Text("Reset Network Settings?"),
+            isPresented: $showResetConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Reset Network to Defaults", role: .destructive) {
+                subscriptionService.updateSettings { $0.resetNetworkSectionDefaults() }
+                syncMTUState()
+                if !vpnManager.isConnected {
+                    _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+                    applyCoordinator.snapshot(from: subscriptionService.settings)
+                }
+                HapticsManager.selection()
+                subscriptionService.showToast(String(localized: "Network settings reset to recommended defaults"))
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Restores Core Engine, Routing Mode, MTU, Speed Tuning, Failover, and URLTest settings to recommended defaults.")
+        }
+    }
+
+    private var scenarioPresetsSection: some View {
+        Section {
+            ScenarioPresetsGridView {
+                syncMTUState()
+            }
+        } header: {
+            Text("One-Tap Scenario Presets")
+        } footer: {
+            Text("Applies balanced, gaming, weak-signal anti-censorship, or battery-saving profiles in one tap.")
+        }
+        .listRowBackground(XenZTheme.card)
     }
 
     private var networkAndGamingSection: some View {
@@ -167,6 +196,15 @@ struct SettingsNetworkView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+
+            Picker("Core Engine", selection: SettingsSharedHelpers.binding(for: subscriptionService, \.coreEnginePreference)) {
+                ForEach(CoreEnginePreference.allCases) { option in
+                    Text(option.displayName).tag(option)
+                }
+            }
+            Text(subscriptionService.settings.coreEnginePreference.summary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             SettingsSharedHelpers.infoRow("TUN Stack", "Xray Lightweight (kqueue)")
 
@@ -310,6 +348,14 @@ struct SettingsNetworkView: View {
                 "FakeIP Instant DNS",
                 isOn: SettingsSharedHelpers.dnsSettingBinding(for: subscriptionService, vpnManager: vpnManager, \.enableFakeIP)
             )
+            if subscriptionService.settings.enableFakeIP {
+                Label(
+                    "Some banking or local-network apps may need Direct bypass rules or FakeDNS turned off when FakeIP is enabled.",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption2)
+                .foregroundStyle(XenZTheme.amber)
+            }
             Toggle("TCP Fast Open", isOn: SettingsSharedHelpers.binding(for: subscriptionService, \.enableTCPFastOpen))
             Toggle("Multiplex (Xray Mux)", isOn: SettingsSharedHelpers.binding(for: subscriptionService, \.enableMultiplex))
                 .disabled(subscriptionService.settings.gamingModeEnabled)
@@ -432,6 +478,17 @@ struct SettingsNetworkView: View {
             Text("Auto-Failover & URL Test")
         } footer: {
             Text("Primary → Backup 1 → Backup 2 silent failover triggers after consecutive probe failures and quarantines dead nodes for 30 minutes.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var resetSection: some View {
+        Section {
+            Button(role: .destructive) {
+                showResetConfirmation = true
+            } label: {
+                Label("Reset Network to Recommended Defaults", systemImage: "arrow.counterclockwise")
+            }
         }
         .listRowBackground(XenZTheme.card)
     }

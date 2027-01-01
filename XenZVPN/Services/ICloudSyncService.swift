@@ -65,7 +65,9 @@ final class ICloudSyncService: ObservableObject {
         let entitled = SharedContainerStore.shared.provisioningProfile.hasICloudKVSEntitlement
         #endif
         self.isAvailable = entitled
+        #if !APP_STORE
         guard entitled else { return }
+        #endif
 
         let kvStore = NSUbiquitousKeyValueStore.default
         _ = kvStore.synchronize()

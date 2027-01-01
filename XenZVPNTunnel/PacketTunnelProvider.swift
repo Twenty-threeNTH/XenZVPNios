@@ -72,6 +72,29 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let footprintTimer: UncheckedSendable<any DispatchSourceTimer>?
     }
 
+    private struct SidecarStartResponse: Decodable, Sendable {
+        let active: Bool?
+        let host: String?
+        let port: Int?
+        let username: String?
+        let password: String?
+        let error: String?
+    }
+
+    private struct SidecarStatusResponse: Decodable, Sendable {
+        let active: Bool?
+        let port: Int?
+        let shedReason: String?
+        let connections: Int?
+    }
+
+    private struct SidecarEndpoint: Equatable, Sendable {
+        let host: String
+        let port: Int
+        let username: String
+        let password: String
+    }
+
     private struct TunnelState: Sendable {
         var platformInterface: TunnelPlatformInterface?
         var sessionGeneration: UInt64 = 0
@@ -85,6 +108,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         var activeBlockIPv6Leaks = true
         var activeNetworkHasIPv4 = true
         var activeConfigContent: String?
+        var activeCore: ActiveCoreEngine = .xray
+        var sidecarActive = false
+        var activeSidecarConfig: String?
+        var activeSidecarEndpoint: SidecarEndpoint?
         var activeMemoryProfile: MemoryProfile = .standard
         var memoryPressureSource: UncheckedSendable<any DispatchSourceMemoryPressure>?
         var footprintTimer: UncheckedSendable<any DispatchSourceTimer>?
@@ -315,66 +342,141 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
             let settings = store.loadSettings()
             let isFromPersistedOrProto = isCrashLoopFallbackAttempt || providedConfig == nil || providedConfig?.isEmpty == true
-            let primaryAdaptation = adaptConfigForIPv4Availability(
-                configContent,
-                settings: settings,
-                networkHasIPv4: detectedIPv4,
-                isFromPersistedOrProto: isFromPersistedOrProto
-            )
+            let primaryRawIsEnvelope = Self.isDualCoreEnvelope(configContent)
+            let primaryEnvelope = Self.decodeTunnelEnvelope(from: configContent)
+            let primaryCore = Self.normalizedPrimaryCore(primaryEnvelope.primaryCore)
+            let primarySidecarAllowed = Self.canUseSidecar(envelope: primaryEnvelope, memoryProfile: memoryProfile)
+            if memoryProfile.name != "trollstore",
+               primaryEnvelope.allowSidecar,
+               !(primaryEnvelope.sidecarConfig?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            {
+                Self.logger.info("Ignoring sidecar config under standard single-active-core memory profile.")
+            }
+
+            let primaryAdaptation: ConfigAdaptation = (primaryCore == .xray)
+                ? adaptConfigForIPv4Availability(
+                    primaryEnvelope.primaryConfig,
+                    settings: settings,
+                    networkHasIPv4: detectedIPv4,
+                    isFromPersistedOrProto: isFromPersistedOrProto
+                )
+                : ConfigAdaptation(config: primaryEnvelope.primaryConfig, wasTransientAdaptation: false, wasRegenerated: false)
 
             // Pre-flight validation before starting IPC or applying system network settings.
-            let selectedConfig: String
-            let baseSelectedConfig: String
-            let configToPersist: String?
+            var selectedEnvelope = primaryEnvelope
+            var selectedCore = primaryCore
+            var selectedConfig: String
+            var baseSelectedConfig: String
+            var configToPersist: String?
+            var useSidecar = primarySidecarAllowed
+            var usedGeoFallback = false
             do {
-                try engine.checkConfig(primaryAdaptation.config)
+                try validatePrimaryConfig(primaryAdaptation.config, core: primaryCore)
+                if primarySidecarAllowed, let sidecarJSON = primaryEnvelope.sidecarConfig {
+                    try engine.checkSingBoxConfig(sidecarJSON)
+                }
                 selectedConfig = primaryAdaptation.config
-                baseSelectedConfig = primaryAdaptation.wasTransientAdaptation ? configContent : primaryAdaptation.config
+                baseSelectedConfig = primaryAdaptation.wasTransientAdaptation ? configContent : (
+                    primaryRawIsEnvelope
+                        ? (primaryAdaptation.wasRegenerated
+                            ? Self.reencodingEnvelope(primaryEnvelope, primaryConfig: primaryAdaptation.config)
+                            : configContent)
+                        : primaryAdaptation.config
+                )
                 if isCrashLoopFallbackAttempt {
                     configToPersist = nil
                 } else if primaryAdaptation.wasTransientAdaptation {
                     configToPersist = shouldPersistConfig ? configContent : nil
+                } else if shouldPersistConfig || primaryAdaptation.wasRegenerated {
+                    configToPersist = primaryRawIsEnvelope
+                        ? (primaryAdaptation.wasRegenerated
+                            ? Self.reencodingEnvelope(primaryEnvelope, primaryConfig: primaryAdaptation.config)
+                            : configContent)
+                        : primaryAdaptation.config
                 } else {
-                    configToPersist = (shouldPersistConfig || primaryAdaptation.wasRegenerated)
-                        ? primaryAdaptation.config
-                        : nil
+                    configToPersist = nil
                 }
             } catch {
-                if isCrashLoopFallbackAttempt {
+                if primaryCore == .xray,
+                   Self.isGeoAssetError(error, engineLastError: engine.lastError()),
+                   let fallbackCandidate = resolveGeoFallbackConfig(
+                       envelope: primaryEnvelope,
+                       currentConfig: primaryAdaptation.config,
+                       settings: settings,
+                       networkHasIPv4: detectedIPv4,
+                       isFromPersistedOrProto: isFromPersistedOrProto
+                   ),
+                   (try? engine.checkConfig(fallbackCandidate)) != nil
+                {
+                    if primarySidecarAllowed, let sidecarJSON = primaryEnvelope.sidecarConfig {
+                        do {
+                            try engine.checkSingBoxConfig(sidecarJSON)
+                        } catch {
+                            isServiceStopped = true
+                            iface.reset()
+                            throw makeError("Invalid sing-box sidecar configuration: \(error.localizedDescription)")
+                        }
+                    }
+                    Self.logger.warning("Pre-flight geo asset error detected; falling back to non-geo configuration.")
+                    writeMessage("(XenZVPN) Geo asset error during pre-flight — falling back to non-geo configuration", level: 3)
+                    selectedConfig = fallbackCandidate
+                    baseSelectedConfig = configContent
+                    configToPersist = nil
+                    usedGeoFallback = true
+                } else if isCrashLoopFallbackAttempt {
                     isServiceStopped = true
                     iface.reset()
                     Self.logger.error("\(crashLoopMessage, privacy: .public)")
                     postCrashLoopNotification(message: crashLoopMessage)
                     throw makeError("\(crashLoopMessage) Last error: \(error.localizedDescription)")
-                }
-                if let fallbackProto = protoConfigContent,
-                   !fallbackProto.isEmpty,
-                   fallbackProto != configContent
+                } else if let fallbackProto = protoConfigContent,
+                          !fallbackProto.isEmpty,
+                          fallbackProto != configContent
                 {
-                    let protoAdaptation = adaptConfigForIPv4Availability(
-                        fallbackProto,
-                        settings: settings,
-                        networkHasIPv4: detectedIPv4,
-                        isFromPersistedOrProto: true
-                    )
-                    if (try? engine.checkConfig(protoAdaptation.config)) != nil {
+                    let protoIsEnvelope = Self.isDualCoreEnvelope(fallbackProto)
+                    let protoEnvelope = Self.decodeTunnelEnvelope(from: fallbackProto)
+                    let protoCore = Self.normalizedPrimaryCore(protoEnvelope.primaryCore)
+                    let protoSidecarAllowed = Self.canUseSidecar(envelope: protoEnvelope, memoryProfile: memoryProfile)
+                    let protoAdaptation: ConfigAdaptation = (protoCore == .xray)
+                        ? adaptConfigForIPv4Availability(
+                            protoEnvelope.primaryConfig,
+                            settings: settings,
+                            networkHasIPv4: detectedIPv4,
+                            isFromPersistedOrProto: true
+                        )
+                        : ConfigAdaptation(config: protoEnvelope.primaryConfig, wasTransientAdaptation: false, wasRegenerated: false)
+                    var protoValid = (try? validatePrimaryConfig(protoAdaptation.config, core: protoCore)) != nil
+                    if protoValid, protoSidecarAllowed, let sidecarJSON = protoEnvelope.sidecarConfig {
+                        protoValid = (try? engine.checkSingBoxConfig(sidecarJSON)) != nil
+                    }
+                    if protoValid {
                         Self.logger.warning("Primary tunnel config failed pre-flight check; falling back to profile config.")
+                        selectedEnvelope = protoEnvelope
+                        selectedCore = protoCore
+                        useSidecar = protoSidecarAllowed
                         selectedConfig = protoAdaptation.config
-                        baseSelectedConfig = protoAdaptation.wasTransientAdaptation ? fallbackProto : protoAdaptation.config
-                        configToPersist = protoAdaptation.wasTransientAdaptation ? fallbackProto : protoAdaptation.config
+                        let normalizedProto = protoAdaptation.wasTransientAdaptation ? fallbackProto : (
+                            protoIsEnvelope
+                                ? (protoAdaptation.wasRegenerated
+                                    ? Self.reencodingEnvelope(protoEnvelope, primaryConfig: protoAdaptation.config)
+                                    : fallbackProto)
+                                : protoAdaptation.config
+                        )
+                        baseSelectedConfig = normalizedProto
+                        configToPersist = normalizedProto
                     } else {
                         isServiceStopped = true
                         iface.reset()
-                        throw makeError("Invalid Xray configuration: \(error.localizedDescription)")
+                        throw makeError("Invalid \(primaryCore.displayName) configuration: \(error.localizedDescription)")
                     }
                 } else {
                     isServiceStopped = true
                     iface.reset()
-                    throw makeError("Invalid Xray configuration: \(error.localizedDescription)")
+                    throw makeError("Invalid \(primaryCore.displayName) configuration: \(error.localizedDescription)")
                 }
             }
 
-            let desired = extractTunnelParameters(from: selectedConfig, networkHasIPv4: detectedIPv4)
+            let desired = extractTunnelParameters(from: selectedConfig, core: selectedCore, networkHasIPv4: detectedIPv4)
 
             do {
                 try engine.startIPCServer()
@@ -386,7 +488,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     postCrashLoopNotification(message: crashLoopMessage)
                     throw makeError("\(crashLoopMessage) Last error: \(error.localizedDescription)")
                 }
-                throw makeError("Failed to start Xray IPC server: \(error.localizedDescription)")
+                throw makeError("Failed to start IPC server: \(error.localizedDescription)")
             }
             state.withLock { $0.ipcStarted = true }
 
@@ -417,46 +519,148 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 throw makeError("Failed to configure tunnel network settings: \(error.localizedDescription)")
             }
 
-            // Persist NE's original utun FD BEFORE starting Xray so subsequent reloads never scan Xray's dup.
+            // Persist NE's original utun FD BEFORE starting core so subsequent reloads never scan its dup.
             state.withLock { state in
                 guard state.sessionGeneration == sessionGeneration else { return }
                 state.activeTunFD = tunFD
             }
 
-            let runtimeConfig = Self.rewritingTUNInboundMTU(desired.mtu, in: selectedConfig)
-            do {
-                try engine.start(configJSON: runtimeConfig, tunFD: tunFD)
-            } catch {
-                engine.stopIPCServer()
-                state.withLock { state in
-                    state.ipcStarted = false
-                    state.isServiceStopped = true
-                    state.activeTunFD = -1
-                    state.activeMTU = 0
-                    state.activeIPv6 = false
-                    state.activeBypassAPNs = true
-                    state.activeBlockIPv6Leaks = true
-                    state.activeNetworkHasIPv4 = true
+            var runtimeConfig = Self.rewritingTUNInboundMTU(desired.mtu, in: selectedConfig)
+            var sidecarStarted = false
+            var sidecarEndpoint: SidecarEndpoint?
+            var activeSidecarJSON: String?
+
+            // Deterministic Start Ordering (TrollStore Dual-Core):
+            // setPhysicalInterface -> startSidecar -> inject ephemeral loopback creds -> setSidecarAttribution -> startWithCore.
+            if useSidecar, let sidecarJSON = selectedEnvelope.sidecarConfig {
+                if let physName = iface.currentPhysicalInterfaceName {
+                    engine.setPhysicalInterface(physName)
                 }
-                iface.reset()
-                if isCrashLoopFallbackAttempt {
-                    Self.logger.error("\(crashLoopMessage, privacy: .public)")
-                    postCrashLoopNotification(message: crashLoopMessage)
-                    throw makeError("\(crashLoopMessage) Last error: \(error.localizedDescription)")
+                do {
+                    let endpoint = try startAndDecodeSidecar(configJSON: sidecarJSON)
+                    sidecarStarted = true
+                    sidecarEndpoint = endpoint
+                    activeSidecarJSON = sidecarJSON
+                    runtimeConfig = Self.injectSidecarCredentials(
+                        into: runtimeConfig,
+                        bridgeTags: Set(selectedEnvelope.sidecarBridgeOutbounds.keys),
+                        endpoint: endpoint
+                    )
+                    for (bridgeTag, nodeName) in selectedEnvelope.sidecarBridgeOutbounds {
+                        engine.setSidecarAttribution(bridgeTag: bridgeTag, nodeName: nodeName)
+                    }
+                } catch {
+                    engine.stopSidecar()
+                    engine.freeMemory()
+                    engine.stopIPCServer()
+                    state.withLock { state in
+                        state.ipcStarted = false
+                        state.isServiceStopped = true
+                        state.activeTunFD = -1
+                        state.activeMTU = 0
+                        state.activeIPv6 = false
+                        state.activeBypassAPNs = true
+                        state.activeBlockIPv6Leaks = true
+                        state.activeNetworkHasIPv4 = true
+                        state.sidecarActive = false
+                        state.activeSidecarConfig = nil
+                        state.activeSidecarEndpoint = nil
+                    }
+                    iface.reset()
+                    if isCrashLoopFallbackAttempt {
+                        Self.logger.error("\(crashLoopMessage, privacy: .public)")
+                        postCrashLoopNotification(message: crashLoopMessage)
+                        throw makeError("\(crashLoopMessage) Last error: \(error.localizedDescription)")
+                    }
+                    throw makeError("Failed to start sing-box sidecar: \(error.localizedDescription)")
                 }
-                throw makeError("Failed to start Xray-core service: \(error.localizedDescription)")
             }
+
+            do {
+                try engine.startWithCore(selectedCore.rawValue, configJSON: runtimeConfig, tunFD: tunFD)
+            } catch {
+                var recoveredWithFallback = false
+                if selectedCore == .xray,
+                   Self.isGeoAssetError(error, engineLastError: engine.lastError()),
+                   let rawFallback = resolveGeoFallbackConfig(
+                       envelope: selectedEnvelope,
+                       currentConfig: runtimeConfig,
+                       settings: settings,
+                       networkHasIPv4: detectedIPv4,
+                       isFromPersistedOrProto: isFromPersistedOrProto
+                   )
+                {
+                    var fallbackRuntime = Self.rewritingTUNInboundMTU(desired.mtu, in: rawFallback)
+                    if sidecarStarted, let endpoint = sidecarEndpoint {
+                        fallbackRuntime = Self.injectSidecarCredentials(
+                            into: fallbackRuntime,
+                            bridgeTags: Set(selectedEnvelope.sidecarBridgeOutbounds.keys),
+                            endpoint: endpoint
+                        )
+                    }
+                    do {
+                        try engine.startWithCore("xray", configJSON: fallbackRuntime, tunFD: tunFD)
+                        recoveredWithFallback = true
+                        usedGeoFallback = true
+                        Self.logger.warning("Start encountered geo asset error; recovered with non-geo fallback configuration.")
+                        writeMessage("(XenZVPN) Geo asset error on startup — automatically retried with non-geo fallback configuration", level: 3)
+                    } catch {
+                        Self.logger.error("Non-geo fallback startup retry also failed: \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+
+                if !recoveredWithFallback {
+                    if sidecarStarted {
+                        engine.stopSidecar()
+                        engine.freeMemory()
+                    }
+                    engine.stopIPCServer()
+                    state.withLock { state in
+                        state.ipcStarted = false
+                        state.isServiceStopped = true
+                        state.activeTunFD = -1
+                        state.activeMTU = 0
+                        state.activeIPv6 = false
+                        state.activeBypassAPNs = true
+                        state.activeBlockIPv6Leaks = true
+                        state.activeNetworkHasIPv4 = true
+                        state.sidecarActive = false
+                        state.activeSidecarConfig = nil
+                        state.activeSidecarEndpoint = nil
+                    }
+                    iface.reset()
+                    if isCrashLoopFallbackAttempt {
+                        Self.logger.error("\(crashLoopMessage, privacy: .public)")
+                        postCrashLoopNotification(message: crashLoopMessage)
+                        throw makeError("\(crashLoopMessage) Last error: \(error.localizedDescription)")
+                    }
+                    throw makeError("Failed to start \(selectedCore.displayName) service: \(error.localizedDescription)")
+                }
+            }
+
+            if usedGeoFallback {
+                store.geoAssetFallbackNotice = true
+            } else if selectedCore == .xray && Self.configReferencesGeoAssets(selectedConfig) {
+                store.geoAssetFallbackNotice = false
+            }
+
+            let effectiveBadge: ActiveCoreEngine = sidecarStarted ? .dual : selectedCore
+            store.activeCoreBadge = effectiveBadge.shortTag
 
             if let configToPersist {
                 try? store.saveActiveConfig(configToPersist)
             }
-            // Record last-known-good config ONLY after engine.start(...) succeeds.
+            // Record last-known-good config ONLY after startWithCore succeeds.
             store.saveLastKnownGoodConfig(baseSelectedConfig)
             store.clearLastTunnelError()
 
             state.withLock { state in
                 state.hasStartedSession = true
                 state.activeConfigContent = baseSelectedConfig
+                state.activeCore = selectedCore
+                state.sidecarActive = sidecarStarted
+                state.activeSidecarConfig = activeSidecarJSON
+                state.activeSidecarEndpoint = sidecarEndpoint
                 state.activeTunFD = tunFD
                 state.activeMTU = desired.mtu
                 state.activeIPv6 = desired.enableIPv6
@@ -474,7 +678,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 writeMessage("(XenZVPN) Recovered from crash loop using last-known-good configuration", level: 3)
             }
             writeMessage(
-                "(XenZVPN) Tunnel started with Xray-core \(engine.version()) (\(engine.goVersion())) [Profile: \(memoryProfile.name)/\(memoryProfile.xrayMemoryLimitMB)MB, MTU: \(desired.mtu), IPv6: \(ipv6Summary), IPv4: \(desired.networkHasIPv4 ? "yes" : "no"), APNs bypass: \(desired.bypassAPNs ? "on" : "off"), IPC: \(useLoopback ? "TCP" : "Unix")]"
+                "(XenZVPN) Tunnel started [Core: \(effectiveBadge.shortTag), Xray-core \(engine.version()), sing-box \(engine.singBoxVersion()), Go \(engine.goVersion()), Sidecar: \(sidecarStarted ? "on" : "off"), Profile: \(memoryProfile.name)/\(memoryProfile.xrayMemoryLimitMB)MB, MTU: \(desired.mtu), IPv6: \(ipv6Summary), IPv4: \(desired.networkHasIPv4 ? "yes" : "no"), APNs bypass: \(desired.bypassAPNs ? "on" : "off"), IPC: \(useLoopback ? "TCP" : "Unix")]"
             )
             persistWidgetStatus(isConnected: true, statusText: "Connected")
         }
@@ -626,14 +830,23 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     @discardableResult
     func reloadService(newConfig: String? = nil, onlyIfNetworkParamsChanged: Bool = false) async throws -> Bool {
         return try await serviceGate.withLock { [self] () -> Bool in
-            let generation = state.withLock { state -> UInt64? in
+            let snapshot = state.withLock { state -> (generation: UInt64, activeConfig: String?, memoryProfile: MemoryProfile, sidecarActive: Bool, activeSidecarConfig: String?, activeSidecarEndpoint: SidecarEndpoint?)? in
                 guard state.hasStartedSession, !state.isServiceStopped else { return nil }
-                return state.sessionGeneration
+                return (
+                    state.sessionGeneration,
+                    state.activeConfigContent,
+                    state.activeMemoryProfile,
+                    state.sidecarActive,
+                    state.activeSidecarConfig,
+                    state.activeSidecarEndpoint
+                )
             }
-            guard let generation else {
+            guard let snapshot else {
                 throw makeError("Service is already stopped.")
             }
-            let previousConfig = state.withLock { $0.activeConfigContent }
+            let generation = snapshot.generation
+            let previousConfig = snapshot.activeConfig
+            let previousPrimaryConfig = previousConfig.map { Self.decodeTunnelEnvelope(from: $0).primaryConfig }
             let persistedConfig = store.loadActiveConfig().flatMap { $0.isEmpty ? nil : $0 }
             guard let baseConfig = newConfig ?? persistedConfig ?? previousConfig else {
                 throw makeError("Missing configuration for reload.")
@@ -641,24 +854,67 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
             let settings = store.loadSettings()
             let detectedIPv4 = platformInterface.currentNetworkHasIPv4
-            let adaptation = adaptConfigForIPv4Availability(
-                baseConfig,
-                settings: settings,
-                networkHasIPv4: detectedIPv4,
-                isFromPersistedOrProto: newConfig == nil
-            )
-            let configContent = adaptation.config
+            let isEnvelope = Self.isDualCoreEnvelope(baseConfig)
+            let envelope = Self.decodeTunnelEnvelope(from: baseConfig)
+            let primaryCore = Self.normalizedPrimaryCore(envelope.primaryCore)
+            let shouldUseSidecar = Self.canUseSidecar(envelope: envelope, memoryProfile: snapshot.memoryProfile)
+            if snapshot.memoryProfile.name != "trollstore",
+               envelope.allowSidecar,
+               !(envelope.sidecarConfig?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            {
+                Self.logger.info("Ignoring sidecar config during reload under standard single-active-core memory profile.")
+            }
+
+            let adaptation: ConfigAdaptation = (primaryCore == .xray)
+                ? adaptConfigForIPv4Availability(
+                    envelope.primaryConfig,
+                    settings: settings,
+                    networkHasIPv4: detectedIPv4,
+                    isFromPersistedOrProto: newConfig == nil
+                )
+                : ConfigAdaptation(config: envelope.primaryConfig, wasTransientAdaptation: false, wasRegenerated: false)
+            var configContent = adaptation.config
+            var usedGeoFallback = false
 
             // Pre-flight validate before touching NEPacketTunnelNetworkSettings, active config, or disk.
             do {
-                try engine.checkConfig(configContent)
+                try validatePrimaryConfig(configContent, core: primaryCore)
+                if shouldUseSidecar, let sidecarJSON = envelope.sidecarConfig {
+                    try engine.checkSingBoxConfig(sidecarJSON)
+                }
             } catch {
-                let wrapped = makeError("Invalid Xray configuration for reload: \(error.localizedDescription)")
-                persistTunnelError(wrapped.localizedDescription)
-                throw wrapped
+                if primaryCore == .xray,
+                   Self.isGeoAssetError(error, engineLastError: engine.lastError()),
+                   let fallbackCandidate = resolveGeoFallbackConfig(
+                       envelope: envelope,
+                       currentConfig: configContent,
+                       settings: settings,
+                       networkHasIPv4: detectedIPv4,
+                       isFromPersistedOrProto: newConfig == nil
+                   ),
+                   (try? engine.checkConfig(fallbackCandidate)) != nil
+                {
+                    if shouldUseSidecar, let sidecarJSON = envelope.sidecarConfig {
+                        do {
+                            try engine.checkSingBoxConfig(sidecarJSON)
+                        } catch {
+                            let wrapped = makeError("Invalid sing-box sidecar configuration for reload: \(error.localizedDescription)")
+                            persistTunnelError(wrapped.localizedDescription)
+                            throw wrapped
+                        }
+                    }
+                    Self.logger.warning("Reload pre-flight geo asset error detected; falling back to non-geo configuration.")
+                    writeMessage("(XenZVPN) Geo asset error during reload pre-flight — falling back to non-geo configuration", level: 3)
+                    configContent = fallbackCandidate
+                    usedGeoFallback = true
+                } else {
+                    let wrapped = makeError("Invalid \(primaryCore.displayName) configuration for reload: \(error.localizedDescription)")
+                    persistTunnelError(wrapped.localizedDescription)
+                    throw wrapped
+                }
             }
 
-            let desired = extractTunnelParameters(from: configContent, networkHasIPv4: detectedIPv4)
+            let desired = extractTunnelParameters(from: configContent, core: primaryCore, networkHasIPv4: detectedIPv4)
             let current = state.withLock { state in
                 ActiveNetworkState(
                     tunFD: state.activeTunFD,
@@ -681,16 +937,25 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 return false
             }
 
+            var hadSidecar = snapshot.sidecarActive
             let targetTunFD: Int32
             if needsNetworkSettingsUpdate {
                 if !hasValidSavedTunFD {
                     state.withLock { state in
                         guard state.sessionGeneration == generation else { return }
                         state.activeTunFD = -1
+                        state.sidecarActive = false
+                        state.activeSidecarConfig = nil
+                        state.activeSidecarEndpoint = nil
                     }
-                    // Ensure Xray releases any duplicated utun FD before re-scanning for NE's descriptor.
+                    // Ensure active core releases any duplicated utun FD before re-scanning for NE's descriptor.
                     if engine.isRunning() {
                         try? engine.stop()
+                    }
+                    if hadSidecar {
+                        engine.stopSidecar()
+                        engine.freeMemory()
+                        hadSidecar = false
                     }
                 }
                 let iface = platformInterface
@@ -711,12 +976,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     let wrapped = makeError("Failed to configure tunnel network settings: \(error.localizedDescription)")
                     persistTunnelError(wrapped.localizedDescription)
                     if !engine.isRunning() {
-                        Self.logger.error("Xray-core is stopped after failed network reconfigure; cancelling tunnel to avoid blackhole.")
+                        Self.logger.error("Core is stopped after failed network reconfigure; cancelling tunnel to avoid blackhole.")
+                        engine.stopSidecar()
+                        engine.freeMemory()
                         state.withLock { state in
                             guard state.sessionGeneration == generation else { return }
                             state.isServiceStopped = true
                             state.hasStartedSession = false
                             state.activeTunFD = -1
+                            state.sidecarActive = false
+                            state.activeSidecarConfig = nil
+                            state.activeSidecarEndpoint = nil
                         }
                         cancelMemoryMonitors()
                         if state.withLock({ state -> Bool in
@@ -743,73 +1013,219 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 }
             } else {
                 // Fast zero-teardown hot-reload: reuse NE's saved original utun FD without scanning
-                // while Xray holds its F_DUPFD_CLOEXEC duplicate.
+                // while the active core holds its F_DUPFD_CLOEXEC duplicate.
                 targetTunFD = current.tunFD
             }
 
-            let runtimeConfig = Self.rewritingTUNInboundMTU(desired.mtu, in: configContent)
-            do {
-                try engine.reload(configJSON: runtimeConfig, tunFD: targetTunFD)
-            } catch {
-                let wrapped = makeError("Failed to reload Xray-core service: \(error.localizedDescription)")
-                persistTunnelError(wrapped.localizedDescription)
-                if !engine.isRunning() {
-                    Self.logger.error("Xray-core stopped after failed reload; cancelling tunnel to avoid blackhole.")
-                    state.withLock { state in
-                        guard state.sessionGeneration == generation else { return }
-                        state.isServiceStopped = true
-                        state.hasStartedSession = false
-                        state.activeTunFD = -1
+            var runtimeConfig = Self.rewritingTUNInboundMTU(desired.mtu, in: configContent)
+            var sidecarActiveAfter = false
+            var sidecarEndpointAfter: SidecarEndpoint?
+            var sidecarConfigAfter: String?
+            var startedNewSidecar = false
+
+            if shouldUseSidecar, let sidecarJSON = envelope.sidecarConfig {
+                if hadSidecar,
+                   snapshot.activeSidecarConfig == sidecarJSON,
+                   let existingEndpoint = snapshot.activeSidecarEndpoint,
+                   isSidecarAlive()
+                {
+                    sidecarActiveAfter = true
+                    sidecarEndpointAfter = existingEndpoint
+                    sidecarConfigAfter = sidecarJSON
+                } else {
+                    if let physName = platformInterface.currentPhysicalInterfaceName {
+                        engine.setPhysicalInterface(physName)
                     }
-                    cancelMemoryMonitors()
-                    if state.withLock({ state -> Bool in
-                        guard state.ipcStarted else { return false }
-                        state.ipcStarted = false
-                        return true
-                    }) {
-                        engine.stopIPCServer()
-                    }
-                    platformInterface.reset()
-                    cancelTunnelWithError(wrapped)
-                } else if needsNetworkSettingsUpdate && isSessionActive(generation) {
-                    let iface = platformInterface
-                    let rollbackFD: Int32 = TunnelPlatformInterface.isValidFileDescriptor(current.tunFD)
-                        ? current.tunFD
-                        : (TunnelPlatformInterface.isValidFileDescriptor(targetTunFD) ? targetTunFD : -1)
                     do {
-                        let restoredTunFD = try await withAsyncTimeout(seconds: 8.0) {
-                            try await iface.configureTunnelNetworkSettings(
-                                mtu: current.mtu,
-                                enableIPv6: current.enableIPv6,
-                                bypassAPNs: current.bypassAPNs,
-                                blockIPv6Leaks: current.blockIPv6Leaks,
-                                networkHasIPv4: current.networkHasIPv4,
-                                markReasserting: true,
-                                existingTunFD: rollbackFD
-                            )
-                        }
-                        state.withLock { state in
-                            guard state.sessionGeneration == generation else { return }
-                            state.activeTunFD = restoredTunFD
-                            state.activeMTU = current.mtu
-                            state.activeIPv6 = current.enableIPv6
-                            state.activeBypassAPNs = current.bypassAPNs
-                            state.activeBlockIPv6Leaks = current.blockIPv6Leaks
-                            state.activeNetworkHasIPv4 = current.networkHasIPv4
-                        }
+                        let endpoint = try startAndDecodeSidecar(configJSON: sidecarJSON)
+                        sidecarActiveAfter = true
+                        sidecarEndpointAfter = endpoint
+                        sidecarConfigAfter = sidecarJSON
+                        startedNewSidecar = true
                     } catch {
-                        Self.logger.error("Failed to roll back tunnel network settings after reload failure: \(error.localizedDescription, privacy: .public)")
+                        if !hadSidecar {
+                            engine.stopSidecar()
+                            engine.freeMemory()
+                        }
+                        let wrapped = makeError("Failed to start sing-box sidecar for reload: \(error.localizedDescription)")
+                        persistTunnelError(wrapped.localizedDescription)
+                        if !engine.isRunning() {
+                            engine.stopSidecar()
+                            engine.freeMemory()
+                            state.withLock { state in
+                                guard state.sessionGeneration == generation else { return }
+                                state.isServiceStopped = true
+                                state.hasStartedSession = false
+                                state.activeTunFD = -1
+                                state.sidecarActive = false
+                                state.activeSidecarConfig = nil
+                                state.activeSidecarEndpoint = nil
+                            }
+                            cancelMemoryMonitors()
+                            if state.withLock({ state -> Bool in
+                                guard state.ipcStarted else { return false }
+                                state.ipcStarted = false
+                                return true
+                            }) {
+                                engine.stopIPCServer()
+                            }
+                            platformInterface.reset()
+                            cancelTunnelWithError(wrapped)
+                        }
+                        throw wrapped
                     }
                 }
-                throw wrapped
+                if let endpoint = sidecarEndpointAfter {
+                    runtimeConfig = Self.injectSidecarCredentials(
+                        into: runtimeConfig,
+                        bridgeTags: Set(envelope.sidecarBridgeOutbounds.keys),
+                        endpoint: endpoint
+                    )
+                    for (bridgeTag, nodeName) in envelope.sidecarBridgeOutbounds {
+                        engine.setSidecarAttribution(bridgeTag: bridgeTag, nodeName: nodeName)
+                    }
+                }
             }
+
+            do {
+                try engine.reloadWithCore(primaryCore.rawValue, configJSON: runtimeConfig, tunFD: targetTunFD)
+            } catch {
+                var recoveredWithFallback = false
+                if primaryCore == .xray,
+                   Self.isGeoAssetError(error, engineLastError: engine.lastError()),
+                   let rawFallback = resolveGeoFallbackConfig(
+                       envelope: envelope,
+                       currentConfig: runtimeConfig,
+                       settings: settings,
+                       networkHasIPv4: detectedIPv4,
+                       isFromPersistedOrProto: newConfig == nil
+                   )
+                {
+                    var fallbackRuntime = Self.rewritingTUNInboundMTU(desired.mtu, in: rawFallback)
+                    if sidecarActiveAfter, let endpoint = sidecarEndpointAfter {
+                        fallbackRuntime = Self.injectSidecarCredentials(
+                            into: fallbackRuntime,
+                            bridgeTags: Set(envelope.sidecarBridgeOutbounds.keys),
+                            endpoint: endpoint
+                        )
+                    }
+                    do {
+                        try engine.reloadWithCore("xray", configJSON: fallbackRuntime, tunFD: targetTunFD)
+                        recoveredWithFallback = true
+                        usedGeoFallback = true
+                        Self.logger.warning("Reload encountered geo asset error; recovered with non-geo fallback configuration.")
+                        writeMessage("(XenZVPN) Geo asset error on reload — automatically retried with non-geo fallback configuration", level: 3)
+                    } catch {
+                        Self.logger.error("Non-geo fallback reload retry also failed: \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+
+                if !recoveredWithFallback {
+                    let wrapped = makeError("Failed to reload \(primaryCore.displayName) service: \(error.localizedDescription)")
+                    persistTunnelError(wrapped.localizedDescription)
+                    if !engine.isRunning() {
+                        Self.logger.error("Core stopped after failed reload; cancelling tunnel to avoid blackhole.")
+                        engine.stopSidecar()
+                        engine.freeMemory()
+                        state.withLock { state in
+                            guard state.sessionGeneration == generation else { return }
+                            state.isServiceStopped = true
+                            state.hasStartedSession = false
+                            state.activeTunFD = -1
+                            state.sidecarActive = false
+                            state.activeSidecarConfig = nil
+                            state.activeSidecarEndpoint = nil
+                        }
+                        cancelMemoryMonitors()
+                        if state.withLock({ state -> Bool in
+                            guard state.ipcStarted else { return false }
+                            state.ipcStarted = false
+                            return true
+                        }) {
+                            engine.stopIPCServer()
+                        }
+                        platformInterface.reset()
+                        cancelTunnelWithError(wrapped)
+                    } else {
+                        if startedNewSidecar {
+                            engine.stopSidecar()
+                            engine.freeMemory()
+                            state.withLock { state in
+                                guard state.sessionGeneration == generation else { return }
+                                state.sidecarActive = false
+                                state.activeSidecarConfig = nil
+                                state.activeSidecarEndpoint = nil
+                            }
+                        }
+                        if needsNetworkSettingsUpdate && isSessionActive(generation) {
+                            let iface = platformInterface
+                            let rollbackFD: Int32 = TunnelPlatformInterface.isValidFileDescriptor(current.tunFD)
+                                ? current.tunFD
+                                : (TunnelPlatformInterface.isValidFileDescriptor(targetTunFD) ? targetTunFD : -1)
+                            do {
+                                let restoredTunFD = try await withAsyncTimeout(seconds: 8.0) {
+                                    try await iface.configureTunnelNetworkSettings(
+                                        mtu: current.mtu,
+                                        enableIPv6: current.enableIPv6,
+                                        bypassAPNs: current.bypassAPNs,
+                                        blockIPv6Leaks: current.blockIPv6Leaks,
+                                        networkHasIPv4: current.networkHasIPv4,
+                                        markReasserting: true,
+                                        existingTunFD: rollbackFD
+                                    )
+                                }
+                                state.withLock { state in
+                                    guard state.sessionGeneration == generation else { return }
+                                    state.activeTunFD = restoredTunFD
+                                    state.activeMTU = current.mtu
+                                    state.activeIPv6 = current.enableIPv6
+                                    state.activeBypassAPNs = current.bypassAPNs
+                                    state.activeBlockIPv6Leaks = current.blockIPv6Leaks
+                                    state.activeNetworkHasIPv4 = current.networkHasIPv4
+                                }
+                            } catch {
+                                Self.logger.error("Failed to roll back tunnel network settings after reload failure: \(error.localizedDescription, privacy: .public)")
+                            }
+                        }
+                    }
+                    throw wrapped
+                }
+            }
+
+            if !sidecarActiveAfter && hadSidecar {
+                engine.stopSidecar()
+                engine.freeMemory()
+            }
+
+            if usedGeoFallback {
+                store.geoAssetFallbackNotice = true
+            } else if primaryCore == .xray && Self.configReferencesGeoAssets(configContent) {
+                store.geoAssetFallbackNotice = false
+            }
+
+            let effectiveBadge: ActiveCoreEngine = sidecarActiveAfter ? .dual : primaryCore
+            store.activeCoreBadge = effectiveBadge.shortTag
 
             if newConfig != nil {
                 try? store.saveActiveConfig(baseConfig)
             }
+            let storedActiveConfig: String
+            if adaptation.wasTransientAdaptation || usedGeoFallback {
+                storedActiveConfig = baseConfig
+            } else if isEnvelope {
+                storedActiveConfig = adaptation.wasRegenerated
+                    ? Self.reencodingEnvelope(envelope, primaryConfig: configContent)
+                    : baseConfig
+            } else {
+                storedActiveConfig = configContent
+            }
             state.withLock { state in
                 guard state.sessionGeneration == generation else { return }
-                state.activeConfigContent = adaptation.wasTransientAdaptation ? baseConfig : configContent
+                state.activeConfigContent = storedActiveConfig
+                state.activeCore = primaryCore
+                state.sidecarActive = sidecarActiveAfter
+                state.activeSidecarConfig = sidecarConfigAfter
+                state.activeSidecarEndpoint = sidecarEndpointAfter
                 state.activeTunFD = targetTunFD
                 state.activeMTU = desired.mtu
                 state.activeIPv6 = desired.enableIPv6
@@ -820,7 +1236,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
             let shouldFlushDNS = settings.enableFakeIP
                 || Self.configUsesFakeIP(configContent)
-                || Self.configDNSSectionChanged(from: previousConfig, to: configContent)
+                || Self.configDNSSectionChanged(from: previousPrimaryConfig, to: configContent)
             if shouldFlushDNS && isSessionActive(generation) {
                 let iface = platformInterface
                 do {
@@ -836,7 +1252,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
             let ipv6Summary = desired.enableIPv6 ? "on" : ((desired.blockIPv6Leaks && desired.networkHasIPv4) ? "sinkhole" : "off")
             writeMessage(
-                "(XenZVPN) Xray-core reloaded [mode: \(needsNetworkSettingsUpdate ? "network-reconfigure" : "fast-hot-reload"), MTU: \(desired.mtu), IPv6: \(ipv6Summary), IPv4: \(desired.networkHasIPv4 ? "yes" : "no"), APNs bypass: \(desired.bypassAPNs ? "on" : "off")]"
+                "(XenZVPN) \(primaryCore.displayName) reloaded [Core: \(effectiveBadge.shortTag), Sidecar: \(sidecarActiveAfter ? "on" : "off"), mode: \(needsNetworkSettingsUpdate ? "network-reconfigure" : "fast-hot-reload"), MTU: \(desired.mtu), IPv6: \(ipv6Summary), IPv4: \(desired.networkHasIPv4 ? "yes" : "no"), APNs bypass: \(desired.bypassAPNs ? "on" : "off")]"
             )
             return true
         }
@@ -847,6 +1263,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     }
 
     private func stopEngineLocked() {
+        // Deterministic Stop Ordering: primary engine -> sidecar -> freeMemory.
         if engine.isRunning() {
             do {
                 try engine.stop()
@@ -854,8 +1271,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 writeMessage("(XenZVPN) stop service warning: \(error.localizedDescription)", level: 3)
             }
         }
+        engine.stopSidecar()
+        engine.freeMemory()
         state.withLock { state in
             state.hasStartedSession = false
+            state.activeCore = .xray
+            state.sidecarActive = false
+            state.activeSidecarConfig = nil
+            state.activeSidecarEndpoint = nil
             state.activeTunFD = -1
             state.activeMTU = 0
             state.activeIPv6 = false
@@ -921,8 +1344,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
         let networkHasIPv4 = platformInterface.currentNetworkHasIPv4
         let persistedConfig = store.loadActiveConfig().flatMap { $0.isEmpty ? nil : $0 }
-        if let configContent = persistedConfig ?? snapshot.activeConfig {
-            let desired = extractTunnelParameters(from: configContent, networkHasIPv4: networkHasIPv4)
+        if let rawConfigContent = persistedConfig ?? snapshot.activeConfig {
+            let envelope = Self.decodeTunnelEnvelope(from: rawConfigContent)
+            let desired = extractTunnelParameters(
+                from: envelope.primaryConfig,
+                core: Self.normalizedPrimaryCore(envelope.primaryCore),
+                networkHasIPv4: networkHasIPv4
+            )
             if desired.mtu != snapshot.activeMTU || desired.networkHasIPv4 != snapshot.activeNetworkHasIPv4 {
                 let generation = snapshot.generation
                 let previousMTU = snapshot.activeMTU
@@ -1131,6 +1559,29 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         monitors.footprintTimer?.value.cancel()
     }
 
+    private func shedSidecarIfActive(generation: UInt64, reason: String) -> Bool {
+        let shouldShed = state.withLock { state -> Bool in
+            guard !state.isServiceStopped,
+                  state.sessionGeneration == generation,
+                  state.sidecarActive
+            else {
+                return false
+            }
+            state.sidecarActive = false
+            state.activeSidecarConfig = nil
+            state.activeSidecarEndpoint = nil
+            state.activeCore = .xray
+            return true
+        }
+        guard shouldShed else { return false }
+        engine.shedSidecar()
+        engine.freeMemory()
+        store.activeCoreBadge = ActiveCoreEngine.xray.shortTag
+        Self.logger.warning("Sidecar auto-shed (\(reason, privacy: .public)); fell back to Single-Active-Core (XRAY).")
+        writeMessage("(XenZVPN) Memory pressure — shed sing-box sidecar (\(reason)), fell back to Single-Active-Core (XRAY)", level: 3)
+        return true
+    }
+
     private func handleProactiveFootprintCheck(generation: UInt64) {
         guard isSessionActive(generation) else { return }
         let profile = state.withLock { $0.activeMemoryProfile }
@@ -1141,6 +1592,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         }
 
         let now = Self.monotonicNow()
+        let footprintLabel = Self.formatMemoryMB(footprint)
+        let thresholdMB = profile.proactiveFootprintThresholdBytes / (1024 * 1024)
+        if shedSidecarIfActive(generation: generation, reason: "tunnel \(footprintLabel) >= \(thresholdMB) MB") {
+            state.withLock { state in
+                guard !state.isServiceStopped, state.sessionGeneration == generation else { return }
+                state.lastProactiveFreeAt = now
+            }
+            return
+        }
+
         let shouldFree = state.withLock { state -> Bool in
             guard !state.isServiceStopped,
                   state.sessionGeneration == generation,
@@ -1154,8 +1615,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         guard shouldFree else { return }
 
         engine.freeMemory()
-        let footprintLabel = Self.formatMemoryMB(footprint)
-        let thresholdMB = profile.proactiveFootprintThresholdBytes / (1024 * 1024)
         Self.logger.info("Proactive memory trim triggered (tunnel \(footprintLabel, privacy: .public) >= \(thresholdMB) MB); freed Go heap without dropping sockets.")
         writeMessage("(XenZVPN) Proactive memory trim (\(footprintLabel), \(profile.name) profile) — freed Go memory, keeping active sockets alive", level: 4)
     }
@@ -1183,6 +1642,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
         if event.contains(.critical) {
             if let footprint, footprint >= profile.criticalFootprintThresholdBytes {
+                if shedSidecarIfActive(generation: generation, reason: "critical tunnel footprint \(footprintLabel)") {
+                    state.withLock { state in
+                        guard !state.isServiceStopped, state.sessionGeneration == generation else { return }
+                        state.lastCriticalFreeAt = now
+                    }
+                    return
+                }
                 let action = state.withLock { state -> Int in
                     guard !state.isServiceStopped, state.sessionGeneration == generation else { return 0 }
                     if now - state.lastCriticalPressureAt >= Self.criticalResetCooldownSeconds {
@@ -1204,6 +1670,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     try? engine.resetNetwork()
                 } else if action == 1 {
                     engine.freeMemory()
+                }
+                return
+            }
+
+            if shedSidecarIfActive(generation: generation, reason: "system critical memory pressure (\(footprintLabel))") {
+                state.withLock { state in
+                    guard !state.isServiceStopped, state.sessionGeneration == generation else { return }
+                    state.lastWarningPressureAt = now
+                    state.lastCriticalFreeAt = now
                 }
                 return
             }
@@ -1231,6 +1706,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         }
 
         if event.contains(.warning) {
+            if shedSidecarIfActive(generation: generation, reason: "memory pressure warning (\(footprintLabel))") {
+                state.withLock { state in
+                    guard !state.isServiceStopped, state.sessionGeneration == generation else { return }
+                    state.lastWarningPressureAt = now
+                }
+                return
+            }
+
             let shouldFree = state.withLock { state -> Bool in
                 guard !state.isServiceStopped,
                       state.sessionGeneration == generation,
@@ -1492,10 +1975,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 if let value = entry as? String {
                     return value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "fakedns"
                 }
-                if let dict = entry as? [String: Any],
-                   let address = dict["address"] as? String
-                {
-                    return address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "fakedns"
+                if let dict = entry as? [String: Any] {
+                    if let address = dict["address"] as? String,
+                       address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "fakedns"
+                    {
+                        return true
+                    }
+                    if let type = dict["type"] as? String,
+                       type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "fakeip"
+                    {
+                        return true
+                    }
                 }
                 return false
             }
@@ -1525,7 +2015,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         return dnsConfigSnapshotData(from: previousConfig) != dnsConfigSnapshotData(from: nextConfig)
     }
 
-    private func extractTunnelParameters(from configContent: String, networkHasIPv4: Bool? = nil) -> TunnelParameters {
+    private func extractTunnelParameters(
+        from configContent: String,
+        core: ActiveCoreEngine = .xray,
+        networkHasIPv4: Bool? = nil
+    ) -> TunnelParameters {
         let settings = store.loadSettings()
         let resolvedNetworkHasIPv4 = networkHasIPv4 ?? platformInterface.currentNetworkHasIPv4
         var resolvedMTU = settings.tunMTU == 0
@@ -1538,6 +2032,70 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         guard let data = configContent.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
+            return TunnelParameters(
+                mtu: resolvedMTU,
+                enableIPv6: resolvedIPv6,
+                bypassAPNs: resolvedBypassAPNs,
+                blockIPv6Leaks: resolvedBlockIPv6Leaks,
+                networkHasIPv4: resolvedNetworkHasIPv4
+            )
+        }
+
+        if core == .singbox {
+            let hasWireGuardEndpoint: Bool = {
+                guard let endpoints = root["endpoints"] as? [[String: Any]] else { return false }
+                return endpoints.contains { ($0["type"] as? String)?.lowercased() == "wireguard" }
+            }()
+            if settings.tunMTU == 0 {
+                resolvedMTU = platformInterface.recommendedAutoMTU(isWARPMultiHop: hasWireGuardEndpoint)
+            }
+            if let inbounds = root["inbounds"] as? [[String: Any]],
+               let tunInbound = inbounds.first(where: { ($0["type"] as? String)?.lowercased() == "tun" })
+                   ?? inbounds.first(where: { ($0["tag"] as? String) == "tun-in" })
+            {
+                let rawMTUKey = tunInbound.keys.first(where: { $0.lowercased() == "mtu" })
+                if let rawMTUKey,
+                   let rawMTU = (tunInbound[rawMTUKey] as? NSNumber)?.intValue,
+                   rawMTU > 0
+                {
+                    if settings.tunMTU == 0 && (rawMTU == TunnelPlatformInterface.autoMTUWiFi || rawMTU == 4064) {
+                        resolvedMTU = platformInterface.recommendedAutoMTU(isWARPMultiHop: hasWireGuardEndpoint)
+                    } else {
+                        resolvedMTU = max(1280, min(9000, rawMTU))
+                    }
+                }
+            }
+            if let dns = root["dns"] as? [String: Any],
+               let strategy = (dns["strategy"] as? String)?
+                   .trimmingCharacters(in: .whitespacesAndNewlines)
+                   .lowercased(),
+               !strategy.isEmpty
+            {
+                switch strategy {
+                case "ipv4_only":
+                    resolvedIPv6 = false
+                case "ipv6_only":
+                    resolvedIPv6 = true
+                case "prefer_ipv4", "prefer_ipv6":
+                    resolvedIPv6 = settings.enableIPv6
+                default:
+                    break
+                }
+            }
+            if let route = root["route"] as? [String: Any],
+               let rules = route["rules"] as? [[String: Any]]
+            {
+                let hasAPNsRule = rules.contains { rule in
+                    guard (rule["outbound"] as? String)?.lowercased() == "direct" else { return false }
+                    if let ports = rule["port"] as? [NSNumber] {
+                        return ports.contains { $0.intValue == 2197 || $0.intValue == 5223 }
+                    }
+                    return false
+                }
+                if hasAPNsRule {
+                    resolvedBypassAPNs = true
+                }
+            }
             return TunnelParameters(
                 mtu: resolvedMTU,
                 enableIPv6: resolvedIPv6,
@@ -1768,6 +2326,312 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         ))
     }
 
+    // MARK: - Dual-Core Envelope, Sidecar & Geo Fallback Helpers
+
+    private static func isDualCoreEnvelope(_ rawPayload: String) -> Bool {
+        let trimmed = rawPayload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"),
+              let data = trimmed.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(DualCoreTunnelEnvelope.self, from: data),
+              envelope.format == DualCoreTunnelEnvelope.formatMarker,
+              !envelope.primaryConfig.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return false
+        }
+        return true
+    }
+
+    private static func decodeTunnelEnvelope(from rawPayload: String) -> DualCoreTunnelEnvelope {
+        let trimmed = rawPayload.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{"),
+           let data = trimmed.data(using: .utf8),
+           let envelope = try? JSONDecoder().decode(DualCoreTunnelEnvelope.self, from: data),
+           envelope.format == DualCoreTunnelEnvelope.formatMarker,
+           !envelope.primaryConfig.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return envelope
+        }
+        return DualCoreTunnelEnvelope(
+            format: DualCoreTunnelEnvelope.formatMarker,
+            primaryCore: .xray,
+            primaryConfig: rawPayload,
+            sidecarConfig: nil,
+            sidecarBridgeOutbounds: [:],
+            allowSidecar: false,
+            fallbackNonGeoConfig: nil,
+            effectiveCoreBadge: .xray
+        )
+    }
+
+    private static func normalizedPrimaryCore(_ core: ActiveCoreEngine) -> ActiveCoreEngine {
+        core == .singbox ? .singbox : .xray
+    }
+
+    private static func reencodingEnvelope(_ envelope: DualCoreTunnelEnvelope, primaryConfig: String) -> String {
+        let updated = DualCoreTunnelEnvelope(
+            format: DualCoreTunnelEnvelope.formatMarker,
+            primaryCore: envelope.primaryCore,
+            primaryConfig: primaryConfig,
+            sidecarConfig: envelope.sidecarConfig,
+            sidecarBridgeOutbounds: envelope.sidecarBridgeOutbounds,
+            allowSidecar: envelope.allowSidecar,
+            fallbackNonGeoConfig: envelope.fallbackNonGeoConfig,
+            effectiveCoreBadge: envelope.effectiveCoreBadge
+        )
+        guard let data = try? JSONEncoder().encode(updated),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return primaryConfig
+        }
+        return json
+    }
+
+    private static func canUseSidecar(
+        envelope: DualCoreTunnelEnvelope,
+        memoryProfile: MemoryProfile
+    ) -> Bool {
+        guard memoryProfile.name == "trollstore",
+              envelope.allowSidecar,
+              normalizedPrimaryCore(envelope.primaryCore) == .xray,
+              let sidecar = envelope.sidecarConfig?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sidecar.isEmpty
+        else {
+            return false
+        }
+        return true
+    }
+
+    private func validatePrimaryConfig(_ configJSON: String, core: ActiveCoreEngine) throws {
+        if core == .singbox {
+            try engine.checkSingBoxConfig(configJSON)
+        } else {
+            try engine.checkConfig(configJSON)
+        }
+    }
+
+    private func startAndDecodeSidecar(configJSON: String) throws -> SidecarEndpoint {
+        let data = try engine.startSidecar(configJSON: configJSON)
+        let response = try JSONDecoder().decode(SidecarStartResponse.self, from: data)
+        if let errText = response.error?.trimmingCharacters(in: .whitespacesAndNewlines), !errText.isEmpty {
+            throw makeError(errText)
+        }
+        guard response.active == true,
+              let port = response.port,
+              (1...65535).contains(port),
+              let username = response.username, !username.isEmpty,
+              let password = response.password, !password.isEmpty
+        else {
+            throw makeError("Sidecar returned incomplete listener credentials.")
+        }
+        let host = (response.host?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? response.host!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : "127.0.0.1"
+        return SidecarEndpoint(host: host, port: port, username: username, password: password)
+    }
+
+    private func isSidecarAlive() -> Bool {
+        guard let data = engine.sidecarStatus(),
+              let status = try? JSONDecoder().decode(SidecarStatusResponse.self, from: data)
+        else {
+            return false
+        }
+        return status.active == true && (status.port ?? 0) > 0
+    }
+
+    /// Injects ephemeral loopback SOCKS5 credentials into every matching sidecar bridge outbound
+    /// using Xray-core v26.12.22's flat `settings` schema (`address`, `port`, `user`, `pass`).
+    private static func injectSidecarCredentials(
+        into configJSON: String,
+        bridgeTags: Set<String>,
+        endpoint: SidecarEndpoint
+    ) -> String {
+        guard !bridgeTags.isEmpty,
+              let data = configJSON.data(using: .utf8),
+              var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              var outbounds = root["outbounds"] as? [[String: Any]]
+        else {
+            return configJSON
+        }
+        var modified = false
+        for index in outbounds.indices {
+            guard let tag = outbounds[index]["tag"] as? String,
+                  bridgeTags.contains(tag)
+            else {
+                continue
+            }
+            var outSettings = (outbounds[index]["settings"] as? [String: Any]) ?? [:]
+            outSettings["address"] = endpoint.host
+            outSettings["port"] = endpoint.port
+            outSettings["user"] = endpoint.username
+            outSettings["pass"] = endpoint.password
+            outSettings.removeValue(forKey: "servers")
+            outSettings.removeValue(forKey: "users")
+            outbounds[index]["settings"] = outSettings
+            modified = true
+        }
+        guard modified else { return configJSON }
+        root["outbounds"] = outbounds
+        guard let rewritten = try? JSONSerialization.data(withJSONObject: root),
+              let output = String(data: rewritten, encoding: .utf8)
+        else {
+            return configJSON
+        }
+        return output
+    }
+
+    private static func isGeoAssetError(_ error: Error, engineLastError: String) -> Bool {
+        let primary = error.localizedDescription.lowercased()
+        let matches = { (text: String) -> Bool in
+            text.contains("geoip") || text.contains("geosite") || text.contains("failed to load geo")
+        }
+        if matches(primary) {
+            return true
+        }
+        if primary.isEmpty || primary.contains("unknown start error") || primary.contains("unknown reload error") {
+            return matches(engineLastError.lowercased())
+        }
+        return false
+    }
+
+    private static func configReferencesGeoAssets(_ configJSON: String) -> Bool {
+        let lower = configJSON.lowercased()
+        return lower.contains("geoip:")
+            || lower.contains("geosite:")
+            || lower.contains("ext:geoip")
+            || lower.contains("ext:geosite")
+    }
+
+    private static func isGeoRuleEntry(_ value: String) -> Bool {
+        let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("geoip:")
+            || lower.hasPrefix("geosite:")
+            || lower.hasPrefix("ext:geoip")
+            || lower.hasPrefix("ext:geosite")
+    }
+
+    private static func strippingGeoRules(from configJSON: String) -> String? {
+        guard let data = configJSON.data(using: .utf8),
+              var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else {
+            return nil
+        }
+        var changed = false
+        let matcherKeys: Set<String> = [
+            "ip", "domain", "port", "sourcePort", "network", "source",
+            "user", "inboundTag", "protocol", "attrs", "localIP", "localPort", "vlessRoute",
+        ]
+
+        if var routing = root["routing"] as? [String: Any],
+           let rules = routing["rules"] as? [[String: Any]]
+        {
+            var filteredRules: [[String: Any]] = []
+            filteredRules.reserveCapacity(rules.count)
+            for var rule in rules {
+                var emptiedMatcher = false
+                if let ips = rule["ip"] as? [String] {
+                    let kept = ips.filter { !isGeoRuleEntry($0) }
+                    if kept.count != ips.count {
+                        changed = true
+                        if kept.isEmpty {
+                            rule.removeValue(forKey: "ip")
+                            emptiedMatcher = true
+                        } else {
+                            rule["ip"] = kept
+                        }
+                    }
+                }
+                if let domains = rule["domain"] as? [String] {
+                    let kept = domains.filter { !isGeoRuleEntry($0) }
+                    if kept.count != domains.count {
+                        changed = true
+                        if kept.isEmpty {
+                            rule.removeValue(forKey: "domain")
+                            emptiedMatcher = true
+                        } else {
+                            rule["domain"] = kept
+                        }
+                    }
+                }
+                if emptiedMatcher && rule.keys.allSatisfy({ !matcherKeys.contains($0) }) {
+                    continue
+                }
+                filteredRules.append(rule)
+            }
+            routing["rules"] = filteredRules
+            root["routing"] = routing
+        }
+
+        if var dns = root["dns"] as? [String: Any],
+           let servers = dns["servers"] as? [Any]
+        {
+            var filteredServers: [Any] = []
+            filteredServers.reserveCapacity(servers.count)
+            for entry in servers {
+                guard var dict = entry as? [String: Any] else {
+                    filteredServers.append(entry)
+                    continue
+                }
+                var dropServer = false
+                if let domains = dict["domains"] as? [String] {
+                    let kept = domains.filter { !isGeoRuleEntry($0) }
+                    if kept.count != domains.count {
+                        changed = true
+                        if kept.isEmpty {
+                            dropServer = true
+                        } else {
+                            dict["domains"] = kept
+                        }
+                    }
+                }
+                if let expectIPs = dict["expectIPs"] as? [String] {
+                    let kept = expectIPs.filter { !isGeoRuleEntry($0) }
+                    if kept.count != expectIPs.count {
+                        changed = true
+                        if kept.isEmpty {
+                            dict.removeValue(forKey: "expectIPs")
+                        } else {
+                            dict["expectIPs"] = kept
+                        }
+                    }
+                }
+                if !dropServer {
+                    filteredServers.append(dict)
+                }
+            }
+            dns["servers"] = filteredServers
+            root["dns"] = dns
+        }
+
+        guard changed,
+              let rewritten = try? JSONSerialization.data(withJSONObject: root),
+              let output = String(data: rewritten, encoding: .utf8)
+        else {
+            return nil
+        }
+        return output
+    }
+
+    private func resolveGeoFallbackConfig(
+        envelope: DualCoreTunnelEnvelope,
+        currentConfig: String,
+        settings: VPNSettings,
+        networkHasIPv4: Bool,
+        isFromPersistedOrProto: Bool
+    ) -> String? {
+        if let provided = envelope.fallbackNonGeoConfig?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !provided.isEmpty
+        {
+            let adapted = adaptConfigForIPv4Availability(
+                provided,
+                settings: settings,
+                networkHasIPv4: networkHasIPv4,
+                isFromPersistedOrProto: isFromPersistedOrProto
+            )
+            return adapted.config
+        }
+        return Self.strippingGeoRules(from: currentConfig)
+    }
+
     private static func rewritingTUNInboundMTU(_ mtu: Int, in configJSON: String) -> String {
         guard let data = configJSON.data(using: .utf8),
               var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -1779,26 +2643,38 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             ($0["tag"] as? String) == "tun-in"
         }) ?? inbounds.firstIndex(where: {
             ($0["protocol"] as? String)?.lowercased() == "tun"
+        }) ?? inbounds.firstIndex(where: {
+            ($0["type"] as? String)?.lowercased() == "tun"
         }) else {
             return configJSON
         }
         var tunInbound = inbounds[tunIndex]
-        var tunSettings = (tunInbound["settings"] as? [String: Any]) ?? [:]
         let clampedMTU = max(1280, min(9000, mtu))
-        // Preserve existing non-lowercase key if used alone, and never emit duplicate case keys.
-        let existingAltKeys = tunSettings.keys.filter { $0 != "mtu" && $0.lowercased() == "mtu" }
-        if tunSettings["mtu"] == nil, let firstAltKey = existingAltKeys.first {
-            tunSettings[firstAltKey] = clampedMTU
-            for extraKey in existingAltKeys.dropFirst() {
-                tunSettings.removeValue(forKey: extraKey)
-            }
-        } else {
+        let isSingBoxTun = (tunInbound["type"] as? String)?.lowercased() == "tun"
+            && tunInbound["protocol"] == nil
+        if isSingBoxTun {
+            let existingAltKeys = tunInbound.keys.filter { $0 != "mtu" && $0.lowercased() == "mtu" }
             for altKey in existingAltKeys {
-                tunSettings.removeValue(forKey: altKey)
+                tunInbound.removeValue(forKey: altKey)
             }
-            tunSettings["mtu"] = clampedMTU
+            tunInbound["mtu"] = clampedMTU
+        } else {
+            var tunSettings = (tunInbound["settings"] as? [String: Any]) ?? [:]
+            // Preserve existing non-lowercase key if used alone, and never emit duplicate case keys.
+            let existingAltKeys = tunSettings.keys.filter { $0 != "mtu" && $0.lowercased() == "mtu" }
+            if tunSettings["mtu"] == nil, let firstAltKey = existingAltKeys.first {
+                tunSettings[firstAltKey] = clampedMTU
+                for extraKey in existingAltKeys.dropFirst() {
+                    tunSettings.removeValue(forKey: extraKey)
+                }
+            } else {
+                for altKey in existingAltKeys {
+                    tunSettings.removeValue(forKey: altKey)
+                }
+                tunSettings["mtu"] = clampedMTU
+            }
+            tunInbound["settings"] = tunSettings
         }
-        tunInbound["settings"] = tunSettings
         inbounds[tunIndex] = tunInbound
         root["inbounds"] = inbounds
         guard let rewritten = try? JSONSerialization.data(withJSONObject: root),

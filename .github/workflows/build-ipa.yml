@@ -105,7 +105,7 @@ jobs:
       - name: Run GoXrayBridge unit tests
         run: |
           cd GoXrayBridge
-          go test -v -race ./...
+          go test -tags "with_gvisor,with_quic,with_utls,with_wireguard" -v -race ./...
 
       - name: Run XenZCore unit tests
         run: |
@@ -116,7 +116,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: Frameworks/LibXray.xcframework
-          key: libxray-v26.12.22-ios-arm64-v21-go127-${{ hashFiles('GoXrayBridge/**', 'Scripts/build_libxray.sh', 'Scripts/go_ios_cpu_features.patch') }}
+          key: libxray-v26.12.22-sb1.14.13-ios-arm64-v22-go127-${{ hashFiles('GoXrayBridge/**', 'Scripts/build_libxray.sh', 'Scripts/go_ios_cpu_features.patch') }}
 
       - name: Build LibXray.xcframework
         if: steps.cache-libxray.outputs.cache-hit != 'true'
@@ -138,7 +138,7 @@ jobs:
           xcodegen generate
           xcodebuild build \
             -project XenZVPN.xcodeproj \
-            -scheme XenZVPN \
+            -scheme XenZVPN-AppStore \
             -configuration AppStore \
             -destination 'generic/platform=iOS' \
             -derivedDataPath "${APPSTORE_DERIVED_DATA}" \
@@ -183,26 +183,9 @@ jobs:
           audit_target_settings "XenZVPN" "XenZVPN/XenZVPN-AppStore.entitlements"
           audit_target_settings "XenZVPNTunnel" "XenZVPNTunnel/XenZVPNTunnel.entitlements"
 
-          APPSTORE_TUNNEL_BIN="${APPSTORE_DERIVED_DATA}/Build/Products/AppStore-iphoneos/XenZVPN.app/PlugIns/XenZVPNTunnel.appex/XenZVPNTunnel"
-          if [ ! -f "${APPSTORE_TUNNEL_BIN}" ]; then
-            echo "ERROR: App Store tunnel binary not found at ${APPSTORE_TUNNEL_BIN}" >&2
-            exit 1
-          fi
-          TUNNEL_NM="$(nm "${APPSTORE_TUNNEL_BIN}")"
-          if grep -F "memorystatus_control" <<< "${TUNNEL_NM}" >/dev/null; then
-            echo "ERROR: App Store XenZVPNTunnel binary contains memorystatus_control symbol" >&2
-            exit 1
-          fi
-          TUNNEL_STRINGS="$(strings "${APPSTORE_TUNNEL_BIN}")"
-          if grep -F "memorystatus_control" <<< "${TUNNEL_STRINGS}" >/dev/null; then
-            echo "ERROR: App Store XenZVPNTunnel binary contains memorystatus_control string" >&2
-            exit 1
-          fi
-          if grep -F "socket.fileDescriptor" <<< "${TUNNEL_STRINGS}" >/dev/null; then
-            echo "ERROR: App Store XenZVPNTunnel binary contains socket.fileDescriptor string" >&2
-            exit 1
-          fi
-          echo "==> App Store compile & binary audit passed (APP_STORE set, zero PRO_UNLOCKED_BY_DEFAULT, zero memorystatus_control, zero socket.fileDescriptor)"
+          chmod +x Scripts/verify_appstore_binary.sh
+          ./Scripts/verify_appstore_binary.sh "${APPSTORE_DERIVED_DATA}/Build/Products/AppStore-iphoneos/XenZVPN.app"
+          echo "==> App Store compile & binary audit passed (APP_STORE set, zero PRO_UNLOCKED_BY_DEFAULT, verify_appstore_binary.sh clean)"
 
       - name: Package XenZVPN.ipa
         env:

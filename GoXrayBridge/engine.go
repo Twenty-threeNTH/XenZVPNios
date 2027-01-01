@@ -52,6 +52,10 @@ type statusSnapshot struct {
 	SelectedTag     string         `json:"selectedTag"`
 	AutoSelectedTag string         `json:"autoSelectedTag"`
 	GroupDelays     map[string]int `json:"groupDelays"`
+	ActiveCore      string         `json:"activeCore"`
+	SingBoxVersion  string         `json:"singBoxVersion"`
+	SidecarActive   bool           `json:"sidecarActive"`
+	SidecarPort     int            `json:"sidecarPort"`
 }
 
 const (
@@ -95,6 +99,7 @@ var globalEngine = &xrayEngine{
 }
 
 func (e *xrayEngine) setOptions(opts SetupOptions) {
+	configuredMemoryLimitMB.Store(opts.MemoryLimitMB)
 	e.mu.Lock()
 	e.opts = opts
 	e.lastErrorMu.Lock()
@@ -1197,6 +1202,8 @@ func (e *xrayEngine) status() statusSnapshot {
 	downBps := e.lastDownBps
 	e.mu.Unlock()
 
+	sidecarActive, sidecarPort := globalSidecar.snapshotActivePort()
+
 	return statusSnapshot{
 		Running:         running,
 		Version:         core.Version(),
@@ -1213,7 +1220,31 @@ func (e *xrayEngine) status() statusSnapshot {
 		SelectedTag:     selectedTag,
 		AutoSelectedTag: autoSelected,
 		GroupDelays:     delaysCopy,
+		ActiveCore:      ActiveCore(),
+		SingBoxVersion:  SingBoxVersion(),
+		SidecarActive:   sidecarActive,
+		SidecarPort:     sidecarPort,
 	}
+}
+
+func (e *xrayEngine) activeSidecarConnections() int {
+	e.mu.Lock()
+	table := e.connTable
+	e.mu.Unlock()
+	if table == nil {
+		return 0
+	}
+	return table.activeCountMatching(func(outbound string, chain []string) bool {
+		if outbound != "" && isSidecarBridgeTag(outbound) {
+			return true
+		}
+		for _, hop := range chain {
+			if hop == "sing-box" {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func (e *xrayEngine) balancerTagLocked() string {

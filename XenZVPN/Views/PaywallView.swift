@@ -4,13 +4,17 @@ import UIKit
 
 struct PaywallView: View {
     private static let termsOfUseURL = URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!
-    private static let privacyPolicyURL = URL(string: "https://github.com/Twenty-threeNTH/XenZVPNios#privacy-policy")!
+    private static let privacyPolicyURL = URL(string: "https://twenty-threenth.github.io/XenZVPNios/privacy.html")!
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var storeKitManager: StoreKitManager
 
     @State private var selectedProductID: String = "com.xenzvpn.ios.pro.yearly"
+
+    private var showsUnlockedView: Bool {
+        StoreKitManager.proUnlockedByDefault || storeKitManager.isPro
+    }
 
     var body: some View {
         NavigationStack {
@@ -25,7 +29,7 @@ struct PaywallView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                                 .shadow(color: accent.opacity(0.4), radius: 14)
 
-                            if storeKitManager.isPro {
+                            if showsUnlockedView {
                                 Image(systemName: "crown.fill")
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(XenZTheme.onAccent)
@@ -40,7 +44,7 @@ struct PaywallView: View {
                             .font(.largeTitle.weight(.bold))
                             .foregroundStyle(XenZTheme.textPrimary)
 
-                        if storeKitManager.isPro {
+                        if showsUnlockedView {
                             Label("PRO UNLOCKED", systemImage: "checkmark.seal.fill")
                                 .font(.caption.weight(.bold))
                                 .tracking(0.8)
@@ -48,7 +52,7 @@ struct PaywallView: View {
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 5)
                                 .background(XenZTheme.emerald, in: Capsule())
-                            Text("All Pro features are unlocked on this device.")
+                            Text(StoreKitManager.proUnlockedByDefault ? "All Pro features unlocked" : "All Pro features are unlocked on this device.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -64,16 +68,16 @@ struct PaywallView: View {
                     .padding(.top, 12)
 
                     VStack(alignment: .leading, spacing: 12) {
-                        featureRow("bolt.fill", "Unlimited subscription profiles & background auto-refresh", unlocked: storeKitManager.isPro)
-                        featureRow("shield.checkered", "VLESS REALITY, XHTTP, VMess, Trojan, Shadowsocks, Hysteria2 & Cloudflare WARP+", unlocked: storeKitManager.isPro)
-                        featureRow("speedometer", "Concurrent latency testing, node quality scoring & auto-failover", unlocked: storeKitManager.isPro)
-                        featureRow("waveform.path.ecg", "DNS Query Inspector, Traffic Analytics, Anti-DPI & LAN Proxy Sharing", unlocked: storeKitManager.isPro)
+                        featureRow("bolt.fill", "Unlimited subscription profiles & background auto-refresh", unlocked: showsUnlockedView)
+                        featureRow("shield.checkered", "VLESS REALITY, XHTTP, VMess, Trojan, Shadowsocks, Hysteria2 & Cloudflare WARP+", unlocked: showsUnlockedView)
+                        featureRow("speedometer", "Concurrent latency testing, node quality scoring & auto-failover", unlocked: showsUnlockedView)
+                        featureRow("waveform.path.ecg", "DNS Query Inspector, Traffic Analytics, Anti-DPI & LAN Proxy Sharing", unlocked: showsUnlockedView)
                     }
                     .padding(16)
                     .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
                     .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
 
-                    if storeKitManager.isPro {
+                    if showsUnlockedView {
                         VStack(spacing: 12) {
                             membershipRow("Plan", storeKitManager.planDescription, valueColor: XenZTheme.textPrimary)
                             Divider().overlay(XenZTheme.cardBorder)
@@ -81,7 +85,7 @@ struct PaywallView: View {
                             Divider().overlay(XenZTheme.cardBorder)
                             membershipRow(
                                 "Renewal",
-                                StoreKitManager.proUnlockedByDefault ? String(localized: "Lifetime") : String(localized: "Managed in App Store"),
+                                storeKitManager.renewalStatusDescription,
                                 valueColor: accent
                             )
                         }
@@ -230,7 +234,7 @@ struct PaywallView: View {
                 .padding(.bottom, 20)
             }
             .background(XenZTheme.background.ignoresSafeArea())
-            .navigationTitle(storeKitManager.isPro ? "XenZVPN Pro" : "Upgrade")
+            .navigationTitle(showsUnlockedView ? "XenZVPN Pro" : "Upgrade")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

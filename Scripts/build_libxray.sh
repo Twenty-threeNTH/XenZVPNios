@@ -3,12 +3,23 @@ set -euo pipefail
 
 GOMOBILE_VERSION="${GOMOBILE_VERSION:-v0.1.13}"
 IOS_VERSION="${IOS_VERSION:-16.0}"
+SINGBOX_VERSION="${SINGBOX_VERSION:-1.14.13}"
+GO_BUILD_TAGS="with_gvisor,with_quic,with_utls,with_wireguard"
 TARGET="ios/arm64"
+WITH_SIMULATOR=0
+WITH_MACOS=0
+WITH_TVOS=0
 
 for arg in "$@"; do
   case "$arg" in
     --with-simulator)
-      TARGET="ios,iossimulator"
+      WITH_SIMULATOR=1
+      ;;
+    --with-macos)
+      WITH_MACOS=1
+      ;;
+    --with-tvos)
+      WITH_TVOS=1
       ;;
     *)
       echo "Unknown argument: $arg" >&2
@@ -16,6 +27,16 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+if [[ "${WITH_SIMULATOR}" == "1" ]]; then
+  TARGET="ios,iossimulator"
+fi
+if [[ "${WITH_MACOS}" == "1" ]]; then
+  TARGET="${TARGET},macos/arm64"
+fi
+if [[ "${WITH_TVOS}" == "1" ]]; then
+  TARGET="${TARGET},tvos/arm64"
+fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BRIDGE_DIR="${REPO_ROOT}/GoXrayBridge"
@@ -25,7 +46,7 @@ OUT_XCFRAMEWORK="${OUT_DIR}/LibXray.xcframework"
 
 cd "${BRIDGE_DIR}"
 
-echo "==> Building LibXray.xcframework from GoXrayBridge (Xray-core v26.12.22, target=${TARGET}, iosversion=${IOS_VERSION})"
+echo "==> Building LibXray.xcframework from GoXrayBridge (Xray-core v26.12.22 + sing-box v${SINGBOX_VERSION}, tags=${GO_BUILD_TAGS}, target=${TARGET}, iosversion=${IOS_VERSION})"
 go version
 mkdir -p "${OUT_DIR}"
 
@@ -387,14 +408,15 @@ prepare_staged_http2_bridge
 
 rm -rf "${OUT_XCFRAMEWORK}"
 
-echo "==> Running gomobile bind for ${TARGET} (release: -trimpath, -s -w -buildid=)"
+echo "==> Running gomobile bind for ${TARGET} (tags=${GO_BUILD_TAGS}, release: -trimpath, -s -w -buildid=)"
 cd "${STAGED_BRIDGE_DIR}"
 GOTOOLCHAIN=local gomobile bind -v \
   -target "${TARGET}" \
   -iosversion "${IOS_VERSION}" \
+  -tags "${GO_BUILD_TAGS}" \
   -prefix Lib \
   -trimpath \
-  -ldflags="-s -w -buildid=" \
+  -ldflags="-s -w -buildid= -X github.com/sagernet/sing-box/constant.Version=${SINGBOX_VERSION}" \
   -o "${OUT_XCFRAMEWORK}" \
   .
 

@@ -16,7 +16,8 @@ extension XrayConfigGenerator {
         balancerFallbackTag: String? = nil,
         serviceNodeTags: [String: String] = [:],
         warpEndpointIPs: [String] = [],
-        warpEndpointPorts: [Int] = []
+        warpEndpointPorts: [Int] = [],
+        enableLoopbackDirectRule: Bool = false
     ) -> [String: Any] {
         func applyProxyTarget(to rule: inout [String: Any]) {
             if useBalancer {
@@ -50,7 +51,7 @@ extension XrayConfigGenerator {
             ]
         }
 
-        // (2) Route remote DNS queries (including speedtest & allowlist unfiltered DoH) through the active proxy / balancer
+        // (2) Route remote DNS queries (including speedtest, allowlist, and non-direct split DNS) through the active proxy / balancer
         var dnsInboundTags = ["dns-remote"]
         let includeSpeedtest = settings.adBlockEnabled
             || (!settings.enableIPv6 && settings.blockIPv6Leaks)
@@ -81,12 +82,30 @@ extension XrayConfigGenerator {
         if !proxyAllowlist.isEmpty {
             dnsInboundTags.append("dns-allowlist")
         }
+        let splitRemoteTags = resolvedSplitDNSEntries(
+            settings: settings,
+            networkHasIPv4: networkHasIPv4
+        )
+            .filter { !$0.isDirect }
+            .map(\.tag)
+        if !splitRemoteTags.isEmpty {
+            dnsInboundTags.append(contentsOf: splitRemoteTags)
+        }
         var dnsRemoteRule: [String: Any] = [
             "ruleTag": "dns-remote-proxy",
             "inboundTag": dnsInboundTags,
         ]
         applyProxyTarget(to: &dnsRemoteRule)
         rules.append(dnsRemoteRule)
+
+        // (2.5) Explicit loopback direct rule for sidecar bridges (active even when bypassLAN is false)
+        if enableLoopbackDirectRule {
+            rules.append([
+                "ruleTag": "loopback-direct",
+                "ip": ["127.0.0.0/8", "::1/128"],
+                "outboundTag": "direct",
+            ])
+        }
 
         // (3) LAN bypass (RFC1918 + IPv6 ULA/link-local/loopback/multicast) so AirDrop/AirPlay/mDNS keep working
         if settings.bypassLAN {

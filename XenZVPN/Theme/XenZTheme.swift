@@ -1,49 +1,88 @@
+import os
 import SwiftUI
 import UIKit
 import XenZCore
 
 enum XenZTheme {
+    // MARK: - Standardized Radius & Spacing Tokens
+
+    static let heroRadius: CGFloat = 22
+    static let cardRadius: CGFloat = 16
+    static let tileRadius: CGFloat = 12
+
+    static let springInteractive: Animation = .spring(response: 0.32, dampingFraction: 0.78)
+    static let springGentle: Animation = .spring(response: 0.42, dampingFraction: 0.84)
+
+    // MARK: - Thread-Safe AMOLED State
+
+    private static let amoledLock = OSAllocatedUnfairLock(initialState: false)
+
+    static var isAMOLED: Bool {
+        get { amoledLock.withLock { $0 } }
+        set { amoledLock.withLock { $0 = newValue } }
+    }
+
+    // MARK: - Adaptive Palette
+
     private static func adaptive(
         light: (CGFloat, CGFloat, CGFloat, CGFloat),
-        dark: (CGFloat, CGFloat, CGFloat, CGFloat)
+        dark: (CGFloat, CGFloat, CGFloat, CGFloat),
+        amoled: (CGFloat, CGFloat, CGFloat, CGFloat)? = nil
     ) -> Color {
-        Color(uiColor: UIColor { traits in
+        let useAMOLED = isAMOLED
+        return Color(uiColor: UIColor { traits in
             if traits.userInterfaceStyle == .dark {
-                return UIColor(red: dark.0, green: dark.1, blue: dark.2, alpha: dark.3)
+                let target = (useAMOLED ? amoled : nil) ?? dark
+                return UIColor(red: target.0, green: target.1, blue: target.2, alpha: target.3)
             }
             return UIColor(red: light.0, green: light.1, blue: light.2, alpha: light.3)
         })
     }
 
-    /// Primary canvas background — Light #F2F5FA / Dark #0B1120
-    static let background = adaptive(
-        light: (0.949, 0.961, 0.980, 1.0),
-        dark: (0.043, 0.067, 0.125, 1.0)
-    )
+    /// Primary canvas background — Light #F2F5FA / Dark #0B1120 / AMOLED #000000
+    static var background: Color {
+        adaptive(
+            light: (0.949, 0.961, 0.980, 1.0),
+            dark: (0.043, 0.067, 0.125, 1.0),
+            amoled: (0.0, 0.0, 0.0, 1.0)
+        )
+    }
 
-    /// Secondary gradient canvas background — Light #E6EDF7 / Dark #080D1A
-    static let backgroundSecondary = adaptive(
-        light: (0.902, 0.929, 0.969, 1.0),
-        dark: (0.031, 0.051, 0.102, 1.0)
-    )
+    /// Secondary gradient canvas background — Light #E6EDF7 / Dark #080D1A / AMOLED #000000
+    static var backgroundSecondary: Color {
+        adaptive(
+            light: (0.902, 0.929, 0.969, 1.0),
+            dark: (0.031, 0.051, 0.102, 1.0),
+            amoled: (0.0, 0.0, 0.0, 1.0)
+        )
+    }
 
-    /// Elevated card surface — Light #FFFFFF / Dark #131D32
-    static let card = adaptive(
-        light: (1.0, 1.0, 1.0, 1.0),
-        dark: (0.075, 0.114, 0.196, 1.0)
-    )
+    /// Elevated card surface — Light #FFFFFF / Dark #131D32 / AMOLED #0B0F19
+    static var card: Color {
+        adaptive(
+            light: (1.0, 1.0, 1.0, 1.0),
+            dark: (0.075, 0.114, 0.196, 1.0),
+            amoled: (0.043, 0.059, 0.098, 1.0)
+        )
+    }
 
-    /// Subtle hairline border for cards and chips
-    static let cardBorder = adaptive(
-        light: (0.769, 0.827, 0.898, 0.85),
-        dark: (0.160, 0.270, 0.420, 0.60)
-    )
+    /// Subtle hairline border for cards and chips — AMOLED #1B2436
+    static var cardBorder: Color {
+        adaptive(
+            light: (0.769, 0.827, 0.898, 0.85),
+            dark: (0.160, 0.270, 0.420, 0.60),
+            amoled: (0.106, 0.141, 0.212, 1.0)
+        )
+    }
 
     /// Inset surface inside cards (e.g. metric tiles, sparklines, unselected pills)
-    static let surfaceInset = adaptive(
-        light: (0.933, 0.949, 0.976, 1.0),
-        dark: (0.043, 0.067, 0.125, 0.78)
-    )
+    static var surfaceInset: Color {
+        adaptive(
+            light: (0.933, 0.949, 0.976, 1.0),
+            dark: (0.043, 0.067, 0.125, 0.78),
+            amoled: (0.020, 0.031, 0.059, 1.0)
+        )
+    }
 
     /// High-contrast primary foreground text
     static let textPrimary = adaptive(
@@ -103,10 +142,19 @@ enum XenZTheme {
         }
     }
 
+    static func coreBadgeColor(_ core: ActiveCoreEngine) -> Color {
+        switch core {
+        case .xray: return cyan
+        case .singbox: return violet
+        case .dual: return emerald
+        }
+    }
+
     static func preferredColorScheme(for mode: AppAppearanceMode) -> ColorScheme? {
         switch mode {
         case .system: return nil
         case .dark: return .dark
+        case .amoled: return .dark
         case .light: return .light
         }
     }
@@ -125,17 +173,192 @@ enum XenZTheme {
         case .socks: return adaptive(light: (0.39, 0.45, 0.55, 1.0), dark: (0.58, 0.64, 0.72, 1.0))
         case .http: return adaptive(light: (0.15, 0.39, 0.92, 1.0), dark: (0.38, 0.65, 0.98, 1.0))
         case .ssh: return adaptive(light: (0.66, 0.52, 0.02, 1.0), dark: (0.95, 0.82, 0.24, 1.0))
+        case .naive: return adaptive(light: (0.04, 0.46, 0.74, 1.0), dark: (0.30, 0.74, 0.98, 1.0))
+        case .tailscale: return adaptive(light: (0.28, 0.33, 0.68, 1.0), dark: (0.54, 0.63, 0.96, 1.0))
         }
+    }
+
+    // MARK: - Accessibility & Typography Helpers
+
+    /// Returns extra line spacing for Khmer (`km`) stacked subscripts and vowels.
+    static func lineSpacing(for locale: Locale, compact: Bool = false) -> CGFloat {
+        let langCode = locale.identifier.lowercased()
+        if langCode.hasPrefix("km") {
+            return compact ? 3.5 : 5.5
+        }
+        return compact ? 1.0 : 2.0
+    }
+
+    /// Suppresses non-essential motion when the user enables Reduce Motion.
+    static func animation(_ animation: Animation, reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : animation
+    }
+
+    @discardableResult
+    static func withMotion<Result>(
+        _ animation: Animation = springInteractive,
+        reduceMotion: Bool,
+        _ body: () throws -> Result
+    ) rethrows -> Result {
+        if reduceMotion {
+            return try body()
+        }
+        return try withAnimation(animation, body)
     }
 }
 
+// MARK: - Environment Keys
+
 private struct XenZAccentEnvironmentKey: EnvironmentKey {
     static let defaultValue: Color = XenZTheme.cyan
+}
+
+private struct XenZAMOLEDEnvironmentKey: EnvironmentKey {
+    static let defaultValue: Bool = false
 }
 
 extension EnvironmentValues {
     var xenZAccent: Color {
         get { self[XenZAccentEnvironmentKey.self] }
         set { self[XenZAccentEnvironmentKey.self] = newValue }
+    }
+
+    var xenZIsAMOLED: Bool {
+        get { self[XenZAMOLEDEnvironmentKey.self] }
+        set { self[XenZAMOLEDEnvironmentKey.self] = newValue }
+    }
+}
+
+// MARK: - Standardized Surface & Typography Modifiers
+
+private struct XenZCardModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
+
+    let cornerRadius: CGFloat
+    let borderColor: Color?
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let isDark = colorScheme == .dark
+        content
+            .background(shape.fill(XenZTheme.card))
+            .overlay(
+                shape.stroke(borderColor ?? XenZTheme.cardBorder, lineWidth: isDark ? 1 : 0.85)
+            )
+            .overlay(
+                Group {
+                    if isDark {
+                        shape
+                            .stroke(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(isAMOLED ? 0.14 : 0.11),
+                                        Color.white.opacity(0.02),
+                                        Color.clear,
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 1
+                            )
+                            .allowsHitTesting(false)
+                    }
+                }
+            )
+            .shadow(
+                color: isDark ? Color.clear : Color.black.opacity(0.06),
+                radius: isDark ? 0 : 10,
+                x: 0,
+                y: isDark ? 0 : 4
+            )
+            .shadow(
+                color: isDark ? Color.clear : Color.black.opacity(0.025),
+                radius: isDark ? 0 : 2,
+                x: 0,
+                y: isDark ? 0 : 1
+            )
+    }
+}
+
+private struct XenZLineSpacingModifier: ViewModifier {
+    @Environment(\.locale) private var locale
+    let compact: Bool
+
+    func body(content: Content) -> some View {
+        let isKhmer = locale.identifier.lowercased().hasPrefix("km")
+        content
+            .lineSpacing(XenZTheme.lineSpacing(for: locale, compact: compact))
+            .padding(.vertical, isKhmer ? 1 : 0)
+    }
+}
+
+extension View {
+    /// Applies the unified XenZ card surface with a 1pt top specular highlight on Dark/AMOLED
+    /// and soft elevation shadow on Light mode.
+    func xenZCard(cornerRadius: CGFloat = XenZTheme.cardRadius, borderColor: Color? = nil) -> some View {
+        modifier(XenZCardModifier(cornerRadius: cornerRadius, borderColor: borderColor))
+    }
+
+    /// Applies Khmer-friendly vertical line spacing and slight vertical cushion so stacked glyphs never clip.
+    func xenZLineSpacing(compact: Bool = false) -> some View {
+        modifier(XenZLineSpacingModifier(compact: compact))
+    }
+}
+
+// MARK: - Refined Haptics Choreography
+
+@MainActor
+extension HapticsManager {
+    /// Crisp initial tap when pressing the XenZ power ring to connect.
+    static func connectTap(enabled: Bool? = nil) {
+        guard enabled ?? isEnabled else { return }
+        let generator = UIImpactFeedbackGenerator(style: .soft)
+        generator.prepare()
+        generator.impactOccurred(intensity: 0.78)
+    }
+
+    /// Confirms Exit IP verification with a clean success pulse + subtle echo tap.
+    static func exitIPVerified(enabled: Bool? = nil) {
+        guard enabled ?? isEnabled else { return }
+        let notif = UINotificationFeedbackGenerator()
+        notif.prepare()
+        notif.notificationOccurred(.success)
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 95_000_000)
+            let echo = UIImpactFeedbackGenerator(style: .light)
+            echo.prepare()
+            echo.impactOccurred(intensity: 0.45)
+        }
+    }
+
+    /// Crisp rigid tap when hot-switching nodes or proxy core engines.
+    static func nodeOrCoreHotSwitch(enabled: Bool? = nil) {
+        guard enabled ?? isEnabled else { return }
+        let generator = UIImpactFeedbackGenerator(style: .rigid)
+        generator.prepare()
+        generator.impactOccurred(intensity: 0.65)
+    }
+
+    /// Weighty tactile confirmation for timed pause actions triggered via long press.
+    static func longPressPause(enabled: Bool? = nil) {
+        guard enabled ?? isEnabled else { return }
+        let generator = UIImpactFeedbackGenerator(style: .heavy)
+        generator.prepare()
+        generator.impactOccurred(intensity: 0.72)
+    }
+
+    /// Distinct warning double-beat when automatic failover switches servers.
+    static func failoverAlert(enabled: Bool? = nil) {
+        guard enabled ?? isEnabled else { return }
+        let notif = UINotificationFeedbackGenerator()
+        notif.prepare()
+        notif.notificationOccurred(.warning)
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            let tap = UIImpactFeedbackGenerator(style: .medium)
+            tap.prepare()
+            tap.impactOccurred(intensity: 0.55)
+        }
     }
 }

@@ -6,6 +6,7 @@ private enum DNSQueryFilter: String, CaseIterable, Identifiable {
     case resolved = "Resolved"
     case fakedns = "FakeDNS"
     case blocked = "Blocked"
+    case error = "Error"
 
     var id: String { rawValue }
 
@@ -20,6 +21,8 @@ private enum DNSQueryFilter: String, CaseIterable, Identifiable {
             return normalized == "fakedns"
         case .blocked:
             return normalized == "blocked" || normalized == "dropped"
+        case .error:
+            return normalized == "error"
         }
     }
 }
@@ -31,6 +34,8 @@ struct DNSInspectorView: View {
     @EnvironmentObject private var vpnManager: VPNConnectionManager
 
     @State private var queries: [DNSQueryRecord] = []
+    @State private var pausedBuffer: [DNSQueryRecord] = []
+    @State private var unreadPausedCount = 0
     @State private var lastSeq: Int64 = 0
     @State private var clearGeneration: UInt64 = 0
     @State private var selectedFilter: DNSQueryFilter = .all
@@ -44,10 +49,11 @@ struct DNSInspectorView: View {
 
     init() {}
 
-    private var queryCounts: (total: Int, resolved: Int, fakeDNS: Int, blocked: Int) {
+    private var queryCounts: (total: Int, resolved: Int, fakeDNS: Int, blocked: Int, error: Int) {
         var resolved = 0
         var fakeDNS = 0
         var blocked = 0
+        var error = 0
         for item in queries {
             switch item.action.lowercased() {
             case "resolved":
@@ -56,11 +62,13 @@ struct DNSInspectorView: View {
                 fakeDNS += 1
             case "blocked", "dropped":
                 blocked += 1
+            case "error":
+                error += 1
             default:
                 break
             }
         }
-        return (queries.count, resolved, fakeDNS, blocked)
+        return (queries.count, resolved, fakeDNS, blocked, error)
     }
 
     private var filteredQueries: [DNSQueryRecord] {
@@ -73,7 +81,8 @@ struct DNSInspectorView: View {
                 item.resolver.localizedCaseInsensitiveContains(query) ||
                 item.outbound.localizedCaseInsensitiveContains(query) ||
                 item.qType.localizedCaseInsensitiveContains(query) ||
-                item.rcode.localizedCaseInsensitiveContains(query)
+                item.rcode.localizedCaseInsensitiveContains(query) ||
+                item.action.localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -86,15 +95,20 @@ struct DNSInspectorView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 6)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(DNSQueryFilter.allCases) { filter in
-                        filterPill(filter, counts: counts)
+            HStack(spacing: 8) {
+                streamTogglePill
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(DNSQueryFilter.allCases) { filter in
+                            filterPill(filter, counts: counts)
+                        }
                     }
+                    .padding(.vertical, 2)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
 
             if items.isEmpty {
                 Spacer()
@@ -171,14 +185,26 @@ struct DNSInspectorView: View {
         }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Button {
-                        isLive.toggle()
+                        toggleLiveStream()
                     } label: {
-                        Image(systemName: isLive ? "pause.circle" : "play.circle")
-                            .foregroundStyle(isLive ? accent : XenZTheme.textSecondary)
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: isLive ? "pause.circle" : "play.circle.fill")
+                                .foregroundStyle(isLive ? accent : XenZTheme.amber)
+                                .frame(minWidth: 32, minHeight: 32)
+                            if !isLive && unreadPausedCount > 0 {
+                                Text(unreadPausedCount > 99 ? "99+" : "\(unreadPausedCount)")
+                                    .font(.system(size: 8, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(XenZTheme.onAccent)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(XenZTheme.rose, in: Capsule())
+                                    .offset(x: 6, y: -3)
+                            }
+                        }
                     }
-                    .accessibilityLabel(isLive ? "Pause Live DNS Feed" : "Resume Live DNS Feed")
+                    .accessibilityLabel(isLive ? "Pause Live DNS Feed" : "Resume Live DNS Feed (\(unreadPausedCount) unread)")
 
                     Button {
                         Task { await pollOnce() }
@@ -193,7 +219,7 @@ struct DNSInspectorView: View {
                     } label: {
                         Image(systemName: "trash")
                     }
-                    .disabled(isClearing || (queries.isEmpty && !commandClient.isConnected))
+                    .disabled(isClearing || (queries.isEmpty && pausedBuffer.isEmpty && !commandClient.isConnected))
                     .accessibilityLabel("Clear DNS Queries")
                 }
             }
@@ -207,7 +233,7 @@ struct DNSInspectorView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if Task.isCancelled { break }
-                if isLive && !isClearing && commandClient.isConnected {
+                if !isClearing && commandClient.isConnected {
                     await pollOnce()
                 }
             }
@@ -222,12 +248,40 @@ struct DNSInspectorView: View {
         }
     }
 
-    private func countersBar(counts: (total: Int, resolved: Int, fakeDNS: Int, blocked: Int)) -> some View {
+    private var streamTogglePill: some View {
+        Button {
+            toggleLiveStream()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: isLive ? "pause.circle.fill" : "play.circle.fill")
+                    .font(.caption.weight(.bold))
+                Text(isLive ? "Pause" : "Resume")
+                    .font(.caption.weight(.semibold))
+                if !isLive && unreadPausedCount > 0 {
+                    Text(unreadPausedCount > 99 ? "99+" : "+\(unreadPausedCount)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(XenZTheme.onAccent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(XenZTheme.rose, in: Capsule())
+                }
+            }
+            .foregroundStyle(isLive ? accent : XenZTheme.onAccent)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 34)
+            .background(isLive ? accent.opacity(0.14) : XenZTheme.amber, in: Capsule())
+            .overlay(Capsule().stroke(isLive ? accent.opacity(0.35) : Color.clear, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isLive ? "Pause DNS stream" : "Resume DNS stream with \(unreadPausedCount) new queries")
+    }
+
+    private func countersBar(counts: (total: Int, resolved: Int, fakeDNS: Int, blocked: Int, error: Int)) -> some View {
         HStack(spacing: 8) {
             counterTile(title: "Total", count: counts.total, color: XenZTheme.textPrimary)
             counterTile(title: "Resolved", count: counts.resolved, color: XenZTheme.emerald)
             counterTile(title: "FakeDNS", count: counts.fakeDNS, color: accent)
-            counterTile(title: "Blocked", count: counts.blocked, color: XenZTheme.rose)
+            counterTile(title: "Blocked", count: counts.blocked + counts.error, color: XenZTheme.rose)
         }
     }
 
@@ -248,7 +302,7 @@ struct DNSInspectorView: View {
 
     private func filterPill(
         _ filter: DNSQueryFilter,
-        counts: (total: Int, resolved: Int, fakeDNS: Int, blocked: Int)
+        counts: (total: Int, resolved: Int, fakeDNS: Int, blocked: Int, error: Int)
     ) -> some View {
         let isSelected = selectedFilter == filter
         let badgeCount: Int = {
@@ -257,6 +311,7 @@ struct DNSInspectorView: View {
             case .resolved: return counts.resolved
             case .fakedns: return counts.fakeDNS
             case .blocked: return counts.blocked
+            case .error: return counts.error
             }
         }()
 
@@ -272,7 +327,7 @@ struct DNSInspectorView: View {
             .font(.caption.weight(.semibold))
             .foregroundStyle(isSelected ? XenZTheme.onAccent : XenZTheme.textPrimary)
             .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .frame(minHeight: 34)
             .background(isSelected ? accent : XenZTheme.card, in: Capsule())
             .overlay(Capsule().stroke(isSelected ? Color.clear : XenZTheme.cardBorder, lineWidth: 1))
         }
@@ -294,7 +349,7 @@ struct DNSInspectorView: View {
             }
 
             HStack(spacing: 6) {
-                pill(badge.label, color: badge.color)
+                actionPill(badge.label, icon: badge.icon, color: badge.color)
                 if !item.qType.isEmpty {
                     pill(item.qType.uppercased(), color: XenZTheme.textSecondary)
                 }
@@ -322,7 +377,7 @@ struct DNSInspectorView: View {
                         }
                         .foregroundStyle(XenZTheme.onAccent)
                         .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
+                        .padding(.vertical, 3)
                         .background(XenZTheme.amber, in: Capsule())
                     }
                     .buttonStyle(.borderless)
@@ -360,6 +415,19 @@ struct DNSInspectorView: View {
         }
     }
 
+    private func actionPill(_ text: String, icon: String, color: Color) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 8, weight: .bold))
+            Text(text)
+                .font(.system(size: 9, weight: .bold))
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(color.opacity(0.16), in: Capsule())
+    }
+
     private func pill(_ text: String, color: Color) -> some View {
         Text(text)
             .font(.system(size: 9, weight: .bold))
@@ -369,21 +437,50 @@ struct DNSInspectorView: View {
             .background(color.opacity(0.15), in: Capsule())
     }
 
-    private func actionBadgeStyle(for rawAction: String) -> (label: String, color: Color) {
+    private func actionBadgeStyle(for rawAction: String) -> (label: String, icon: String, color: Color) {
         switch rawAction.lowercased() {
         case "resolved":
-            return ("RESOLVED", XenZTheme.emerald)
+            return ("RESOLVED", "checkmark.circle.fill", XenZTheme.emerald)
         case "fakedns":
-            return ("FAKEDNS", accent)
+            return ("FAKEDNS", "sparkles", accent)
         case "blocked":
-            return ("BLOCKED", XenZTheme.rose)
+            return ("BLOCKED", "hand.raised.fill", XenZTheme.rose)
         case "dropped":
-            return ("DROPPED", XenZTheme.amber)
+            return ("DROPPED", "slash.circle.fill", XenZTheme.amber)
         case "error":
-            return ("ERROR", XenZTheme.rose)
+            return ("ERROR", "exclamationmark.triangle.fill", XenZTheme.rose)
         default:
-            return (rawAction.uppercased(), XenZTheme.textSecondary)
+            return (rawAction.uppercased(), "circle.fill", XenZTheme.textSecondary)
         }
+    }
+
+    @MainActor
+    private func toggleLiveStream() {
+        if isLive {
+            isLive = false
+        } else {
+            flushPausedBuffer()
+            isLive = true
+        }
+        HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+    }
+
+    @MainActor
+    private func flushPausedBuffer() {
+        if !pausedBuffer.isEmpty {
+            let existingSeqs = Set(queries.map(\.seq))
+            let fresh = pausedBuffer.filter { !existingSeqs.contains($0.seq) }
+            if !fresh.isEmpty {
+                var merged = fresh.sorted(by: { $0.seq > $1.seq })
+                merged.append(contentsOf: queries)
+                if merged.count > Self.maxDisplayedQueries {
+                    merged = Array(merged.prefix(Self.maxDisplayedQueries))
+                }
+                queries = merged
+            }
+            pausedBuffer.removeAll()
+        }
+        unreadPausedCount = 0
     }
 
     @MainActor
@@ -395,18 +492,30 @@ struct DNSInspectorView: View {
         if result.lastSeq < requestedSeq {
             // Tunnel restarted and sequence counter reset.
             queries = []
+            pausedBuffer = []
+            unreadPausedCount = 0
             lastSeq = 0
         }
         if !result.queries.isEmpty {
-            let existingSeqs = Set(queries.map(\.seq))
+            let existingSeqs = Set(queries.map(\.seq)).union(pausedBuffer.map(\.seq))
             let fresh = result.queries.filter { !existingSeqs.contains($0.seq) }
             if !fresh.isEmpty {
-                var merged = fresh.sorted(by: { $0.seq > $1.seq })
-                merged.append(contentsOf: queries)
-                if merged.count > Self.maxDisplayedQueries {
-                    merged = Array(merged.prefix(Self.maxDisplayedQueries))
+                if isLive {
+                    var merged = fresh.sorted(by: { $0.seq > $1.seq })
+                    merged.append(contentsOf: queries)
+                    if merged.count > Self.maxDisplayedQueries {
+                        merged = Array(merged.prefix(Self.maxDisplayedQueries))
+                    }
+                    queries = merged
+                } else {
+                    var mergedBuffer = fresh.sorted(by: { $0.seq > $1.seq })
+                    mergedBuffer.append(contentsOf: pausedBuffer)
+                    if mergedBuffer.count > Self.maxDisplayedQueries {
+                        mergedBuffer = Array(mergedBuffer.prefix(Self.maxDisplayedQueries))
+                    }
+                    pausedBuffer = mergedBuffer
+                    unreadPausedCount += fresh.count
                 }
-                queries = merged
             }
         }
         if result.lastSeq > lastSeq {
@@ -421,6 +530,8 @@ struct DNSInspectorView: View {
         clearGeneration &+= 1
         let gen = clearGeneration
         queries = []
+        pausedBuffer = []
+        unreadPausedCount = 0
         Task {
             _ = await commandClient.clearDNSQueries()
             let check = await commandClient.fetchDNSQueries(since: lastSeq)

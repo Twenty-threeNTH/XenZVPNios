@@ -5,13 +5,14 @@ import XenZCore
 
 private enum RootTab: Hashable {
     case connect
-    case subscriptions
-    case logs
+    case servers
+    case inspect
     case settings
 }
 
 struct RootTabView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
@@ -19,15 +20,36 @@ struct RootTabView: View {
     @EnvironmentObject private var authManager: BiometricAuthManager
     @EnvironmentObject private var liveActivityManager: LiveActivityManager
 
+    @AppStorage(RecentNodesStorage.defaultsKey) private var recentNodeIDsRaw = ""
     @State private var selectedTab: RootTab = .connect
     @State private var hasAutoPromptedLock = false
     @State private var showPendingBackupRestore = false
     @State private var showOnboarding = false
     @State private var didOfferOnboardingThisLaunch = false
     @State private var previousVPNStatus: NEVPNStatus = .disconnected
+    @State private var wasVerifyingExitIP = false
+
+    private var isAMOLED: Bool {
+        subscriptionService.settings.appearanceMode == .amoled
+    }
 
     private var currentAccent: Color {
         XenZTheme.accentColor(for: subscriptionService.settings.accentTheme)
+    }
+
+    private var activeCoreEngine: ActiveCoreEngine {
+        vpnManager.isConnected ? commandClient.activeCore : vpnManager.activeCoreEngine
+    }
+
+    private var activeCountryFlag: String {
+        if subscriptionService.settings.autoSelectFastest {
+            return "⚡️"
+        }
+        guard let node = subscriptionService.activeNode else {
+            return "🌐"
+        }
+        let flag = NodeCountryResolver.resolve(for: node).flag
+        return flag.isEmpty ? "🌐" : flag
     }
 
     private var currentServerName: String {
@@ -40,7 +62,7 @@ struct RootTabView: View {
             }
             return "Auto (Fastest)"
         }
-        return subscriptionService.activeNode?.displayName ?? "No Server Selected"
+        return subscriptionService.activeNode?.autoCleanedDisplayName ?? "No Server Selected"
     }
 
     private var currentProtocolTag: String {
@@ -65,6 +87,28 @@ struct RootTabView: View {
         return SubscriptionUserInfo.formatBytes(info.usedBytes)
     }
 
+    private var floatingMiniBar: some View {
+        FloatingMiniStatusBar(
+            telemetryStore: commandClient.telemetryStore,
+            flag: activeCountryFlag,
+            serverName: currentServerName,
+            coreEngine: activeCoreEngine,
+            status: vpnManager.status,
+            isBusy: vpnManager.isBusy,
+            timedPauseEndDate: vpnManager.timedPauseEndDate,
+            accent: currentAccent,
+            onTapBar: {
+                HapticsManager.selection()
+                selectedTab = .connect
+            },
+            onTapPower: {
+                handleQuickPowerToggle()
+            }
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
     var body: some View {
         ZStack {
             TabView(selection: $selectedTab) {
@@ -75,31 +119,41 @@ struct RootTabView: View {
                     .tag(RootTab.connect)
 
                 SubscriptionsView()
-                    .tabItem {
-                        Label("Subscriptions", systemImage: "rectangle.stack.fill")
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        floatingMiniBar
                     }
-                    .tag(RootTab.subscriptions)
+                    .tabItem {
+                        Label("Servers", systemImage: "server.rack")
+                    }
+                    .tag(RootTab.servers)
 
-                LogsView()
-                    .tabItem {
-                        Label("Logs", systemImage: "terminal.fill")
+                InspectHubView()
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        floatingMiniBar
                     }
-                    .tag(RootTab.logs)
+                    .tabItem {
+                        Label("Inspect", systemImage: "waveform.path.ecg")
+                    }
+                    .tag(RootTab.inspect)
 
                 SettingsView()
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        floatingMiniBar
+                    }
                     .tabItem {
                         Label("Settings", systemImage: "slider.horizontal.3")
                     }
                     .tag(RootTab.settings)
             }
             .tint(currentAccent)
-            .onChange(of: selectedTab) { _ in
+            .onChange(of: selectedTab) { newTab in
                 UIApplication.shared.sendAction(
                     #selector(UIResponder.resignFirstResponder),
                     to: nil,
                     from: nil,
                     for: nil
                 )
+                commandClient.setActiveSurface(newTab == .connect ? .dashboard : .otherTab)
             }
 
             if authManager.isLocked {
@@ -109,6 +163,7 @@ struct RootTabView: View {
             }
         }
         .environment(\.xenZAccent, currentAccent)
+        .environment(\.xenZIsAMOLED, isAMOLED)
         .onChange(of: vpnManager.status) { newStatus in
             let wasConnected = previousVPNStatus == .connected
             previousVPNStatus = newStatus
@@ -136,6 +191,19 @@ struct RootTabView: View {
                 liveActivityManager.end()
             }
             syncWidget()
+        }
+        .onChange(of: vpnManager.exitIPState) { newState in
+            switch newState {
+            case .verifying:
+                wasVerifyingExitIP = true
+            case .verified:
+                if wasVerifyingExitIP {
+                    wasVerifyingExitIP = false
+                    HapticsManager.exitIPVerified()
+                }
+            default:
+                wasVerifyingExitIP = false
+            }
         }
         .onReceive(commandClient.telemetryStore.$telemetry) { telemetry in
             guard vpnManager.isConnected else { return }
@@ -169,7 +237,10 @@ struct RootTabView: View {
         .onChange(of: subscriptionService.settings.hapticFeedbackEnabled) { enabled in
             HapticsManager.isEnabled = enabled
         }
-        .onChange(of: subscriptionService.activeNodeID) { _ in
+        .onChange(of: subscriptionService.activeNodeID) { newID in
+            if let newID {
+                recentNodeIDsRaw = RecentNodesStorage.record(nodeID: newID, currentRaw: recentNodeIDsRaw)
+            }
             syncWidget()
             pushLiveActivityMetadataIfConnected()
         }
@@ -196,7 +267,8 @@ struct RootTabView: View {
             syncWidget()
             pushLiveActivityMetadataIfConnected()
         }
-        .onChange(of: subscriptionService.settings.appearanceMode) { _ in
+        .onChange(of: subscriptionService.settings.appearanceMode) { mode in
+            XenZTheme.isAMOLED = (mode == .amoled)
             syncWidget()
         }
         .onChange(of: commandClient.autoSelectedNodeTag) { _ in
@@ -242,12 +314,16 @@ struct RootTabView: View {
                     )
                 }
                 hasAutoPromptedLock = false
-                authManager.lockIfNeeded(appLockEnabled: subscriptionService.settings.appLockEnabled)
+                authManager.lockIfNeeded(
+                    appLockEnabled: subscriptionService.settings.appLockEnabled,
+                    timeout: subscriptionService.settings.appLockTimeout
+                )
             case .active:
                 promptUnlockIfNeeded()
                 consumePendingShareImportIfNeeded()
                 Task { @MainActor in
                     await vpnManager.refreshStatus()
+                    vpnManager.refreshGeoAssetFallbackBanner()
                     commandClient.shouldAutoReconnect = vpnManager.isConnected
                     if vpnManager.isConnected {
                         commandClient.reconnect()
@@ -274,6 +350,9 @@ struct RootTabView: View {
             }
         }
         .onAppear {
+            XenZTheme.isAMOLED = (subscriptionService.settings.appearanceMode == .amoled)
+            commandClient.setActiveSurface(selectedTab == .connect ? .dashboard : .otherTab)
+            vpnManager.refreshGeoAssetFallbackBanner()
             previousVPNStatus = vpnManager.status
             HapticsManager.isEnabled = subscriptionService.settings.hapticFeedbackEnabled
             let managerRef = vpnManager
@@ -296,6 +375,9 @@ struct RootTabView: View {
                 )
             } else {
                 liveActivityManager.end()
+            }
+            if let activeID = subscriptionService.activeNodeID, recentNodeIDsRaw.isEmpty {
+                recentNodeIDsRaw = RecentNodesStorage.record(nodeID: activeID, currentRaw: recentNodeIDsRaw)
             }
             syncWidget()
             consumePendingShareImportIfNeeded()
@@ -344,20 +426,70 @@ struct RootTabView: View {
         }
         .overlay(alignment: .top) {
             if let toast = subscriptionService.toastMessage {
-                Text(toast)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(XenZTheme.textPrimary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(currentAccent.opacity(0.45), lineWidth: 1))
-                    .shadow(radius: 10)
-                    .padding(.top, 12)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                FloatingTopToastBanner(
+                    message: toast,
+                    accent: currentAccent,
+                    isAMOLED: isAMOLED
+                ) {
+                    subscriptionService.toastMessage = nil
+                }
+                .padding(.top, 10)
+                .padding(.horizontal, 16)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: subscriptionService.toastMessage)
-        .animation(.easeInOut(duration: 0.2), value: authManager.isLocked)
+        .task(id: subscriptionService.toastMessage) {
+            guard let activeToast = subscriptionService.toastMessage else { return }
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            if subscriptionService.toastMessage == activeToast {
+                subscriptionService.toastMessage = nil
+            }
+        }
+        .animation(
+            XenZTheme.animation(.spring(response: 0.35, dampingFraction: 0.8), reduceMotion: reduceMotion),
+            value: subscriptionService.toastMessage
+        )
+        .animation(
+            XenZTheme.animation(.easeInOut(duration: 0.2), reduceMotion: reduceMotion),
+            value: authManager.isLocked
+        )
+    }
+
+    private func handleQuickPowerToggle() {
+        if vpnManager.isConnected || vpnManager.isTransitioning {
+            HapticsManager.disconnect()
+            vpnManager.disconnect()
+            return
+        }
+        if let end = vpnManager.timedPauseEndDate, end > Date() {
+            HapticsManager.connectTap()
+            Task { await vpnManager.resumeFromTimedPauseNow() }
+            return
+        }
+        if subscriptionService.activeNodesForConfig.isEmpty {
+            HapticsManager.warning()
+            selectedTab = .connect
+            subscriptionService.showToast("Add or import a server first")
+            return
+        }
+        if !vpnManager.hasInstalledProfile && !subscriptionService.settings.hasAcceptedVPNPrivacyConsent {
+            selectedTab = .connect
+            vpnManager.shouldPresentPrivacyConsent = true
+            return
+        }
+        HapticsManager.connectTap()
+        Task {
+            await vpnManager.connect(
+                nodes: subscriptionService.activeNodesForConfig,
+                activeNodeID: subscriptionService.activeNodeID,
+                activeSubscription: subscriptionService.activeSubscription,
+                settings: subscriptionService.settings
+            )
+            if vpnManager.lastError != nil {
+                HapticsManager.error()
+            }
+        }
     }
 
     private func offerOnboardingIfNeeded() {
@@ -475,7 +607,7 @@ struct RootTabView: View {
                 if let match = subscriptionService.activeNodesForConfig.first(where: { $0.id == newNodeID }) {
                     subscriptionService.selectNode(match)
                 }
-                HapticsManager.nodeSwitched()
+                HapticsManager.failoverAlert()
                 subscriptionService.showToast("Failover: \(oldName) → \(newName)")
             }
         )
@@ -491,5 +623,183 @@ struct RootTabView: View {
             accentTheme: subscriptionService.settings.accentTheme,
             preserveExistingQuota: false
         )
+    }
+}
+
+// MARK: - Floating Mini-Status Bar (Non-Connect Tabs)
+
+private struct FloatingMiniStatusBar: View {
+    @ObservedObject var telemetryStore: TunnelTelemetryStore
+    let flag: String
+    let serverName: String
+    let coreEngine: ActiveCoreEngine
+    let status: NEVPNStatus
+    let isBusy: Bool
+    let timedPauseEndDate: Date?
+    let accent: Color
+    let onTapBar: () -> Void
+    let onTapPower: () -> Void
+
+    private var isConnected: Bool { status == .connected }
+    private var isTransitioning: Bool {
+        status == .connecting || status == .reasserting || status == .disconnecting
+    }
+    private var isTimedPaused: Bool {
+        guard let end = timedPauseEndDate else { return false }
+        return end > Date()
+    }
+
+    private var stateColor: Color {
+        if isConnected { return XenZTheme.emerald }
+        if isTimedPaused || isTransitioning { return XenZTheme.amber }
+        return accent
+    }
+
+    private var coreColor: Color {
+        XenZTheme.coreBadgeColor(coreEngine)
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onTapBar) {
+                HStack(spacing: 9) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Text(flag)
+                            .font(.title3)
+                            .frame(width: 28, height: 28)
+                        Circle()
+                            .fill(stateColor)
+                            .frame(width: 8, height: 8)
+                            .overlay(Circle().stroke(XenZTheme.card, lineWidth: 1.5))
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(serverName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(XenZTheme.textPrimary)
+                                .lineLimit(1)
+
+                            Text(coreEngine.shortTag)
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(coreColor)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1.5)
+                                .background(coreColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+
+                        if isConnected {
+                            let dlText = SubscriptionUserInfo.formatRate(telemetryStore.downlinkBps)
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(accent)
+                                if #available(iOS 17.0, *) {
+                                    Text(dlText)
+                                        .font(.caption2.monospacedDigit().weight(.medium))
+                                        .contentTransition(.numericText())
+                                        .foregroundStyle(XenZTheme.textSecondary)
+                                } else {
+                                    Text(dlText)
+                                        .font(.caption2.monospacedDigit().weight(.medium))
+                                        .foregroundStyle(XenZTheme.textSecondary)
+                                }
+                            }
+                        } else if isTimedPaused, let endDate = timedPauseEndDate {
+                            Text("Paused • \(Text(timerInterval: Date()...max(Date(), endDate), countsDown: true, showsHours: false).monospacedDigit())")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(XenZTheme.amber)
+                                .lineLimit(1)
+                        } else if isTransitioning {
+                            Text("Connecting…")
+                                .font(.caption2)
+                                .foregroundStyle(XenZTheme.amber)
+                        } else {
+                            Text("Disconnected • Tap to manage")
+                                .font(.caption2)
+                                .foregroundStyle(XenZTheme.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(localized: "Return to Connect tab"))
+            .accessibilityValue(serverName)
+
+            Button(action: onTapPower) {
+                ZStack {
+                    Circle()
+                        .fill(stateColor.opacity(isConnected ? 0.18 : 0.14))
+                        .frame(width: 36, height: 36)
+                        .overlay(Circle().stroke(stateColor.opacity(0.45), lineWidth: 1))
+                    if isBusy || isTransitioning {
+                        ProgressView()
+                            .tint(stateColor)
+                            .scaleEffect(0.75)
+                    } else {
+                        Image(systemName: isConnected ? "stop.fill" : (isTimedPaused ? "play.fill" : "power"))
+                            .font(.system(size: isConnected ? 13 : 15, weight: .bold))
+                            .foregroundStyle(stateColor)
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isBusy)
+            .accessibilityLabel(isConnected ? String(localized: "Disconnect VPN") : String(localized: "Connect VPN"))
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .padding(.vertical, 4)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: XenZTheme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: XenZTheme.cardRadius, style: .continuous)
+                .stroke(isConnected ? stateColor.opacity(0.35) : XenZTheme.cardBorder, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.18), radius: 10, x: 0, y: 4)
+    }
+}
+
+// MARK: - Non-Blocking 2.5s Top Toast Banner
+
+private struct FloatingTopToastBanner: View {
+    let message: String
+    let accent: Color
+    let isAMOLED: Bool
+    let onDismiss: () -> Void
+
+    var body: some View {
+        Button(action: onDismiss) {
+            HStack(spacing: 8) {
+                Image(systemName: "info.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accent)
+                Text(message)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(XenZTheme.textPrimary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .xenZLineSpacing(compact: true)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background {
+                if isAMOLED {
+                    Capsule().fill(XenZTheme.card)
+                } else {
+                    Capsule().fill(.ultraThinMaterial)
+                }
+            }
+            .overlay(Capsule().stroke(accent.opacity(0.5), lineWidth: 1))
+            .shadow(color: Color.black.opacity(0.22), radius: 12, x: 0, y: 4)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(message)
+        .accessibilityHint(String(localized: "Tap to dismiss"))
     }
 }

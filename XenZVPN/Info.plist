@@ -89,11 +89,29 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>captive.apple.com</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<false/>
+			</dict>
+		</dict>
 	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_xenzvpn-p2p._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>XenZVPN uses the local network for Nearby P2P Sharing and the optional LAN Proxy Gateway.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>XenZVPN uses the camera to scan QR codes for importing VPN server configurations and subscription links.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

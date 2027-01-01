@@ -6,6 +6,7 @@ struct SettingsDiagnosticsView: View {
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
+    @EnvironmentObject private var commandClient: TunnelCommandClient
     @ObservedObject var applyCoordinator: SettingsApplyCoordinator
 
     private enum DiagnosticsSheet: String, Identifiable {
@@ -37,8 +38,30 @@ struct SettingsDiagnosticsView: View {
         return "geoip=\(geo.hasGeoIP ? "installed" : "none"), geosite=\(geo.hasGeoSite ? "installed" : "none")"
     }
 
+    private var singBoxEngineVersion: String {
+        let live = commandClient.singBoxVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !live.isEmpty {
+            return live.lowercased().hasPrefix("sing-box") ? live : "sing-box \(live)"
+        }
+        return "sing-box 1.14.13"
+    }
+
+    private var activeCoreDisplay: String {
+        if commandClient.isConnected {
+            if commandClient.sidecarActive && commandClient.sidecarPort > 0 {
+                return "\(commandClient.activeCore.displayName) (Sidecar :\(commandClient.sidecarPort))"
+            }
+            return commandClient.activeCore.displayName
+        }
+        return SharedContainerStore.shared.activeCoreBadge
+    }
+
     var body: some View {
         Form {
+            if vpnManager.isConnected && !subscriptionService.settings.autoApplySettingsLive {
+                SettingsApplyChangesBanner(applyCoordinator: applyCoordinator)
+            }
+
             diagnosticsAndResetSection
             runtimeAndAboutSection
         }
@@ -130,6 +153,9 @@ struct SettingsDiagnosticsView: View {
         Section("About & Runtime") {
             SettingsSharedHelpers.infoRow("App Version", Self.appVersionString)
             SettingsSharedHelpers.infoRow("Core Engine", "Xray-core \(LibXrayVersion())")
+            SettingsSharedHelpers.infoRow("Secondary Engine", singBoxEngineVersion)
+            SettingsSharedHelpers.infoRow("Active Core", activeCoreDisplay)
+            SettingsSharedHelpers.infoRow("Core Preference", subscriptionService.settings.coreEnginePreference.displayName)
             SettingsSharedHelpers.infoRow("Go Runtime", LibXrayGoVersion())
             SettingsSharedHelpers.infoRow("Geo Databases", geoDatabasesSummary)
             SettingsSharedHelpers.infoRow("Bundle ID", SharedContainerStore.shared.baseBundleIdentifier)
@@ -143,7 +169,7 @@ struct SettingsDiagnosticsView: View {
 }
 
 struct VPNPrivacyConsentSheet: View {
-    private static let privacyPolicyURL = URL(string: "https://github.com/Twenty-threeNTH/XenZVPNios#privacy-policy")!
+    private static let privacyPolicyURL = URL(string: "https://twenty-threenth.github.io/XenZVPNios/privacy.html")!
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.xenZAccent) private var accent

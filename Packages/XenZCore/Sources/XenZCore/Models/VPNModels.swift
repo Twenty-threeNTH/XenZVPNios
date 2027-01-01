@@ -19,6 +19,8 @@ public enum VPNProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
     case http
     case shadowtls
     case ssh
+    case naive
+    case tailscale
 
     public var id: String { rawValue }
 
@@ -36,6 +38,8 @@ public enum VPNProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
         case .http: return "HTTP"
         case .shadowtls: return "ShadowTLS"
         case .ssh: return "SSH"
+        case .naive: return "NaiveProxy"
+        case .tailscale: return "Tailscale"
         }
     }
 
@@ -53,6 +57,8 @@ public enum VPNProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
         case .http: return "HTTP"
         case .shadowtls: return "STLS"
         case .ssh: return "SSH"
+        case .naive: return "NAIVE"
+        case .tailscale: return "TS"
         }
     }
 
@@ -60,9 +66,225 @@ public enum VPNProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .vless, .vmess, .trojan, .shadowsocks, .hysteria2, .wireguard, .socks, .http:
             return true
-        case .tuic, .anytls, .shadowtls, .ssh:
+        case .tuic, .anytls, .shadowtls, .ssh, .naive, .tailscale:
             return false
         }
+    }
+
+    /// Indicates whether the protocol can run on the sing-box engine.
+    /// Xray-exclusive features (such as `.xhttp` transport or TCP fragmentation) are routed via `VPNNode.resolvedCore`.
+    public var isSingBoxSupported: Bool {
+        true
+    }
+}
+
+public enum CoreEnginePreference: String, Codable, Hashable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case preferXray
+    case preferSingBox
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "Auto (Smart Select)"
+        case .preferXray: return "Prefer Xray-core"
+        case .preferSingBox: return "Prefer sing-box"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .auto: return "Uses Xray-core for Xray protocols and sing-box for TUIC, AnyTLS, ShadowTLS, SSH, NaiveProxy, and Tailscale."
+        case .preferXray: return "Runs Xray-core whenever supported, falling back to sing-box for unsupported protocols."
+        case .preferSingBox: return "Runs sing-box unless Xray-exclusive features (XHTTP or active TCP fragmentation) are required."
+        }
+    }
+}
+
+public enum ActiveCoreEngine: String, Codable, Hashable, CaseIterable, Identifiable, Sendable {
+    case xray
+    case singbox
+    case dual
+
+    public var id: String { rawValue }
+
+    public var shortTag: String {
+        switch self {
+        case .xray: return "XRAY"
+        case .singbox: return "SING-BOX"
+        case .dual: return "DUAL"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .xray: return "Xray-core"
+        case .singbox: return "sing-box"
+        case .dual: return "Dual-Core"
+        }
+    }
+}
+
+public enum AppLockTimeout: Int, Codable, Hashable, CaseIterable, Identifiable, Sendable {
+    case immediate = 0
+    case thirtySeconds = 30
+    case oneMinute = 60
+    case fiveMinutes = 300
+    case never = -1
+
+    public var id: Int { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .immediate: return "Immediately"
+        case .thirtySeconds: return "After 30 Seconds"
+        case .oneMinute: return "After 1 Minute"
+        case .fiveMinutes: return "After 5 Minutes"
+        case .never: return "Never"
+        }
+    }
+
+    public var seconds: TimeInterval? {
+        switch self {
+        case .immediate: return 0
+        case .thirtySeconds: return 30
+        case .oneMinute: return 60
+        case .fiveMinutes: return 300
+        case .never: return nil
+        }
+    }
+}
+
+public enum LANSharingAutoOffMode: String, Codable, Hashable, CaseIterable, Identifiable, Sendable {
+    case oneHour
+    case fourHours
+    case onWiFiChange
+    case never
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .oneHour: return "After 1 Hour"
+        case .fourHours: return "After 4 Hours"
+        case .onWiFiChange: return "On Wi-Fi Change"
+        case .never: return "Never"
+        }
+    }
+
+    public var durationSeconds: TimeInterval? {
+        switch self {
+        case .oneHour: return 3600
+        case .fourHours: return 14400
+        case .onWiFiChange, .never: return nil
+        }
+    }
+}
+
+public enum ScenarioPreset: String, Codable, Hashable, CaseIterable, Identifiable, Sendable {
+    case dailyBalanced
+    case gamingLowPing
+    case weak5GAntiCensorship
+    case batterySaver
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .dailyBalanced: return "Daily Balanced"
+        case .gamingLowPing: return "Gaming Low-Ping"
+        case .weak5GAntiCensorship: return "Weak 5G / Anti-Censorship"
+        case .batterySaver: return "Battery Saver"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .dailyBalanced: return "Balanced speed, stability, and smart rule routing for everyday use."
+        case .gamingLowPing: return "Prioritizes low latency with Gaming Mode, TCP Fast Open, and QUIC allowed."
+        case .weak5GAntiCensorship: return "Enables balanced anti-DPI fragmentation, FakeIP, mixed stack, and MTU 1280."
+        case .batterySaver: return "Reduces background probes and enables connection multiplexing to save power."
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .dailyBalanced: return "slider.horizontal.3"
+        case .gamingLowPing: return "gamecontroller.fill"
+        case .weak5GAntiCensorship: return "antenna.radiowaves.left.and.right"
+        case .batterySaver: return "leaf.fill"
+        }
+    }
+}
+
+public struct NetworkAutoProfile: Codable, Hashable, Identifiable, Sendable {
+    public enum MatchType: String, Codable, Hashable, CaseIterable, Sendable {
+        case wifiSSID
+        case cellular
+    }
+
+    public enum Action: String, Codable, Hashable, CaseIterable, Sendable {
+        case connect
+        case disconnect
+        case switchMode
+    }
+
+    public var id: UUID
+    public var name: String
+    public var matchType: MatchType
+    public var ssid: String
+    public var action: Action
+    public var routingMode: RoutingMode?
+    public var nodeID: UUID?
+    public var enabled: Bool
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        matchType: MatchType = .wifiSSID,
+        ssid: String = "",
+        action: Action = .connect,
+        routingMode: RoutingMode? = nil,
+        nodeID: UUID? = nil,
+        enabled: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.matchType = matchType
+        self.ssid = ssid
+        self.action = action
+        self.routingMode = routingMode
+        self.nodeID = nodeID
+        self.enabled = enabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Profile"
+        matchType = c.decodeLossyEnum(forKey: .matchType, default: .wifiSSID)
+        ssid = try c.decodeIfPresent(String.self, forKey: .ssid) ?? ""
+        action = c.decodeLossyEnum(forKey: .action, default: .connect)
+        if let rawMode = try? c.decodeIfPresent(String.self, forKey: .routingMode) {
+            routingMode = RoutingMode(rawValue: rawMode)
+        } else {
+            routingMode = try? c.decodeIfPresent(RoutingMode.self, forKey: .routingMode)
+        }
+        nodeID = try c.decodeIfPresent(UUID.self, forKey: .nodeID)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+    }
+}
+
+public struct NodeHealthSample: Codable, Hashable, Sendable {
+    public var timestamp: Date
+    public var latencyMs: Int
+    public var success: Bool
+
+    public init(timestamp: Date = Date(), latencyMs: Int, success: Bool) {
+        self.timestamp = timestamp
+        self.latencyMs = latencyMs
+        self.success = success
     }
 }
 
@@ -410,6 +632,7 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
     public var isFavorite: Bool
     public var quality: NodeQualityMetrics?
     public var customDisplayName: String?
+    public var latencyHistory: [NodeHealthSample]
 
     public init(
         id: UUID = UUID(),
@@ -456,7 +679,8 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         originalURI: String? = nil,
         isFavorite: Bool = false,
         quality: NodeQualityMetrics? = nil,
-        customDisplayName: String? = nil
+        customDisplayName: String? = nil,
+        latencyHistory: [NodeHealthSample] = []
     ) {
         self.id = id
         self.name = name
@@ -503,6 +727,7 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         self.isFavorite = isFavorite
         self.quality = quality
         self.customDisplayName = customDisplayName
+        self.latencyHistory = latencyHistory
     }
 
     public init(from decoder: Decoder) throws {
@@ -552,6 +777,279 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
         isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
         quality = try c.decodeIfPresent(NodeQualityMetrics.self, forKey: .quality)
         customDisplayName = try c.decodeIfPresent(String.self, forKey: .customDisplayName)
+        latencyHistory = (try? c.decodeIfPresent([LossyDecodable<NodeHealthSample>].self, forKey: .latencyHistory))?.compactMap(\.value) ?? []
+    }
+
+    public mutating func appendHealthSample(latencyMs: Int, success: Bool, timestamp: Date = Date()) {
+        latencyHistory.append(NodeHealthSample(timestamp: timestamp, latencyMs: max(0, latencyMs), success: success))
+        if latencyHistory.count > 24 {
+            latencyHistory.removeFirst(latencyHistory.count - 24)
+        }
+    }
+
+    /// Resolves which proxy core engine should execute this node per Section 3.1.
+    public func resolvedCore(
+        preference: CoreEnginePreference,
+        antiDPI: AntiDPIConfig = AntiDPIConfig(),
+        gamingMode: Bool = false
+    ) -> ActiveCoreEngine {
+        _ = gamingMode
+        guard isXraySupported else {
+            return .singbox
+        }
+        switch preference {
+        case .auto:
+            return .xray
+        case .preferXray:
+            return .xray
+        case .preferSingBox:
+            let hasXrayExclusiveTransport = transport?.type == .xhttp
+            let hasActiveFragment = antiDPI.fragmentEnabled && antiDPI.preset != .off
+            if hasXrayExclusiveTransport || hasActiveFragment {
+                return .xray
+            }
+            return .singbox
+        }
+    }
+
+    /// Returns a cleaned display label removing decorative emoji clutter, brackets, and
+    /// traffic/expiry banners while normalizing a single leading country flag emoji.
+    public var autoCleanedDisplayName: String {
+        if let custom = customDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        let cleaned = Self.cleanDisplayLabel(name, fallbackCountryFlag: {
+            let group = NodeCountryResolver.resolve(for: self)
+            guard group.code != NodeCountryResolver.otherGroup.code,
+                  group.code != NodeCountryResolver.warpGroup.code,
+                  !group.flag.isEmpty
+            else {
+                return nil
+            }
+            return group.flag
+        })
+        return cleaned.isEmpty ? displayName : cleaned
+    }
+
+    private static func cleanDisplayLabel(_ raw: String, fallbackCountryFlag: () -> String?) -> String {
+        let stripped = UniversalLinkResolver.stripInvisibleCharacters(XrayConfigGenerator.stripANSICodes(raw))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return "" }
+
+        let extractedFlag = extractFirstFlagEmoji(from: stripped)
+
+        // Drop pipe/bullet-delimited segments that are purely traffic/expiry/promo banners.
+        let segmentSeparators: Set<Character> = ["|", "｜", "•", "·"]
+        let rawSegments = stripped.split(whereSeparator: { segmentSeparators.contains($0) })
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let keptSegments = rawSegments.filter { !isBannerSegment($0) }
+        guard !keptSegments.isEmpty else { return "" }
+        let joined = keptSegments.joined(separator: " ")
+
+        // Drop bracketed banners (e.g. (120GB/200GB), [Expire: 2027-01-01]), unwrap other brackets.
+        let unwrapped = unwrapOrDropBrackets(joined)
+
+        // Strip decorative non-flag emojis, variation selectors, ZWJ, and regional indicators.
+        var scalarBuffer = String.UnicodeScalarView()
+        scalarBuffer.reserveCapacity(unwrapped.unicodeScalars.count)
+        for scalar in unwrapped.unicodeScalars {
+            let v = scalar.value
+            if (0x1F1E6...0x1F1FF).contains(v)
+                || v == 0xFE0E || v == 0xFE0F || v == 0x200D || v == 0x20E3
+                || (0x2600...0x27BF).contains(v)
+                || (0x2B00...0x2BFF).contains(v)
+                || (0x1F000...0x1FAFF).contains(v)
+            {
+                scalarBuffer.append(" ")
+                continue
+            }
+            if !scalar.isASCII && (scalar.properties.isEmojiPresentation || scalar.properties.isEmoji) {
+                scalarBuffer.append(" ")
+                continue
+            }
+            scalarBuffer.append(scalar)
+        }
+        let noEmoji = String(scalarBuffer)
+
+        // Filter inline traffic/expiry/quota/date tokens.
+        let tokens = noEmoji.split(whereSeparator: \.isWhitespace).map(String.init)
+        var filteredTokens: [String] = []
+        var skipNext = false
+        for token in tokens {
+            if skipNext {
+                skipNext = false
+                continue
+            }
+            let lower = token.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ",;"))
+            if isBannerKeywordToken(lower) {
+                if lower.hasSuffix(":") || lower.hasSuffix("：") {
+                    skipNext = true
+                }
+                continue
+            }
+            if isStandaloneUnitToken(lower) {
+                if let prev = filteredTokens.last, isNumericToken(prev) {
+                    filteredTokens.removeLast()
+                }
+                continue
+            }
+            if isQuotaOrDateToken(lower) {
+                continue
+            }
+            filteredTokens.append(token)
+        }
+
+        let trimChars = CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "-_|｜/,;:•·."))
+        let label = filteredTokens.joined(separator: " ")
+            .trimmingCharacters(in: trimChars)
+        guard !label.isEmpty else { return "" }
+
+        if let flag = extractedFlag ?? fallbackCountryFlag(), !flag.isEmpty {
+            return "\(flag) \(label)"
+        }
+        return label
+    }
+
+    private static func extractFirstFlagEmoji(from text: String) -> String? {
+        let scalars = Array(text.unicodeScalars)
+        guard scalars.count >= 2 else { return nil }
+        for idx in 0..<(scalars.count - 1) {
+            let a = scalars[idx].value
+            let b = scalars[idx + 1].value
+            if (0x1F1E6...0x1F1FF).contains(a) && (0x1F1E6...0x1F1FF).contains(b) {
+                var view = String.UnicodeScalarView()
+                view.append(scalars[idx])
+                view.append(scalars[idx + 1])
+                return String(view)
+            }
+        }
+        return nil
+    }
+
+    private static func isBannerSegment(_ segment: String) -> Bool {
+        let lower = segment.lowercased()
+        let bannerKeywords = [
+            "traffic:", "traffic：", "expire:", "expire：", "expires:", "expiry:",
+            "remaining:", "remaining：", "reset:", "quota:",
+            "剩余", "到期", "过期", "重置", "流量", "套餐", "官网", "网址",
+        ]
+        if bannerKeywords.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        let tokens = lower.split(whereSeparator: \.isWhitespace).map(String.init)
+        if !tokens.isEmpty && tokens.allSatisfy({ isQuotaOrDateToken($0) || isNumericToken($0) || isStandaloneUnitToken($0) }) {
+            return true
+        }
+        return false
+    }
+
+    private static func unwrapOrDropBrackets(_ text: String) -> String {
+        let pairs: [Character: Character] = ["[": "]", "(": ")", "【": "】", "（": "）", "{": "}"]
+        let closers = Set(pairs.values)
+        var output = ""
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if let closer = pairs[ch] {
+                let nextIdx = text.index(after: index)
+                if let closeIdx = text[nextIdx...].firstIndex(of: closer) {
+                    let inner = String(text[nextIdx..<closeIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    output.append(" ")
+                    if !inner.isEmpty && !isBannerSegment(inner) && !isBannerKeywordToken(inner.lowercased()) {
+                        output.append(inner)
+                        output.append(" ")
+                    }
+                    index = text.index(after: closeIdx)
+                    continue
+                }
+                output.append(" ")
+                index = nextIdx
+                continue
+            }
+            if closers.contains(ch) {
+                output.append(" ")
+            } else {
+                output.append(ch)
+            }
+            index = text.index(after: index)
+        }
+        return output
+    }
+
+    private static func isBannerKeywordToken(_ lower: String) -> Bool {
+        let prefixes = [
+            "traffic", "expire", "expires", "expiry", "remaining", "quota",
+            "剩余", "到期", "过期", "重置", "流量", "套餐", "官网", "网址",
+        ]
+        return prefixes.contains { prefix in
+            lower == prefix
+                || lower.hasPrefix(prefix + ":")
+                || lower.hasPrefix(prefix + "：")
+                || lower.hasPrefix(prefix + "=")
+                || (prefix.unicodeScalars.contains(where: { !$0.isASCII }) && lower.hasPrefix(prefix))
+        }
+    }
+
+    private static func isStandaloneUnitToken(_ lower: String) -> Bool {
+        let units: Set<String> = ["b", "kb", "mb", "gb", "tb", "pb", "kb/s", "mb/s", "gb/s", "kib", "mib", "gib", "tib"]
+        return units.contains(lower)
+    }
+
+    private static func isNumericToken(_ lower: String) -> Bool {
+        guard !lower.isEmpty else { return false }
+        var seenDigit = false
+        var seenDot = false
+        for ch in lower {
+            if ch.isASCII && ch.isNumber {
+                seenDigit = true
+            } else if ch == "." && !seenDot {
+                seenDot = true
+            } else {
+                return false
+            }
+        }
+        return seenDigit
+    }
+
+    private static func isQuotaOrDateToken(_ lower: String) -> Bool {
+        // Date like 2027-01-01, 2027/01/01, 2027.01.01
+        let dateParts = lower.split(whereSeparator: { $0 == "-" || $0 == "/" || $0 == "." })
+        if dateParts.count == 3,
+           dateParts[0].count == 4,
+           dateParts[0].allSatisfy({ $0.isASCII && $0.isNumber }),
+           (1...2).contains(dateParts[1].count),
+           dateParts[1].allSatisfy({ $0.isASCII && $0.isNumber }),
+           (1...2).contains(dateParts[2].count),
+           dateParts[2].allSatisfy({ $0.isASCII && $0.isNumber })
+        {
+            return true
+        }
+        // Quota like 120GB, 12.5mb, 100GB/200GB, 50MB/s
+        let quotaParts = lower.split(separator: "/", omittingEmptySubsequences: false)
+        if !quotaParts.isEmpty && quotaParts.count <= 2 {
+            let firstOK = isSingleSizeLiteral(String(quotaParts[0]))
+            if firstOK && quotaParts.count == 1 {
+                return true
+            }
+            if firstOK && quotaParts.count == 2 {
+                let second = String(quotaParts[1])
+                if second == "s" || second == "mo" || second == "d" || isSingleSizeLiteral(second) || isNumericToken(second) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func isSingleSizeLiteral(_ token: String) -> Bool {
+        let suffixes = ["kib", "mib", "gib", "tib", "kb", "mb", "gb", "tb", "pb"]
+        for suffix in suffixes where token.hasSuffix(suffix) {
+            let numberPart = String(token.dropLast(suffix.count))
+            return isNumericToken(numberPart)
+        }
+        return false
     }
 
     public var effectiveWSEarlyData: Int? {
@@ -647,6 +1145,15 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
                 let pass = (password ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let priv = (privateKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 return "\(user)|\(pass)|\(priv)"
+            case .naive:
+                let user = (username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let pass = (password ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(user)|\(pass)"
+            case .tailscale:
+                let user = (username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let pass = (password ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let priv = (privateKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(user)|\(pass)|\(priv)"
             }
         }()
 
@@ -734,7 +1241,11 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
             if !cipher.isEmpty && !Self.supportedXrayShadowsocksCiphers.contains(cipher) {
                 return "Weak Cipher"
             }
-        case .hysteria2, .wireguard, .tuic, .anytls, .shadowtls, .ssh:
+        case .naive:
+            if !hasTLS {
+                return "Cleartext HTTP"
+            }
+        case .hysteria2, .wireguard, .tuic, .anytls, .shadowtls, .ssh, .tailscale:
             break
         }
 
@@ -923,6 +1434,10 @@ public struct VPNNode: Codable, Identifiable, Hashable, Sendable {
             return "ShadowTLS is not supported by Xray-core v26. Use VLESS REALITY, XHTTP, or TLS instead."
         case .ssh:
             return "SSH tunnels are not supported by Xray-core v26. Use VLESS, Trojan, Hysteria2, WireGuard, SOCKS5, or HTTP proxy instead."
+        case .naive:
+            return "NaiveProxy is not supported by Xray-core v26. Switch to sing-box or select Auto core selection."
+        case .tailscale:
+            return "Tailscale is not supported by Xray-core v26. Switch to sing-box or select Auto core selection."
         case .vless:
             if effectiveTransport == .http {
                 return "Legacy HTTP/2 ('h2'/'http') transport was removed in Xray-core v26. Switch to XHTTP (SplitHTTP), WebSocket, HTTPUpgrade, gRPC, or TCP."
@@ -1445,6 +1960,8 @@ public enum RegionalBypassCountry: String, Codable, CaseIterable, Identifiable, 
                 "acledabank.com.kh",
                 "wingbank.com.kh",
                 "canadiabank.com.kh",
+                "bakong.nbc.gov.kh",
+                "payway.com.kh",
                 "smart.com.kh",
                 "metfone.com.kh",
                 "cellcard.com.kh",
@@ -1472,11 +1989,16 @@ public enum RegionalBypassCountry: String, Codable, CaseIterable, Identifiable, 
                 "vietcombank.com.vn",
                 "techcombank.com.vn",
                 "mbbank.com.vn",
+                "bidv.com.vn",
                 "momo.vn",
                 "zalopay.vn",
+                "vnpay.vn",
                 "shopee.vn",
                 "lazada.vn",
                 "tiki.vn",
+                "fpt.vn",
+                "viettel.vn",
+                "vnexpress.net",
                 "grab.com",
             ]
         case .th:
@@ -1488,6 +2010,10 @@ public enum RegionalBypassCountry: String, Codable, CaseIterable, Identifiable, 
                 "truemoney.com",
                 "shopee.co.th",
                 "lazada.co.th",
+                "ais.th",
+                "truecorp.co.th",
+                "dtac.co.th",
+                "line.me",
                 "grab.com",
             ]
         case .sg:
@@ -1496,6 +2022,11 @@ public enum RegionalBypassCountry: String, Codable, CaseIterable, Identifiable, 
                 "ocbc.com",
                 "uob.com.sg",
                 "singpass.gov.sg",
+                "gov.sg",
+                "singtel.com",
+                "starhub.com",
+                "fairprice.com.sg",
+                "carousell.sg",
                 "grab.com",
                 "shopee.sg",
                 "lazada.sg",
@@ -1525,7 +2056,13 @@ public enum RegionalBypassCountry: String, Codable, CaseIterable, Identifiable, 
                 "bankmandiri.co.id",
                 "bri.co.id",
                 "bni.co.id",
+                "ovo.id",
+                "dana.id",
+                "gopay.co.id",
+                "telkomsel.com",
                 "tokopedia.com",
+                "bukalapak.com",
+                "blibli.com",
                 "shopee.co.id",
                 "gojek.com",
                 "grab.com",
@@ -1709,6 +2246,7 @@ public enum OnDemandPolicy: String, Codable, CaseIterable, Identifiable, Sendabl
 public enum AppAppearanceMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case system
     case dark
+    case amoled
     case light
 
     public var id: String { rawValue }
@@ -1717,6 +2255,7 @@ public enum AppAppearanceMode: String, Codable, CaseIterable, Identifiable, Send
         switch self {
         case .system: return "System"
         case .dark: return "Dark"
+        case .amoled: return "AMOLED Black"
         case .light: return "Light"
         }
     }
@@ -2124,6 +2663,10 @@ public enum ServiceRoutingGroup: String, Codable, CaseIterable, Identifiable, Se
                 "acledabank.com.kh",
                 "wingbank.com.kh",
                 "canadiabank.com.kh",
+                "bakong.nbc.gov.kh",
+                "payway.com.kh",
+                "visa.com",
+                "mastercard.com",
                 "paypal.com",
                 "stripe.com",
                 "wise.com",
@@ -2402,6 +2945,16 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     public var warpSelectiveMode: Bool
     public var hasAcceptedVPNPrivacyConsent: Bool
     public var hasCompletedOnboarding: Bool
+    public var coreEnginePreference: CoreEnginePreference
+    public var autoApplySettingsLive: Bool
+    public var advancedSettingsMode: Bool
+    public var appLockTimeout: AppLockTimeout
+    public var strictTLSVerification: Bool
+    public var lanSharingAutoOffMode: LANSharingAutoOffMode
+    public var screenshotRedactionEnabled: Bool
+    public var splitDNSDomains: [String: String]
+    public var networkAutoProfiles: [NetworkAutoProfile]
+    public var stealthAppIcon: String
     public var settingsSchemaVersion: Int
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -2474,6 +3027,16 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         warpSelectiveMode: Bool = false,
         hasAcceptedVPNPrivacyConsent: Bool = false,
         hasCompletedOnboarding: Bool = false,
+        coreEnginePreference: CoreEnginePreference = .auto,
+        autoApplySettingsLive: Bool = true,
+        advancedSettingsMode: Bool = false,
+        appLockTimeout: AppLockTimeout = .immediate,
+        strictTLSVerification: Bool = true,
+        lanSharingAutoOffMode: LANSharingAutoOffMode = .onWiFiChange,
+        screenshotRedactionEnabled: Bool = false,
+        splitDNSDomains: [String: String] = [:],
+        networkAutoProfiles: [NetworkAutoProfile] = [],
+        stealthAppIcon: String = "",
         settingsSchemaVersion: Int = VPNSettings.currentSchemaVersion
     ) {
         self.routingMode = routingMode
@@ -2540,6 +3103,16 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         self.warpSelectiveMode = warpSelectiveMode
         self.hasAcceptedVPNPrivacyConsent = hasAcceptedVPNPrivacyConsent
         self.hasCompletedOnboarding = hasCompletedOnboarding
+        self.coreEnginePreference = coreEnginePreference
+        self.autoApplySettingsLive = autoApplySettingsLive
+        self.advancedSettingsMode = advancedSettingsMode
+        self.appLockTimeout = appLockTimeout
+        self.strictTLSVerification = strictTLSVerification
+        self.lanSharingAutoOffMode = lanSharingAutoOffMode
+        self.screenshotRedactionEnabled = screenshotRedactionEnabled
+        self.splitDNSDomains = splitDNSDomains
+        self.networkAutoProfiles = networkAutoProfiles
+        self.stealthAppIcon = stealthAppIcon
         self.settingsSchemaVersion = settingsSchemaVersion
     }
 
@@ -2648,6 +3221,22 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         warpSelectiveMode = try c.decodeIfPresent(Bool.self, forKey: .warpSelectiveMode) ?? false
         hasAcceptedVPNPrivacyConsent = try c.decodeIfPresent(Bool.self, forKey: .hasAcceptedVPNPrivacyConsent) ?? false
         hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
+        coreEnginePreference = c.decodeLossyEnum(forKey: .coreEnginePreference, default: .auto)
+        autoApplySettingsLive = try c.decodeIfPresent(Bool.self, forKey: .autoApplySettingsLive) ?? true
+        advancedSettingsMode = try c.decodeIfPresent(Bool.self, forKey: .advancedSettingsMode) ?? false
+        if let rawTimeout = try? c.decodeIfPresent(Int.self, forKey: .appLockTimeout),
+           let parsedTimeout = AppLockTimeout(rawValue: rawTimeout)
+        {
+            appLockTimeout = parsedTimeout
+        } else {
+            appLockTimeout = .immediate
+        }
+        strictTLSVerification = try c.decodeIfPresent(Bool.self, forKey: .strictTLSVerification) ?? true
+        lanSharingAutoOffMode = c.decodeLossyEnum(forKey: .lanSharingAutoOffMode, default: .onWiFiChange)
+        screenshotRedactionEnabled = try c.decodeIfPresent(Bool.self, forKey: .screenshotRedactionEnabled) ?? false
+        splitDNSDomains = (try? c.decodeIfPresent([String: String].self, forKey: .splitDNSDomains)) ?? [:]
+        networkAutoProfiles = (try? c.decodeIfPresent([LossyDecodable<NetworkAutoProfile>].self, forKey: .networkAutoProfiles))?.compactMap(\.value) ?? []
+        stealthAppIcon = try c.decodeIfPresent(String.self, forKey: .stealthAppIcon) ?? ""
 
         // One-time migration from legacy slow v1 defaults without overriding future intentional v2 choices.
         if schemaVersion < 2 {
@@ -2733,7 +3322,7 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         }
     }
 
-    public mutating func resetNetworkDefaults() {
+    public mutating func resetNetworkSectionDefaults() {
         let fresh = VPNSettings()
         routingMode = fresh.routingMode
         autoSelectFastest = fresh.autoSelectFastest
@@ -2744,29 +3333,127 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         enforceRoutes = fresh.enforceRoutes
         tunMTU = fresh.tunMTU
         tunStack = fresh.tunStack
-        remoteDNS = fresh.remoteDNS
-        directDNS = fresh.directDNS
         logLevel = fresh.logLevel
         urlTestURL = fresh.urlTestURL
         urlTestIntervalSeconds = fresh.urlTestIntervalSeconds
         urlTestToleranceMs = fresh.urlTestToleranceMs
         autoFailoverEnabled = fresh.autoFailoverEnabled
         failoverThreshold = fresh.failoverThreshold
-        blockQUIC = fresh.blockQUIC
-        enableFakeIP = fresh.enableFakeIP
         enableTCPFastOpen = fresh.enableTCPFastOpen
         enableMultiplex = fresh.enableMultiplex
-        antiDPI = fresh.antiDPI
+        gamingModeEnabled = fresh.gamingModeEnabled
+        warpSelectiveMode = fresh.warpSelectiveMode
+        coreEnginePreference = fresh.coreEnginePreference
+    }
+
+    public mutating func resetDNSSectionDefaults() {
+        let fresh = VPNSettings()
+        remoteDNS = fresh.remoteDNS
+        directDNS = fresh.directDNS
         dnsPreset = fresh.dnsPreset
         nextDNSProfileID = fresh.nextDNSProfileID
         adGuardProfileID = fresh.adGuardProfileID
+        enableFakeIP = fresh.enableFakeIP
+        blockIPv6Leaks = fresh.blockIPv6Leaks
+        splitDNSDomains = fresh.splitDNSDomains
+        strictTLSVerification = fresh.strictTLSVerification
+        screenshotRedactionEnabled = fresh.screenshotRedactionEnabled
+        appLockTimeout = fresh.appLockTimeout
+    }
+
+    public mutating func resetAntiDPISectionDefaults() {
+        let fresh = VPNSettings()
+        antiDPI = fresh.antiDPI
+        blockQUIC = fresh.blockQUIC
+        enforceTLS12Minimum = fresh.enforceTLS12Minimum
+        strictTLSVerification = fresh.strictTLSVerification
+    }
+
+    public mutating func resetSharingSectionDefaults() {
+        let fresh = VPNSettings()
         lanSharingEnabled = fresh.lanSharingEnabled
         lanSharingPort = fresh.lanSharingPort
+        lanSharingUsername = fresh.lanSharingUsername
+        lanSharingPassword = fresh.lanSharingPassword
         lanSharingAutoShutoffOnWiFiChange = fresh.lanSharingAutoShutoffOnWiFiChange
-        blockIPv6Leaks = fresh.blockIPv6Leaks
-        enforceTLS12Minimum = fresh.enforceTLS12Minimum
-        gamingModeEnabled = fresh.gamingModeEnabled
-        warpSelectiveMode = fresh.warpSelectiveMode
+        lanSharingAutoOffMode = fresh.lanSharingAutoOffMode
+    }
+
+    public mutating func applyScenarioPreset(_ preset: ScenarioPreset) {
+        switch preset {
+        case .dailyBalanced:
+            routingMode = .rule
+            gamingModeEnabled = false
+            tunStack = .system
+            tunMTU = 0
+            enableMultiplex = false
+            enableTCPFastOpen = false
+            enableFakeIP = false
+            blockQUIC = true
+            antiDPI = .preset(.off)
+            autoFailoverEnabled = true
+            failoverThreshold = 3
+            urlTestIntervalSeconds = 300
+            autoVerifyIP = true
+            bypassLAN = true
+            bypassAPNs = true
+            coreEnginePreference = .auto
+        case .gamingLowPing:
+            routingMode = .rule
+            gamingModeEnabled = true
+            tunStack = .system
+            tunMTU = 1360
+            enableMultiplex = false
+            enableTCPFastOpen = true
+            enableFakeIP = false
+            blockQUIC = false
+            antiDPI = .preset(.off)
+            autoFailoverEnabled = true
+            failoverThreshold = 3
+            urlTestIntervalSeconds = 120
+            autoVerifyIP = true
+            bypassLAN = true
+            bypassAPNs = true
+        case .weak5GAntiCensorship:
+            routingMode = .rule
+            gamingModeEnabled = false
+            tunStack = .mixed
+            tunMTU = 1280
+            enableMultiplex = false
+            enableTCPFastOpen = true
+            enableFakeIP = true
+            blockQUIC = true
+            antiDPI = .preset(.balanced)
+            autoFailoverEnabled = true
+            failoverThreshold = 2
+            urlTestIntervalSeconds = 180
+            autoVerifyIP = true
+            bypassLAN = true
+            bypassAPNs = true
+        case .batterySaver:
+            routingMode = .rule
+            gamingModeEnabled = false
+            tunStack = .system
+            tunMTU = 0
+            enableMultiplex = true
+            enableTCPFastOpen = false
+            enableFakeIP = false
+            blockQUIC = true
+            antiDPI = .preset(.off)
+            autoFailoverEnabled = true
+            failoverThreshold = 3
+            urlTestIntervalSeconds = 600
+            autoVerifyIP = false
+            bypassLAN = true
+            bypassAPNs = true
+        }
+    }
+
+    public mutating func resetNetworkDefaults() {
+        resetNetworkSectionDefaults()
+        resetDNSSectionDefaults()
+        resetAntiDPISectionDefaults()
+        resetSharingSectionDefaults()
         settingsSchemaVersion = Self.currentSchemaVersion
     }
 }

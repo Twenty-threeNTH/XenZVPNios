@@ -29,6 +29,8 @@ struct NetworkToolsView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     routeMatchLinkCard
+                    privacyLeakAuditLinkCard
+                    nodeSecurityScannerLinkCard
                     warpEndpointScannerCard
                     unlockCheckerCard
                     mtuProbeCard
@@ -82,6 +84,64 @@ struct NetworkToolsView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(XenZTheme.textPrimary)
                     Text("Preview routing rule, DNS layer, allowlist bypass, and outbound before connecting.")
+                        .font(.caption2)
+                        .foregroundStyle(XenZTheme.textSecondary)
+                        .multilineTextAlignment(.leading)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var privacyLeakAuditLinkCard: some View {
+        NavigationLink {
+            PrivacyLeakAuditView()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: leakTestShieldSymbolName)
+                    .font(.title3)
+                    .foregroundStyle(XenZTheme.emerald)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("One-Tap Privacy & Leak Audit")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Text("Sequential Exit IP, DNS leak, IPv6 leak, and timezone alignment check with 0–100 score.")
+                        .font(.caption2)
+                        .foregroundStyle(XenZTheme.textSecondary)
+                        .multilineTextAlignment(.leading)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(XenZTheme.cardBorder, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var nodeSecurityScannerLinkCard: some View {
+        NavigationLink {
+            NodeSecurityScannerView()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.title3)
+                    .foregroundStyle(XenZTheme.amber)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Node Security Scanner")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Text("Audits all profiles for plaintext transports, allowInsecure, weak SS ciphers, missing SNI/pins, and custom DoH.")
                         .font(.caption2)
                         .foregroundStyle(XenZTheme.textSecondary)
                         .multilineTextAlignment(.leading)

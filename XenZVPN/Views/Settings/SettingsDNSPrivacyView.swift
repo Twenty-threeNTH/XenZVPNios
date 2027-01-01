@@ -26,16 +26,18 @@ struct SettingsDNSPrivacyView: View {
     @State private var activeSheet: PrivacySheet?
     @State private var isAuthenticatingSetting = false
     @State private var newAllowlistDomain = ""
+    @State private var showResetConfirmation = false
     @FocusState private var focusedField: DNSPrivacyField?
 
     var body: some View {
         Form {
-            if vpnManager.isConnected {
+            if vpnManager.isConnected && !subscriptionService.settings.autoApplySettingsLive {
                 SettingsApplyChangesBanner(applyCoordinator: applyCoordinator)
             }
 
             dnsSection
             securityAndPrivacySection
+            resetSection
         }
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
@@ -59,6 +61,24 @@ struct SettingsDNSPrivacyView: View {
                     subscriptionService.updateSettings { $0.hasAcceptedVPNPrivacyConsent = true }
                 }
             }
+        }
+        .confirmationDialog(
+            Text("Reset DNS & Privacy Settings?"),
+            isPresented: $showResetConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Reset DNS & Privacy to Defaults", role: .destructive) {
+                subscriptionService.updateSettings { $0.resetDNSSectionDefaults() }
+                if !vpnManager.isConnected {
+                    _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
+                    applyCoordinator.snapshot(from: subscriptionService.settings)
+                }
+                HapticsManager.selection()
+                subscriptionService.showToast(String(localized: "DNS & Privacy settings reset to recommended defaults"))
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Restores DNS preset, Remote/Direct DNS, FakeIP, Strict TLS Verification, Screenshot Redaction, and App Lock Timeout to recommended defaults.")
         }
     }
 
@@ -172,6 +192,19 @@ struct SettingsDNSPrivacyView: View {
                 isOn: SettingsSharedHelpers.dnsSettingBinding(for: subscriptionService, vpnManager: vpnManager, \.enableFakeIP)
             )
 
+            if subscriptionService.settings.enableFakeIP {
+                Label(
+                    "FakeDNS gives instant 0ms resolution, but some banking or local-network apps may require Direct bypass rules or FakeDNS turned off.",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption2)
+                .foregroundStyle(XenZTheme.amber)
+            } else {
+                Text("Real DNS mode keeps maximum compatibility with banking, captive portal, and local-network apps. Enable FakeIP for lower latency.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
             NavigationLink {
                 RoutingRulesView()
             } label: {
@@ -264,10 +297,38 @@ struct SettingsDNSPrivacyView: View {
                 \.appLockEnabled,
                 reason: "Authenticate to change App Lock."
             ))
+            Picker("App Lock Timeout", selection: SettingsSharedHelpers.binding(for: subscriptionService, \.appLockTimeout)) {
+                ForEach(AppLockTimeout.allCases) { timeout in
+                    Text(timeout.displayName).tag(timeout)
+                }
+            }
+            .disabled(!subscriptionService.settings.appLockEnabled)
+
             Toggle("Protect Secrets & QR Codes", isOn: protectedToggleBinding(
                 \.lockSecretsOnly,
                 reason: "Authenticate to change secret protection."
             ))
+
+            Toggle(isOn: SettingsSharedHelpers.binding(for: subscriptionService, \.strictTLSVerification)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Strict TLS Verification (Block allowInsecure)")
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Text("Rejects insecure certificates even if an imported node requests allowInsecure")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Toggle(isOn: SettingsSharedHelpers.binding(for: subscriptionService, \.screenshotRedactionEnabled)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Screenshot Redaction")
+                        .foregroundStyle(XenZTheme.textPrimary)
+                    Text("Blurs hosts, UUIDs, passwords, and Exit IP in sensitive views")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Toggle("Send Device HWID to Subscription Panels", isOn: SettingsSharedHelpers.binding(for: subscriptionService, \.sendDeviceHWID))
             Button {
                 activeSheet = .vpnPrivacyConsent
@@ -301,6 +362,17 @@ struct SettingsDNSPrivacyView: View {
             Text("Security, Privacy & Backup")
         } footer: {
             Text("Device HWID headers (x-hwid, x-device-os, x-ver-os, x-device-model) are off by default. Enable only if your provider enforces device limits.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var resetSection: some View {
+        Section {
+            Button(role: .destructive) {
+                showResetConfirmation = true
+            } label: {
+                Label("Reset DNS & Privacy to Recommended Defaults", systemImage: "arrow.counterclockwise")
+            }
         }
         .listRowBackground(XenZTheme.card)
     }

@@ -1,5 +1,5 @@
 import Combine
-import Darwin
+import CryptoKit
 import Foundation
 @preconcurrency import LibXray
 import Network
@@ -94,111 +94,19 @@ enum HapticsManager {
     }
 }
 
-private final class CaptivePortalDataDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, Sendable {
-    private struct State {
-        var buffer = Data()
-        var redirected = false
-        var task: URLSessionDataTask?
-        var continuation: CheckedContinuation<(Data, URLResponse), Error>?
-        var finished = false
-    }
-
-    private let maxBytes: Int
-    private let state = OSAllocatedUnfairLock(uncheckedState: State())
-
-    init(maxBytes: Int = 8192) {
-        self.maxBytes = maxBytes
-    }
-
-    var didObserveRedirect: Bool {
-        state.withLockUnchecked { $0.redirected }
-    }
-
-    func fetch(session: URLSession, request: URLRequest) async throws -> (Data, URLResponse) {
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let taskToResume: URLSessionDataTask? = state.withLockUnchecked { s in
-                    if s.finished || Task.isCancelled {
-                        s.finished = true
-                        return nil
-                    }
-                    s.continuation = continuation
-                    let task = session.dataTask(with: request)
-                    s.task = task
-                    return task
-                }
-                if let taskToResume {
-                    taskToResume.resume()
-                } else {
-                    continuation.resume(throwing: CancellationError())
-                }
-            }
-        } onCancel: {
-            let task: URLSessionDataTask? = self.state.withLockUnchecked { $0.task }
-            task?.cancel()
-            self.finish(.failure(CancellationError()))
-        }
-    }
-
-    private func finish(_ result: Result<(Data, URLResponse), Error>) {
-        let cont: CheckedContinuation<(Data, URLResponse), Error>? = state.withLockUnchecked { s in
-            guard !s.finished, let existing = s.continuation else { return nil }
-            s.finished = true
-            s.continuation = nil
-            s.task = nil
-            return existing
-        }
-        cont?.resume(with: result)
-    }
-
-    func urlSession(
-        _: URLSession,
-        task _: URLSessionTask,
-        willPerformHTTPRedirection _: HTTPURLResponse,
-        newRequest _: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        state.withLockUnchecked { $0.redirected = true }
-        completionHandler(nil)
-    }
-
-    func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        let shouldCancel: Bool = state.withLockUnchecked { s in
-            let remaining = maxBytes - s.buffer.count
-            if remaining > 0 {
-                s.buffer.append(data.prefix(remaining))
-            }
-            return s.buffer.count >= maxBytes
-        }
-        if shouldCancel {
-            dataTask.cancel()
-        }
-    }
-
-    func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let snap: (data: Data, redirected: Bool) = state.withLockUnchecked { s in
-            let out = s.buffer
-            s.buffer = Data()
-            return (out, s.redirected)
-        }
-        if let response = task.response, !snap.data.isEmpty || snap.redirected {
-            finish(.success((snap.data, response)))
-            return
-        }
-        if let error {
-            finish(.failure(error))
-            return
-        }
-        if let response = task.response {
-            finish(.success((snap.data, response)))
-        } else {
-            finish(.failure(URLError(.badServerResponse)))
-        }
-    }
-}
-
 @MainActor
 final class VPNConnectionManager: ObservableObject {
+    /// Returns true only on non-App-Store builds with >= 2 GiB physical RAM (matching TrollStore eligibility).
+    /// `PacketTunnelProvider` independently enforces its runtime Jetsam budget check before starting any sidecar.
+    /// Never references private Jetsam control APIs so App Store binary audits stay clean.
+    static var isHighMemoryProfile: Bool {
+        #if APP_STORE
+        return false
+        #else
+        return ProcessInfo.processInfo.physicalMemory >= 2 * 1024 * 1024 * 1024
+        #endif
+    }
+
     @Published private(set) var status: NEVPNStatus = .disconnected
     @Published private(set) var connectedDate: Date?
     @Published private(set) var lastError: String?
@@ -209,6 +117,9 @@ final class VPNConnectionManager: ObservableObject {
     @Published private(set) var isPreparingConnection = false
     @Published private(set) var hasInstalledProfile = false
     let exitIPDiagnostics = NetworkDiagnosticsService()
+    let captivePortalMonitor = CaptivePortalMonitor()
+    let quarantineStore = NodeQuarantineStore(store: .shared)
+    private let failoverWatchdog = FailoverWatchdog()
     @Published private(set) var exitIPState: ExitIPState = .idle
     @Published private(set) var ipInfo: ExternalIPInfo?
     @Published private(set) var isCheckingIP = false
@@ -216,8 +127,17 @@ final class VPNConnectionManager: ObservableObject {
     @Published private(set) var isWARPExitActive = false
     @Published private(set) var quarantinedNodeIDs: Set<UUID> = []
     @Published private(set) var isPowerSavingActive = false
-    @Published var captivePortalDetected = false
+    @Published var captivePortalDetected = false {
+        didSet {
+            if captivePortalMonitor.captivePortalDetected != captivePortalDetected {
+                captivePortalMonitor.captivePortalDetected = captivePortalDetected
+            }
+        }
+    }
     @Published private(set) var captivePauseEndDate: Date?
+    @Published private(set) var timedPauseEndDate: Date?
+    @Published private(set) var activeCoreEngine: ActiveCoreEngine = .xray
+    @Published private(set) var geoAssetFallbackBannerMessage: String?
     @Published private(set) var isCrashLoopTripped = false
     @Published var shouldPresentPrivacyConsent = false
 
@@ -228,9 +148,9 @@ final class VPNConnectionManager: ObservableObject {
 
     static let exitIPCooldownSeconds: TimeInterval = 15.0
     static let exitIPSettleDelayMs: UInt64 = 1500
-    static let quarantineFailureThreshold = SharedContainerStore.quarantineFailureThreshold
-    static let quarantineDurationSeconds: TimeInterval = SharedContainerStore.quarantineDurationSeconds
-    static let failoverSwapCooldownSeconds: TimeInterval = 60.0
+    static let quarantineFailureThreshold = NodeQuarantineStore.failureThreshold
+    static let quarantineDurationSeconds: TimeInterval = NodeQuarantineStore.durationSeconds
+    static let failoverSwapCooldownSeconds: TimeInterval = FailoverWatchdog.failoverSwapCooldownSeconds
 
     private enum PendingTunnelUpdate {
         case reload(
@@ -257,13 +177,6 @@ final class VPNConnectionManager: ObservableObject {
             case .switchNode(let gen, _, _, _, _, _, _, _): return gen
             }
         }
-    }
-
-    private struct CaptiveReconnectContext {
-        let nodes: [VPNNode]
-        let activeNodeID: UUID?
-        let activeSubscription: SubscriptionProfile?
-        let settings: VPNSettings
     }
 
     private struct NEProfileFingerprint: Equatable {
@@ -322,6 +235,7 @@ final class VPNConnectionManager: ObservableObject {
     private let store = SharedContainerStore.shared
     private let dnsCache = DNSCacheBox()
     private var manager: NETunnelProviderManager?
+    private var activeEnvelopeJSON: String = ""
     nonisolated(unsafe) private var statusObserver: NSObjectProtocol?
     nonisolated(unsafe) private var powerObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) private var pathMonitor: NWPathMonitor?
@@ -329,6 +243,8 @@ final class VPNConnectionManager: ObservableObject {
     private var lastObservedPathKind: String?
     private var lastObservedPathFingerprint: String?
     private var lastWiFiPathFingerprint: String?
+    private var lastAppliedAutoProfileKey: String?
+    private var hasEnabledAutoProfiles = false
     private var previousStatus: NEVPNStatus = .disconnected
     private var lastObservedStatus: NEVPNStatus?
     private var lastObservedConnectedDate: Date?
@@ -340,16 +256,16 @@ final class VPNConnectionManager: ObservableObject {
     private var connectionGeneration: UInt64 = 0
     private var restartBusyToken: UInt64 = 0
     nonisolated(unsafe) private var watchdogTask: Task<Void, Never>?
-    nonisolated(unsafe) private var failoverTask: Task<Void, Never>?
     nonisolated(unsafe) private var scheduledExitIPTask: Task<Void, Never>?
     nonisolated(unsafe) private var exitIPObservationCancellables: Set<AnyCancellable> = []
-    nonisolated(unsafe) private var captivePauseTask: Task<Void, Never>?
-    nonisolated(unsafe) private var captiveOnDemandTask: Task<Void, Never>?
-    private var captiveReconnectContext: CaptiveReconnectContext?
-    private var restoreOnDemandAfterCaptivePause = false
+    nonisolated(unsafe) private var timedPauseTask: Task<Void, Never>?
+    nonisolated(unsafe) private var timedPauseOnDemandTask: Task<Void, Never>?
+    private var timedPauseReconnectContext: CaptivePortalMonitor.ReconnectContext?
+    private var restoreOnDemandAfterTimedPause = false
+    nonisolated(unsafe) private var lanSharingAutoOffTask: Task<Void, Never>?
+    private var lanSharingAutoOffEndDate: Date?
+    private var lanSharingAutoOffActiveMode: LANSharingAutoOffMode?
     private var scheduledExitIPToken: UInt64 = 0
-    private var consecutiveFailures = 0
-    private var lastAutoFailoverAt: Date = .distantPast
     private(set) var loadedSubscriptionID: UUID?
     private(set) var loadedActiveNodeID: UUID?
     private var loadedNodeTagMap: [UUID: String] = [:]
@@ -362,25 +278,14 @@ final class VPNConnectionManager: ObservableObject {
     private var tunnelUpdateGeneration: UInt64 = 0
 
     init() {
-        refreshQuarantinedNodeIDs()
+        quarantinedNodeIDs = quarantineStore.quarantinedNodeIDs
         refreshCrashLoopState()
+        refreshGeoAssetFallbackBanner()
+        syncActiveCoreFromStore()
         refreshPowerSavingState(triggerTrimIfElevated: false)
         bindExitIPDiagnostics()
+        bindModularStores()
         let center = NotificationCenter.default
-        center.publisher(for: Notification.Name("XenZVPN.QuarantineDidChange"))
-            .sink { [weak self] _ in
-                guard let strongSelf = self else { return }
-                if Thread.isMainThread {
-                    MainActor.assumeIsolated {
-                        strongSelf.refreshQuarantinedNodeIDs()
-                    }
-                } else {
-                    Task { @MainActor [weak strongSelf] in
-                        strongSelf?.refreshQuarantinedNodeIDs()
-                    }
-                }
-            }
-            .store(in: &exitIPObservationCancellables)
         let names: [Notification.Name] = [
             ProcessInfo.thermalStateDidChangeNotification,
             Notification.Name.NSProcessInfoPowerStateDidChange,
@@ -401,6 +306,9 @@ final class VPNConnectionManager: ObservableObject {
             Task { @MainActor [weak self] in
                 self?.pruneExpiredQuarantines()
                 self?.refreshCaptiveCountdownOnForeground()
+                self?.refreshTimedPauseOnForeground()
+                self?.refreshLANSharingAutoOffOnForeground()
+                self?.refreshGeoAssetFallbackBanner()
             }
         }
         powerObservers.append(fgObserver)
@@ -412,14 +320,14 @@ final class VPNConnectionManager: ObservableObject {
     deinit {
         connectTask?.cancel()
         watchdogTask?.cancel()
-        failoverTask?.cancel()
         scheduledExitIPTask?.cancel()
         for cancellable in exitIPObservationCancellables {
             cancellable.cancel()
         }
         exitIPObservationCancellables.removeAll()
-        captivePauseTask?.cancel()
-        captiveOnDemandTask?.cancel()
+        timedPauseTask?.cancel()
+        timedPauseOnDemandTask?.cancel()
+        lanSharingAutoOffTask?.cancel()
         pathHandoffDebounceTask?.cancel()
         pathMonitor?.pathUpdateHandler = nil
         pathMonitor?.cancel()
@@ -529,6 +437,13 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     func loadManager() async {
+        refreshGeoAssetFallbackBanner()
+        syncActiveCoreFromStore()
+        let persistedSettings = store.loadSettings()
+        hasEnabledAutoProfiles = persistedSettings.networkAutoProfiles.contains(where: \.enabled)
+        if hasEnabledAutoProfiles {
+            startPathHandoffMonitor()
+        }
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             if let existing = findMatchingManager(in: managers) {
@@ -570,6 +485,73 @@ final class VPNConnectionManager: ObservableObject {
         hasCompletedInitialStatusHydration = true
     }
 
+    func refreshGeoAssetFallbackBanner() {
+        let message: String? = store.geoAssetFallbackNotice
+            ? "GeoIP/GeoSite assets unavailable — running in safe non-Geo fallback mode."
+            : nil
+        if geoAssetFallbackBannerMessage != message {
+            geoAssetFallbackBannerMessage = message
+        }
+    }
+
+    func dismissGeoAssetFallbackBanner() {
+        store.geoAssetFallbackNotice = false
+        if geoAssetFallbackBannerMessage != nil {
+            geoAssetFallbackBannerMessage = nil
+        }
+    }
+
+    private func syncActiveCoreFromStore() {
+        let badge = store.activeCoreBadge.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let resolved: ActiveCoreEngine
+        switch badge {
+        case ActiveCoreEngine.singbox.shortTag:
+            resolved = .singbox
+        case ActiveCoreEngine.dual.shortTag:
+            resolved = .dual
+        default:
+            resolved = .xray
+        }
+        if activeCoreEngine != resolved {
+            activeCoreEngine = resolved
+        }
+    }
+
+    private func bindModularStores() {
+        quarantineStore.$quarantinedNodeIDs
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] updated in
+                guard let self else { return }
+                if self.quarantinedNodeIDs != updated {
+                    self.quarantinedNodeIDs = updated
+                }
+            }
+            .store(in: &exitIPObservationCancellables)
+
+        captivePortalMonitor.$captivePortalDetected
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] detected in
+                guard let self else { return }
+                if self.captivePortalDetected != detected {
+                    self.captivePortalDetected = detected
+                }
+            }
+            .store(in: &exitIPObservationCancellables)
+
+        captivePortalMonitor.$captivePauseEndDate
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] endDate in
+                guard let self else { return }
+                if self.captivePauseEndDate != endDate {
+                    self.captivePauseEndDate = endDate
+                }
+            }
+            .store(in: &exitIPObservationCancellables)
+    }
+
     func refreshCrashLoopState() {
         let tripped = store.isCrashLoopTripped
         if isCrashLoopTripped != tripped {
@@ -602,6 +584,27 @@ final class VPNConnectionManager: ObservableObject {
         isCrashLoopTripped = false
     }
 
+    func buildDualCorePlan(
+        nodes: [VPNNode],
+        activeNodeID: UUID?,
+        activeSubscription: SubscriptionProfile?,
+        settings: VPNSettings,
+        preResolvedHosts: [String: [String]] = [:]
+    ) throws -> DualCorePlan {
+        let networkHasIPv4 = NetworkInterfaceProbe.hasActiveIPv4()
+        return try DualCorePlanner.buildPlan(
+            nodes: nodes,
+            activeNodeID: activeNodeID,
+            activeSubscription: activeSubscription,
+            settings: settings,
+            geoAssets: store.geoAssetAvailability,
+            networkHasIPv4: networkHasIPv4,
+            highMemoryProfile: Self.isHighMemoryProfile,
+            quarantinedNodeIDs: store.activeQuarantinedNodeIDs(),
+            preResolvedHosts: preResolvedHosts
+        )
+    }
+
     func generateConfig(
         nodes: [VPNNode],
         activeNodeID: UUID?,
@@ -609,68 +612,63 @@ final class VPNConnectionManager: ObservableObject {
         settings: VPNSettings,
         preResolvedHosts: [String: [String]] = [:]
     ) throws -> String {
-        let networkHasIPv4 = NetworkInterfaceProbe.hasActiveIPv4()
-        if let activeSubscription, activeSubscription.useRawConfig, let raw = activeSubscription.rawXrayConfig, !raw.isEmpty {
-            return try XrayConfigGenerator.normalizeRawXrayConfig(
-                raw,
-                settings: settings,
-                preResolvedHosts: preResolvedHosts,
-                geoAssets: store.geoAssetAvailability,
-                networkHasIPv4: networkHasIPv4
-            )
-        }
-        return try XrayConfigGenerator.generate(
+        let plan = try buildDualCorePlan(
             nodes: nodes,
             activeNodeID: activeNodeID,
+            activeSubscription: activeSubscription,
             settings: settings,
-            preResolvedHosts: preResolvedHosts,
-            geoAssets: store.geoAssetAvailability,
-            networkHasIPv4: networkHasIPv4,
-            quarantinedNodeIDs: store.activeQuarantinedNodeIDs(),
-            lanBindAddress: settings.lanSharingEnabled ? Self.currentWiFiIPv4Address() : nil
+            preResolvedHosts: preResolvedHosts
         )
+        return plan.primaryConfigJSON
     }
 
-    private static func currentWiFiIPv4Address() -> String? {
-        var firstAddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&firstAddr) == 0, let start = firstAddr else {
-            return nil
-        }
-        defer { freeifaddrs(firstAddr) }
-
-        var cursor: UnsafeMutablePointer<ifaddrs>? = start
-        while let current = cursor {
-            let interface = current.pointee
-            defer { cursor = interface.ifa_next }
-
-            guard let ifaName = interface.ifa_name,
-                  (interface.ifa_flags & UInt32(IFF_UP)) != 0,
-                  (interface.ifa_flags & UInt32(IFF_LOOPBACK)) == 0,
-                  let addr = interface.ifa_addr,
-                  addr.pointee.sa_family == sa_family_t(AF_INET)
-            else {
-                continue
-            }
-            guard String(cString: ifaName) == "en0" else { continue }
-
-            var hostBuffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            let converted = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sinPtr in
-                var sinAddr = sinPtr.pointee.sin_addr
-                return inet_ntop(AF_INET, &sinAddr, &hostBuffer, socklen_t(hostBuffer.count))
-            }
-            guard converted != nil else { continue }
-            let ipString = String(decoding: hostBuffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
-            if XrayConfigGenerator.isRFC1918IPv4(ipString) {
-                return ipString
-            }
-        }
-        return nil
+    private func preloadManagersIfNeeded(_ needed: Bool) async -> [NETunnelProviderManager]? {
+        guard needed else { return nil }
+        return try? await NETunnelProviderManager.loadAllFromPreferences()
     }
 
-    func validateConfigAsync(_ json: String) async throws {
+    private static func configSHA256Hex(for plan: DualCorePlan) -> String {
+        var hasher = SHA256()
+        hasher.update(data: Data(plan.primaryCore.rawValue.utf8))
+        hasher.update(data: Data("|".utf8))
+        hasher.update(data: Data(plan.primaryConfigJSON.utf8))
+        hasher.update(data: Data("|".utf8))
+        if let sidecar = plan.sidecarConfigJSON {
+            hasher.update(data: Data(sidecar.utf8))
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func isRawSingBoxJSON(_ json: String) -> Bool {
+        guard let data = json.data(using: .utf8),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else {
+            return false
+        }
+        if root["endpoints"] is [[String: Any]] {
+            return true
+        }
+        if let outbounds = root["outbounds"] as? [[String: Any]],
+           outbounds.contains(where: { $0["type"] is String && $0["protocol"] == nil })
+        {
+            return true
+        }
+        if let route = root["route"] as? [String: Any], route["rules"] != nil {
+            return true
+        }
+        return false
+    }
+
+    func validateConfigAsync(_ json: String, core: ActiveCoreEngine? = nil) async throws {
+        let resolvedCore = core ?? (Self.isRawSingBoxJSON(json) ? .singbox : .xray)
         try await Task.detached(priority: .userInitiated) {
             var error: NSError?
-            let ok = LibXrayCheckConfig(json, &error)
+            let ok: Bool
+            if resolvedCore == .singbox {
+                ok = LibXrayCheckSingBoxConfig(json, &error)
+            } else {
+                ok = LibXrayCheckConfig(json, &error)
+            }
             if !ok || error != nil {
                 let directDetail = error?.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let engineDetail = LibXrayLastError().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -688,6 +686,25 @@ final class VPNConnectionManager: ObservableObject {
                 ])
             }
         }.value
+    }
+
+    private func validatePlanIfNeeded(_ plan: DualCorePlan, isRawConfig: Bool) async throws {
+        let hash = Self.configSHA256Hex(for: plan)
+        // Skip redundant Go dry-run validation when freshly app-generated config matches cached SHA-256.
+        // Raw/user-edited configs are always validated (with LibXrayCheckSingBoxConfig for sing-box JSON).
+        if !isRawConfig,
+           !hash.isEmpty,
+           store.lastGeneratedConfigSHA256 == hash
+        {
+            return
+        }
+        try await validateConfigAsync(plan.primaryConfigJSON, core: plan.primaryCore)
+        if let sidecarJSON = plan.sidecarConfigJSON, !sidecarJSON.isEmpty {
+            try await validateConfigAsync(sidecarJSON, core: .singbox)
+        }
+        if !isRawConfig, !hash.isEmpty {
+            store.lastGeneratedConfigSHA256 = hash
+        }
     }
 
     private func dnsSettingsFingerprint(for settings: VPNSettings) -> String {
@@ -713,6 +730,7 @@ final class VPNConnectionManager: ObservableObject {
         guard !isBusy else { return }
 
         cancelCaptivePauseTimer(clearBanner: false)
+        cancelTimedPause()
 
         connectGeneration &+= 1
         let gen = connectGeneration
@@ -773,35 +791,52 @@ final class VPNConnectionManager: ObservableObject {
                     }
                 }
 
-                self.stageText = "Resolving server…"
-                let preResolvedHosts = await self.preResolveNodes(
+                // Sub-400ms Cold Connect: pre-warm DNS in parallel with IPC bridge setup & NE manager preload.
+                self.stageText = "Preparing tunnel…"
+                let sharedSecret = self.store.loadOrCreateIPCSecret()
+                let needsManagerPreload = (self.manager == nil)
+                async let dnsWarmupTask = self.preResolveNodes(
                     nodes: nodes,
                     activeNodeID: activeNodeID,
                     settings: settings,
                     activeSubscription: activeSubscription
                 )
+                async let bridgeSetupTask: Void = self.applyAppBridgeSetupOffMain(secret: sharedSecret)
+                async let preloadedManagersTask = self.preloadManagersIfNeeded(needsManagerPreload)
+
+                let (preResolvedHosts, _, preloadedManagers) = await (dnsWarmupTask, bridgeSetupTask, preloadedManagersTask)
                 guard !Task.isCancelled, self.connectGeneration == gen else { return }
 
+                if self.manager == nil, let preloadedManagers, let existing = self.findMatchingManager(in: preloadedManagers) {
+                    self.manager = existing
+                    self.hasInstalledProfile = true
+                    self.observe(existing)
+                }
+
                 self.stageText = "Generating config…"
-                let configJSON = try self.generateConfig(
+                let plan = try self.buildDualCorePlan(
                     nodes: nodes,
                     activeNodeID: activeNodeID,
                     activeSubscription: activeSubscription,
                     settings: settings,
                     preResolvedHosts: preResolvedHosts
                 )
+                let envelopeJSON = try plan.encodedEnvelopeJSON(allowSidecar: Self.isHighMemoryProfile)
 
-                // Always validate generated and raw configs before persisting active_config.json or updating NE profile.
                 self.stageText = "Validating config…"
-                try await self.validateConfigAsync(configJSON)
+                try await self.validatePlanIfNeeded(plan, isRawConfig: activeSubscription?.useRawConfig == true)
                 guard !Task.isCancelled, self.connectGeneration == gen else { return }
 
-                try? self.store.saveActiveConfig(configJSON)
-                self.activeConfigJSON = configJSON
+                try? self.store.saveActiveConfig(plan.primaryConfigJSON)
+                self.activeConfigJSON = plan.primaryConfigJSON
+                self.activeEnvelopeJSON = envelopeJSON
+                self.activeCoreEngine = plan.effectiveCoreBadge
+                self.store.activeCoreBadge = plan.effectiveCoreBadge.shortTag
                 self.loadedSubscriptionID = activeSubscription?.id
                 self.loadedActiveNodeID = activeNodeID
-                self.loadedNodeTagMap = XrayConfigGenerator.outboundTagMap(for: nodes)
+                self.loadedNodeTagMap = Self.outboundTagMap(for: nodes, core: plan.primaryCore)
                 self.loadedAutoSelectFastest = settings.autoSelectFastest
+                self.hasEnabledAutoProfiles = settings.networkAutoProfiles.contains(where: \.enabled)
                 self.updateWARPExitMetadata(nodes: nodes, activeNodeID: activeNodeID, settings: settings)
 
                 // Clean up any stale pre-v2.0 cache.db files safely while stopped when DNS settings change.
@@ -813,21 +848,21 @@ final class VPNConnectionManager: ObservableObject {
                 UserDefaults.standard.set(fingerprint, forKey: Self.lastDNSFingerprintKey)
 
                 self.stageText = "Configuring iOS VPN profile…"
-                // Always share a stable, non-empty IPC secret across app & extension for BOTH Unix socket & loopback TCP.
-                let sharedSecret = self.store.loadOrCreateIPCSecret()
-                await self.applyAppBridgeSetupOffMain(secret: sharedSecret)
-                guard !Task.isCancelled, self.connectGeneration == gen else { return }
-
                 let tunnelManager = try await self.ensureManagerWithRetry(
-                    configJSON: configJSON,
+                    configJSON: envelopeJSON,
                     ipcSecret: sharedSecret,
                     settings: settings
                 )
                 guard !Task.isCancelled, self.connectGeneration == gen else { return }
 
+                let transport = self.store.usesLoopbackIPC ? "loopback" : "unix"
+                if self.store.lastWorkingIPCTransport != transport {
+                    self.store.lastWorkingIPCTransport = transport
+                }
+
                 self.stageText = "Starting tunnel…"
                 let options: [String: NSObject] = [
-                    "configContent": configJSON as NSString,
+                    "configContent": envelopeJSON as NSString,
                     "ipcSecret": sharedSecret as NSString,
                 ]
                 didInvokeStartTunnel = true
@@ -837,7 +872,7 @@ final class VPNConnectionManager: ObservableObject {
                     self.manager = nil
                     didInvokeStartTunnel = false
                     let refreshed = try await self.ensureManagerWithRetry(
-                        configJSON: configJSON,
+                        configJSON: envelopeJSON,
                         ipcSecret: sharedSecret,
                         settings: settings,
                         forceSave: true
@@ -846,6 +881,8 @@ final class VPNConnectionManager: ObservableObject {
                     didInvokeStartTunnel = true
                     try refreshed.connection.startVPNTunnel(options: options)
                 }
+                self.scheduleLANSharingAutoOffIfNeeded(settings: settings)
+                self.refreshGeoAssetFallbackBanner()
                 self.startWatchdog()
             } catch {
                 if self.connectGeneration == gen && self.status != .connecting && self.status != .connected {
@@ -863,6 +900,14 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     func disconnect() {
+        disconnectInternal(cancelTimedPause: true)
+    }
+
+    private func disconnectInternal(cancelTimedPause shouldCancelTimedPause: Bool) {
+        if shouldCancelTimedPause {
+            cancelTimedPause()
+        }
+        cancelLANSharingAutoOffTimer()
         userInitiatedStop = true
         armedForConnectVerification = false
         connectGeneration &+= 1
@@ -886,6 +931,82 @@ final class VPNConnectionManager: ObservableObject {
         loadedNodeTagMap.removeAll()
         loadedAutoSelectFastest = nil
         manager?.connection.stopVPNTunnel()
+    }
+
+    /// Emergency disconnect & instant trace wipe: stops tunnel immediately, disables On-Demand temporarily,
+    /// clears `TunnelCommandClient` logs/DNS/connections, wipes cached Exit IP, `last_xray_error.txt`,
+    /// sensitive pasteboard contents, and temporary files, then shows a confirmation toast.
+    func panicDisconnectAndWipe(
+        commandClient: TunnelCommandClient,
+        subscriptionService: SubscriptionService
+    ) async {
+        cancelCaptivePauseTimer(clearBanner: true)
+        cancelTimedPause()
+        cancelLANSharingAutoOffTimer()
+
+        if commandClient.isConnected {
+            Task.detached(priority: .userInitiated) {
+                _ = try? TunnelCommandClient.performIPCRequest(method: "POST", path: "/v1/logs/clear", bodyJSON: "{}")
+                _ = try? TunnelCommandClient.performIPCRequest(method: "POST", path: "/v1/dns-queries/clear", bodyJSON: "{}")
+                _ = try? TunnelCommandClient.performIPCRequest(method: "POST", path: "/v1/connections/close-all", bodyJSON: "{}")
+            }
+        }
+        commandClient.wipeLocalStateAndDisconnect()
+        store.clearCachedExitIPSession()
+        store.clearLastTunnelError()
+        store.lastGeneratedConfigSHA256 = nil
+        dismissGeoAssetFallbackBanner()
+
+        if manager == nil,
+           let managers = try? await NETunnelProviderManager.loadAllFromPreferences(),
+           let existing = findMatchingManager(in: managers)
+        {
+            manager = existing
+            hasInstalledProfile = true
+            observe(existing)
+        }
+        if let mgr = manager {
+            do {
+                try await mgr.loadFromPreferences()
+                if mgr.isOnDemandEnabled || mgr.onDemandRules?.isEmpty == false {
+                    mgr.isOnDemandEnabled = false
+                    mgr.onDemandRules = nil
+                    try await mgr.saveToPreferences()
+                }
+            } catch {
+                lastError = describeError(error, context: "Failed to disable On-Demand")
+            }
+        }
+
+        disconnectInternal(cancelTimedPause: true)
+        stopPathHandoffMonitor(force: true)
+        activeConfigJSON = ""
+        activeEnvelopeJSON = ""
+
+        let workingDir = store.workingDirectory
+        let tempDir = store.tempDirectory
+        let systemTempDir = FileManager.default.temporaryDirectory
+        await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let xrayErrURL = workingDir.appendingPathComponent("last_xray_error.txt")
+            try? fm.removeItem(at: xrayErrURL)
+            for dir in [tempDir, systemTempDir] {
+                guard let items = try? fm.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                ) else {
+                    continue
+                }
+                for item in items {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }.value
+
+        UIPasteboard.general.items = []
+        HapticsManager.warning(enabled: subscriptionService.settings.hapticFeedbackEnabled)
+        subscriptionService.showToast(String(localized: "VPN disconnected & local traces wiped."))
     }
 
     @discardableResult
@@ -954,7 +1075,7 @@ final class VPNConnectionManager: ObservableObject {
     }
 
     /// Switches outbound in-place via Xray-core without dropping active connections when possible;
-    /// falls back to hotReload when changing subscriptions, toggling Auto-Select, or using raw Xray JSON.
+    /// falls back to hotReload when changing subscriptions, toggling Auto-Select, switching cores, or using raw JSON.
     func switchNodeOrReload(
         targetNode: VPNNode?,
         nodes: [VPNNode],
@@ -1085,7 +1206,17 @@ final class VPNConnectionManager: ObservableObject {
             )
 
         case .switchNode(_, let targetNode, let nodes, let activeNodeID, let activeSubscription, let settings, let commandClient, let quotaSummary):
-            if activeSubscription?.useRawConfig != true,
+            let resolvedTargetID = activeNodeID ?? targetNode?.id
+            let planned = try? buildDualCorePlan(
+                nodes: nodes,
+                activeNodeID: resolvedTargetID,
+                activeSubscription: activeSubscription,
+                settings: settings
+            )
+            let coreChanged = planned.map { $0.effectiveCoreBadge != activeCoreEngine } ?? false
+            if !coreChanged,
+               activeCoreEngine == .xray,
+               activeSubscription?.useRawConfig != true,
                loadedSubscriptionID == activeSubscription?.id,
                loadedAutoSelectFastest == settings.autoSelectFastest
             {
@@ -1097,26 +1228,25 @@ final class VPNConnectionManager: ObservableObject {
                     let switched = await commandClient.selectOutbound(groupTag: "proxy", outboundTag: desiredTag)
                     guard tunnelUpdateGeneration == generation, status == .connected else { return false }
                     if switched {
-                        consecutiveFailures = 0
+                        failoverWatchdog.resetFailureCounter()
                         let prevNodeID = loadedActiveNodeID
                         let prevWARP = isWARPExitActive
-                        let resolvedActiveNodeID = activeNodeID ?? targetNode?.id
-                        loadedActiveNodeID = resolvedActiveNodeID
-                        updateWARPExitMetadata(nodes: nodes, activeNodeID: resolvedActiveNodeID, settings: settings)
-                        let nodeOrWARPChanged = (prevNodeID != resolvedActiveNodeID || prevWARP != isWARPExitActive)
+                        loadedActiveNodeID = resolvedTargetID
+                        updateWARPExitMetadata(nodes: nodes, activeNodeID: resolvedTargetID, settings: settings)
+                        let nodeOrWARPChanged = (prevNodeID != resolvedTargetID || prevWARP != isWARPExitActive)
                         if nodeOrWARPChanged {
                             connectionGeneration &+= 1
                         }
-                        if let updatedConfig = try? generateConfig(
-                            nodes: nodes,
-                            activeNodeID: resolvedActiveNodeID,
-                            activeSubscription: activeSubscription,
-                            settings: settings
-                        ) {
-                            try? store.saveActiveConfig(updatedConfig)
-                            activeConfigJSON = updatedConfig
+                        if let updatedPlan = planned,
+                           let updatedEnvelope = try? updatedPlan.encodedEnvelopeJSON(allowSidecar: Self.isHighMemoryProfile)
+                        {
+                            try? store.saveActiveConfig(updatedPlan.primaryConfigJSON)
+                            activeConfigJSON = updatedPlan.primaryConfigJSON
+                            activeEnvelopeJSON = updatedEnvelope
+                            activeCoreEngine = updatedPlan.effectiveCoreBadge
+                            store.activeCoreBadge = updatedPlan.effectiveCoreBadge.shortTag
                             if let mgr = manager, mgr.isOnDemandEnabled {
-                                await syncPersistedConfigToProfileIfNeeded(mgr: mgr, configJSON: updatedConfig)
+                                await syncPersistedConfigToProfileIfNeeded(mgr: mgr, configJSON: updatedEnvelope)
                             }
                         }
                         guard tunnelUpdateGeneration == generation, status == .connected else { return false }
@@ -1187,8 +1317,10 @@ final class VPNConnectionManager: ObservableObject {
             let resolvedActiveNodeID: UUID?
             if let activeNodeID, nodes.contains(where: { $0.id == activeNodeID }) {
                 resolvedActiveNodeID = activeNodeID
-            } else {
+            } else if settings.coreEnginePreference == .preferXray {
                 resolvedActiveNodeID = nodes.first(where: \.isXraySupported)?.id ?? nodes.first?.id
+            } else {
+                resolvedActiveNodeID = nodes.first?.id
             }
 
             let preResolvedHosts = await preResolveNodes(
@@ -1199,32 +1331,39 @@ final class VPNConnectionManager: ObservableObject {
             )
             guard tunnelUpdateGeneration == generation, status == .connected else { return false }
 
-            let configJSON = try generateConfig(
+            let plan = try buildDualCorePlan(
                 nodes: nodes,
                 activeNodeID: resolvedActiveNodeID,
                 activeSubscription: activeSubscription,
                 settings: settings,
                 preResolvedHosts: preResolvedHosts
             )
-            try await validateConfigAsync(configJSON)
+            let envelopeJSON = try plan.encodedEnvelopeJSON(allowSidecar: Self.isHighMemoryProfile)
+            try await validatePlanIfNeeded(plan, isRawConfig: activeSubscription?.useRawConfig == true)
             guard tunnelUpdateGeneration == generation, status == .connected else { return false }
 
-            guard let data = configJSON.data(using: .utf8) else { return false }
+            guard let data = envelopeJSON.data(using: .utf8) else { return false }
             try await Self.sendProviderMessageWithTimeout(session: session, data: data, timeoutSeconds: 12)
             guard tunnelUpdateGeneration == generation, status == .connected else { return false }
 
             let prevNodeID = loadedActiveNodeID
             let prevWARP = isWARPExitActive
-            try? store.saveActiveConfig(configJSON)
-            activeConfigJSON = configJSON
+            try? store.saveActiveConfig(plan.primaryConfigJSON)
+            activeConfigJSON = plan.primaryConfigJSON
+            activeEnvelopeJSON = envelopeJSON
+            activeCoreEngine = plan.effectiveCoreBadge
+            store.activeCoreBadge = plan.effectiveCoreBadge.shortTag
             loadedSubscriptionID = activeSubscription?.id
             loadedActiveNodeID = resolvedActiveNodeID
-            loadedNodeTagMap = XrayConfigGenerator.outboundTagMap(for: nodes)
+            loadedNodeTagMap = Self.outboundTagMap(for: nodes, core: plan.primaryCore)
             loadedAutoSelectFastest = settings.autoSelectFastest
+            hasEnabledAutoProfiles = settings.networkAutoProfiles.contains(where: \.enabled)
             connectionGeneration &+= 1
             updateWARPExitMetadata(nodes: nodes, activeNodeID: resolvedActiveNodeID, settings: settings)
+            scheduleLANSharingAutoOffIfNeeded(settings: settings)
+            refreshGeoAssetFallbackBanner()
             if let mgr = manager, mgr.isOnDemandEnabled {
-                await syncPersistedConfigToProfileIfNeeded(mgr: mgr, configJSON: configJSON)
+                await syncPersistedConfigToProfileIfNeeded(mgr: mgr, configJSON: envelopeJSON)
             }
             if tunnelUpdateGeneration == generation,
                status == .connected,
@@ -1462,14 +1601,16 @@ final class VPNConnectionManager: ObservableObject {
     /// Probes Apple's captive portal canary (`http://captive.apple.com/hotspot-detect.html`).
     /// Sets `captivePortalDetected = true` only when an active HTTP redirect or non-Success portal page is returned.
     func checkCaptivePortal() async {
-        let detected = await Task.detached(priority: .utility) {
-            await Self.probeCaptivePortalNow()
-        }.value
-        captivePortalDetected = detected
+        let detected = await captivePortalMonitor.checkCaptivePortal()
+        if captivePortalDetected != detected {
+            captivePortalDetected = detected
+        }
     }
 
     func dismissCaptivePortalBanner() {
-        cancelCaptivePauseTimer(clearBanner: true)
+        captivePortalMonitor.dismissBanner()
+        captivePortalDetected = false
+        captivePauseEndDate = nil
     }
 
     /// Temporarily disconnects the VPN for `seconds` (default 120s) so the user can complete
@@ -1481,33 +1622,119 @@ final class VPNConnectionManager: ObservableObject {
         activeSubscription: SubscriptionProfile?,
         settings: VPNSettings
     ) {
-        let clamped = max(15, min(600, seconds))
-        let endDate = Date().addingTimeInterval(TimeInterval(clamped))
-        captivePauseEndDate = endDate
-        captiveReconnectContext = CaptiveReconnectContext(
+        cancelTimedPause()
+        let context = CaptivePortalMonitor.ReconnectContext(
             nodes: nodes,
             activeNodeID: activeNodeID,
             activeSubscription: activeSubscription,
             settings: settings
         )
-        captivePortalDetected = true
+        captivePortalMonitor.beginPause(
+            seconds: seconds,
+            context: context,
+            manager: manager,
+            isTunnelActive: { [weak self] in
+                guard let self else { return false }
+                return self.isConnected || self.isTransitioning
+            },
+            disconnect: { [weak self] in
+                self?.disconnectInternal(cancelTimedPause: true)
+            },
+            onResume: { [weak self] in
+                await self?.resumeFromCaptivePause()
+            }
+        )
+        captivePortalDetected = captivePortalMonitor.captivePortalDetected
+        captivePauseEndDate = captivePortalMonitor.captivePauseEndDate
+        HapticsManager.selection(enabled: settings.hapticFeedbackEnabled)
+    }
+
+    private func refreshCaptiveCountdownOnForeground() {
+        captivePortalMonitor.refreshCountdownOnForeground { [weak self] in
+            await self?.resumeFromCaptivePause()
+        }
+    }
+
+    /// Immediately ends the captive portal pause countdown and reconnects the VPN.
+    func resumeFromCaptivePause() async {
+        let consumed = captivePortalMonitor.consumeForResume()
+        captivePortalDetected = false
+        captivePauseEndDate = nil
+        await consumed.pendingOnDemandTask?.value
+        if consumed.restoreOnDemand, let mgr = manager {
+            do {
+                try await mgr.loadFromPreferences()
+                if !mgr.isOnDemandEnabled {
+                    mgr.isOnDemandEnabled = true
+                    try await mgr.saveToPreferences()
+                }
+            } catch {
+                lastError = describeError(error, context: "Failed to restore On-Demand")
+            }
+        }
+        guard let context = consumed.context else { return }
+        if status == .connected && userInitiatedStop {
+            for _ in 0..<15 {
+                if status != .connected { break }
+                try? await Task.sleep(nanoseconds: 100 * NSEC_PER_MSEC)
+            }
+        }
+        await connect(
+            nodes: context.nodes,
+            activeNodeID: context.activeNodeID,
+            activeSubscription: context.activeSubscription,
+            settings: context.settings
+        )
+    }
+
+    private func cancelCaptivePauseTimer(clearBanner: Bool) {
+        captivePortalMonitor.cancelPause(clearBanner: clearBanner)
+        captivePauseEndDate = nil
+        if clearBanner {
+            captivePortalDetected = false
+        }
+    }
+
+    // MARK: - Timed Pause (5m / 15m / 30m)
+
+    /// Disconnects the tunnel cleanly for `minutes` and automatically reconnects when the timer expires.
+    func pauseTunnel(
+        forMinutes minutes: Int,
+        nodes: [VPNNode],
+        activeNodeID: UUID?,
+        activeSubscription: SubscriptionProfile?,
+        settings: VPNSettings
+    ) {
+        let clampedMinutes = max(1, min(240, minutes))
+        cancelCaptivePauseTimer(clearBanner: true)
+        timedPauseTask?.cancel()
+        timedPauseOnDemandTask?.cancel()
+
+        let endDate = Date().addingTimeInterval(TimeInterval(clampedMinutes * 60))
+        timedPauseEndDate = endDate
+        timedPauseReconnectContext = CaptivePortalMonitor.ReconnectContext(
+            nodes: nodes,
+            activeNodeID: activeNodeID,
+            activeSubscription: activeSubscription,
+            settings: settings
+        )
+
         let previousOnDemand = manager?.isOnDemandEnabled == true
         if previousOnDemand {
-            restoreOnDemandAfterCaptivePause = true
+            restoreOnDemandAfterTimedPause = true
         }
         if previousOnDemand, let mgr = manager {
-            captiveOnDemandTask?.cancel()
-            captiveOnDemandTask = Task { @MainActor [weak self] in
+            timedPauseOnDemandTask = Task { @MainActor [weak self] in
                 defer {
-                    if let self, self.captivePauseEndDate == endDate {
-                        self.captiveOnDemandTask = nil
+                    if let self, self.timedPauseEndDate == endDate {
+                        self.timedPauseOnDemandTask = nil
                     }
                 }
-                guard let self, self.captivePauseEndDate == endDate, !Task.isCancelled else { return }
+                guard let self, self.timedPauseEndDate == endDate, !Task.isCancelled else { return }
                 var didMutate = false
                 do {
                     try await mgr.loadFromPreferences()
-                    guard self.captivePauseEndDate == endDate, !Task.isCancelled else { return }
+                    guard self.timedPauseEndDate == endDate, !Task.isCancelled else { return }
                     if mgr.isOnDemandEnabled {
                         mgr.isOnDemandEnabled = false
                         didMutate = true
@@ -1518,21 +1745,22 @@ final class VPNConnectionManager: ObservableObject {
                         mgr.isOnDemandEnabled = true
                     }
                 }
-                guard self.captivePauseEndDate == endDate, !Task.isCancelled else { return }
+                guard self.timedPauseEndDate == endDate, !Task.isCancelled else { return }
                 if self.isConnected || self.isTransitioning {
-                    self.disconnect()
+                    self.disconnectInternal(cancelTimedPause: false)
                 }
             }
         } else if isConnected || isTransitioning {
-            disconnect()
+            disconnectInternal(cancelTimedPause: false)
         }
+
         HapticsManager.selection(enabled: settings.hapticFeedbackEnabled)
-        scheduleCaptivePauseTimer(until: endDate)
+        scheduleTimedPauseTimer(until: endDate)
     }
 
-    private func scheduleCaptivePauseTimer(until targetEnd: Date) {
-        captivePauseTask?.cancel()
-        captivePauseTask = Task { @MainActor [weak self] in
+    private func scheduleTimedPauseTimer(until targetEnd: Date) {
+        timedPauseTask?.cancel()
+        timedPauseTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 let remaining = targetEnd.timeIntervalSinceNow
                 if remaining <= 0 {
@@ -1541,29 +1769,27 @@ final class VPNConnectionManager: ObservableObject {
                 let sleepNs = UInt64(min(remaining, 3600) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: max(1, sleepNs))
             }
-            guard let self, !Task.isCancelled, self.captivePauseEndDate == targetEnd else { return }
-            await self.resumeFromCaptivePause()
+            guard let self, !Task.isCancelled, self.timedPauseEndDate == targetEnd else { return }
+            await self.resumeFromTimedPauseNow()
         }
     }
 
-    private func refreshCaptiveCountdownOnForeground() {
-        guard let targetEnd = captivePauseEndDate else { return }
+    private func refreshTimedPauseOnForeground() {
+        guard let targetEnd = timedPauseEndDate else { return }
         if targetEnd.timeIntervalSinceNow <= 0 {
             Task { @MainActor [weak self] in
-                await self?.resumeFromCaptivePause()
+                await self?.resumeFromTimedPauseNow()
             }
         } else {
-            // Re-arm the single one-shot sleep in case the device clock paused while suspended.
-            scheduleCaptivePauseTimer(until: targetEnd)
+            scheduleTimedPauseTimer(until: targetEnd)
         }
     }
 
-    /// Immediately ends the captive portal pause countdown and reconnects the VPN.
-    func resumeFromCaptivePause() async {
-        let context = captiveReconnectContext
-        let shouldRestoreOnDemand = restoreOnDemandAfterCaptivePause
-        let pendingOnDemandTask = captiveOnDemandTask
-        cancelCaptivePauseTimer(clearBanner: true)
+    func resumeFromTimedPauseNow() async {
+        let context = timedPauseReconnectContext
+        let shouldRestoreOnDemand = restoreOnDemandAfterTimedPause
+        let pendingOnDemandTask = timedPauseOnDemandTask
+        cancelTimedPause()
         await pendingOnDemandTask?.value
         if shouldRestoreOnDemand, let mgr = manager {
             do {
@@ -1591,105 +1817,174 @@ final class VPNConnectionManager: ObservableObject {
         )
     }
 
-    private func cancelCaptivePauseTimer(clearBanner: Bool) {
-        captivePauseTask?.cancel()
-        captivePauseTask = nil
-        captiveOnDemandTask?.cancel()
-        captiveOnDemandTask = nil
-        captivePauseEndDate = nil
-        captiveReconnectContext = nil
-        restoreOnDemandAfterCaptivePause = false
-        if clearBanner {
-            captivePortalDetected = false
-        }
-    }
-
-    nonisolated private static func probeCaptivePortalNow() async -> Bool {
-        guard let url = URL(string: "http://captive.apple.com/hotspot-detect.html") else { return false }
-        let config = URLSessionConfiguration.ephemeral
-        config.waitsForConnectivity = false
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.tlsMinimumSupportedProtocolVersion = .TLSv12
-        config.timeoutIntervalForRequest = 4
-        config.timeoutIntervalForResource = 5
-        let delegate = CaptivePortalDataDelegate(maxBytes: 8192)
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-
-        var request = URLRequest(url: url, timeoutInterval: 4)
-        request.assumesHTTP3Capable = false
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        request.setValue("CaptiveNetworkSupport-450 wispr", forHTTPHeaderField: "User-Agent")
-
-        do {
-            let (data, response) = try await delegate.fetch(session: session, request: request)
-            if delegate.didObserveRedirect {
-                return true
-            }
-            guard let http = response as? HTTPURLResponse else { return false }
-            if (300...399).contains(http.statusCode) {
-                return true
-            }
-            if http.statusCode == 200 {
-                let body = String(data: data.prefix(2048), encoding: .utf8) ?? ""
-                return !body.localizedCaseInsensitiveContains("success")
-            }
-            return false
-        } catch {
-            return delegate.didObserveRedirect
-        }
+    func cancelTimedPause() {
+        timedPauseTask?.cancel()
+        timedPauseTask = nil
+        timedPauseOnDemandTask?.cancel()
+        timedPauseOnDemandTask = nil
+        timedPauseEndDate = nil
+        timedPauseReconnectContext = nil
+        restoreOnDemandAfterTimedPause = false
     }
 
     // MARK: - Dead-Node Quarantine (30 min after 3 consecutive failures or failover trip)
 
     func refreshQuarantinedNodeIDs() {
-        let active = store.activeQuarantinedNodeIDs()
+        let active = quarantineStore.refresh()
         if quarantinedNodeIDs != active {
             quarantinedNodeIDs = active
         }
     }
 
     func isNodeQuarantined(_ nodeID: UUID, now: Date = Date()) -> Bool {
-        store.isNodeQuarantined(nodeID, now: now)
+        quarantineStore.isQuarantined(nodeID, now: now)
     }
 
     func quarantineNode(_ nodeID: UUID, now: Date = Date()) {
-        store.quarantineNode(nodeID, now: now)
-        refreshQuarantinedNodeIDs()
+        quarantineStore.quarantine(nodeID, now: now)
+        quarantinedNodeIDs = quarantineStore.quarantinedNodeIDs
     }
 
     func recordNodeFailure(_ nodeID: UUID) {
-        _ = store.recordNodeFailure(nodeID)
-        refreshQuarantinedNodeIDs()
+        _ = quarantineStore.recordFailure(nodeID)
+        quarantinedNodeIDs = quarantineStore.quarantinedNodeIDs
     }
 
     func recordNodeSuccess(_ nodeID: UUID) {
-        store.recordNodeSuccess(nodeID)
-        refreshQuarantinedNodeIDs()
+        quarantineStore.recordSuccess(nodeID)
+        quarantinedNodeIDs = quarantineStore.quarantinedNodeIDs
     }
 
     func clearQuarantine(for nodeID: UUID? = nil) {
-        store.clearQuarantine(for: nodeID)
-        refreshQuarantinedNodeIDs()
+        quarantineStore.clear(for: nodeID)
+        quarantinedNodeIDs = quarantineStore.quarantinedNodeIDs
     }
 
     func clearQuarantine(for nodeIDs: Set<UUID>) {
         guard !nodeIDs.isEmpty else { return }
-        store.clearQuarantine(for: nodeIDs)
-        refreshQuarantinedNodeIDs()
+        quarantineStore.clear(for: nodeIDs)
+        quarantinedNodeIDs = quarantineStore.quarantinedNodeIDs
     }
 
     private func pruneExpiredQuarantines(now: Date = Date()) {
-        let active = store.activeQuarantinedNodeIDs(now: now)
+        let active = quarantineStore.pruneExpired(now: now)
         if quarantinedNodeIDs != active {
             quarantinedNodeIDs = active
         }
     }
 
-    // MARK: - Wi-Fi <-> Cellular Handoff Monitor
+    // MARK: - LAN Sharing Auto-Off Timer (1h / 4h)
+
+    /// Schedules automatic shutoff when `settings.lanSharingEnabled` and `lanSharingAutoOffMode` specifies a duration.
+    func scheduleLANSharingAutoOffIfNeeded(
+        settings: VPNSettings,
+        onAutoOff: (@MainActor () -> Void)? = nil
+    ) {
+        guard settings.lanSharingEnabled,
+              let duration = settings.lanSharingAutoOffMode.durationSeconds,
+              duration > 0
+        else {
+            cancelLANSharingAutoOffTimer()
+            return
+        }
+        if lanSharingAutoOffTask != nil,
+           lanSharingAutoOffActiveMode == settings.lanSharingAutoOffMode,
+           let existingEnd = lanSharingAutoOffEndDate,
+           existingEnd.timeIntervalSinceNow > 0
+        {
+            return
+        }
+        cancelLANSharingAutoOffTimer()
+        let targetEnd = Date().addingTimeInterval(duration)
+        lanSharingAutoOffEndDate = targetEnd
+        lanSharingAutoOffActiveMode = settings.lanSharingAutoOffMode
+        scheduleLANSharingAutoOffTask(until: targetEnd, onAutoOff: onAutoOff)
+    }
+
+    private func scheduleLANSharingAutoOffTask(
+        until targetEnd: Date,
+        onAutoOff: (@MainActor () -> Void)? = nil
+    ) {
+        lanSharingAutoOffTask?.cancel()
+        lanSharingAutoOffTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                let remaining = targetEnd.timeIntervalSinceNow
+                if remaining <= 0 {
+                    break
+                }
+                let sleepNs = UInt64(min(remaining, 3600) * Double(NSEC_PER_SEC))
+                try? await Task.sleep(nanoseconds: max(1, sleepNs))
+            }
+            guard let self, !Task.isCancelled, self.lanSharingAutoOffEndDate == targetEnd else { return }
+            self.lanSharingAutoOffEndDate = nil
+            self.lanSharingAutoOffActiveMode = nil
+            self.lanSharingAutoOffTask = nil
+            await self.disableLANSharingForAutoOff(onAutoOff: onAutoOff)
+        }
+    }
+
+    private func refreshLANSharingAutoOffOnForeground() {
+        guard let targetEnd = lanSharingAutoOffEndDate else { return }
+        if targetEnd.timeIntervalSinceNow <= 0 {
+            lanSharingAutoOffEndDate = nil
+            lanSharingAutoOffActiveMode = nil
+            lanSharingAutoOffTask?.cancel()
+            lanSharingAutoOffTask = nil
+            Task { @MainActor [weak self] in
+                await self?.disableLANSharingForAutoOff()
+            }
+        } else {
+            scheduleLANSharingAutoOffTask(until: targetEnd)
+        }
+    }
+
+    func cancelLANSharingAutoOffTimer() {
+        lanSharingAutoOffTask?.cancel()
+        lanSharingAutoOffTask = nil
+        lanSharingAutoOffEndDate = nil
+        lanSharingAutoOffActiveMode = nil
+    }
+
+    private func disableLANSharingForAutoOff(onAutoOff: (@MainActor () -> Void)? = nil) async {
+        var appState = store.loadAppState()
+        guard appState.settings.lanSharingEnabled,
+              appState.settings.lanSharingAutoOffMode.durationSeconds != nil
+        else {
+            return
+        }
+        appState.settings.lanSharingEnabled = false
+        try? store.saveAppState(appState)
+        NotificationCenter.default.post(name: Notification.Name("XenZVPN.LANSharingDidAutoDisable"), object: nil)
+        onAutoOff?()
+        guard status == .connected else { return }
+        let targetSubID = loadedSubscriptionID ?? appState.activeSubscriptionID
+        let activeSub = targetSubID.flatMap { id in
+            appState.subscriptions.first(where: { $0.id == id })
+        } ?? appState.subscriptions.first
+        var reloadState = appState
+        reloadState.activeSubscriptionID = activeSub?.id
+        let activeNodes = reloadState.activeNodesForConfig
+        guard !activeNodes.isEmpty else { return }
+        _ = await hotReload(
+            nodes: activeNodes,
+            activeNodeID: loadedActiveNodeID ?? appState.activeNodeID,
+            activeSubscription: activeSub,
+            settings: appState.settings
+        )
+    }
+
+    // MARK: - Wi-Fi <-> Cellular Handoff Monitor & Per-Network Auto-Profiles
+
+    /// Starts (or stops when disconnected with zero enabled profiles) the path monitor for per-network auto-profiles.
+    func startAutoProfileMonitorIfNeeded(settings: VPNSettings) {
+        let enabled = settings.networkAutoProfiles.contains(where: \.enabled)
+        hasEnabledAutoProfiles = enabled
+        if enabled || status == .connected {
+            startPathHandoffMonitor()
+        } else {
+            stopPathHandoffMonitor(force: true)
+        }
+    }
 
     private func startPathHandoffMonitor() {
         guard pathMonitor == nil else { return }
@@ -1731,31 +2026,43 @@ final class VPNConnectionManager: ObservableObject {
         monitor.start(queue: queue)
     }
 
-    private func stopPathHandoffMonitor() {
+    private func stopPathHandoffMonitor(force: Bool = false) {
         pathHandoffDebounceTask?.cancel()
         pathHandoffDebounceTask = nil
+        if !force && hasEnabledAutoProfiles {
+            lastWiFiPathFingerprint = nil
+            return
+        }
         pathMonitor?.pathUpdateHandler = nil
         pathMonitor?.cancel()
         pathMonitor = nil
         lastObservedPathKind = nil
         lastObservedPathFingerprint = nil
         lastWiFiPathFingerprint = nil
+        lastAppliedAutoProfileKey = nil
     }
 
     private func handleNetworkPathChange(kind: String, fingerprint: String) {
         guard kind != "other" else { return }
-        guard status == .connected else {
-            pathHandoffDebounceTask?.cancel()
-            pathHandoffDebounceTask = nil
-            lastObservedPathKind = kind
-            lastObservedPathFingerprint = fingerprint
-            lastWiFiPathFingerprint = (kind == "wifi") ? fingerprint : nil
-            return
-        }
         let previousKind = lastObservedPathKind
         let previous = lastObservedPathFingerprint
         lastObservedPathKind = kind
         lastObservedPathFingerprint = fingerprint
+
+        if status != .connected {
+            lastWiFiPathFingerprint = (kind == "wifi") ? fingerprint : nil
+            if kind != "offline" && previous != fingerprint {
+                pathHandoffDebounceTask?.cancel()
+                pathHandoffDebounceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 450 * NSEC_PER_MSEC)
+                    guard let self, !Task.isCancelled else { return }
+                    self.pathHandoffDebounceTask = nil
+                    await self.evaluateNetworkAutoProfiles(pathKind: kind, fingerprint: fingerprint)
+                }
+            }
+            return
+        }
+
         guard let previousKind, let previous else {
             if kind == "wifi" {
                 lastWiFiPathFingerprint = fingerprint
@@ -1779,39 +2086,110 @@ final class VPNConnectionManager: ObservableObject {
         } else {
             wifiGatewayChanged = false
         }
-        guard leftWiFi || wifiGatewayChanged else { return }
 
         let originWiFiFP = lastWiFiPathFingerprint
         if kind == "wifi" {
             lastWiFiPathFingerprint = fingerprint
         }
 
-        // Debounce real Wi-Fi departures or gateway switches strictly for LAN Proxy Gateway auto-shutoff.
-        // Path changes never trigger Exit IP verification.
+        // Debounce real network changes for LAN Proxy Gateway auto-shutoff and per-network auto-profiles.
+        // Path changes NEVER trigger Exit IP verification (Build 23 one-shot latch preserved).
         pathHandoffDebounceTask?.cancel()
         pathHandoffDebounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 450 * NSEC_PER_MSEC)
-            guard let self, !Task.isCancelled, self.status == .connected else { return }
+            guard let self, !Task.isCancelled else { return }
             self.pathHandoffDebounceTask = nil
-            if self.lastObservedPathKind == "wifi",
-               let originWiFiFP,
-               self.lastObservedPathFingerprint == originWiFiFP
-            {
-                return
+            if self.status == .connected && (leftWiFi || wifiGatewayChanged) {
+                if !(self.lastObservedPathKind == "wifi" && originWiFiFP != nil && self.lastObservedPathFingerprint == originWiFiFP) {
+                    await self.disableLANSharingOnWiFiChangeIfNeeded()
+                }
             }
-            await self.disableLANSharingOnWiFiChangeIfNeeded()
+            if kind != "offline" {
+                await self.evaluateNetworkAutoProfiles(pathKind: kind, fingerprint: fingerprint)
+            }
+        }
+    }
+
+    nonisolated private static func fetchCurrentWiFiSSID() async -> String? {
+        await withCheckedContinuation { continuation in
+            NEHotspotNetwork.fetchCurrent { network in
+                let trimmed = network?.ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+                continuation.resume(returning: (trimmed?.isEmpty == false) ? trimmed : nil)
+            }
+        }
+    }
+
+    private func evaluateNetworkAutoProfiles(pathKind: String, fingerprint: String) async {
+        let appState = store.loadAppState()
+        let enabledProfiles = appState.settings.networkAutoProfiles.filter(\.enabled)
+        guard !enabledProfiles.isEmpty else { return }
+
+        let currentSSID: String? = (pathKind == "wifi") ? await Self.fetchCurrentWiFiSSID() : nil
+        guard let matched = enabledProfiles.first(where: { profile in
+            switch profile.matchType {
+            case .cellular:
+                return pathKind == "cellular"
+            case .wifiSSID:
+                guard pathKind == "wifi", let ssid = currentSSID else { return false }
+                let expected = profile.ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !expected.isEmpty && ssid.caseInsensitiveCompare(expected) == .orderedSame
+            }
+        }) else {
+            return
+        }
+
+        let applyKey = "\(matched.id.uuidString)|\(fingerprint)"
+        guard lastAppliedAutoProfileKey != applyKey else { return }
+        lastAppliedAutoProfileKey = applyKey
+
+        let targetSubID = loadedSubscriptionID ?? appState.activeSubscriptionID
+        let activeSub = targetSubID.flatMap { id in
+            appState.subscriptions.first(where: { $0.id == id })
+        } ?? appState.subscriptions.first
+        var stateCopy = appState
+        stateCopy.activeSubscriptionID = activeSub?.id
+        let activeNodes = stateCopy.activeNodesForConfig
+        let resolvedNodeID = matched.nodeID ?? loadedActiveNodeID ?? appState.activeNodeID
+        var effectiveSettings = appState.settings
+        if let mode = matched.routingMode {
+            effectiveSettings.routingMode = mode
+        }
+
+        switch matched.action {
+        case .disconnect:
+            if status == .connected || isTransitioning {
+                disconnect()
+            }
+        case .connect:
+            guard !activeNodes.isEmpty, status == .disconnected || status == .invalid else { return }
+            await connect(
+                nodes: activeNodes,
+                activeNodeID: resolvedNodeID,
+                activeSubscription: activeSub,
+                settings: effectiveSettings
+            )
+        case .switchMode:
+            guard let mode = matched.routingMode, !activeNodes.isEmpty, status == .connected else { return }
+            _ = await switchRoutingMode(
+                mode,
+                nodes: activeNodes,
+                activeNodeID: resolvedNodeID,
+                activeSubscription: activeSub,
+                settings: effectiveSettings
+            )
         }
     }
 
     private func disableLANSharingOnWiFiChangeIfNeeded() async {
         var appState = store.loadAppState()
         guard appState.settings.lanSharingEnabled,
-              appState.settings.lanSharingAutoShutoffOnWiFiChange
+              appState.settings.lanSharingAutoOffMode == .onWiFiChange
         else {
             return
         }
         appState.settings.lanSharingEnabled = false
         try? store.saveAppState(appState)
+        NotificationCenter.default.post(name: Notification.Name("XenZVPN.LANSharingDidAutoDisable"), object: nil)
         let targetSubID = loadedSubscriptionID ?? appState.activeSubscriptionID
         let activeSub = targetSubID.flatMap { id in
             appState.subscriptions.first(where: { $0.id == id })
@@ -1837,238 +2215,47 @@ final class VPNConnectionManager: ObservableObject {
         settingsProvider: @MainActor @escaping () -> VPNSettings,
         onFailover: @MainActor @escaping (UUID, String, String) -> Void
     ) {
-        stopFailoverMonitor()
-        consecutiveFailures = 0
-
         commandClient.onAuthFailure = { [weak self] in
             guard let self else { return false }
             return await self.resyncIPCSecretFromProfile()
         }
 
-        failoverTask = Task { @MainActor [weak self] in
-            var lastDownlinkTotal: Int64 = commandClient.downlinkTotal
-            var didAttemptSocketHealForCurrentStall = false
-
-            while let self, !Task.isCancelled {
-                let intervalSeconds: UInt64 = self.isPowerSavingActive ? 120 : 45
-                try? await Task.sleep(nanoseconds: intervalSeconds * NSEC_PER_SEC)
-                guard !Task.isCancelled, self.status == .connected else { break }
-
-                self.pruneExpiredQuarantines()
-
-                // Zero idle drain when app is backgrounded, device is locked, or Low Power/thermal saver is active.
-                guard commandClient.isConnected,
-                      UIApplication.shared.applicationState == .active,
-                      UIApplication.shared.isProtectedDataAvailable
-                else {
-                    continue
-                }
-
-                let currentDownlink = commandClient.downlinkTotal
-                if currentDownlink < lastDownlinkTotal {
-                    // Counter reset (e.g., tunnel restarted); re-baseline instead of failing over.
-                    lastDownlinkTotal = currentDownlink
-                    self.consecutiveFailures = 0
-                    didAttemptSocketHealForCurrentStall = false
-                    continue
-                }
-                if currentDownlink > lastDownlinkTotal {
-                    lastDownlinkTotal = currentDownlink
-                    self.consecutiveFailures = 0
-                    didAttemptSocketHealForCurrentStall = false
-                    if let activeID = activeNodeIDProvider() {
-                        self.recordNodeSuccess(activeID)
-                    }
-                    continue
-                }
-
-                let settings = settingsProvider()
-                let nodes = nodesProvider()
-                guard settings.autoFailoverEnabled,
-                      settings.routingMode != .direct,
-                      !settings.autoSelectFastest,
-                      let activeID = activeNodeIDProvider(),
-                      let activeNode = nodes.first(where: { $0.id == activeID })
-                else {
-                    self.consecutiveFailures = 0
-                    didAttemptSocketHealForCurrentStall = false
-                    continue
-                }
-
-                if self.isPowerSavingActive {
-                    continue
-                }
-
-                let probeURL = XrayConfigGenerator.validatedHTTPURL(settings.urlTestURL)
-                let isHealthy = await Self.probeActiveTunnel(urlString: probeURL)
-                guard !Task.isCancelled, self.status == .connected else { break }
-
-                if isHealthy {
-                    lastDownlinkTotal = commandClient.downlinkTotal
-                    self.consecutiveFailures = 0
-                    didAttemptSocketHealForCurrentStall = false
-                    self.recordNodeSuccess(activeID)
-                    continue
-                }
-
-                self.consecutiveFailures += 1
-                self.recordNodeFailure(activeID)
-
-                // Stage 1 Zombie Tunnel Auto-Heal: flush stale outbound sockets before switching nodes.
-                if !didAttemptSocketHealForCurrentStall {
-                    didAttemptSocketHealForCurrentStall = true
-                    _ = await self.resetTunnelNetworkSockets()
-                    try? await Task.sleep(nanoseconds: 1_500 * NSEC_PER_MSEC)
-                    guard !Task.isCancelled, self.status == .connected else { break }
-                    if await Self.probeActiveTunnel(urlString: probeURL) {
-                        lastDownlinkTotal = commandClient.downlinkTotal
-                        self.consecutiveFailures = 0
-                        didAttemptSocketHealForCurrentStall = false
-                        self.recordNodeSuccess(activeID)
-                        continue
-                    }
-                }
-
-                let threshold = max(2, min(3, settings.failoverThreshold))
-                guard self.consecutiveFailures >= threshold, nodes.count >= 2 else { continue }
-                guard Date().timeIntervalSince(self.lastAutoFailoverAt) >= Self.failoverSwapCooldownSeconds else { continue }
-
-                let tagMap = self.loadedNodeTagMap.isEmpty ? XrayConfigGenerator.outboundTagMap(for: nodes) : self.loadedNodeTagMap
-                guard let activeTag = tagMap[activeID] else { continue }
-
-                let delays = await commandClient.runURLTest(groupTag: "auto", url: probeURL)
-                guard !Task.isCancelled, self.status == .connected else { break }
-
-                // Re-verify preconditions after await in case user switched node/mode/settings mid-test.
-                let latestSettings = settingsProvider()
-                guard latestSettings.autoFailoverEnabled,
-                      latestSettings.routingMode != .direct,
-                      !latestSettings.autoSelectFastest,
-                      activeNodeIDProvider() == activeID
-                else {
-                    self.consecutiveFailures = 0
-                    continue
-                }
-
-                if let activeDelay = delays[activeTag],
-                   activeDelay > 0,
-                   activeDelay <= TunnelCommandClient.maxValidDelayMs
-                {
-                    lastDownlinkTotal = commandClient.downlinkTotal
-                    self.consecutiveFailures = 0
-                    didAttemptSocketHealForCurrentStall = false
-                    self.recordNodeSuccess(activeID)
-                    continue
-                }
-
-                let now = Date()
-                let activeQuarantined = self.store.activeQuarantinedNodeIDs(now: now)
-                if self.quarantinedNodeIDs != activeQuarantined {
-                    self.quarantinedNodeIDs = activeQuarantined
-                }
-                let nodesByID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                var best: (VPNNode, String, Int, Double)?
-                for backupID in latestSettings.failoverBackupNodeIDs {
-                    guard backupID != activeID,
-                          !activeQuarantined.contains(backupID),
-                          let candidate = nodesByID[backupID],
-                          let tag = tagMap[candidate.id],
-                          let ms = delays[tag],
-                          ms > 0,
-                          ms <= TunnelCommandClient.maxValidDelayMs
-                    else {
-                        continue
-                    }
-                    let composite = candidate.quality?.qualityScore ?? max(0.0, 100.0 - Double(ms) / 10.0)
-                    best = (candidate, tag, ms, composite)
-                    break
-                }
-                if best == nil {
-                    best = nodes.compactMap { candidate -> (VPNNode, String, Int, Double)? in
-                        guard candidate.id != activeID,
-                              !activeQuarantined.contains(candidate.id),
-                              let tag = tagMap[candidate.id],
-                              let ms = delays[tag],
-                              ms > 0,
-                              ms <= TunnelCommandClient.maxValidDelayMs
-                        else {
-                            return nil
-                        }
-                        let composite = candidate.quality?.qualityScore ?? max(0.0, 100.0 - Double(ms) / 10.0)
-                        return (candidate, tag, ms, composite)
-                    }.max { lhs, rhs in
-                        if abs(lhs.3 - rhs.3) >= 4.0 {
-                            return lhs.3 < rhs.3
-                        }
-                        return lhs.2 > rhs.2
-                    }
-                }
-
-                guard let (replacement, replacementTag, _, _) = best else { continue }
-                let switched = await commandClient.selectOutbound(groupTag: "proxy", outboundTag: replacementTag)
-                guard !Task.isCancelled, self.status == .connected else { break }
-                if switched {
-                    self.lastAutoFailoverAt = Date()
-                    lastDownlinkTotal = commandClient.downlinkTotal
-                    self.consecutiveFailures = 0
-                    didAttemptSocketHealForCurrentStall = false
-                    self.connectionGeneration &+= 1
-                    self.loadedActiveNodeID = replacement.id
-                    self.quarantineNode(activeID)
-                    self.updateWARPExitMetadata(nodes: nodesProvider(), activeNodeID: replacement.id, settings: latestSettings)
-                    self.recordNodeSuccess(replacement.id)
-                    self.cancelIPCheck(clearCache: true)
-                    HapticsManager.nodeSwitched(enabled: latestSettings.hapticFeedbackEnabled)
-                    onFailover(replacement.id, activeNode.name, replacement.name)
-                    await SubscriptionAlertService.shared.notifyFailover(from: activeNode.name, to: replacement.name)
-                }
-            }
-        }
-    }
-
-    nonisolated private static func probeActiveTunnel(urlString: String) async -> Bool {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        let upgraded: String
-        if trimmed.lowercased().hasPrefix("http://") {
-            upgraded = "https://" + trimmed.dropFirst("http://".count)
-        } else {
-            upgraded = trimmed
-        }
-        let fallbackURL = "https://www.gstatic.com/generate_204"
-        let candidates = (upgraded.lowercased() == fallbackURL.lowercased()) ? [upgraded] : [upgraded, fallbackURL]
-
-        let config = URLSessionConfiguration.ephemeral
-        config.waitsForConnectivity = false
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.tlsMinimumSupportedProtocolVersion = .TLSv12
-        config.timeoutIntervalForRequest = 4
-        config.timeoutIntervalForResource = 5
-        let session = URLSession(configuration: config)
-        defer { session.invalidateAndCancel() }
-
-        for candidate in candidates {
-            guard let url = URL(string: candidate) else { continue }
-            var request = URLRequest(url: url, timeoutInterval: 4)
-            request.httpMethod = "HEAD"
-            request.assumesHTTP3Capable = false
-            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-            if let (_, response) = try? await session.data(for: request),
-               let http = response as? HTTPURLResponse,
-               (200...399).contains(http.statusCode)
-            {
-                return true
-            }
-        }
-        return false
+        failoverWatchdog.start(
+            commandClient: commandClient,
+            quarantineStore: quarantineStore,
+            isTunnelConnected: { [weak self] in
+                self?.status == .connected
+            },
+            isPowerSavingActive: { [weak self] in
+                self?.isPowerSavingActive ?? false
+            },
+            loadedNodeTagMapProvider: { [weak self] in
+                self?.loadedNodeTagMap ?? [:]
+            },
+            nodesProvider: nodesProvider,
+            activeNodeIDProvider: activeNodeIDProvider,
+            settingsProvider: settingsProvider,
+            resetTunnelNetworkSockets: { [weak self] in
+                await self?.resetTunnelNetworkSockets() ?? false
+            },
+            onFailoverCommitted: { [weak self] replacement, _ in
+                guard let self else { return }
+                self.connectionGeneration &+= 1
+                self.loadedActiveNodeID = replacement.id
+                self.quarantinedNodeIDs = self.quarantineStore.quarantinedNodeIDs
+                self.updateWARPExitMetadata(
+                    nodes: nodesProvider(),
+                    activeNodeID: replacement.id,
+                    settings: settingsProvider()
+                )
+                self.cancelIPCheck(clearCache: true)
+            },
+            onFailoverUI: onFailover
+        )
     }
 
     func stopFailoverMonitor() {
-        failoverTask?.cancel()
-        failoverTask = nil
-        consecutiveFailures = 0
+        failoverWatchdog.stop()
     }
 
     func buildOnDemandRules(settings: VPNSettings) -> [NEOnDemandRule]? {
@@ -2140,7 +2327,9 @@ final class VPNConnectionManager: ObservableObject {
                 proto.excludeDeviceCommunication = true
             }
             var providerConfig = proto.providerConfiguration ?? [:]
-            let latestConfig = activeConfigJSON.isEmpty ? (store.loadActiveConfig() ?? "") : activeConfigJSON
+            let latestConfig = activeEnvelopeJSON.isEmpty
+                ? (activeConfigJSON.isEmpty ? (store.loadActiveConfig() ?? "") : activeConfigJSON)
+                : activeEnvelopeJSON
             if !latestConfig.isEmpty {
                 providerConfig["configContent"] = latestConfig
             }
@@ -2160,6 +2349,8 @@ final class VPNConnectionManager: ObservableObject {
 
     func refreshStatus() async {
         refreshCrashLoopState()
+        refreshGeoAssetFallbackBanner()
+        syncActiveCoreFromStore()
         guard let manager else {
             await loadManager()
             return
@@ -2200,6 +2391,7 @@ final class VPNConnectionManager: ObservableObject {
         } else if liveStatus == .disconnected || liveStatus == .invalid {
             armedForConnectVerification = false
             lastObservedConnectedDate = nil
+            cancelLANSharingAutoOffTimer()
             stopPathHandoffMonitor()
             cancelIPCheck(clearCache: true)
             loadedSubscriptionID = nil
@@ -2257,7 +2449,9 @@ final class VPNConnectionManager: ObservableObject {
 
     func installOrRepairProfile(settings: VPNSettings = VPNSettings()) async -> Result<String, Error> {
         do {
-            let savedConfig = activeConfigJSON.isEmpty ? (store.loadActiveConfig() ?? "") : activeConfigJSON
+            let savedConfig = activeEnvelopeJSON.isEmpty
+                ? (activeConfigJSON.isEmpty ? (store.loadActiveConfig() ?? "") : activeConfigJSON)
+                : activeEnvelopeJSON
             let ipcSecret = store.loadOrCreateIPCSecret()
             await applyAppBridgeSetupOffMain(secret: ipcSecret)
             _ = try await ensureManagerWithRetry(
@@ -2289,11 +2483,14 @@ final class VPNConnectionManager: ObservableObject {
             watchdogTask?.cancel()
             watchdogTask = nil
             stopFailoverMonitor()
-            stopPathHandoffMonitor()
+            stopPathHandoffMonitor(force: true)
             cancelPendingTunnelUpdates()
             armedForConnectVerification = false
             cancelIPCheck(clearCache: true)
             cancelCaptivePauseTimer(clearBanner: true)
+            cancelTimedPause()
+            cancelLANSharingAutoOffTimer()
+            activeEnvelopeJSON = ""
             isBusy = false
             isPreparingConnection = false
             stageText = nil
@@ -2564,9 +2761,19 @@ final class VPNConnectionManager: ObservableObject {
         let activeNodes = appState.activeNodesForConfig
         loadedSubscriptionID = activeSub?.id
         loadedActiveNodeID = appState.activeNodeID
-        loadedNodeTagMap = XrayConfigGenerator.outboundTagMap(for: activeNodes)
         loadedAutoSelectFastest = appState.settings.autoSelectFastest
+        hasEnabledAutoProfiles = appState.settings.networkAutoProfiles.contains(where: \.enabled)
+        syncActiveCoreFromStore()
+        loadedNodeTagMap = Self.outboundTagMap(for: activeNodes, core: activeCoreEngine)
+        refreshGeoAssetFallbackBanner()
         updateWARPExitMetadata(nodes: activeNodes, activeNodeID: appState.activeNodeID, settings: appState.settings)
+    }
+
+    private static func outboundTagMap(for nodes: [VPNNode], core: ActiveCoreEngine) -> [UUID: String] {
+        if core == .singbox {
+            return SingBoxConfigGenerator.outboundTagMap(for: nodes)
+        }
+        return XrayConfigGenerator.outboundTagMap(for: nodes)
     }
 
     /// Mirrors `XrayConfigGenerator.wellKnownDNSBootstrapHosts` (which is `internal` to `XenZCore`)
@@ -3043,6 +3250,8 @@ final class VPNConnectionManager: ObservableObject {
                     self.watchdogTask = nil
                     self.lastError = nil
                     self.stageText = nil
+                    self.refreshGeoAssetFallbackBanner()
+                    self.syncActiveCoreFromStore()
                     self.startPathHandoffMonitor()
                     if oldStatus != .connected || self.loadedSubscriptionID == nil || self.loadedNodeTagMap.isEmpty || (self.loadedActiveNodeID == nil && self.exitNodeLabel == nil) {
                         self.syncLoadedStateFromStore()
@@ -3090,6 +3299,7 @@ final class VPNConnectionManager: ObservableObject {
                     self.watchdogTask = nil
                     self.cancelPendingTunnelUpdates()
                     self.cancelIPCheck(clearCache: true)
+                    self.cancelLANSharingAutoOffTimer()
                     self.stopFailoverMonitor()
                     self.stopPathHandoffMonitor()
                     self.exitNodeLabel = nil

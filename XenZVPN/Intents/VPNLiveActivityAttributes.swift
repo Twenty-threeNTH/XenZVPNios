@@ -14,6 +14,7 @@ public struct VPNLiveActivityAttributes: ActivityAttributes, Sendable {
         public var uplinkText: String
         public var showLiveSpeeds: Bool
         public var accentTheme: AppAccentTheme
+        public var activeCore: String
 
         enum CodingKeys: String, CodingKey {
             case isConnected
@@ -25,6 +26,7 @@ public struct VPNLiveActivityAttributes: ActivityAttributes, Sendable {
             case uplinkText
             case showLiveSpeeds
             case accentTheme
+            case activeCore
         }
 
         public init(
@@ -36,7 +38,8 @@ public struct VPNLiveActivityAttributes: ActivityAttributes, Sendable {
             downlinkText: String,
             uplinkText: String,
             showLiveSpeeds: Bool = true,
-            accentTheme: AppAccentTheme = .cyan
+            accentTheme: AppAccentTheme = .cyan,
+            activeCore: String = "XRAY"
         ) {
             self.isConnected = isConnected
             self.serverName = serverName
@@ -47,6 +50,8 @@ public struct VPNLiveActivityAttributes: ActivityAttributes, Sendable {
             self.uplinkText = uplinkText
             self.showLiveSpeeds = showLiveSpeeds
             self.accentTheme = accentTheme
+            let normalizedCore = activeCore.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.activeCore = normalizedCore.isEmpty ? "XRAY" : normalizedCore.uppercased()
         }
 
         public init(from decoder: Decoder) throws {
@@ -60,6 +65,9 @@ public struct VPNLiveActivityAttributes: ActivityAttributes, Sendable {
             uplinkText = try c.decode(String.self, forKey: .uplinkText)
             showLiveSpeeds = try c.decodeIfPresent(Bool.self, forKey: .showLiveSpeeds) ?? true
             accentTheme = try c.decodeIfPresent(AppAccentTheme.self, forKey: .accentTheme) ?? .cyan
+            let decodedCore = try c.decodeIfPresent(String.self, forKey: .activeCore)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            activeCore = (decodedCore?.isEmpty == false) ? decodedCore!.uppercased() : "XRAY"
         }
     }
 

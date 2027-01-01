@@ -15,15 +15,17 @@ struct SettingsAntiDPIView: View {
     }
 
     @FocusState private var focusedField: AntiDPIField?
+    @State private var showResetConfirmation = false
 
     var body: some View {
         Form {
-            if vpnManager.isConnected {
+            if vpnManager.isConnected && !subscriptionService.settings.autoApplySettingsLive {
                 SettingsApplyChangesBanner(applyCoordinator: applyCoordinator)
             }
 
             antiDPISection
             transportSecuritySection
+            resetSection
         }
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
@@ -33,6 +35,20 @@ struct SettingsAntiDPIView: View {
         .onDisappear {
             focusedField = nil
             subscriptionService.save()
+        }
+        .confirmationDialog(
+            Text("Reset Anti-DPI Settings?"),
+            isPresented: $showResetConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Reset Anti-DPI to Defaults", role: .destructive) {
+                subscriptionService.updateSettings { $0.resetAntiDPISectionDefaults() }
+                HapticsManager.selection()
+                subscriptionService.showToast(String(localized: "Anti-DPI settings reset to recommended defaults"))
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Restores Anti-DPI preset, fragment/noise parameters, and TLS 1.2+ minimum to recommended defaults.")
         }
     }
 
@@ -117,6 +133,17 @@ struct SettingsAntiDPIView: View {
             Text("Transport Security")
         } footer: {
             Text("Rejects legacy TLS 1.0/1.1 handshakes when supported by the outbound transport.")
+        }
+        .listRowBackground(XenZTheme.card)
+    }
+
+    private var resetSection: some View {
+        Section {
+            Button(role: .destructive) {
+                showResetConfirmation = true
+            } label: {
+                Label("Reset Anti-DPI to Recommended Defaults", systemImage: "arrow.counterclockwise")
+            }
         }
         .listRowBackground(XenZTheme.card)
     }

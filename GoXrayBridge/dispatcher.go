@@ -19,9 +19,56 @@ import (
 )
 
 const (
-	maxTrackedConnections     = 250
-	closedConnectionRetention = 60 * time.Second
+	maxTrackedConnections          = 250
+	closedConnectionRetentionLow   = 30 * time.Second // Standard 50 MiB profile (memoryLimitMB <= 32)
+	closedConnectionRetentionHigh  = 90 * time.Second // TrollStore / macOS high-memory profile
+	lowMemoryRetentionThresholdMB  = int32(32)
 )
+
+var (
+	configuredMemoryLimitMB atomic.Int32
+
+	sidecarAttrMu  sync.RWMutex
+	sidecarAttrMap = make(map[string]string)
+)
+
+func closedConnectionRetentionDuration() time.Duration {
+	limit := configuredMemoryLimitMB.Load()
+	if limit <= 0 {
+		limit = defaultMemoryLimitMB
+	}
+	if limit <= lowMemoryRetentionThresholdMB {
+		return closedConnectionRetentionLow
+	}
+	return closedConnectionRetentionHigh
+}
+
+func setSidecarAttribution(bridgeTag, nodeName string) {
+	tag := strings.TrimSpace(bridgeTag)
+	if tag == "" {
+		return
+	}
+	name := strings.TrimSpace(nodeName)
+	sidecarAttrMu.Lock()
+	if name == "" {
+		delete(sidecarAttrMap, tag)
+	} else {
+		sidecarAttrMap[tag] = name
+	}
+	sidecarAttrMu.Unlock()
+}
+
+func getSidecarAttribution(tag string) (string, bool) {
+	sidecarAttrMu.RLock()
+	name, ok := sidecarAttrMap[tag]
+	sidecarAttrMu.RUnlock()
+	return name, ok
+}
+
+func isSidecarBridgeTag(tag string) bool {
+	_, ok := getSidecarAttribution(tag)
+	return ok
+}
 
 type outboundMeta struct {
 	protocol    string
@@ -283,7 +330,7 @@ func (t *connectionTable) add(entry *trackedConnection) {
 }
 
 func (t *connectionTable) pruneLocked(nowMs int64) {
-	cutoff := nowMs - closedConnectionRetention.Milliseconds()
+	cutoff := nowMs - closedConnectionRetentionDuration().Milliseconds()
 	var closed []struct {
 		id       string
 		closedAt int64
@@ -352,6 +399,32 @@ func (t *connectionTable) activeCount() int {
 	count := 0
 	for _, entry := range t.entries {
 		if entry.isActive() {
+			count++
+		}
+	}
+	return count
+}
+
+func (t *connectionTable) activeCountMatching(pred func(outbound string, chain []string) bool) int {
+	if pred == nil {
+		return 0
+	}
+	t.mu.RLock()
+	list := make([]*trackedConnection, 0, len(t.entries))
+	for _, entry := range t.entries {
+		if entry.isActive() {
+			list = append(list, entry)
+		}
+	}
+	t.mu.RUnlock()
+
+	count := 0
+	for _, entry := range list {
+		entry.mu.Lock()
+		outTag := entry.outbound
+		chain := entry.chain
+		entry.mu.Unlock()
+		if (outTag != "" || len(chain) > 0) && pred(outTag, chain) {
 			count++
 		}
 	}
@@ -506,6 +579,9 @@ func (d *trackingDispatcher) buildChain(tag string) []string {
 	if tag == "" {
 		return nil
 	}
+	if nodeName, ok := getSidecarAttribution(tag); ok {
+		return []string{coreTypeXray, "sing-box", nodeName}
+	}
 	meta, ok := d.getOutboundMeta(tag)
 	if !ok || meta.dialerProxy == "" {
 		return []string{tag}
@@ -514,6 +590,10 @@ func (d *trackingDispatcher) buildChain(tag string) []string {
 	chain[0] = tag
 	cur := meta.dialerProxy
 	for cur != "" && len(chain) < 8 {
+		if nodeName, isBridge := getSidecarAttribution(cur); isBridge {
+			chain = append(chain, coreTypeXray, "sing-box", nodeName)
+			break
+		}
 		dup := false
 		for _, existing := range chain {
 			if existing == cur {
@@ -560,6 +640,16 @@ func (d *trackingDispatcher) syncEntryMetadata(entry *trackedConnection, ob *ses
 			outType = meta.protocol
 		}
 		chain = d.buildChain(outTag)
+		if isSidecarBridgeTag(outTag) {
+			globalSidecar.touchActivity()
+		} else {
+			for _, hop := range chain {
+				if hop == "sing-box" {
+					globalSidecar.touchActivity()
+					break
+				}
+			}
+		}
 	}
 
 	entry.mu.Lock()

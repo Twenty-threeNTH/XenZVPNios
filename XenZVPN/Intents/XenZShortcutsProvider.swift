@@ -30,21 +30,40 @@ struct XenZShortcutsProvider: AppShortcutsProvider {
             systemImageName: "shield.slash"
         )
         AppShortcut(
-            intent: RestartVPNIntent(),
+            intent: PauseVPNIntent(),
             phrases: [
-                "Restart \(.applicationName)",
+                "Pause \(.applicationName)",
+                "Snooze \(.applicationName)",
             ],
-            shortTitle: "Restart VPN",
-            systemImageName: "arrow.clockwise.circle"
+            shortTitle: "Pause VPN",
+            systemImageName: "pause.circle.fill"
         )
         AppShortcut(
-            intent: SwitchRoutingModeIntent(),
+            intent: CycleRoutingModeIntent(),
             phrases: [
-                "Switch \(.applicationName) routing mode",
-                "Set \(.applicationName) mode",
+                "Cycle \(.applicationName) routing mode",
+                "Next \(.applicationName) mode",
             ],
-            shortTitle: "Routing Mode",
-            systemImageName: "point.3.connected.trianglepath.dotted"
+            shortTitle: "Cycle Mode",
+            systemImageName: "arrow.triangle.2.circlepath.circle"
+        )
+        AppShortcut(
+            intent: SelectFastestNodeIntent(),
+            phrases: [
+                "Select fastest \(.applicationName) server",
+                "Use fastest node in \(.applicationName)",
+            ],
+            shortTitle: "Fastest Node",
+            systemImageName: "hare.fill"
+        )
+        AppShortcut(
+            intent: SwitchCoreEngineIntent(),
+            phrases: [
+                "Switch \(.applicationName) core engine",
+                "Change \(.applicationName) engine",
+            ],
+            shortTitle: "Switch Core",
+            systemImageName: "cpu.fill"
         )
         AppShortcut(
             intent: SelectServerByCountryIntent(),
@@ -65,13 +84,13 @@ struct XenZShortcutsProvider: AppShortcutsProvider {
             systemImageName: "hand.raised.shield.fill"
         )
         AppShortcut(
-            intent: RunLatencyTestIntent(),
+            intent: PanicWipeIntent(),
             phrases: [
-                "Run \(.applicationName) latency test",
-                "Ping \(.applicationName) server",
+                "Panic wipe \(.applicationName)",
+                "Emergency stop \(.applicationName)",
             ],
-            shortTitle: "Latency Test",
-            systemImageName: "gauge.with.dots.needle.67percent"
+            shortTitle: "Panic Wipe",
+            systemImageName: "exclamationmark.shield.fill"
         )
     }
 }

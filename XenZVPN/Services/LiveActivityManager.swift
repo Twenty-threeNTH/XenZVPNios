@@ -9,9 +9,15 @@ final class LiveActivityManager: ObservableObject {
     private var lastProtocolTag: String = ""
     private var lastConnectedDate: Date = Date()
     private var lastAccentTheme: AppAccentTheme = .cyan
+    private var lastActiveCore: String = ActiveCoreEngine.xray.shortTag
     private var lifecycleTask: Task<Void, Never>?
     private var lifecycleGeneration: UInt64 = 0
     private var isEnding = false
+
+    private static func normalizedActiveCore(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? ActiveCoreEngine.xray.shortTag : trimmed.uppercased()
+    }
 
     func start(
         serverName: String,
@@ -19,6 +25,7 @@ final class LiveActivityManager: ObservableObject {
         routingMode: RoutingMode,
         connectedDate: Date,
         accentTheme: AppAccentTheme = .cyan,
+        activeCore: String = "XRAY",
         enabled: Bool
     ) {
         guard enabled else {
@@ -28,9 +35,11 @@ final class LiveActivityManager: ObservableObject {
         guard #available(iOS 16.1, *) else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
+        let resolvedCore = Self.normalizedActiveCore(activeCore)
         lastProtocolTag = protocolTag
         lastConnectedDate = connectedDate
         lastAccentTheme = accentTheme
+        lastActiveCore = resolvedCore
 
         let activeActivities = Activity<VPNLiveActivityAttributes>.activities.filter { activity in
             !isEnding && activity.activityState == .active
@@ -46,6 +55,7 @@ final class LiveActivityManager: ObservableObject {
                 isConnected: true,
                 showLiveSpeeds: true,
                 accentTheme: accentTheme,
+                activeCore: resolvedCore,
                 enabled: true,
                 force: true
             )
@@ -66,7 +76,8 @@ final class LiveActivityManager: ObservableObject {
                     protocolTag: protocolTag,
                     routingMode: routingMode,
                     connectedDate: connectedDate,
-                    accentTheme: accentTheme
+                    accentTheme: accentTheme,
+                    activeCore: resolvedCore
                 )
             }
             return
@@ -77,7 +88,8 @@ final class LiveActivityManager: ObservableObject {
             protocolTag: protocolTag,
             routingMode: routingMode,
             connectedDate: connectedDate,
-            accentTheme: accentTheme
+            accentTheme: accentTheme,
+            activeCore: resolvedCore
         )
     }
 
@@ -87,7 +99,8 @@ final class LiveActivityManager: ObservableObject {
         protocolTag: String,
         routingMode: RoutingMode,
         connectedDate: Date,
-        accentTheme: AppAccentTheme
+        accentTheme: AppAccentTheme,
+        activeCore: String
     ) {
         let attributes = VPNLiveActivityAttributes(
             protocolTag: protocolTag,
@@ -102,7 +115,8 @@ final class LiveActivityManager: ObservableObject {
             downlinkText: "0 B/s",
             uplinkText: "0 B/s",
             showLiveSpeeds: true,
-            accentTheme: accentTheme
+            accentTheme: accentTheme,
+            activeCore: activeCore
         )
 
         do {
@@ -129,6 +143,7 @@ final class LiveActivityManager: ObservableObject {
         isConnected: Bool,
         showLiveSpeeds: Bool = true,
         accentTheme: AppAccentTheme? = nil,
+        activeCore: String? = nil,
         enabled: Bool,
         force: Bool = false
     ) {
@@ -148,6 +163,9 @@ final class LiveActivityManager: ObservableObject {
         if let accentTheme {
             lastAccentTheme = accentTheme
         }
+        if let activeCore {
+            lastActiveCore = Self.normalizedActiveCore(activeCore)
+        }
 
         let now = Date()
         if !force && showLiveSpeeds && now.timeIntervalSince(lastUpdateTime) < minimumUpdateInterval {
@@ -166,7 +184,8 @@ final class LiveActivityManager: ObservableObject {
             downlinkText: showLiveSpeeds ? SubscriptionUserInfo.formatRate(downlinkBps) : "",
             uplinkText: showLiveSpeeds ? SubscriptionUserInfo.formatRate(uplinkBps) : "",
             showLiveSpeeds: showLiveSpeeds,
-            accentTheme: lastAccentTheme
+            accentTheme: lastAccentTheme,
+            activeCore: lastActiveCore
         )
 
         let staleDate: Date? = showLiveSpeeds ? Date().addingTimeInterval(45) : nil
@@ -194,6 +213,7 @@ final class LiveActivityManager: ObservableObject {
         routingMode: RoutingMode,
         connectedDate: Date? = nil,
         accentTheme: AppAccentTheme? = nil,
+        activeCore: String? = nil,
         enabled: Bool
     ) {
         guard enabled else {
@@ -210,6 +230,7 @@ final class LiveActivityManager: ObservableObject {
             isConnected: true,
             showLiveSpeeds: false,
             accentTheme: accentTheme,
+            activeCore: activeCore,
             enabled: true,
             force: true
         )
@@ -225,6 +246,7 @@ final class LiveActivityManager: ObservableObject {
         routingMode: RoutingMode,
         connectedDate: Date,
         accentTheme: AppAccentTheme = .cyan,
+        activeCore: String = "XRAY",
         enabled: Bool
     ) {
         if isConnected && enabled {
@@ -234,6 +256,7 @@ final class LiveActivityManager: ObservableObject {
                 routingMode: routingMode,
                 connectedDate: connectedDate,
                 accentTheme: accentTheme,
+                activeCore: activeCore,
                 enabled: true
             )
         } else {

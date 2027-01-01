@@ -170,6 +170,105 @@ extension XrayConfigGenerator {
         return pools
     }
 
+    internal struct SplitDNSEntry: Sendable {
+        let tag: String
+        let address: String
+        let host: String?
+        let domains: [String]
+        let isDirect: Bool
+    }
+
+    internal static func resolvedSplitDNSEntries(
+        settings: VPNSettings,
+        networkHasIPv4: Bool = true,
+        forceDirect: Bool = false
+    ) -> [SplitDNSEntry] {
+        guard !settings.splitDNSDomains.isEmpty else { return [] }
+
+        let sortedPairs = settings.splitDNSDomains
+            .compactMap { rawKey, rawValue -> (domain: String, dns: String)? in
+                guard let domain = AdBlockRules.normalizeDomain(rawKey) else { return nil }
+                let dns = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !dns.isEmpty else { return nil }
+                return (domain: domain, dns: dns)
+            }
+            .sorted { $0.domain < $1.domain }
+
+        struct GroupKey: Hashable {
+            let address: String
+            let host: String?
+            let isDirect: Bool
+        }
+
+        var order: [GroupKey] = []
+        var groupedDomains: [GroupKey: [String]] = [:]
+
+        for pair in sortedPairs {
+            let isDirect = forceDirect || shouldTreatSplitDNSAsDirect(pair.dns)
+            let normalized = normalizeDNSAddress(
+                pair.dns,
+                isDirect: isDirect,
+                fallback: isDirect ? "local" : VPNSettings.defaultRemoteDNS,
+                networkHasIPv4: networkHasIPv4
+            )
+            let effectiveDirect = isDirect || isDirectDNSAddressScheme(normalized.address)
+            let key = GroupKey(address: normalized.address, host: normalized.host, isDirect: effectiveDirect)
+            if groupedDomains[key] == nil {
+                order.append(key)
+                groupedDomains[key] = []
+            }
+            let domainEntry = "domain:\(pair.domain)"
+            if groupedDomains[key]?.contains(domainEntry) == false {
+                groupedDomains[key]?.append(domainEntry)
+            }
+        }
+
+        return order.enumerated().compactMap { idx, key in
+            guard let domains = groupedDomains[key], !domains.isEmpty else { return nil }
+            let tag = key.isDirect ? "dns-split-direct-\(idx)" : "dns-split-\(idx)"
+            return SplitDNSEntry(
+                tag: tag,
+                address: key.address,
+                host: key.host,
+                domains: domains,
+                isDirect: key.isDirect
+            )
+        }
+    }
+
+    private static func isDirectDNSAddressScheme(_ normalizedAddress: String) -> Bool {
+        guard let schemeEnd = normalizedAddress.range(of: "://")?.lowerBound else {
+            return false
+        }
+        return normalizedAddress[..<schemeEnd].lowercased().hasSuffix("+local")
+    }
+
+    private static func shouldTreatSplitDNSAsDirect(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "local" || lower == "localhost" {
+            return true
+        }
+        if let schemeEnd = lower.range(of: "://")?.lowerBound {
+            let scheme = String(lower[..<schemeEnd])
+            if scheme.hasSuffix("+local") {
+                return true
+            }
+            if let host = URL(string: raw)?.host {
+                return VPNNode.isPrivateAddressOrDomain(host)
+            }
+            return false
+        }
+        let hostCandidate: String
+        if lower.hasPrefix("["), let closeIdx = lower.firstIndex(of: "]") {
+            hostCandidate = String(lower[lower.index(after: lower.startIndex)..<closeIdx])
+        } else if let colonIdx = lower.lastIndex(of: ":"), lower.firstIndex(of: ":") == colonIdx {
+            hostCandidate = String(lower[..<colonIdx])
+        } else {
+            hostCandidate = lower
+        }
+        return VPNNode.isPrivateAddressOrDomain(hostCandidate)
+    }
+
     internal static func buildDNSConfig(
         settings: VPNSettings,
         bootstrapHosts: [String: [String]],
@@ -183,16 +282,22 @@ extension XrayConfigGenerator {
     ) -> [String: Any] {
         let directDNS = normalizeDNSAddress(settings.directDNS, isDirect: true, fallback: "local", networkHasIPv4: networkHasIPv4)
         let remoteDNS = normalizeDNSAddress(settings.effectiveRemoteDNS, isDirect: false, fallback: VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
+        let splitEntries = resolvedSplitDNSEntries(
+            settings: settings,
+            networkHasIPv4: networkHasIPv4,
+            forceDirect: settings.routingMode == .direct
+        )
 
         var hosts = bootstrapHosts
         let useGoogleForSpeedtest = isRemoteDNSFiltering(settings: settings, resolvedRemoteHost: remoteDNS.host)
             || isCloudflareDNS(address: remoteDNS.address, host: remoteDNS.host)
-        let pinnedDNSNames = [
+        var pinnedDNSNames = [
             remoteDNS.host,
             directDNS.host,
             defaultDirectDoHHost,
             useGoogleForSpeedtest ? "dns.google" : nil,
         ].compactMap { $0 }
+        pinnedDNSNames.append(contentsOf: splitEntries.compactMap(\.host))
         for dnsHost in pinnedDNSNames {
             if hosts[dnsHost] == nil,
                let knownIPs = wellKnownDNSBootstrapHostsForNetwork(
@@ -213,11 +318,25 @@ extension XrayConfigGenerator {
 
         if settings.routingMode == .direct {
             var servers: [Any] = []
+            var directBootstrapDomains: [String] = []
             if let directHost = directDNS.host {
+                directBootstrapDomains.append("full:\(directHost)")
+            }
+            directBootstrapDomains.append(contentsOf: splitEntries.compactMap { $0.host.map { "full:\($0)" } })
+            let uniqueDirectBootstrap = deduplicated(directBootstrapDomains)
+            if !uniqueDirectBootstrap.isEmpty {
                 servers.append([
                     "address": bootstrapFallbackAddress,
                     "tag": "dns-bootstrap",
-                    "domains": ["full:\(directHost)"],
+                    "domains": uniqueDirectBootstrap,
+                    "skipFallback": true,
+                ] as [String: Any])
+            }
+            for entry in splitEntries {
+                servers.append([
+                    "address": entry.address,
+                    "tag": entry.tag,
+                    "domains": entry.domains,
                     "skipFallback": true,
                 ] as [String: Any])
             }
@@ -311,6 +430,7 @@ extension XrayConfigGenerator {
         if useGoogleForSpeedtest {
             bootstrapDomains.append("full:dns.google")
         }
+        bootstrapDomains.append(contentsOf: splitEntries.compactMap { $0.host.map { "full:\($0)" } })
         let uniqueBootstrapDomains = deduplicated(bootstrapDomains)
         if !uniqueBootstrapDomains.isEmpty {
             let bootstrapAddress = directDNS.host == nil ? directDNS.address : bootstrapFallbackAddress
@@ -318,6 +438,16 @@ extension XrayConfigGenerator {
                 "address": bootstrapAddress,
                 "tag": "dns-bootstrap",
                 "domains": uniqueBootstrapDomains,
+                "skipFallback": true,
+            ] as [String: Any])
+        }
+
+        // 3.5. User-configured per-domain split DNS entries (pinned above direct/FakeDNS/remote fallback)
+        for entry in splitEntries {
+            servers.append([
+                "address": entry.address,
+                "tag": entry.tag,
+                "domains": entry.domains,
                 "skipFallback": true,
             ] as [String: Any])
         }
