@@ -83,7 +83,7 @@ struct DashboardPowerRingView: View {
         guard isConnected, !isPowerSaving else { return 0 }
         let totalBps = max(0, telemetryStore.downlinkBps + telemetryStore.uplinkBps)
         guard totalBps > 512 else { return 0.1 }
-        let logVal = log10(totalBps / 512.0) // ~0 at 0.5 KB/s, ~4 at 5 MB/s
+        let logVal = log10(Double(totalBps) / 512.0) // ~0 at 0.5 KB/s, ~4 at 5 MB/s
         return min(1.0, max(0.12, logVal / 4.2))
     }
 

@@ -22,7 +22,7 @@ final class NodeQuarantineStore: ObservableObject {
                 guard let strongSelf = self else { return }
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
-                        strongSelf.refresh()
+                        _ = strongSelf.refresh()
                     }
                 } else {
                     Task { @MainActor [weak strongSelf] in
