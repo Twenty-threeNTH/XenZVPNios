@@ -1,10 +1,19 @@
-# XenZVPN (`XenZVPN.ipa`) — v2.1.1 (Build 25)
+# XenZVPN (`XenZVPN.ipa`) — v2.1.1 (Build 26)
 
-Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict concurrency) powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension — featuring hardened Xray-core 26.12.22 flat outbound schemas & legacy normalizer, exact startup/reload error reporting (`LibXrayLastError()`), Cloudflare WARP / WARP+ standalone & multi-hop `dialerProxy` chaining, one-shot Exit IP verification latch, Multi-Node Policy Groups, Silent Backup 1/2 Auto-Failover, RFC1918 LAN Proxy Gateway with QR & PAC snippet, Post-Quantum & Stealth Health Inspector, 2-concurrent Batch Unlock Matrix, Loaded Bufferbloat Grading (`A+`–`F`) with jitter delta, and hardened zero-trust local IPC & encryption.
+Multi-protocol iOS VPN client (`iOS 16.0+`, **Swift 6.0** with complete strict concurrency) powered by **`XTLS/Xray-core v26.12.22`** (`LibXray.xcframework`) inside a native iOS **`NEPacketTunnelProvider`** Network Extension — featuring protocol-safe `GoXrayBridge` outbound metadata parsing, hardened Xray-core 26.12.22 flat outbound schemas & legacy normalizer, exact startup/reload error reporting (`LibXrayLastError()`), Cloudflare WARP / WARP+ standalone & multi-hop `dialerProxy` chaining, one-shot Exit IP verification latch, Multi-Node Policy Groups, Silent Backup 1/2 Auto-Failover, RFC1918 LAN Proxy Gateway with QR & PAC snippet, Post-Quantum & Stealth Health Inspector, 2-concurrent Batch Unlock Matrix, Loaded Bufferbloat Grading (`A+`–`F`) with jitter delta, and hardened zero-trust local IPC & encryption.
 
 ---
 
-## What's New in v2.1.1 (Build 25)
+## What's New in v2.1.1 (Build 26)
+
+### `GoXrayBridge` Polymorphic `outboundRawSpec` Startup Crash Fix
+- **Protocol-Safe Outbound Metadata Parsing (`GoXrayBridge/engine.go`)**: Refactored `outboundRawSpec.Settings` and `outboundRawSpec.StreamSettings` to `json.RawMessage` to fix the `xray start: parse metadata: json: cannot unmarshal array into Go struct field outboundRawSpec.settings.address of type string` crash whenever a WireGuard/WARP outbound (`"address": ["172.16.0.2/32"]`) coexists with flat Xray-core 26.12.22 outbounds (`vless`, `vmess`, `trojan`, `shadowsocks`, `socks`, `http`, `hysteria`).
+- **Per-Protocol Host Extraction & Tolerant Stream Settings (`GoXrayBridge/engine.go`)**: Added `extractSettingsProxyHost` (extracting WireGuard/WARP `peers[].endpoint` while ignoring interface CIDR arrays, safely skipping `freedom`/`blackhole`/`dns`/`loopback`, and checking `vnext` → `servers` → string-only `address` → `peers` for proxy protocols) and `parseOutboundStreamSettings` (decoding each transport sub-object independently and tolerating array-valued `wsSettings.headers["Host"]` without losing `sockopt.dialerProxy`). Also excluded `loopback` protocol outbounds in `isReservedOutboundTag`.
+- **Regression Unit & Lifecycle Tests (`GoXrayBridge/bridge_test.go`)**: Added `TestParseConfigMetadataFlatVLESSAndWireGuardWARP` and `TestEngineStartAndReloadFlatVLESSWithWireGuardWARP` verifying combined flat VLESS + WireGuard/WARP metadata parsing, `selectTestOutboundTagAndHost`, `Start`, `Reload`, and `Stop` (`37` top-level tests + `26` subtests = `63` total PASS under `-race`).
+
+---
+
+## Previous Highlight: v2.1.1 (Build 25)
 
 ### Xray-core 26.12.22 Connection Failure Fixes & Exact Error Reporting
 - **Complete Flat Outbound Migration & Raw JSON Normalizer (`XrayConfigGenerator.swift`, `SubscriptionParser.swift`)**: Strips all case-insensitive removed keys (`vnext`, `servers`, `transport`, `reverse`, `proxySettings`, `mux`, `allowInsecure`, `allowInsecureIfPinnedPeerCertificate`, freedom `blockDelay`/`noise`/`noises`/`fragment`/`ipsBlocked`/`proxyProtocol`), even when `vnext`/`servers` arrays are empty `[]`. Preserves `multiplex`/`experiments`/`uot`/`ivCheck`, migrates `finalRules` → `firewall` and `wireguard.domainStrategy` → `sockopt`, enforces `wireguard.noKernelTun = true`, strips removed VLESS flows outside `xtls-rprx-vision`, upgrades `security: "xtls"` → `"tls"` and `network: "h2"/"h3"/"http"` → `"xhttp"` (`mode: "stream-one"`, including nested `downloadSettings`), and drops removed `"quic"` outbounds (throwing a clear error if QUIC was the sole proxy). `SubscriptionParser` now handles empty `vnext`/`servers`, parses `xtls`/`xtlsSettings` as TLS, extracts `echConfigList`/`echForceQuery`, and skips removed `"quic"` outbounds.

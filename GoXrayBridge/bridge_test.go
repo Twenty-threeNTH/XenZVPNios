@@ -3094,3 +3094,352 @@ func TestCheckConfigAcceptsFlatOutbounds(t *testing.T) {
 	}
 }
 
+func TestParseConfigMetadataFlatVLESSAndWireGuardWARP(t *testing.T) {
+	cfg := `{
+		"log": {"loglevel": "warning", "access": "none"},
+		"inbounds": [],
+		"outbounds": [
+			{
+				"tag": "PN-CAM",
+				"protocol": "vless",
+				"settings": {
+					"address": "104.18.36.89",
+					"port": 443,
+					"id": "11111111-1111-1111-1111-111111111111",
+					"encryption": "none"
+				}
+			},
+			{
+				"tag": "Cloudflare WARP+",
+				"protocol": "wireguard",
+				"settings": {
+					"secretKey": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=",
+					"address": ["172.16.0.2/32", "2606:4700:110:8a36::1/128"],
+					"mtu": 1280,
+					"noKernelTun": true,
+					"reserved": [1, 2, 3],
+					"peers": [
+						{
+							"publicKey": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+							"endpoint": "162.159.192.1:2408",
+							"allowedIPs": ["0.0.0.0/0"],
+							"keepAlive": 25
+						}
+					]
+				},
+				"streamSettings": {
+					"sockopt": {
+						"domainStrategy": "ForceIPv4",
+						"dialerProxy": "PN-CAM"
+					}
+				}
+			},
+			{
+				"tag": "warp-v6",
+				"protocol": "wireguard",
+				"settings": {
+					"secretKey": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=",
+					"address": ["172.16.0.2/32"],
+					"noKernelTun": true,
+					"peers": [
+						{
+							"publicKey": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+							"endpoint": "[2606:4700:d0::a29f:c001]:2408"
+						}
+					]
+				}
+			},
+			{
+				"tag": "vm",
+				"protocol": "vmess",
+				"settings": {
+					"address": "vm.example.com",
+					"port": 443,
+					"id": "11111111-1111-1111-1111-111111111111",
+					"security": "auto"
+				}
+			},
+			{
+				"tag": "tr",
+				"protocol": "trojan",
+				"settings": {
+					"address": "tr.example.com",
+					"port": 443,
+					"password": "secret"
+				}
+			},
+			{
+				"tag": "ss",
+				"protocol": "shadowsocks",
+				"settings": {
+					"address": "ss.example.com",
+					"port": 8388,
+					"method": "aes-256-gcm",
+					"password": "secret"
+				}
+			},
+			{
+				"tag": "ws-arr",
+				"protocol": "vless",
+				"settings": {
+					"address": "fallback.example.com",
+					"port": 443,
+					"id": "11111111-1111-1111-1111-111111111111",
+					"encryption": "none"
+				},
+				"streamSettings": {
+					"network": "ws",
+					"wsSettings": {
+						"path": "/ws",
+						"headers": {
+							"Host": ["ws-arr.example.com"]
+						}
+					}
+				}
+			},
+			{
+				"tag": "direct",
+				"protocol": "freedom",
+				"settings": {}
+			},
+			{
+				"tag": "block",
+				"protocol": "blackhole",
+				"settings": {}
+			},
+			{
+				"tag": "dns-out",
+				"protocol": "dns",
+				"settings": {
+					"address": "1.1.1.1"
+				}
+			},
+			{
+				"tag": "loop",
+				"protocol": "loopback",
+				"settings": {
+					"inboundTag": "in"
+				}
+			},
+			{
+				"tag": "future",
+				"protocol": "futureproto",
+				"settings": {
+					"address": ["198.51.100.1/32"],
+					"peers": [
+						{
+							"endpoint": "peer.example.com:443"
+						}
+					]
+				}
+			}
+		],
+		"routing": {
+			"domainStrategy": "AsIs",
+			"rules": [
+				{"network": "tcp,udp", "ruleTag": "default-proxy", "outboundTag": "Cloudflare WARP+"}
+			]
+		}
+	}`
+
+	meta, err := parseConfigMetadata(cfg)
+	if err != nil {
+		t.Fatalf("parseConfigMetadata failed: %v", err)
+	}
+
+	wantMeta := []struct {
+		tag         string
+		protocol    string
+		proxyHost   string
+		dialerProxy string
+	}{
+		{tag: "PN-CAM", protocol: "vless", proxyHost: "104.18.36.89", dialerProxy: ""},
+		{tag: "Cloudflare WARP+", protocol: "wireguard", proxyHost: "162.159.192.1", dialerProxy: "PN-CAM"},
+		{tag: "warp-v6", protocol: "wireguard", proxyHost: "2606:4700:d0::a29f:c001", dialerProxy: ""},
+		{tag: "vm", protocol: "vmess", proxyHost: "vm.example.com", dialerProxy: ""},
+		{tag: "tr", protocol: "trojan", proxyHost: "tr.example.com", dialerProxy: ""},
+		{tag: "ss", protocol: "shadowsocks", proxyHost: "ss.example.com", dialerProxy: ""},
+		{tag: "ws-arr", protocol: "vless", proxyHost: "ws-arr.example.com", dialerProxy: ""},
+		{tag: "future", protocol: "futureproto", proxyHost: "peer.example.com", dialerProxy: ""},
+	}
+	for _, tc := range wantMeta {
+		got, ok := meta.outboundMeta[tc.tag]
+		if !ok {
+			t.Fatalf("missing outboundMeta for %q", tc.tag)
+		}
+		if got.protocol != tc.protocol || got.proxyHost != tc.proxyHost || got.dialerProxy != tc.dialerProxy {
+			t.Fatalf("outboundMeta[%q] = %+v, want {protocol:%q proxyHost:%q dialerProxy:%q}",
+				tc.tag, got, tc.protocol, tc.proxyHost, tc.dialerProxy)
+		}
+	}
+	if meta.outboundMeta["Cloudflare WARP+"].proxyHost == "172.16.0.2/32" {
+		t.Fatalf("Cloudflare WARP+ proxyHost leaked tunnel interface CIDR 172.16.0.2/32")
+	}
+
+	builtins := []string{"direct", "block", "dns-out", "loop"}
+	for _, tag := range builtins {
+		got, ok := meta.outboundMeta[tag]
+		if !ok {
+			t.Fatalf("missing outboundMeta for built-in %q", tag)
+		}
+		if got.proxyHost != "" {
+			t.Fatalf("built-in %q proxyHost = %q, want empty", tag, got.proxyHost)
+		}
+		if meta.proxyTagSet[tag] {
+			t.Fatalf("built-in %q unexpectedly present in proxyTagSet", tag)
+		}
+		for _, pt := range meta.proxyTags {
+			if pt == tag {
+				t.Fatalf("built-in %q unexpectedly present in proxyTags: %v", tag, meta.proxyTags)
+			}
+		}
+	}
+
+	// selectTestOutboundTagAndHost takes (configJSON, pbConfig) and returns (tag, proxyHost).
+	// In cfg, "PN-CAM" is referenced as dialerProxy by "Cloudflare WARP+", so the detour-aware
+	// selector skips "PN-CAM" and selects "Cloudflare WARP+".
+	gotTag, gotHost := selectTestOutboundTagAndHost(cfg, nil)
+	if gotTag != "Cloudflare WARP+" || gotHost != "162.159.192.1" {
+		t.Fatalf("selectTestOutboundTagAndHost(cfg, nil) = (%q, %q), want (%q, %q)",
+			gotTag, gotHost, "Cloudflare WARP+", "162.159.192.1")
+	}
+
+	pnOnlyCfg := `{
+		"outbounds": [
+			{
+				"tag": "PN-CAM",
+				"protocol": "vless",
+				"settings": {
+					"address": "104.18.36.89",
+					"port": 443,
+					"id": "11111111-1111-1111-1111-111111111111",
+					"encryption": "none"
+				},
+				"streamSettings": {
+					"network": "raw",
+					"security": "tls",
+					"tlsSettings": {}
+				}
+			},
+			{"tag": "direct", "protocol": "freedom", "settings": {}},
+			{"tag": "block", "protocol": "blackhole", "settings": {}}
+		]
+	}`
+	pnPB, err := confserial.LoadJSONConfig(strings.NewReader(pnOnlyCfg))
+	if err != nil {
+		t.Fatalf("LoadJSONConfig(pnOnlyCfg): %v", err)
+	}
+	pnTag, pnHost := selectTestOutboundTagAndHost(pnOnlyCfg, pnPB)
+	if pnTag != "PN-CAM" || pnHost != "104.18.36.89" {
+		t.Fatalf("selectTestOutboundTagAndHost(pnOnlyCfg, pnPB) = (%q, %q), want (%q, %q)",
+			pnTag, pnHost, "PN-CAM", "104.18.36.89")
+	}
+}
+
+func TestEngineStartAndReloadFlatVLESSWithWireGuardWARP(t *testing.T) {
+	prevOpts := globalEngine.getOptions()
+	t.Cleanup(func() {
+		_ = Stop()
+		globalEngine.clearLastError()
+		globalEngine.setOptions(prevOpts)
+	})
+
+	makeConfig := func(mtu int) string {
+		return fmt.Sprintf(`{
+			"log": {"loglevel": "warning", "access": "none"},
+			"stats": {},
+			"policy": {
+				"levels": {"0": {"handshake": 5, "connIdle": 60, "uplinkOnly": 2, "downlinkOnly": 5, "bufferSize": 64}}
+			},
+			"inbounds": [],
+			"outbounds": [
+				{
+					"tag": "PN-CAM",
+					"protocol": "vless",
+					"settings": {
+						"address": "104.18.36.89",
+						"port": 443,
+						"id": "11111111-1111-1111-1111-111111111111",
+						"encryption": "none"
+					},
+					"streamSettings": {
+						"network": "raw",
+						"security": "tls",
+						"tlsSettings": {"serverName": "104.18.36.89"}
+					}
+				},
+				{
+					"tag": "Cloudflare WARP+",
+					"protocol": "wireguard",
+					"settings": {
+						"secretKey": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=",
+						"address": ["172.16.0.2/32", "2606:4700:110:8a36::1/128"],
+						"mtu": %d,
+						"noKernelTun": true,
+						"reserved": [1, 2, 3],
+						"peers": [
+							{
+								"publicKey": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+								"endpoint": "162.159.192.1:2408",
+								"allowedIPs": ["0.0.0.0/0"],
+								"keepAlive": 25
+							}
+						]
+					},
+					"streamSettings": {
+						"sockopt": {
+							"domainStrategy": "ForceIPv4",
+							"dialerProxy": "PN-CAM"
+						}
+					}
+				},
+				{"tag": "direct", "protocol": "freedom", "settings": {}},
+				{"tag": "block", "protocol": "blackhole", "settings": {}}
+			],
+			"routing": {
+				"domainStrategy": "AsIs",
+				"rules": [
+					{"network": "tcp,udp", "ruleTag": "default-proxy", "outboundTag": "Cloudflare WARP+"}
+				]
+			}
+		}`, mtu)
+	}
+
+	cfgStart := makeConfig(1280)
+	pbStart, err := confserial.LoadJSONConfig(strings.NewReader(cfgStart))
+	if err != nil {
+		t.Fatalf("LoadJSONConfig(cfgStart): %v", err)
+	}
+	if tag, host := selectTestOutboundTagAndHost(cfgStart, pbStart); tag != "Cloudflare WARP+" || host != "162.159.192.1" {
+		t.Fatalf("selectTestOutboundTagAndHost(cfgStart, pbStart) = (%q, %q), want (%q, %q)",
+			tag, host, "Cloudflare WARP+", "162.159.192.1")
+	}
+
+	if err := Start(cfgStart, -1); err != nil {
+		t.Fatalf("Start(cfgStart): %v", err)
+	}
+	if !IsRunning() {
+		t.Fatalf("IsRunning() = false after Start(cfgStart)")
+	}
+	if got := LastError(); got != "" {
+		t.Fatalf("LastError() after Start(cfgStart) = %q, want empty", got)
+	}
+
+	cfgReload := makeConfig(1300)
+	if err := Reload(cfgReload, -1); err != nil {
+		t.Fatalf("Reload(cfgReload): %v", err)
+	}
+	if !IsRunning() {
+		t.Fatalf("IsRunning() = false after Reload(cfgReload)")
+	}
+	if got := LastError(); got != "" {
+		t.Fatalf("LastError() after Reload(cfgReload) = %q, want empty", got)
+	}
+
+	if err := Stop(); err != nil {
+		t.Fatalf("Stop(): %v", err)
+	}
+	if IsRunning() {
+		t.Fatalf("IsRunning() = true after Stop()")
+	}
+}

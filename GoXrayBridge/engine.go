@@ -218,44 +218,206 @@ func validateXrayConfig(configJSON string) error {
 }
 
 type outboundRawSpec struct {
-	Tag      string `json:"tag"`
-	Protocol string `json:"protocol"`
-	Settings *struct {
-		Address string `json:"address"`
-		Vnext   []struct {
-			Address string `json:"address"`
-		} `json:"vnext"`
-		Servers []struct {
-			Address string `json:"address"`
-		} `json:"servers"`
-		Peers []struct {
-			Endpoint string `json:"endpoint"`
-		} `json:"peers"`
-	} `json:"settings"`
-	StreamSettings *struct {
-		WSSettings *struct {
-			Host    string            `json:"host"`
-			Headers map[string]string `json:"headers"`
-		} `json:"wsSettings"`
-		XHTTPSettings *struct {
-			Host string `json:"host"`
-		} `json:"xhttpSettings"`
-		HTTPUpgradeSettings *struct {
-			Host string `json:"host"`
-		} `json:"httpupgradeSettings"`
-		GRPCSettings *struct {
-			Authority string `json:"authority"`
-		} `json:"grpcSettings"`
-		TLSSettings *struct {
-			ServerName string `json:"serverName"`
-		} `json:"tlsSettings"`
-		RealitySettings *struct {
-			ServerName string `json:"serverName"`
-		} `json:"realitySettings"`
-		Sockopt *struct {
-			DialerProxy string `json:"dialerProxy"`
-		} `json:"sockopt"`
-	} `json:"streamSettings"`
+	Tag            string          `json:"tag"`
+	Protocol       string          `json:"protocol"`
+	Settings       json.RawMessage `json:"settings"`
+	StreamSettings json.RawMessage `json:"streamSettings"`
+}
+
+type outboundStreamMeta struct {
+	wsHeaderHost    string
+	wsHost          string
+	xhttpHost       string
+	httpUpgradeHost string
+	tlsServerName   string
+	realitySNI      string
+	grpcAuthority   string
+	dialerProxy     string
+}
+
+func unmarshalJSONString(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal([]byte(trimmed), &s); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+func extractFirstJSONString(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal([]byte(trimmed), &s); err == nil {
+		return strings.TrimSpace(s)
+	}
+	var list []string
+	if err := json.Unmarshal([]byte(trimmed), &list); err == nil {
+		for _, item := range list {
+			if v := strings.TrimSpace(item); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func parseOutboundStreamSettings(raw json.RawMessage) outboundStreamMeta {
+	var out outboundStreamMeta
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return out
+	}
+	var rawStream struct {
+		WSSettings          json.RawMessage `json:"wsSettings"`
+		XHTTPSettings       json.RawMessage `json:"xhttpSettings"`
+		HTTPUpgradeSettings json.RawMessage `json:"httpupgradeSettings"`
+		GRPCSettings        json.RawMessage `json:"grpcSettings"`
+		TLSSettings         json.RawMessage `json:"tlsSettings"`
+		RealitySettings     json.RawMessage `json:"realitySettings"`
+		Sockopt             json.RawMessage `json:"sockopt"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &rawStream); err != nil {
+		return out
+	}
+	if len(rawStream.WSSettings) > 0 {
+		var ws struct {
+			Host    json.RawMessage `json:"host"`
+			Headers json.RawMessage `json:"headers"`
+		}
+		if err := json.Unmarshal(rawStream.WSSettings, &ws); err == nil {
+			out.wsHost = unmarshalJSONString(ws.Host)
+			var headers map[string]json.RawMessage
+			if err := json.Unmarshal(ws.Headers, &headers); err == nil {
+				for k, v := range headers {
+					if strings.EqualFold(k, "host") {
+						if h := normalizeHostKey(extractFirstJSONString(v)); h != "" {
+							out.wsHeaderHost = h
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(rawStream.XHTTPSettings) > 0 {
+		var s struct {
+			Host json.RawMessage `json:"host"`
+		}
+		if err := json.Unmarshal(rawStream.XHTTPSettings, &s); err == nil {
+			out.xhttpHost = unmarshalJSONString(s.Host)
+		}
+	}
+	if len(rawStream.HTTPUpgradeSettings) > 0 {
+		var s struct {
+			Host json.RawMessage `json:"host"`
+		}
+		if err := json.Unmarshal(rawStream.HTTPUpgradeSettings, &s); err == nil {
+			out.httpUpgradeHost = unmarshalJSONString(s.Host)
+		}
+	}
+	if len(rawStream.TLSSettings) > 0 {
+		var s struct {
+			ServerName json.RawMessage `json:"serverName"`
+		}
+		if err := json.Unmarshal(rawStream.TLSSettings, &s); err == nil {
+			out.tlsServerName = unmarshalJSONString(s.ServerName)
+		}
+	}
+	if len(rawStream.RealitySettings) > 0 {
+		var s struct {
+			ServerName json.RawMessage `json:"serverName"`
+		}
+		if err := json.Unmarshal(rawStream.RealitySettings, &s); err == nil {
+			out.realitySNI = unmarshalJSONString(s.ServerName)
+		}
+	}
+	if len(rawStream.GRPCSettings) > 0 {
+		var s struct {
+			Authority json.RawMessage `json:"authority"`
+		}
+		if err := json.Unmarshal(rawStream.GRPCSettings, &s); err == nil {
+			out.grpcAuthority = unmarshalJSONString(s.Authority)
+		}
+	}
+	if len(rawStream.Sockopt) > 0 {
+		var s struct {
+			DialerProxy json.RawMessage `json:"dialerProxy"`
+		}
+		if err := json.Unmarshal(rawStream.Sockopt, &s); err == nil {
+			out.dialerProxy = unmarshalJSONString(s.DialerProxy)
+		}
+	}
+	return out
+}
+
+func extractSettingsProxyHost(protocol string, rawSettings json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(rawSettings))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "freedom", "blackhole", "dns", "loopback":
+		return ""
+	case "wireguard", "wg":
+		var st struct {
+			Address json.RawMessage `json:"address"`
+			Peers   []struct {
+				Endpoint string `json:"endpoint"`
+			} `json:"peers"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &st); err != nil {
+			return ""
+		}
+		for _, p := range st.Peers {
+			if h := normalizeHostKey(p.Endpoint); h != "" {
+				return h
+			}
+		}
+		return ""
+	case "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "hysteria2":
+		fallthrough
+	default:
+		var st struct {
+			Address json.RawMessage `json:"address"`
+			Vnext   []struct {
+				Address string `json:"address"`
+			} `json:"vnext"`
+			Servers []struct {
+				Address string `json:"address"`
+			} `json:"servers"`
+			Peers []struct {
+				Endpoint string `json:"endpoint"`
+			} `json:"peers"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &st); err != nil {
+			return ""
+		}
+		for _, v := range st.Vnext {
+			if h := normalizeHostKey(v.Address); h != "" {
+				return h
+			}
+		}
+		for _, s := range st.Servers {
+			if h := normalizeHostKey(s.Address); h != "" {
+				return h
+			}
+		}
+		if h := normalizeHostKey(unmarshalJSONString(st.Address)); h != "" {
+			return h
+		}
+		for _, p := range st.Peers {
+			if h := normalizeHostKey(p.Endpoint); h != "" {
+				return h
+			}
+		}
+		return ""
+	}
 }
 
 func normalizeHostKey(raw string) string {
@@ -277,66 +439,32 @@ func normalizeHostKey(raw string) string {
 }
 
 func extractProxyHost(ob outboundRawSpec) string {
-	if ss := ob.StreamSettings; ss != nil {
-		if ss.WSSettings != nil {
-			for k, v := range ss.WSSettings.Headers {
-				if strings.EqualFold(k, "host") {
-					if h := normalizeHostKey(v); h != "" {
-						return h
-					}
-				}
-			}
-			if h := normalizeHostKey(ss.WSSettings.Host); h != "" {
-				return h
-			}
-		}
-		if ss.XHTTPSettings != nil {
-			if h := normalizeHostKey(ss.XHTTPSettings.Host); h != "" {
-				return h
-			}
-		}
-		if ss.HTTPUpgradeSettings != nil {
-			if h := normalizeHostKey(ss.HTTPUpgradeSettings.Host); h != "" {
-				return h
-			}
-		}
-		if ss.TLSSettings != nil {
-			if h := normalizeHostKey(ss.TLSSettings.ServerName); h != "" {
-				return h
-			}
-		}
-		if ss.RealitySettings != nil {
-			if h := normalizeHostKey(ss.RealitySettings.ServerName); h != "" {
-				return h
-			}
-		}
-		if ss.GRPCSettings != nil {
-			if h := normalizeHostKey(ss.GRPCSettings.Authority); h != "" {
-				return h
-			}
-		}
+	return extractProxyHostWithStream(ob, parseOutboundStreamSettings(ob.StreamSettings))
+}
+
+func extractProxyHostWithStream(ob outboundRawSpec, ss outboundStreamMeta) string {
+	if ss.wsHeaderHost != "" {
+		return ss.wsHeaderHost
 	}
-	if st := ob.Settings; st != nil {
-		if len(st.Vnext) > 0 {
-			if h := normalizeHostKey(st.Vnext[0].Address); h != "" {
-				return h
-			}
-		}
-		if len(st.Servers) > 0 {
-			if h := normalizeHostKey(st.Servers[0].Address); h != "" {
-				return h
-			}
-		}
-		if h := normalizeHostKey(st.Address); h != "" {
-			return h
-		}
-		if len(st.Peers) > 0 {
-			if h := normalizeHostKey(st.Peers[0].Endpoint); h != "" {
-				return h
-			}
-		}
+	if h := normalizeHostKey(ss.wsHost); h != "" {
+		return h
 	}
-	return ""
+	if h := normalizeHostKey(ss.xhttpHost); h != "" {
+		return h
+	}
+	if h := normalizeHostKey(ss.httpUpgradeHost); h != "" {
+		return h
+	}
+	if h := normalizeHostKey(ss.tlsServerName); h != "" {
+		return h
+	}
+	if h := normalizeHostKey(ss.realitySNI); h != "" {
+		return h
+	}
+	if h := normalizeHostKey(ss.grpcAuthority); h != "" {
+		return h
+	}
+	return extractSettingsProxyHost(ob.Protocol, ob.Settings)
 }
 
 func canonicalJSONString(raw []byte) (string, error) {
@@ -428,14 +556,11 @@ func parseConfigMetadata(configJSON string) (parsedConfigMeta, error) {
 		} else {
 			meta.outboundJSON[ob.Tag] = string(obRaw)
 		}
-		dp := ""
-		if ob.StreamSettings != nil && ob.StreamSettings.Sockopt != nil {
-			dp = ob.StreamSettings.Sockopt.DialerProxy
-		}
+		streamMeta := parseOutboundStreamSettings(ob.StreamSettings)
 		meta.outboundMeta[ob.Tag] = outboundMeta{
 			protocol:    strings.ToLower(ob.Protocol),
-			dialerProxy: dp,
-			proxyHost:   extractProxyHost(ob),
+			dialerProxy: streamMeta.dialerProxy,
+			proxyHost:   extractProxyHostWithStream(ob, streamMeta),
 		}
 		if !isReservedOutboundTag(ob.Tag, ob.Protocol) {
 			meta.proxyTags = append(meta.proxyTags, ob.Tag)
@@ -488,7 +613,7 @@ func isReservedOutboundTag(tag, protocol string) bool {
 		return true
 	}
 	switch strings.ToLower(protocol) {
-	case "freedom", "blackhole", "dns":
+	case "freedom", "blackhole", "dns", "loopback":
 		return true
 	}
 	return false
