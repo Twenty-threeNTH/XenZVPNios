@@ -22,6 +22,14 @@ private final class PeerInvitationHandlerBox: @unchecked Sendable {
     }
 }
 
+private struct PeerIDBox: @unchecked Sendable {
+    let value: MCPeerID
+}
+
+private struct PeerListBox: @unchecked Sendable {
+    let value: [MCPeerID]
+}
+
 @MainActor
 final class NearbyPeerSharingService: NSObject, ObservableObject {
     enum ShareError: LocalizedError, Sendable {
@@ -413,11 +421,11 @@ final class NearbyPeerSharingService: NSObject, ObservableObject {
 
 extension NearbyPeerSharingService: MCSessionDelegate {
     nonisolated func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
-        let peersSnapshot = session.connectedPeers
+        let peersBox = PeerListBox(value: session.connectedPeers)
         let peerName = peerID.displayName
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.connectedPeers = peersSnapshot
+            self.connectedPeers = peersBox.value
             switch state {
             case .connected:
                 self.statusMessage = "Connected to \(peerName)."
@@ -493,6 +501,7 @@ extension NearbyPeerSharingService: MCNearbyServiceAdvertiserDelegate {
         invitationHandler: @escaping (Bool, MCSession?) -> Void
     ) {
         let box = PeerInvitationHandlerBox(invitationHandler)
+        let peerBox = PeerIDBox(value: peerID)
         let peerName = peerID.displayName
         Task { @MainActor [weak self] in
             guard let self else {
@@ -503,7 +512,7 @@ extension NearbyPeerSharingService: MCNearbyServiceAdvertiserDelegate {
                 existing.handlerBox.respond(accept: false, session: nil)
             }
             self.pendingIncomingInvitation = IncomingPeerInvitation(
-                peerID: peerID,
+                peerID: peerBox.value,
                 peerName: peerName,
                 handlerBox: box
             )
@@ -531,10 +540,11 @@ extension NearbyPeerSharingService: MCNearbyServiceBrowserDelegate {
         foundPeer peerID: MCPeerID,
         withDiscoveryInfo info: [String: String]?
     ) {
+        let peerBox = PeerIDBox(value: peerID)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if !self.discoveredPeers.contains(peerID) {
-                self.discoveredPeers.append(peerID)
+            if !self.discoveredPeers.contains(peerBox.value) {
+                self.discoveredPeers.append(peerBox.value)
             }
         }
     }
@@ -543,9 +553,10 @@ extension NearbyPeerSharingService: MCNearbyServiceBrowserDelegate {
         _ browser: MCNearbyServiceBrowser,
         lostPeer peerID: MCPeerID
     ) {
+        let peerBox = PeerIDBox(value: peerID)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.discoveredPeers.removeAll { $0 == peerID }
+            self.discoveredPeers.removeAll { $0 == peerBox.value }
         }
     }
 

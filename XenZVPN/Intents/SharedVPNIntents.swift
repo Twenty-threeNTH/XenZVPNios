@@ -909,15 +909,29 @@ public struct RunLatencyTestIntent: AppIntent {
     }
 }
 
-public struct PauseDurationOptionsProvider: DynamicOptionsProvider, Sendable {
-    public init() {}
+public enum PauseDurationAppEnum: String, AppEnum, Sendable {
+    case fiveMinutes = "5"
+    case fifteenMinutes = "15"
+    case thirtyMinutes = "30"
 
-    public func results() async throws -> [Int] {
-        [5, 15, 30]
+    public static var typeDisplayRepresentation: TypeDisplayRepresentation {
+        "Pause Duration"
     }
 
-    public func defaultResult() async -> Int? {
-        15
+    public static var caseDisplayRepresentations: [PauseDurationAppEnum: DisplayRepresentation] {
+        [
+            .fiveMinutes: "5 Minutes",
+            .fifteenMinutes: "15 Minutes",
+            .thirtyMinutes: "30 Minutes",
+        ]
+    }
+
+    public var minutes: Int {
+        switch self {
+        case .fiveMinutes: return 5
+        case .fifteenMinutes: return 15
+        case .thirtyMinutes: return 30
+        }
     }
 }
 
@@ -926,19 +940,19 @@ public struct PauseVPNIntent: AppIntent {
     public static let description = IntentDescription("Temporarily disconnects XenZVPN and pauses On-Demand for the chosen duration.")
     public static let openAppWhenRun: Bool = false
 
-    @Parameter(title: "Duration (minutes)", default: 15, optionsProvider: PauseDurationOptionsProvider())
-    public var durationMinutes: Int
+    @Parameter(title: "Duration", default: .fifteenMinutes)
+    public var duration: PauseDurationAppEnum
 
     public init() {
-        self.durationMinutes = 15
+        self.duration = .fifteenMinutes
     }
 
-    public init(durationMinutes: Int) {
-        self.durationMinutes = durationMinutes
+    public init(duration: PauseDurationAppEnum) {
+        self.duration = duration
     }
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        let minutes = try await VPNIntentController.pause(durationMinutes: durationMinutes)
+        let minutes = try await VPNIntentController.pause(durationMinutes: duration.minutes)
         return .result(dialog: "Paused XenZVPN for \(minutes) minutes. On-Demand stays paused until you reconnect.")
     }
 }
