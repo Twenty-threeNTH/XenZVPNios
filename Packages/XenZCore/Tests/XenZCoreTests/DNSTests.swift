@@ -302,7 +302,9 @@ final class DNSTests: XCTestCase {
         let cfDNS = try XCTUnwrap(cfRoot["dns"] as? [String: Any])
         let cfHosts = try XCTUnwrap(cfDNS["hosts"] as? [String: [String]])
         XCTAssertEqual(cfHosts["dns.google"], ["8.8.8.8", "8.8.4.4"])
-        XCTAssertEqual(cfHosts["unfiltered.adguard-dns.com"], ["94.140.140.140", "94.140.140.141"])
+        if !XrayConfigGenerator.isIPAddress(XrayConfigGenerator.defaultDirectDoHHost) {
+            XCTAssertEqual(cfHosts["unfiltered.adguard-dns.com"], ["94.140.140.140", "94.140.140.141"])
+        }
         let cfServers = try XCTUnwrap(cfDNS["servers"] as? [[String: Any]])
         let cfSpeedtest = try XCTUnwrap(cfServers.first(where: { $0["tag"] as? String == "dns-speedtest" }))
         XCTAssertEqual(cfSpeedtest["address"] as? String, "https://dns.google/dns-query")
@@ -518,7 +520,9 @@ final class DNSTests: XCTestCase {
         XCTAssertEqual(directAllowDNS["domains"] as? [String], ["domain:ababank.com", "domain:mybank.local"])
         let bootstrapDNS = try XCTUnwrap(splitDNSServers.first(where: { $0["tag"] as? String == "dns-bootstrap" }))
         let bootstrapDomains = try XCTUnwrap(bootstrapDNS["domains"] as? [String])
-        XCTAssertTrue(bootstrapDomains.contains("full:\(XrayConfigGenerator.defaultDirectDoHHost)"))
+        if !XrayConfigGenerator.isIPAddress(XrayConfigGenerator.defaultDirectDoHHost) {
+            XCTAssertTrue(bootstrapDomains.contains("full:\(XrayConfigGenerator.defaultDirectDoHHost)"))
+        }
 
         let splitRules = try XCTUnwrap((splitRoot["routing"] as? [String: Any])?["rules"] as? [[String: Any]])
         let splitRemoteRule = try XCTUnwrap(splitRules.first(where: { $0["ruleTag"] as? String == "dns-remote-proxy" }))
@@ -663,5 +667,100 @@ final class DNSTests: XCTestCase {
         let dualHijack = try XCTUnwrap(findRoutingRule(in: dualStackRoot, ruleTag: "dns-hijack"))
         XCTAssertEqual(dualHijack["network"] as? String, "udp")
         XCTAssertEqual(dualHijack["port"] as? String, "53")
+    }
+
+    func testDNSReliabilityFallbacksAllowlistAndHijackQType() throws {
+        XCTAssertEqual(XrayConfigGenerator.defaultDirectDoHAddress, "https+local://1.1.1.1/dns-query")
+        XCTAssertNil(
+            XrayConfigGenerator.normalizeDNSAddress("local", isDirect: true, fallback: "local").host
+        )
+
+        let node = makeSampleVLESSNode(name: "DNS-Fallback-Node")
+
+        // Google remote -> dns-remote-fallback uses 1.1.1.1; AdBlock off so effectiveRemoteDNS is dns.google.
+        var googleSettings = VPNSettings()
+        googleSettings.routingMode = .rule
+        googleSettings.adBlockEnabled = false
+        googleSettings.enableFakeIP = false
+        googleSettings.bypassAPNs = true
+        googleSettings.adBlockAllowlist = ["doubleclick.net"]
+        googleSettings.customRules = [
+            CustomRoutingRule(matchType: .domainSuffix, value: "allowed.example.com", action: .proxy),
+        ]
+        googleSettings.applyDNSPreset(.google)
+
+        let googleJSON = try XrayConfigGenerator.generate(
+            nodes: [node],
+            activeNodeID: node.id,
+            settings: googleSettings,
+            geoAssets: .none,
+            networkHasIPv4: true
+        )
+        let googleRoot = try parseJSONObject(googleJSON)
+
+        let directServer = try XCTUnwrap(findDNSServer(in: googleRoot, tag: "dns-direct"))
+        XCTAssertEqual(directServer["skipFallback"] as? Bool, false)
+        let directFallback = try XCTUnwrap(findDNSServer(in: googleRoot, tag: "dns-direct-fallback"))
+        XCTAssertEqual(directFallback["address"] as? String, "udp+local://8.8.8.8:53")
+        XCTAssertEqual(directFallback["skipFallback"] as? Bool, true)
+
+        let googleFallback = try XCTUnwrap(findDNSServer(in: googleRoot, tag: "dns-remote-fallback"))
+        XCTAssertEqual(googleFallback["address"] as? String, "https://1.1.1.1/dns-query")
+        let googleRemoteRule = try XCTUnwrap(findRoutingRule(in: googleRoot, ruleTag: "dns-remote-proxy"))
+        let googleInbounds = try XCTUnwrap(googleRemoteRule["inboundTag"] as? [String])
+        XCTAssertTrue(googleInbounds.contains("dns-remote-fallback"))
+
+        let allowlistServer = try XCTUnwrap(findDNSServer(in: googleRoot, tag: "dns-allowlist"))
+        XCTAssertEqual(allowlistServer["address"] as? String, "https://1.1.1.1/dns-query")
+
+        let dnsOut = try findOutbound(in: googleRoot, tag: "dns-out")
+        let dnsOutRules = try XCTUnwrap((dnsOut["settings"] as? [String: Any])?["rules"] as? [[String: Any]])
+        let allowlistHijack = try XCTUnwrap(dnsOutRules.first(where: { rule in
+            rule["action"] as? String == "hijack"
+                && (rule["domain"] as? [String])?.contains("domain:doubleclick.net") == true
+        }))
+        XCTAssertEqual(allowlistHijack["qType"] as? String, "1,28")
+        let customAllowHijack = try XCTUnwrap(dnsOutRules.first(where: { rule in
+            rule["action"] as? String == "hijack"
+                && (rule["domain"] as? [String])?.contains("domain:allowed.example.com") == true
+        }))
+        XCTAssertEqual(customAllowHijack["qType"] as? String, "1,28")
+
+        // 1.1.1.1 remote -> dns-remote-fallback flips to 8.8.8.8 and is routed via dns-remote-proxy.
+        var cfIPSettings = googleSettings
+        cfIPSettings.dnsPreset = .custom
+        cfIPSettings.remoteDNS = "https://1.1.1.1/dns-query"
+
+        let cfIPJSON = try XrayConfigGenerator.generate(
+            nodes: [node],
+            activeNodeID: node.id,
+            settings: cfIPSettings,
+            geoAssets: .none,
+            networkHasIPv4: true
+        )
+        let cfIPRoot = try parseJSONObject(cfIPJSON)
+        let cfIPFallback = try XCTUnwrap(findDNSServer(in: cfIPRoot, tag: "dns-remote-fallback"))
+        XCTAssertEqual(cfIPFallback["address"] as? String, "https://8.8.8.8/dns-query")
+        let cfIPRemoteRule = try XCTUnwrap(findRoutingRule(in: cfIPRoot, ruleTag: "dns-remote-proxy"))
+        let cfIPInbounds = try XCTUnwrap(cfIPRemoteRule["inboundTag"] as? [String])
+        XCTAssertTrue(cfIPInbounds.contains("dns-remote-fallback"))
+
+        // SingBoxConfigGenerator allowlist-dns uses 1.1.1.1 when remote DNS is filtering.
+        var sbSettings = VPNSettings()
+        sbSettings.routingMode = .rule
+        sbSettings.adBlockEnabled = true
+        sbSettings.applyDNSPreset(.adguard)
+        sbSettings.adBlockAllowlist = ["doubleclick.net"]
+
+        let sbJSON = try SingBoxConfigGenerator.generate(
+            nodes: [node],
+            activeNodeID: node.id,
+            settings: sbSettings,
+            networkHasIPv4: true
+        )
+        let sbRoot = try parseJSONObject(sbJSON)
+        let sbServers = try XCTUnwrap((sbRoot["dns"] as? [String: Any])?["servers"] as? [[String: Any]])
+        let sbAllowlist = try XCTUnwrap(sbServers.first(where: { $0["tag"] as? String == "allowlist-dns" }))
+        XCTAssertEqual(sbAllowlist["server"] as? String, "1.1.1.1")
     }
 }

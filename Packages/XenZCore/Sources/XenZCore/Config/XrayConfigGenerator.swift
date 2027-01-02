@@ -56,7 +56,7 @@ public enum XrayConfigGenerator {
 
     internal static let reservedTags: Set<String> = [
         "direct", "block", "dns-out", "proxy", "auto", "tun-in", "lan-in",
-        "dns-remote", "dns-speedtest", "dns-allowlist", "dns-allowlist-direct", "dns-direct", "dns-bootstrap", "dns-internal",
+        "dns-remote", "dns-remote-fallback", "dns-speedtest", "dns-allowlist", "dns-allowlist-direct", "dns-direct", "dns-direct-fallback", "dns-bootstrap", "dns-internal",
     ]
 
     internal static let validUTLSFingerprints: Set<String> = [

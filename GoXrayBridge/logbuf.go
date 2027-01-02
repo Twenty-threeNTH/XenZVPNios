@@ -73,6 +73,9 @@ func (b *logRingBuffer) Append(level int32, msg string) {
 	if cleaned == "" {
 		return
 	}
+	if level == logLevelWarning && strings.Contains(cleaned, "The feature gRPC transport") {
+		return
+	}
 	if len(cleaned) > maxLogMessageBytes {
 		cleaned = cleaned[:maxLogMessageBytes] + "..."
 	}

@@ -3,8 +3,9 @@ import Foundation
 extension XrayConfigGenerator {
     /// Default direct DNS upstream replacing `"local"`/`"localhost"` so `NEDNSSettings.matchDomains = [""]`
     /// never loops back through `mDNSResponder` into `tun-in`.
-    public static let defaultDirectDoHAddress = "https+local://unfiltered.adguard-dns.com/dns-query"
-    public static let defaultDirectDoHHost = "unfiltered.adguard-dns.com"
+    public static let defaultDirectDoHAddress = "https+local://1.1.1.1/dns-query"
+    public static let defaultDirectDoHHost = "1.1.1.1"
+    public static let defaultDirectFallbackAddress = "udp+local://8.8.8.8:53"
     public static let defaultDirectIPv6UDPAddress = "udp+local://[2606:4700:4700::1111]:53"
 
     /// Normalizes a user-configured DNS address to an Xray-core v26.12.22 supported nameserver scheme.
@@ -23,7 +24,7 @@ extension XrayConfigGenerator {
         if lowerEffective == "local" || lowerEffective == "localhost" {
             if isDirect {
                 return networkHasIPv4
-                    ? (defaultDirectDoHAddress, defaultDirectDoHHost)
+                    ? (defaultDirectDoHAddress, isIPAddress(defaultDirectDoHHost) ? nil : defaultDirectDoHHost)
                     : (defaultDirectIPv6UDPAddress, nil)
             }
             let lowerFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -44,7 +45,7 @@ extension XrayConfigGenerator {
                     return normalizeDNSAddress(fallback, isDirect: isDirect, fallback: isDirect ? "local" : VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
                 }
                 return isDirect
-                    ? (networkHasIPv4 ? (defaultDirectDoHAddress, defaultDirectDoHHost) : (defaultDirectIPv6UDPAddress, nil))
+                    ? (networkHasIPv4 ? (defaultDirectDoHAddress, isIPAddress(defaultDirectDoHHost) ? nil : defaultDirectDoHHost) : (defaultDirectIPv6UDPAddress, nil))
                     : (VPNSettings.defaultRemoteDNS, "dns.google")
             }
 
@@ -94,7 +95,7 @@ extension XrayConfigGenerator {
                     return normalizeDNSAddress(fallback, isDirect: isDirect, fallback: isDirect ? "local" : VPNSettings.defaultRemoteDNS, networkHasIPv4: networkHasIPv4)
                 }
                 return isDirect
-                    ? (networkHasIPv4 ? (defaultDirectDoHAddress, defaultDirectDoHHost) : (defaultDirectIPv6UDPAddress, nil))
+                    ? (networkHasIPv4 ? (defaultDirectDoHAddress, isIPAddress(defaultDirectDoHHost) ? nil : defaultDirectDoHHost) : (defaultDirectIPv6UDPAddress, nil))
                     : (VPNSettings.defaultRemoteDNS, "dns.google")
             }
         }
@@ -102,7 +103,7 @@ extension XrayConfigGenerator {
         // Reject whitespace or malformed bare strings before building hostname URL.
         if effective.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "?" || $0 == "#" }) {
             return isDirect
-                ? (networkHasIPv4 ? (defaultDirectDoHAddress, defaultDirectDoHHost) : (defaultDirectIPv6UDPAddress, nil))
+                ? (networkHasIPv4 ? (defaultDirectDoHAddress, isIPAddress(defaultDirectDoHHost) ? nil : defaultDirectDoHHost) : (defaultDirectIPv6UDPAddress, nil))
                 : (VPNSettings.defaultRemoteDNS, "dns.google")
         }
 
@@ -124,7 +125,7 @@ extension XrayConfigGenerator {
                     serverPort = port
                 } else {
                     return isDirect
-                        ? (networkHasIPv4 ? (defaultDirectDoHAddress, defaultDirectDoHHost) : (defaultDirectIPv6UDPAddress, nil))
+                        ? (networkHasIPv4 ? (defaultDirectDoHAddress, isIPAddress(defaultDirectDoHHost) ? nil : defaultDirectDoHHost) : (defaultDirectIPv6UDPAddress, nil))
                         : (VPNSettings.defaultRemoteDNS, "dns.google")
                 }
             } else if let colonIdx = effective.lastIndex(of: ":"),
@@ -294,7 +295,7 @@ extension XrayConfigGenerator {
         var pinnedDNSNames = [
             remoteDNS.host,
             directDNS.host,
-            defaultDirectDoHHost,
+            isIPAddress(defaultDirectDoHHost) ? nil : defaultDirectDoHHost,
             useGoogleForSpeedtest ? "dns.google" : nil,
         ].compactMap { $0 }
         pinnedDNSNames.append(contentsOf: splitEntries.compactMap(\.host))
@@ -399,7 +400,7 @@ extension XrayConfigGenerator {
             }
         }
         if !proxyAllowlistDomains.isEmpty {
-            let unfilteredRemote = "https://unfiltered.adguard-dns.com/dns-query"
+            let unfilteredRemote = "https://1.1.1.1/dns-query"
             servers.append([
                 "address": unfilteredRemote,
                 "tag": "dns-allowlist",
@@ -424,7 +425,9 @@ extension XrayConfigGenerator {
         if let directHost = directDNS.host {
             bootstrapDomains.append("full:\(directHost)")
         }
-        if !proxyAllowlistDomains.isEmpty || (!directAllowlistDomains.isEmpty && networkHasIPv4) {
+        if !isIPAddress(defaultDirectDoHHost),
+           (!proxyAllowlistDomains.isEmpty || (!directAllowlistDomains.isEmpty && networkHasIPv4))
+        {
             bootstrapDomains.append("full:\(defaultDirectDoHHost)")
         }
         if useGoogleForSpeedtest {
@@ -503,8 +506,16 @@ extension XrayConfigGenerator {
                 "address": directDNS.address,
                 "tag": "dns-direct",
                 "domains": uniqueDirectDomains,
-                "skipFallback": true,
+                "skipFallback": false,
             ] as [String: Any])
+            if networkHasIPv4 && directDNS.address != defaultDirectFallbackAddress {
+                servers.append([
+                    "address": defaultDirectFallbackAddress,
+                    "tag": "dns-direct-fallback",
+                    "domains": uniqueDirectDomains,
+                    "skipFallback": true,
+                ] as [String: Any])
+            }
         }
 
         // 5. Optional FakeDNS for non-direct proxied domains
@@ -517,6 +528,15 @@ extension XrayConfigGenerator {
             "address": remoteDNS.address,
             "tag": "dns-remote",
         ] as [String: Any])
+        let backupRemote = remoteDNS.address.contains("1.1.1.1")
+            ? "https://8.8.8.8/dns-query"
+            : "https://1.1.1.1/dns-query"
+        if remoteDNS.address != backupRemote {
+            servers.append([
+                "address": backupRemote,
+                "tag": "dns-remote-fallback",
+            ] as [String: Any])
+        }
 
         var dns: [String: Any] = [
             "tag": "dns-internal",
@@ -582,6 +602,7 @@ extension XrayConfigGenerator {
             if !allowlistDomains.isEmpty {
                 rules.append([
                     "action": "hijack",
+                    "qType": "1,28",
                     "domain": allowlistDomains.map { "domain:\($0)" },
                 ])
             }
@@ -596,6 +617,7 @@ extension XrayConfigGenerator {
             if !customAllowDomains.isEmpty {
                 rules.append([
                     "action": "hijack",
+                    "qType": "1,28",
                     "domain": deduplicated(customAllowDomains),
                 ])
             }

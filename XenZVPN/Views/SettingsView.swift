@@ -448,10 +448,8 @@ struct SettingsView: View {
     @Environment(\.xenZAccent) private var accent
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
-    @EnvironmentObject private var storeKitManager: StoreKitManager
 
     @StateObject private var applyCoordinator = SettingsApplyCoordinator()
-    @State private var showPaywall = false
     @State private var searchText = ""
     @State private var debouncedSearchQuery = ""
 
@@ -705,9 +703,6 @@ struct SettingsView: View {
                     _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
                     applyCoordinator.snapshot(from: subscriptionService.settings)
                 }
-            }
-            .sheet(isPresented: $showPaywall) {
-                PaywallView()
             }
         }
     }
@@ -966,34 +961,27 @@ struct SettingsView: View {
     // MARK: - Subviews & Builders
 
     private var proRow: some View {
-        Button {
-            showPaywall = true
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "crown.fill")
-                    .font(.title2)
-                    .foregroundStyle(XenZTheme.amber)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(storeKitManager.planDescription)
-                        .font(.headline)
-                        .foregroundStyle(XenZTheme.textPrimary)
-                    Text("All Pro features unlocked")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Text("PRO")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(XenZTheme.onAccent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(XenZTheme.emerald, in: Capsule())
-                Image(systemName: "chevron.right")
+        HStack(spacing: 12) {
+            Image(systemName: "crown.fill")
+                .font(.title2)
+                .foregroundStyle(XenZTheme.amber)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("XenZVPN Pro")
+                    .font(.headline)
+                    .foregroundStyle(XenZTheme.textPrimary)
+                Text("All Pro features unlocked (v2.2.0)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .padding(.vertical, 4)
+            Spacer()
+            Text("PRO")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(XenZTheme.onAccent)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(XenZTheme.emerald, in: Capsule())
         }
+        .padding(.vertical, 4)
     }
 
     @ViewBuilder

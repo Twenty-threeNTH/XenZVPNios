@@ -53,6 +53,18 @@ extension XrayConfigGenerator {
 
         // (2) Route remote DNS queries (including speedtest, allowlist, and non-direct split DNS) through the active proxy / balancer
         var dnsInboundTags = ["dns-remote"]
+        let remoteDNS = normalizeDNSAddress(
+            settings.effectiveRemoteDNS,
+            isDirect: false,
+            fallback: VPNSettings.defaultRemoteDNS,
+            networkHasIPv4: networkHasIPv4
+        )
+        let backupRemote = remoteDNS.address.contains("1.1.1.1")
+            ? "https://8.8.8.8/dns-query"
+            : "https://1.1.1.1/dns-query"
+        if remoteDNS.address != backupRemote {
+            dnsInboundTags.append("dns-remote-fallback")
+        }
         let includeSpeedtest = settings.adBlockEnabled
             || (!settings.enableIPv6 && settings.blockIPv6Leaks)
             || useFakeIP

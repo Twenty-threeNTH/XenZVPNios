@@ -345,7 +345,14 @@ func (m *singBoxInterfaceMonitor) Close() error {
 }
 
 func (m *singBoxInterfaceMonitor) DefaultInterface() *control.Interface {
-	return nil
+	idx, name, err := detectPhysicalInterfaceIndex(getPhysicalInterfaceName())
+	if err != nil || idx <= 0 || name == "" {
+		return nil
+	}
+	return &control.Interface{
+		Index: idx,
+		Name:  name,
+	}
 }
 
 func (m *singBoxInterfaceMonitor) OverrideAndroidVPN() bool {
@@ -897,6 +904,7 @@ func (e *singBoxEngine) status() statusSnapshot {
 	table := e.connTable
 	activeMode := e.activeMode
 	selectedTag := e.selectedTag
+	selectorTag := e.selectorTag
 	e.mu.Unlock()
 
 	running := inst != nil
@@ -934,6 +942,30 @@ func (e *singBoxEngine) status() statusSnapshot {
 	downBps := e.lastDownBps
 	e.mu.Unlock()
 
+	autoSelectedTag := ""
+	if running && inst != nil {
+		if om := inst.Outbound(); om != nil {
+			if out, ok := om.Outbound("auto"); ok {
+				if grp, ok := out.(adapter.OutboundGroup); ok {
+					if selected := grp.Selected(N.NetworkTCP); selected != nil {
+						autoSelectedTag = selected.Tag()
+					}
+				}
+			}
+			if selectorTag != "" {
+				if out, ok := om.Outbound(selectorTag); ok {
+					if grp, ok := out.(adapter.OutboundGroup); ok {
+						if selected := grp.Selected(N.NetworkTCP); selected != nil {
+							if nowTag := selected.Tag(); nowTag != "" {
+								selectedTag = nowTag
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	sidecarActive, sidecarPort := globalSidecar.snapshotActivePort()
 	return statusSnapshot{
 		Running:         running,
@@ -949,7 +981,7 @@ func (e *singBoxEngine) status() statusSnapshot {
 		ConnectionsOut:  int32(activeConns),
 		ActiveMode:      activeMode,
 		SelectedTag:     selectedTag,
-		AutoSelectedTag: "",
+		AutoSelectedTag: autoSelectedTag,
 		GroupDelays:     map[string]int{},
 		ActiveCore:      ActiveCore(),
 		SingBoxVersion:  C.Version,

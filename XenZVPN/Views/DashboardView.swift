@@ -8,7 +8,6 @@ import XenZCore
 private enum DashboardSheet: String, Identifiable {
     case nodePicker
     case qrScanner
-    case proSheet
     case diagnostics
     case quickSetup
     case connections
@@ -30,7 +29,6 @@ struct DashboardView: View {
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var commandClient: TunnelCommandClient
-    @EnvironmentObject private var storeKitManager: StoreKitManager
 
     @Namespace private var routingNamespace
     @State private var activeSheet: DashboardSheet?
@@ -225,21 +223,17 @@ struct DashboardView: View {
                             .frame(width: 26, height: 26)
                             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
-                        Button {
-                            HapticsManager.selection()
-                            activeSheet = .proSheet
-                        } label: {
-                            HStack(spacing: 3.5) {
-                                Image(systemName: "crown.fill")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                Text("PRO")
-                                    .font(.system(size: 10.5, weight: .heavy))
-                            }
-                            .foregroundStyle(XenZTheme.onAccent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(XenZTheme.amber, in: Capsule())
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "crown.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("PRO")
+                                .font(.system(size: 10.5, weight: .heavy))
                         }
+                        .foregroundStyle(XenZTheme.onAccent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(XenZTheme.amber, in: Capsule())
+                        .accessibilityElement(children: .combine)
                         .accessibilityLabel(String(localized: "XenZVPN Pro"))
                     }
                 }
@@ -342,8 +336,6 @@ struct DashboardView: View {
                     QRScannerSheet { code in
                         pendingScannedCode = code
                     }
-                case .proSheet:
-                    PaywallView()
                 case .diagnostics:
                     DiagnosticsView()
                 case .quickSetup:

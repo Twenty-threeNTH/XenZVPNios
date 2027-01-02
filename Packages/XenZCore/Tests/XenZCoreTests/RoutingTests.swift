@@ -373,7 +373,9 @@ final class RoutingTests: XCTestCase {
         let dns = try XCTUnwrap(root["dns"] as? [String: Any])
         let dnsHosts = try XCTUnwrap(dns["hosts"] as? [String: [String]])
         XCTAssertEqual(dnsHosts["d.adguard-dns.com"], ["94.140.14.14", "94.140.15.15"])
-        XCTAssertEqual(dnsHosts["unfiltered.adguard-dns.com"], ["94.140.140.140", "94.140.140.141"])
+        if !XrayConfigGenerator.isIPAddress(XrayConfigGenerator.defaultDirectDoHHost) {
+            XCTAssertEqual(dnsHosts["unfiltered.adguard-dns.com"], ["94.140.140.140", "94.140.140.141"])
+        }
         XCTAssertEqual(dnsHosts["dns.google"], ["8.8.8.8", "8.8.4.4"])
         let dnsServers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
         let tags = dnsServers.compactMap { $0["tag"] as? String }

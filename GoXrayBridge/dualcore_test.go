@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -669,5 +671,99 @@ func TestSidecarSafeguardsAndIPCStatus(t *testing.T) {
 	if stAfter.ActiveCore != "xray" || stAfter.SidecarActive || stAfter.SidecarPort != 0 {
 		t.Fatalf("unexpected /v1/status after ShedSidecar(): activeCore=%q sidecarActive=%v sidecarPort=%d",
 			stAfter.ActiveCore, stAfter.SidecarActive, stAfter.SidecarPort)
+	}
+}
+
+func TestSingBoxMonitorDefaultInterfaceAndGroupStatus(t *testing.T) {
+	saveDualCoreTestState(t)
+
+	tmpDir := t.TempDir()
+	if err := Setup(&SetupOptions{
+		BasePath:          tmpDir,
+		WorkingPath:       filepath.Join(tmpDir, "working"),
+		TempPath:          filepath.Join(tmpDir, "temp"),
+		AssetPath:         filepath.Join(tmpDir, "working"),
+		LogMaxLines:       100,
+		CrashReportSource: "singbox-monitor-status",
+	}); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+
+	monitor := &singBoxInterfaceMonitor{}
+	iface := monitor.DefaultInterface()
+	if iface != nil && (iface.Index <= 0 || iface.Name == "") {
+		t.Fatalf("DefaultInterface() returned invalid interface: %+v", iface)
+	}
+
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer probeSrv.Close()
+
+	cfgObj := map[string]any{
+		"log":      map[string]any{"disabled": true},
+		"inbounds": []map[string]any{},
+		"outbounds": []map[string]any{
+			{"type": "direct", "tag": "direct-a"},
+			{"type": "direct", "tag": "direct-b"},
+			{
+				"type":      "urltest",
+				"tag":       "auto",
+				"outbounds": []string{"direct-a", "direct-b"},
+				"url":       probeSrv.URL,
+				"interval":  "10m",
+			},
+			{
+				"type":      "selector",
+				"tag":       "proxy",
+				"outbounds": []string{"auto", "direct-a", "direct-b"},
+				"default":   "direct-b",
+			},
+		},
+		"route": map[string]any{
+			"auto_detect_interface": false,
+			"final":                 "proxy",
+			"rules":                 []map[string]any{},
+		},
+	}
+	cfgBytes, err := json.Marshal(cfgObj)
+	if err != nil {
+		t.Fatalf("marshal sing-box config: %v", err)
+	}
+
+	eng := &singBoxEngine{
+		activeMode: "rule",
+		lastTunFD:  -1,
+	}
+	if err := eng.start(string(cfgBytes), -1); err != nil {
+		t.Fatalf("eng.start(): %v", err)
+	}
+	defer func() { _ = eng.stop() }()
+
+	// Clear cached selectedTag to verify status() reads the live selector outbound.
+	eng.mu.Lock()
+	eng.selectedTag = ""
+	eng.mu.Unlock()
+
+	st := eng.status()
+	if !st.Running {
+		t.Fatalf("status().Running = false, want true")
+	}
+	if st.SelectedTag != "direct-b" {
+		t.Fatalf("status().SelectedTag = %q, want %q", st.SelectedTag, "direct-b")
+	}
+	if st.AutoSelectedTag != "direct-a" && st.AutoSelectedTag != "direct-b" {
+		t.Fatalf("status().AutoSelectedTag = %q, want direct-a or direct-b", st.AutoSelectedTag)
+	}
+
+	if got, err := eng.selectOutbound("auto"); err != nil || got != "auto" {
+		t.Fatalf("eng.selectOutbound(auto) = (%q, %v), want (%q, nil)", got, err, "auto")
+	}
+	stAfter := eng.status()
+	if stAfter.SelectedTag != "auto" {
+		t.Fatalf("status().SelectedTag after select = %q, want %q", stAfter.SelectedTag, "auto")
+	}
+	if stAfter.AutoSelectedTag != "direct-a" && stAfter.AutoSelectedTag != "direct-b" {
+		t.Fatalf("status().AutoSelectedTag after select = %q, want direct-a or direct-b", stAfter.AutoSelectedTag)
 	}
 }

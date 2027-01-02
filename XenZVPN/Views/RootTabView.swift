@@ -28,6 +28,7 @@ struct RootTabView: View {
     @State private var didOfferOnboardingThisLaunch = false
     @State private var previousVPNStatus: NEVPNStatus = .disconnected
     @State private var wasVerifyingExitIP = false
+    @State private var widgetSyncTask: Task<Void, Never>?
 
     private var isAMOLED: Bool {
         subscriptionService.settings.appearanceMode == .amoled
@@ -206,7 +207,7 @@ struct RootTabView: View {
             }
         }
         .onReceive(commandClient.telemetryStore.$telemetry) { telemetry in
-            guard vpnManager.isConnected else { return }
+            guard vpnManager.isConnected, scenePhase == .active else { return }
             liveActivityManager.update(
                 serverName: currentServerName,
                 protocolTag: currentProtocolTag,
@@ -249,8 +250,7 @@ struct RootTabView: View {
             pushLiveActivityMetadataIfConnected()
         }
         .onChange(of: subscriptionService.dataRevision) { _ in
-            syncWidget()
-            pushLiveActivityMetadataIfConnected()
+            scheduleWidgetSync()
         }
         .onChange(of: subscriptionService.pendingShareImportTrigger) { _ in
             consumePendingShareImportIfNeeded()
@@ -386,6 +386,9 @@ struct RootTabView: View {
             } else {
                 offerOnboardingIfNeeded()
             }
+        }
+        .onDisappear {
+            widgetSyncTask?.cancel()
         }
         .sheet(isPresented: $showPendingBackupRestore) {
             BackupRestoreSheet()
@@ -611,6 +614,16 @@ struct RootTabView: View {
                 subscriptionService.showToast("Failover: \(oldName) → \(newName)")
             }
         )
+    }
+
+    private func scheduleWidgetSync() {
+        widgetSyncTask?.cancel()
+        widgetSyncTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            syncWidget()
+            pushLiveActivityMetadataIfConnected()
+        }
     }
 
     private func syncWidget() {

@@ -647,7 +647,9 @@ final class CoreModelsAndStorageTests: XCTestCase {
             let pRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(pStr.utf8)) as? [String: Any])
             let pHosts = try XCTUnwrap((pRoot["dns"] as? [String: Any])?["hosts"] as? [String: [String]])
             XCTAssertNotNil(pHosts[expectedHost], "Missing host pin for preset \(preset.rawValue)")
-            XCTAssertNotNil(pHosts["unfiltered.adguard-dns.com"])
+            if !XrayConfigGenerator.isIPAddress(XrayConfigGenerator.defaultDirectDoHHost) {
+                XCTAssertNotNil(pHosts["unfiltered.adguard-dns.com"])
+            }
         }
 
         // (d) networkHasIPv4 == false gating: Control D IPv6 pins, WireGuard, APNs IPv6 CIDRs, generateSingleNodeTestConfig

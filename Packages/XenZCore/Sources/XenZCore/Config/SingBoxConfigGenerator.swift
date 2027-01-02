@@ -693,7 +693,7 @@ public enum SingBoxConfigGenerator: Sendable {
                 servers.append([
                     "type": "https",
                     "tag": proxyAllowTag,
-                    "server": "unfiltered.adguard-dns.com",
+                    "server": "1.1.1.1",
                     "server_port": 443,
                     "path": "/dns-query",
                     "detour": primaryProxyTag,

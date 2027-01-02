@@ -72,7 +72,6 @@ targets:
         embed: true
         codeSign: false
       - sdk: NetworkExtension.framework
-      - sdk: StoreKit.framework
       - sdk: AVFoundation.framework
       - sdk: PhotosUI.framework
       - sdk: CoreImage.framework
@@ -196,7 +195,6 @@ schemes:
         XenZVPNShare: all
     run:
       config: Debug
-      storeKitConfiguration: XenZVPN/Resources/Products.storekit
     archive:
       config: Release
   XenZVPN-AppStore:

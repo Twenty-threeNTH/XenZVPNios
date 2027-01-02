@@ -1717,6 +1717,28 @@
         }
       }
     },
+    "All Pro features unlocked (v2.2.0)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Pro features unlocked (v2.2.0)"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មុខងារ Pro ទាំងអស់ត្រូវបានដោះសោ (v2.2.0)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部 Pro 功能已解锁 (v2.2.0)"
+          }
+        }
+      }
+    },
     "All credentials stay inside Keychain and your private encrypted container.": {
       "localizations": {
         "en": {
@@ -5871,6 +5893,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "复制主机"
+          }
+        }
+      }
+    },
+    "Copy Line": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Line"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ចម្លងបន្ទាត់"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制行"
           }
         }
       }
@@ -12867,6 +12911,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "低延迟"
+          }
+        }
+      }
+    },
+    "Low Latency (1360)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Low Latency (1360)"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ភាពយឺតយ៉ាវទាប (1360)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "低延迟 (1360)"
           }
         }
       }

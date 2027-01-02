@@ -9,6 +9,7 @@ enum SpeedPreset: String {
 
 enum MTUPreset: String, CaseIterable, Identifiable {
     case mobileSafe
+    case lowLatency1360
     case standard
     case highThroughput
     case custom
@@ -18,6 +19,7 @@ enum MTUPreset: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .mobileSafe: return String(localized: "Mobile Safe (1280)")
+        case .lowLatency1360: return String(localized: "Low Latency (1360)")
         case .standard: return String(localized: "Standard (1420)")
         case .highThroughput: return String(localized: "High-Throughput (4064)")
         case .custom: return String(localized: "Custom")
@@ -27,6 +29,7 @@ enum MTUPreset: String, CaseIterable, Identifiable {
     static func from(mtu: Int) -> MTUPreset {
         switch mtu {
         case 1280: return .mobileSafe
+        case 1360: return .lowLatency1360
         case 1420: return .standard
         case 0, 4064: return .highThroughput
         default: return .custom
@@ -216,6 +219,9 @@ struct SettingsNetworkView: View {
                     case .mobileSafe:
                         useCustomMTU = false
                         subscriptionService.updateSettings { $0.tunMTU = 1280 }
+                    case .lowLatency1360:
+                        useCustomMTU = false
+                        subscriptionService.updateSettings { $0.tunMTU = 1360 }
                     case .standard:
                         useCustomMTU = false
                         subscriptionService.updateSettings { $0.tunMTU = 1420 }
@@ -502,7 +508,7 @@ struct SettingsNetworkView: View {
 
     private func syncMTUState() {
         let currentMTU = subscriptionService.settings.tunMTU
-        if currentMTU >= 1280 && currentMTU != 1280 && currentMTU != 1420 && currentMTU != 4064 {
+        if currentMTU >= 1280 && MTUPreset.from(mtu: currentMTU) == .custom {
             lastCustomMTU = currentMTU
             useCustomMTU = true
         } else if currentMTU >= 1280 {

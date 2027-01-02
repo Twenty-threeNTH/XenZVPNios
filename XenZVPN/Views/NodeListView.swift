@@ -48,6 +48,9 @@ struct NodeListView: View {
     @State private var selectedProtocol: VPNProtocol?
     @State private var testingSpeedNodeIDs: Set<UUID> = []
     @State private var speedTestResults: [UUID: NodeSpeedTestResult] = [:]
+    @State private var cachedFavorites: [VPNNode] = []
+    @State private var cachedNonFavorites: [VPNNode] = []
+    @State private var cachedCountrySections: [(group: NodeCountryResolver.CountryGroup, nodes: [VPNNode])] = []
 
     private var subscription: SubscriptionProfile? {
         subscriptionService.subscriptions.first(where: { $0.id == subscriptionID })
@@ -75,6 +78,33 @@ struct NodeListView: View {
                 HapticsManager.selection(enabled: subscriptionService.settings.hapticFeedbackEnabled)
             }
         )
+    }
+
+    private var nodeCacheKey: String {
+        let proto = selectedProtocol?.rawValue ?? "all"
+        let sort = subscriptionService.settings.nodeSortOrder.rawValue
+        let group = subscriptionService.settings.groupNodesByCountry ? "1" : "0"
+        let connected = vpnManager.isConnected ? "1" : "0"
+        return "\(subscriptionService.dataRevision)|\(debouncedSearchText)|\(proto)|\(sort)|\(group)|\(connected)"
+    }
+
+    private func rebuildCachedNodes() {
+        guard let sub = subscription else {
+            cachedFavorites = []
+            cachedNonFavorites = []
+            cachedCountrySections = []
+            return
+        }
+        let tagMap = activeTagMap
+        let matching = filteredNodes(in: sub)
+        let ordered = sortedNodes(matching, tagMap: tagMap)
+        let favs = ordered.filter(\.isFavorite)
+        let nonFavs = ordered.filter { !$0.isFavorite }
+        cachedFavorites = favs
+        cachedNonFavorites = nonFavs
+        cachedCountrySections = subscriptionService.settings.groupNodesByCountry
+            ? groupedByCountry(nonFavs)
+            : []
     }
 
     private func filteredNodes(in sub: SubscriptionProfile) -> [VPNNode] {
@@ -293,12 +323,7 @@ struct NodeListView: View {
                     .listRowBackground(XenZTheme.card)
                 }
 
-                let matchingNodes = filteredNodes(in: sub)
-                let orderedNodes = sortedNodes(matchingNodes, tagMap: tagMap)
-                let favorites = orderedNodes.filter(\.isFavorite)
-                let nonFavorites = orderedNodes.filter { !$0.isFavorite }
-
-                if orderedNodes.isEmpty {
+                if cachedFavorites.isEmpty && cachedNonFavorites.isEmpty {
                     Section("Nodes (0/\(sub.nodes.count))") {
                         Text("No matching nodes")
                             .font(.subheadline)
@@ -306,26 +331,25 @@ struct NodeListView: View {
                             .listRowBackground(XenZTheme.card)
                     }
                 } else {
-                    if !favorites.isEmpty {
-                        Section("Favorites (\(favorites.count))") {
-                            ForEach(favorites) { node in
+                    if !cachedFavorites.isEmpty {
+                        Section("Favorites (\(cachedFavorites.count))") {
+                            ForEach(cachedFavorites) { node in
                                 nodeRowView(node, in: sub, tagMap: tagMap)
                             }
                         }
                     }
 
                     if subscriptionService.settings.groupNodesByCountry {
-                        let countrySections = groupedByCountry(nonFavorites)
-                        ForEach(countrySections, id: \.group.id) { entry in
+                        ForEach(cachedCountrySections, id: \.group.id) { entry in
                             Section("\(entry.group.flag) \(entry.group.name) (\(entry.nodes.count))") {
                                 ForEach(entry.nodes) { node in
                                     nodeRowView(node, in: sub, tagMap: tagMap)
                                 }
                             }
                         }
-                    } else if !nonFavorites.isEmpty {
-                        Section("Nodes (\(nonFavorites.count)/\(sub.nodes.count))") {
-                            ForEach(nonFavorites) { node in
+                    } else if !cachedNonFavorites.isEmpty {
+                        Section("Nodes (\(cachedNonFavorites.count)/\(sub.nodes.count))") {
+                            ForEach(cachedNonFavorites) { node in
                                 nodeRowView(node, in: sub, tagMap: tagMap)
                             }
                         }
@@ -346,6 +370,16 @@ struct NodeListView: View {
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard !Task.isCancelled else { return }
             debouncedSearchText = searchText
+        }
+        .task(id: nodeCacheKey) {
+            if !cachedFavorites.isEmpty || !cachedNonFavorites.isEmpty {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            rebuildCachedNodes()
+        }
+        .onAppear {
+            rebuildCachedNodes()
         }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {

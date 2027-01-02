@@ -159,6 +159,29 @@ func TestLogRingBufferAndClassification(t *testing.T) {
 	}
 }
 
+func TestLogRingBufferSuppressesGRPCTransportWarning(t *testing.T) {
+	rb := newLogRingBuffer(50)
+
+	const grpcMsg = "The feature gRPC transport has been deprecated and may be removed."
+	rb.Append(logLevelWarning, grpcMsg)
+	rb.Append(logLevelWarning, "regular warning message")
+	rb.Append(logLevelError, grpcMsg)
+
+	entries, lastSeq := rb.Since(0)
+	if lastSeq != 2 {
+		t.Fatalf("lastSeq = %d, want 2", lastSeq)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("len(entries) = %d, want 2: %+v", len(entries), entries)
+	}
+	if entries[0].Level != logLevelWarning || entries[0].Message != "regular warning message" {
+		t.Fatalf("unexpected entry[0]: %+v", entries[0])
+	}
+	if entries[1].Level != logLevelError || entries[1].Message != grpcMsg {
+		t.Fatalf("unexpected entry[1]: %+v", entries[1])
+	}
+}
+
 func TestConnTrackerWeakPointerCloseAll(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

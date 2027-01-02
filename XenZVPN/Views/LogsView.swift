@@ -369,7 +369,6 @@ private struct LogsStreamContentView: View {
                                                     .font(.system(size: 11, design: .monospaced))
                                                     .foregroundStyle(XenZTheme.textPrimary.opacity(0.94))
                                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                                    .textSelection(.enabled)
                                                 Text(item.timestamp.formatted(date: .omitted, time: .standard))
                                                     .font(.system(size: 9, design: .monospaced).monospacedDigit())
                                                     .foregroundStyle(XenZTheme.textSecondary.opacity(0.75))
@@ -378,6 +377,14 @@ private struct LogsStreamContentView: View {
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
                                         .background(XenZTheme.card.opacity(0.75), in: RoundedRectangle(cornerRadius: 10))
+                                        .contentShape(RoundedRectangle(cornerRadius: 10))
+                                        .contextMenu {
+                                            Button {
+                                                ClipboardPrivacyHelper.copyPlain(item.message)
+                                            } label: {
+                                                Label("Copy Line", systemImage: "doc.on.doc")
+                                            }
+                                        }
                                         .padding(.horizontal, 12)
                                         .id(item.id)
                                     }
@@ -395,14 +402,19 @@ private struct LogsStreamContentView: View {
                                 }
                                 .padding(.vertical, 6)
                             }
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 10).onChanged { value in
+                                    if value.translation.height > 12 && autoScroll {
+                                        autoScroll = false
+                                        isNearBottom = false
+                                    }
+                                }
+                            )
                             .coordinateSpace(name: "logsScrollViewport")
                             .onPreferenceChange(LogsBottomAnchorPreferenceKey.self) { bottomMaxY in
                                 let near = bottomMaxY <= viewportGeo.size.height + 64
                                 if near != isNearBottom {
                                     isNearBottom = near
-                                    if !near && autoScroll {
-                                        autoScroll = false
-                                    }
                                 }
                             }
                             .onChange(of: items.last?.id) { lastID in
