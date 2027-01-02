@@ -36,17 +36,22 @@ private enum StealthAppIconOption: String, CaseIterable, Identifiable {
 
 struct SettingsAppearanceView: View {
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @EnvironmentObject private var subscriptionService: SubscriptionService
 
     @State private var showOnboarding = false
 
     var body: some View {
+        let _ = isAMOLED
         Form {
             appearanceAndThemeSection
+            interfaceLayoutSection
             shortcutsSection
         }
         .scrollContentBackground(.hidden)
         .background(XenZTheme.background)
+        .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .navigationTitle("Appearance")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -67,7 +72,14 @@ struct SettingsAppearanceView: View {
 
     private var appearanceAndThemeSection: some View {
         Section {
-            Picker("Appearance", selection: SettingsSharedHelpers.binding(for: subscriptionService, \.appearanceMode)) {
+            Picker("Appearance", selection: Binding<AppAppearanceMode>(
+                get: { subscriptionService.settings.appearanceMode },
+                set: { newMode in
+                    XenZTheme.isAMOLED = (newMode == .amoled)
+                    HapticsManager.selection()
+                    subscriptionService.updateSettings { $0.appearanceMode = newMode }
+                }
+            )) {
                 ForEach(AppAppearanceMode.allCases) { mode in
                     Text(mode.displayName).tag(mode)
                 }
@@ -130,7 +142,7 @@ struct SettingsAppearanceView: View {
             if !UIApplication.shared.supportsAlternateIcons {
                 Text("Alternate app icons are unavailable on this device or build.")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
 
             Picker("Language", selection: SettingsSharedHelpers.binding(for: subscriptionService, \.appLanguage)) {
@@ -158,6 +170,41 @@ struct SettingsAppearanceView: View {
             Text("Appearance & Theme")
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
+    }
+
+    private var interfaceLayoutSection: some View {
+        Section("Interface Layout") {
+            Toggle(isOn: SettingsSharedHelpers.binding(for: subscriptionService, \.showFloatingStatusBar)) {
+                HStack(spacing: 12) {
+                    XenZIconBadge(systemName: "dock.rectangle", color: XenZTheme.cyan)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Floating Status Bar")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                        Text("Show mini VPN bar above Servers, Inspect, and Settings tabs")
+                            .font(.caption)
+                            .foregroundStyle(XenZTheme.textSecondary)
+                    }
+                }
+            }
+
+            Toggle(isOn: SettingsSharedHelpers.binding(for: subscriptionService, \.showExitMap)) {
+                HStack(spacing: 12) {
+                    XenZIconBadge(systemName: "map.fill", color: XenZTheme.emerald)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Exit Location Map")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(XenZTheme.textPrimary)
+                        Text("Show expandable exit IP map on the Connect screen")
+                            .font(.caption)
+                            .foregroundStyle(XenZTheme.textSecondary)
+                    }
+                }
+            }
+        }
+        .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var shortcutsSection: some View {
@@ -165,9 +212,10 @@ struct SettingsAppearanceView: View {
             ShortcutsLink()
             Text("Add XenZVPN widgets to your Home Screen, Lock Screen, or iOS 18 Control Center for one-tap VPN control.")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private func applyStealthAppIcon(_ iconName: String) {

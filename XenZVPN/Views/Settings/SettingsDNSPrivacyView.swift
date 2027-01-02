@@ -3,6 +3,7 @@ import XenZCore
 
 struct SettingsDNSPrivacyView: View {
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var authManager: BiometricAuthManager
@@ -30,6 +31,7 @@ struct SettingsDNSPrivacyView: View {
     @FocusState private var focusedField: DNSPrivacyField?
 
     var body: some View {
+        let _ = isAMOLED
         Form {
             if vpnManager.isConnected && !subscriptionService.settings.autoApplySettingsLive {
                 SettingsApplyChangesBanner(applyCoordinator: applyCoordinator)
@@ -42,6 +44,8 @@ struct SettingsDNSPrivacyView: View {
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
         .background(XenZTheme.background)
+        .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .navigationTitle("DNS & Privacy")
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear {
@@ -101,7 +105,7 @@ struct SettingsDNSPrivacyView: View {
 
             Text(subscriptionService.settings.dnsPreset.summary)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
 
             if subscriptionService.settings.dnsPreset == .adguardPrivate {
                 HStack {
@@ -180,7 +184,7 @@ struct SettingsDNSPrivacyView: View {
             HStack(spacing: 8) {
                 Text("Direct")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
                 Spacer()
                 dnsPresetButton("System", value: "local")
                 dnsPresetButton("1.1.1.1", value: "1.1.1.1")
@@ -202,7 +206,7 @@ struct SettingsDNSPrivacyView: View {
             } else {
                 Text("Real DNS mode keeps maximum compatibility with banking, captive portal, and local-network apps. Enable FakeIP for lower latency.")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
 
             NavigationLink {
@@ -214,7 +218,7 @@ struct SettingsDNSPrivacyView: View {
                     Spacer()
                     Text(subscriptionService.settings.adBlockEnabled ? String(localized: "On") : String(localized: "Off"))
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(subscriptionService.settings.adBlockEnabled ? XenZTheme.emerald : .secondary)
+                        .foregroundStyle(subscriptionService.settings.adBlockEnabled ? XenZTheme.emerald : XenZTheme.textSecondary)
                 }
             }
 
@@ -256,7 +260,7 @@ struct SettingsDNSPrivacyView: View {
                 } else {
                     Text("Domains here bypass dns-out blocking, routing blocks, and filtering DoH (sent to unfiltered DNS).")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
             }
             .padding(.vertical, 2)
@@ -279,7 +283,7 @@ struct SettingsDNSPrivacyView: View {
                         .foregroundStyle(XenZTheme.textPrimary)
                     Text("Stale DNS cache is cleared automatically on connect, node switch, DNS changes, and Wi-Fi/Cellular transitions.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
             }
             .padding(.vertical, 2)
@@ -289,6 +293,7 @@ struct SettingsDNSPrivacyView: View {
             Text("Curated DoH presets include bootstrap IP pinning for reliable resolution across Cloudflare Workers and standard nodes.")
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var securityAndPrivacySection: some View {
@@ -315,7 +320,7 @@ struct SettingsDNSPrivacyView: View {
                         .foregroundStyle(XenZTheme.textPrimary)
                     Text("Rejects insecure certificates even if an imported node requests allowInsecure")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
             }
 
@@ -325,7 +330,7 @@ struct SettingsDNSPrivacyView: View {
                         .foregroundStyle(XenZTheme.textPrimary)
                     Text("Blurs hosts, UUIDs, passwords, and Exit IP in sensitive views")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
             }
 
@@ -352,7 +357,7 @@ struct SettingsDNSPrivacyView: View {
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
             }
             SettingsSharedHelpers.infoRow("At-Rest Encryption", "AES-256-GCM + Data Protection")
@@ -364,6 +369,7 @@ struct SettingsDNSPrivacyView: View {
             Text("Device HWID headers (x-hwid, x-device-os, x-ver-os, x-device-model) are off by default. Enable only if your provider enforces device limits.")
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var resetSection: some View {
@@ -375,6 +381,7 @@ struct SettingsDNSPrivacyView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private func addAllowlistDomain() {

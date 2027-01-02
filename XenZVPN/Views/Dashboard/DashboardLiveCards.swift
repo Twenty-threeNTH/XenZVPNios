@@ -41,6 +41,7 @@ struct DashboardPowerRingView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
 
     @ObservedObject var telemetryStore: TunnelTelemetryStore
     let status: NEVPNStatus
@@ -104,6 +105,7 @@ struct DashboardPowerRingView: View {
     }
 
     var body: some View {
+        let _ = isAMOLED
         Button(action: onTap) {
             ZStack {
                 // Outer ambient halo reacting to state & live traffic
@@ -441,6 +443,7 @@ private struct PowerRingPressStyle: ButtonStyle {
 struct DashboardLiveSpeedAndExitCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @ObservedObject var telemetryStore: TunnelTelemetryStore
 
     let isConnected: Bool
@@ -460,6 +463,7 @@ struct DashboardLiveSpeedAndExitCard: View {
     @State private var sparkPulse = false
 
     var body: some View {
+        let _ = isAMOLED
         let usedBytes = max(0, telemetryStore.memoryBytes)
         let usedMB = Double(usedBytes) / (1024.0 * 1024.0)
         let memoryColor: Color = usedMB > 42.0 ? XenZTheme.rose : (usedMB >= 32.0 ? XenZTheme.amber : XenZTheme.emerald)
@@ -526,10 +530,10 @@ struct DashboardLiveSpeedAndExitCard: View {
                     systemImage: "memorychip"
                 )
                 .monospacedDigit()
-                .foregroundStyle(usedBytes > 0 ? memoryColor : .secondary)
+                .foregroundStyle(usedBytes > 0 ? memoryColor : XenZTheme.textSecondary)
             }
             .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(XenZTheme.textSecondary)
 
             if isConnected {
                 Divider().overlay(XenZTheme.cardBorder)
@@ -581,11 +585,11 @@ struct DashboardLiveSpeedAndExitCard: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(XenZTheme.textPrimary)
                             if let info = ipInfo, !info.isError, !info.ip.isEmpty {
-                                redactedIPText(info.country.isEmpty ? info.ip : "\(info.ip) • \(info.country)", font: .caption2.monospaced(), color: .secondary)
+                                redactedIPText(info.country.isEmpty ? info.ip : "\(info.ip) • \(info.country)", font: .caption2.monospaced(), color: XenZTheme.textSecondary)
                             } else {
                                 Text("Checking public IP through active tunnel")
                                     .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(XenZTheme.textSecondary)
                                     .lineLimit(1)
                             }
                         case .verified(let result):
@@ -597,7 +601,7 @@ struct DashboardLiveSpeedAndExitCard: View {
                             if let isp = result.isp, !isp.isEmpty {
                                 Text(isp)
                                     .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(XenZTheme.textSecondary)
                                     .lineLimit(1)
                             } else {
                                 Text(
@@ -606,7 +610,7 @@ struct DashboardLiveSpeedAndExitCard: View {
                                         : String(localized: "Exit IP verified")
                                 )
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(XenZTheme.textSecondary)
                                 .lineLimit(1)
                             }
 
@@ -619,7 +623,7 @@ struct DashboardLiveSpeedAndExitCard: View {
                                         .font(.caption2.weight(.medium))
                                         .lineLimit(1)
                                 }
-                                .foregroundStyle(isWARP ? accent : .secondary)
+                                .foregroundStyle(isWARP ? accent : XenZTheme.textSecondary)
                             }
                         case .failed(let message):
                             Text("Unavailable")
@@ -627,7 +631,7 @@ struct DashboardLiveSpeedAndExitCard: View {
                                 .foregroundStyle(XenZTheme.amber)
                             Text(ws1008Message ?? (message.isEmpty ? String(localized: "Could not reach IP verification servers. Tap Retry.") : message))
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(XenZTheme.textSecondary)
                                 .lineLimit(3)
                         case .idle:
                             Text("Tunnel Active")
@@ -635,7 +639,7 @@ struct DashboardLiveSpeedAndExitCard: View {
                                 .foregroundStyle(XenZTheme.textPrimary)
                             Text("Tap Verify IP to check your exit address")
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(XenZTheme.textSecondary)
                                 .lineLimit(1)
                         }
                     }
@@ -727,7 +731,7 @@ struct DashboardLiveSpeedAndExitCard: View {
                     .foregroundStyle(color)
                 Text(title)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
             if #available(iOS 17.0, *) {
                 Text(value)
@@ -746,7 +750,7 @@ struct DashboardLiveSpeedAndExitCard: View {
             Text("Total \(total)")
                 .font(.caption2.monospacedDigit())
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -766,6 +770,7 @@ struct DashboardLiveSpeedAndExitCard: View {
 
 struct LiveTelemetryCardView: View {
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @ObservedObject var telemetryStore: TunnelTelemetryStore
     let isPowerSaving: Bool
     let onOpenConnections: () -> Void
@@ -783,6 +788,7 @@ struct LiveTelemetryCardView: View {
     }
 
     var body: some View {
+        let _ = isAMOLED
         let usedBytes = max(0, telemetryStore.memoryBytes)
         let usedMB = Double(usedBytes) / (1024.0 * 1024.0)
         let memoryColor: Color = usedMB > 42.0 ? XenZTheme.rose : (usedMB >= 32.0 ? XenZTheme.amber : XenZTheme.emerald)
@@ -842,10 +848,10 @@ struct LiveTelemetryCardView: View {
                     systemImage: "memorychip"
                 )
                 .monospacedDigit()
-                .foregroundStyle(usedBytes > 0 ? memoryColor : .secondary)
+                .foregroundStyle(usedBytes > 0 ? memoryColor : XenZTheme.textSecondary)
             }
             .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(XenZTheme.textSecondary)
         }
         .padding(14)
         .xenZCard(cornerRadius: XenZTheme.cardRadius)
@@ -876,7 +882,7 @@ struct LiveTelemetryCardView: View {
                     .foregroundStyle(color)
                 Text(title)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
             Text(value)
                 .font(.system(.subheadline, design: .monospaced).weight(.semibold))
@@ -885,7 +891,7 @@ struct LiveTelemetryCardView: View {
             Text("Total \(total)")
                 .font(.caption2.monospacedDigit())
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -899,7 +905,7 @@ struct CaptivePauseCountdownView: View {
         Text("Auto-reconnecting in \(Text(timerInterval: now...max(now, endDate), countsDown: true, showsHours: false).monospacedDigit())")
             .font(.caption.monospacedDigit())
             .monospacedDigit()
-            .foregroundStyle(.secondary)
+            .foregroundStyle(XenZTheme.textSecondary)
     }
 }
 

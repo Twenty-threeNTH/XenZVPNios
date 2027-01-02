@@ -17,9 +17,9 @@ public enum RoutingModeAppEnum: String, AppEnum {
 
     public static var caseDisplayRepresentations: [RoutingModeAppEnum: DisplayRepresentation] {
         [
-            .rule: "Rule",
-            .global: "Global",
-            .direct: "Direct",
+            .rule: "Smart (Auto)",
+            .global: "All Traffic",
+            .direct: "Bypass All",
         ]
     }
 

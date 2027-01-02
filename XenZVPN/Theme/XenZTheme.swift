@@ -29,108 +29,124 @@ enum XenZTheme {
         dark: (CGFloat, CGFloat, CGFloat, CGFloat),
         amoled: (CGFloat, CGFloat, CGFloat, CGFloat)? = nil
     ) -> Color {
-        let useAMOLED = isAMOLED
-        return Color(uiColor: UIColor { traits in
+        Color(uiColor: UIColor { traits in
             if traits.userInterfaceStyle == .dark {
-                let target = (useAMOLED ? amoled : nil) ?? dark
+                let target = (Self.isAMOLED ? amoled : nil) ?? dark
                 return UIColor(red: target.0, green: target.1, blue: target.2, alpha: target.3)
             }
             return UIColor(red: light.0, green: light.1, blue: light.2, alpha: light.3)
         })
     }
 
-    /// Primary canvas background — Light #F2F5FA / Dark #0B1120 / AMOLED #000000
+    /// Primary canvas background — Light #F3F6FA / Dark #0B1120 / AMOLED #000000
     static var background: Color {
         adaptive(
-            light: (0.949, 0.961, 0.980, 1.0),
+            light: (0.953, 0.965, 0.980, 1.0),
             dark: (0.043, 0.067, 0.125, 1.0),
             amoled: (0.0, 0.0, 0.0, 1.0)
         )
     }
 
-    /// Secondary gradient canvas background — Light #E6EDF7 / Dark #080D1A / AMOLED #000000
+    /// Secondary gradient canvas background — Light #EDF2F9 / Dark #080D1A / AMOLED #000000
     static var backgroundSecondary: Color {
         adaptive(
-            light: (0.902, 0.929, 0.969, 1.0),
+            light: (0.929, 0.949, 0.976, 1.0),
             dark: (0.031, 0.051, 0.102, 1.0),
             amoled: (0.0, 0.0, 0.0, 1.0)
         )
     }
 
-    /// Elevated card surface — Light #FFFFFF / Dark #131D32 / AMOLED #0B0F19
+    /// Elevated card surface — Light #FFFFFF / Dark #131D32 / AMOLED #111318
     static var card: Color {
         adaptive(
             light: (1.0, 1.0, 1.0, 1.0),
             dark: (0.075, 0.114, 0.196, 1.0),
-            amoled: (0.043, 0.059, 0.098, 1.0)
+            amoled: (0.067, 0.075, 0.094, 1.0)
         )
     }
 
-    /// Subtle hairline border for cards and chips — AMOLED #1B2436
+    /// Subtle hairline border for cards and chips — AMOLED #262C38 @ 0.85
     static var cardBorder: Color {
         adaptive(
             light: (0.769, 0.827, 0.898, 0.85),
             dark: (0.160, 0.270, 0.420, 0.60),
-            amoled: (0.106, 0.141, 0.212, 1.0)
+            amoled: (0.149, 0.173, 0.220, 0.85)
         )
     }
 
-    /// Inset surface inside cards (e.g. metric tiles, sparklines, unselected pills)
+    /// Inset surface inside cards (e.g. metric tiles, sparklines, unselected pills) — AMOLED #191D26
     static var surfaceInset: Color {
         adaptive(
             light: (0.933, 0.949, 0.976, 1.0),
             dark: (0.043, 0.067, 0.125, 0.78),
-            amoled: (0.020, 0.031, 0.059, 1.0)
+            amoled: (0.098, 0.114, 0.149, 1.0)
         )
     }
 
     /// High-contrast primary foreground text
-    static let textPrimary = adaptive(
-        light: (0.059, 0.090, 0.165, 1.0),
-        dark: (0.973, 0.980, 0.988, 1.0)
-    )
+    static var textPrimary: Color {
+        adaptive(
+            light: (0.059, 0.090, 0.165, 1.0),
+            dark: (0.973, 0.980, 0.988, 1.0)
+        )
+    }
 
-    /// Secondary muted foreground text
-    static let textSecondary = adaptive(
-        light: (0.310, 0.369, 0.455, 1.0),
-        dark: (0.580, 0.639, 0.722, 1.0)
-    )
+    /// Secondary muted foreground text — Light #475569 / Dark & AMOLED #B0BAC9
+    static var textSecondary: Color {
+        adaptive(
+            light: (0.278, 0.333, 0.412, 1.0),
+            dark: (0.690, 0.729, 0.788, 1.0),
+            amoled: (0.690, 0.729, 0.788, 1.0)
+        )
+    }
 
     /// Foreground ink for text/icons placed on top of filled accent pills and buttons
-    static let onAccent = adaptive(
-        light: (1.0, 1.0, 1.0, 1.0),
-        dark: (0.024, 0.063, 0.106, 1.0)
-    )
+    static var onAccent: Color {
+        adaptive(
+            light: (1.0, 1.0, 1.0, 1.0),
+            dark: (0.024, 0.063, 0.106, 1.0)
+        )
+    }
 
     /// Brand cyan matching XenZ logo core — Light #00729E / Dark #25C9F8 (≥4.9:1 on Light)
-    static let cyan = adaptive(
-        light: (0.000, 0.447, 0.620, 1.0),
-        dark: (0.145, 0.788, 0.973, 1.0)
-    )
+    static var cyan: Color {
+        adaptive(
+            light: (0.000, 0.447, 0.620, 1.0),
+            dark: (0.145, 0.788, 0.973, 1.0)
+        )
+    }
 
     /// Semantic emerald (connected / healthy / good latency) — Light #047857 / Dark #29DB96 (≥5.0:1 on Light)
-    static let emerald = adaptive(
-        light: (0.016, 0.471, 0.341, 1.0),
-        dark: (0.160, 0.860, 0.590, 1.0)
-    )
+    static var emerald: Color {
+        adaptive(
+            light: (0.016, 0.471, 0.341, 1.0),
+            dark: (0.160, 0.860, 0.590, 1.0)
+        )
+    }
 
     /// Violet accent option
-    static let violet = adaptive(
-        light: (0.486, 0.227, 0.929, 1.0),
-        dark: (0.655, 0.545, 0.980, 1.0)
-    )
+    static var violet: Color {
+        adaptive(
+            light: (0.486, 0.227, 0.929, 1.0),
+            dark: (0.655, 0.545, 0.980, 1.0)
+        )
+    }
 
     /// Semantic amber (transitioning / caution / medium latency) — Light #A15D00 / Dark #FABD38 (≥4.7:1 on Light)
-    static let amber = adaptive(
-        light: (0.631, 0.365, 0.000, 1.0),
-        dark: (0.980, 0.740, 0.220, 1.0)
-    )
+    static var amber: Color {
+        adaptive(
+            light: (0.631, 0.365, 0.000, 1.0),
+            dark: (0.980, 0.740, 0.220, 1.0)
+        )
+    }
 
     /// Semantic rose (error / destructive / high latency)
-    static let rose = adaptive(
-        light: (0.867, 0.129, 0.278, 1.0),
-        dark: (0.960, 0.330, 0.440, 1.0)
-    )
+    static var rose: Color {
+        adaptive(
+            light: (0.867, 0.129, 0.278, 1.0),
+            dark: (0.960, 0.330, 0.440, 1.0)
+        )
+    }
 
     static func accentColor(for theme: AppAccentTheme) -> Color {
         switch theme {
@@ -239,12 +255,13 @@ private struct XenZCardModifier: ViewModifier {
     let borderColor: Color?
 
     func body(content: Content) -> some View {
+        let _ = isAMOLED
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let isDark = colorScheme == .dark
         content
             .background(shape.fill(XenZTheme.card))
             .overlay(
-                shape.stroke(borderColor ?? XenZTheme.cardBorder, lineWidth: isDark ? 1 : 0.85)
+                shape.stroke(borderColor ?? XenZTheme.cardBorder, lineWidth: isDark ? 1.0 : 0.5)
             )
             .overlay(
                 Group {
@@ -277,6 +294,41 @@ private struct XenZCardModifier: ViewModifier {
                 radius: isDark ? 0 : 2,
                 x: 0,
                 y: isDark ? 0 : 1
+            )
+    }
+}
+
+struct XenZIconBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let systemName: String
+    let color: Color
+    var size: CGFloat = 28
+    var cornerRadius: CGFloat = 7
+
+    init(
+        systemName: String,
+        color: Color,
+        size: CGFloat = 28,
+        cornerRadius: CGFloat = 7
+    ) {
+        self.systemName = systemName
+        self.color = color
+        self.size = size
+        self.cornerRadius = cornerRadius
+    }
+
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.system(size: round(size * 0.48), weight: .semibold))
+            .foregroundStyle(color)
+            .frame(width: size, height: size)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(color.opacity(colorScheme == .dark ? 0.20 : 0.14))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(color.opacity(colorScheme == .dark ? 0.30 : 0.22), lineWidth: 0.5)
             )
     }
 }

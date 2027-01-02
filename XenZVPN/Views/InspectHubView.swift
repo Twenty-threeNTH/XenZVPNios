@@ -36,6 +36,7 @@ struct InspectHubView: View {
     @State private var connectionsSearchText = ""
 
     var body: some View {
+        let _ = isAMOLED
         VStack(spacing: 0) {
             InspectSegmentBar(
                 selectedSection: $selectedSection,
@@ -62,6 +63,8 @@ struct InspectHubView: View {
                             .background(XenZTheme.background)
                             .navigationTitle("Connections")
                             .navigationBarTitleDisplayMode(.inline)
+                            .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+                            .toolbarBackground(.visible, for: .navigationBar)
                             .searchable(text: $connectionsSearchText, prompt: "Filter host, outbound, or rule")
                             .toolbar {
                                 ToolbarItem(placement: .primaryAction) {
@@ -75,10 +78,14 @@ struct InspectHubView: View {
                 case .dns:
                     NavigationStack {
                         DNSInspectorView()
+                            .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+                            .toolbarBackground(.visible, for: .navigationBar)
                     }
                 case .logs:
                     NavigationStack {
                         LogsView(embedded: true)
+                            .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+                            .toolbarBackground(.visible, for: .navigationBar)
                     }
                 }
             }

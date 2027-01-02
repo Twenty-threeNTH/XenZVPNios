@@ -859,6 +859,28 @@
         }
       }
     },
+    "Ad & Tracker Blocking": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ad & Tracker Blocking"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ការទប់ស្កាត់ពាណិជ្ជកម្ម និងអ្នកតាមដាន"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "广告与追踪器拦截"
+          }
+        }
+      }
+    },
     "AdBlock": {
       "localizations": {
         "en": {
@@ -1739,6 +1761,28 @@
         }
       }
     },
+    "All Traffic": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Traffic"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ចរាចរណ៍ទាំងអស់"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部流量"
+          }
+        }
+      }
+    },
     "All credentials stay inside Keychain and your private encrypted container.": {
       "localizations": {
         "en": {
@@ -2285,6 +2329,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "外观模式"
+          }
+        }
+      }
+    },
+    "Appearance & Interface": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Appearance & Interface"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "រូបរាង និងចំណុចប្រទាក់"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外观与界面"
           }
         }
       }
@@ -3869,6 +3935,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "内置柬埔寨及东南亚银行直连规则与 APNs 快速通道。"
+          }
+        }
+      }
+    },
+    "Bypass All": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bypass All"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "រំលងទាំងអស់"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部绕过"
           }
         }
       }
@@ -5567,6 +5655,28 @@
         }
       }
     },
+    "Connection & Speed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connection & Speed"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ការតភ្ជាប់ និងល្បឿន"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接与速度"
+          }
+        }
+      }
+    },
     "Connection Details": {
       "localizations": {
         "en": {
@@ -5805,6 +5915,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "免费的 ControlD 恶意软件与广告拦截 DoH (p2)"
+          }
+        }
+      }
+    },
+    "Copy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ចម្លង"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制"
           }
         }
       }
@@ -6575,6 +6707,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "DNS"
+          }
+        }
+      }
+    },
+    "DNS & AdBlock": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DNS & AdBlock"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DNS និងទប់ស្កាត់ពាណិជ្ជកម្ម"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DNS 与广告拦截"
           }
         }
       }
@@ -8251,6 +8405,28 @@
         }
       }
     },
+    "Double-tap to copy value": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Double-tap to copy value"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ប៉ះពីរដងដើម្បីចម្លងតម្លៃ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "双击复制该值"
+          }
+        }
+      }
+    },
     "Download": {
       "localizations": {
         "en": {
@@ -9021,6 +9197,28 @@
         }
       }
     },
+    "Encrypted DNS, ad blocking, and split DNS": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted DNS, ad blocking, and split DNS"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DNS ដែលបានអ៊ិនគ្រីប ការទប់ស្កាត់ពាណិជ្ជកម្ម និង Split DNS"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加密 DNS、广告拦截与分流 DNS"
+          }
+        }
+      }
+    },
     "Encrypted backup, iCloud snapshot & LAN sharing": {
       "localizations": {
         "en": {
@@ -9681,6 +9879,28 @@
         }
       }
     },
+    "Exit Location Map": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exit Location Map"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ផែនទីទីតាំងចេញ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "出口位置地图"
+          }
+        }
+      }
+    },
     "Expired": {
       "localizations": {
         "en": {
@@ -10227,6 +10447,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "修复异常应用 / 域名"
+          }
+        }
+      }
+    },
+    "Floating Status Bar": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Floating Status Bar"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "របារស្ថានភាពអណ្តែត"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "悬浮状态栏"
+          }
+        }
+      }
+    },
+    "Floating bar & exit map": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Floating bar & exit map"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "របារអណ្តែត និងផែនទីចេញ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "悬浮栏与出口地图"
           }
         }
       }
@@ -11199,6 +11463,28 @@
         }
       }
     },
+    "Health check, version info, and reset": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Health check, version info, and reset"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ពិនិត្យសុខភាព ព័ត៌មានកំណែ និងកំណត់ឡើងវិញ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "健康检查、版本信息与重置"
+          }
+        }
+      }
+    },
     "Heartbeat (optional, e.g. 10s)": {
       "localizations": {
         "en": {
@@ -12119,6 +12405,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "交互式路由匹配测试"
+          }
+        }
+      }
+    },
+    "Interface Layout": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interface Layout"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ប្លង់ចំណុចប្រទាក់"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "界面布局"
           }
         }
       }
@@ -15023,6 +15331,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "一键预设、规则/全局/直连、智能路由与 Mux 开关"
+          }
+        }
+      }
+    },
+    "One-tap presets, Smart (Auto)/All Traffic/Bypass All, Smart Routing, Mux toggle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "One-tap presets, Smart (Auto)/All Traffic/Bypass All, Smart Routing, Mux toggle"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ទម្រង់ចុចតែម្តង ឆ្លាតវៃ (ស្វ័យប្រវត្តិ)/ចរាចរណ៍ទាំងអស់/រំលងទាំងអស់ ដឹកនាំផ្លូវឆ្លាតវៃ កុងតាក់ Mux"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一键预设、智能（自动）/全部流量/全部绕过、智能路由与 Mux 开关"
           }
         }
       }
@@ -20439,6 +20769,28 @@
         }
       }
     },
+    "Routing mode, speed preset, and auto-failover": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Routing mode, speed preset, and auto-failover"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "របៀបដឹកនាំផ្លូវ ការកំណត់ល្បឿន និងការប្តូរដោយស្វ័យប្រវត្តិ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "路由模式、速度预设与自动故障转移"
+          }
+        }
+      }
+    },
     "Routing rules applied": {
       "localizations": {
         "en": {
@@ -22551,6 +22903,50 @@
         }
       }
     },
+    "Show expandable exit IP map on the Connect screen": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show expandable exit IP map on the Connect screen"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បង្ហាញផែនទី IP ចេញដែលអាចពង្រីកបាននៅលើអេក្រង់ភ្ជាប់"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在连接页面显示可展开的出口 IP 地图"
+          }
+        }
+      }
+    },
+    "Show mini VPN bar above Servers, Inspect, and Settings tabs": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show mini VPN bar above Servers, Inspect, and Settings tabs"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បង្ហាញរបារ VPN ខ្នាតតូចនៅខាងលើផ្ទាំងម៉ាស៊ីនមេ ពិនិត្យ និងការកំណត់"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在节点、检查和设置标签页上方显示迷你 VPN 状态栏"
+          }
+        }
+      }
+    },
     "Shows manual Apply Changes banner while connected": {
       "localizations": {
         "en": {
@@ -22635,6 +23031,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "跳过"
+          }
+        }
+      }
+    },
+    "Smart (Auto)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Smart (Auto)"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ឆ្លាតវៃ (ស្វ័យប្រវត្តិ)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "智能（自动）"
           }
         }
       }

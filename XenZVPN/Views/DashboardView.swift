@@ -77,7 +77,7 @@ struct DashboardView: View {
 
         NavigationStack {
             ScrollView {
-                VStack(spacing: 16) {
+                VStack(spacing: 14) {
                     // Above-the-fold Hero Power Ring
                     VStack(spacing: 10) {
                         headerStatusPill
@@ -166,7 +166,7 @@ struct DashboardView: View {
                         isWARPExitActive: vpnManager.isWARPExitActive,
                         detectedWS1008Failure: detectedWS1008Failure,
                         screenshotRedactionEnabled: subscriptionService.settings.screenshotRedactionEnabled,
-                        canExpandMap: mapData != nil,
+                        canExpandMap: subscriptionService.settings.showExitMap && mapData != nil,
                         isMapExpanded: $isExitMapExpanded,
                         onVerifyExitIP: {
                             Task { await vpnManager.verifyExitIP(trigger: .manualRefresh) }
@@ -179,7 +179,7 @@ struct DashboardView: View {
                         }
                     )
 
-                    if isExitMapExpanded, let mapData {
+                    if subscriptionService.settings.showExitMap, isExitMapExpanded, let mapData {
                         ExitLocationMapCard(
                             result: mapData.result,
                             coordinate: mapData.coordinate.coordinate,
@@ -214,6 +214,8 @@ struct DashboardView: View {
                 .ignoresSafeArea()
             )
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     HStack(spacing: 8) {
@@ -418,6 +420,11 @@ struct DashboardView: View {
                     isExitMapExpanded = false
                 }
             }
+            .onChange(of: subscriptionService.settings.showExitMap) { enabled in
+                if !enabled {
+                    isExitMapExpanded = false
+                }
+            }
             .onChange(of: vpnManager.shouldPresentPrivacyConsent) { _ in
                 Task { @MainActor in
                     await Task.yield()
@@ -497,13 +504,13 @@ struct DashboardView: View {
             } else if subscriptionService.activeNodesForConfig.isEmpty {
                 Text("Tap above to import a subscription or add a server")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
                     .multilineTextAlignment(.center)
                     .xenZLineSpacing(compact: true)
             } else {
                 Text("Ready • Long-press ring for Pause & Panic Wipe")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
         }
     }
@@ -522,7 +529,7 @@ struct DashboardView: View {
                         .foregroundStyle(XenZTheme.textPrimary)
                     Text("The VPN tunnel exited repeatedly and crash-loop protection tripped. Reset protection and disable On-Demand to recover safely.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
                 Spacer()
             }
@@ -556,8 +563,8 @@ struct DashboardView: View {
             }
         }
         .padding(12)
-        .background(XenZTheme.rose.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.tileRadius + 2, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: XenZTheme.tileRadius + 2, style: .continuous).stroke(XenZTheme.rose.opacity(0.45), lineWidth: 1))
+        .background(XenZTheme.rose.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.cardRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: XenZTheme.cardRadius, style: .continuous).stroke(XenZTheme.rose.opacity(0.45), lineWidth: 1))
     }
 
     private var captivePortalBanner: some View {
@@ -580,7 +587,7 @@ struct DashboardView: View {
                             .foregroundStyle(XenZTheme.textPrimary)
                         Text("Temporarily pause the tunnel to sign in on this Wi-Fi captive portal.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(XenZTheme.textSecondary)
                     }
                 }
                 Spacer()
@@ -590,7 +597,7 @@ struct DashboardView: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(XenZTheme.textSecondary)
                             .frame(width: 28, height: 28)
                     }
                     .accessibilityLabel(String(localized: "Dismiss captive portal notice"))
@@ -633,8 +640,8 @@ struct DashboardView: View {
             }
         }
         .padding(12)
-        .background(XenZTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.tileRadius + 2, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: XenZTheme.tileRadius + 2, style: .continuous).stroke(XenZTheme.amber.opacity(0.45), lineWidth: 1))
+        .background(XenZTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.cardRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: XenZTheme.cardRadius, style: .continuous).stroke(XenZTheme.amber.opacity(0.45), lineWidth: 1))
     }
 
     private func geoAssetFallbackBanner(_ message: String) -> some View {
@@ -649,7 +656,7 @@ struct DashboardView: View {
                         .foregroundStyle(XenZTheme.textPrimary)
                     Text(message)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                         .xenZLineSpacing(compact: true)
                 }
                 Spacer()
@@ -658,7 +665,7 @@ struct DashboardView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                         .frame(width: 28, height: 28)
                 }
                 .accessibilityLabel(String(localized: "Dismiss Geo Assets Banner"))
@@ -705,8 +712,8 @@ struct DashboardView: View {
             }
         }
         .padding(12)
-        .background(XenZTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.tileRadius + 2, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: XenZTheme.tileRadius + 2, style: .continuous).stroke(XenZTheme.amber.opacity(0.45), lineWidth: 1))
+        .background(XenZTheme.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.cardRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: XenZTheme.cardRadius, style: .continuous).stroke(XenZTheme.amber.opacity(0.45), lineWidth: 1))
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -723,7 +730,7 @@ struct DashboardView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                         .frame(width: 28, height: 28)
                 }
                 .accessibilityLabel(String(localized: "Dismiss error"))
@@ -743,8 +750,8 @@ struct DashboardView: View {
             }
         }
         .padding(12)
-        .background(XenZTheme.rose.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.tileRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: XenZTheme.tileRadius, style: .continuous).stroke(XenZTheme.rose.opacity(0.45), lineWidth: 1))
+        .background(XenZTheme.rose.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.cardRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: XenZTheme.cardRadius, style: .continuous).stroke(XenZTheme.rose.opacity(0.45), lineWidth: 1))
     }
 
     // MARK: - Active Server Quick-Switch Card
@@ -810,7 +817,7 @@ struct DashboardView: View {
                         }
                     }
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
                     .lineLimit(1)
                 }
 
@@ -838,7 +845,7 @@ struct DashboardView: View {
 
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
             .padding(12)
             .frame(minHeight: 62)
@@ -893,8 +900,8 @@ struct DashboardView: View {
                 .xenZLineSpacing(compact: true)
         }
         .padding(12)
-        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.tileRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: XenZTheme.tileRadius, style: .continuous).stroke(tint.opacity(0.45), lineWidth: 1))
+        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: XenZTheme.cardRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: XenZTheme.cardRadius, style: .continuous).stroke(tint.opacity(0.45), lineWidth: 1))
     }
 
     // MARK: - Spring-Animated Routing Mode Segmented Pill
@@ -932,7 +939,7 @@ struct DashboardView: View {
 
             Text(subscriptionService.settings.routingMode.summary)
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
         }
     }
 
@@ -966,7 +973,7 @@ struct DashboardView: View {
                 }
             }
             .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .foregroundStyle(XenZTheme.textSecondary)
         }
         .padding(14)
         .xenZCard(cornerRadius: XenZTheme.cardRadius)
@@ -1090,14 +1097,7 @@ struct DashboardView: View {
         } label: {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(color.opacity(0.16))
-                            .frame(width: 34, height: 34)
-                        Image(systemName: icon)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(color)
-                    }
+                    XenZIconBadge(systemName: icon, color: color)
                     Spacer()
                     Image(systemName: "arrow.up.right")
                         .font(.caption2.weight(.semibold))
@@ -1112,7 +1112,7 @@ struct DashboardView: View {
                         .minimumScaleFactor(0.88)
                     Text(subtitle)
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                         .lineLimit(1)
                 }
             }
@@ -1169,7 +1169,7 @@ struct DashboardView: View {
                     .font(.caption2.monospaced())
             }
         }
-        .foregroundStyle(.secondary.opacity(0.8))
+        .foregroundStyle(XenZTheme.textSecondary.opacity(0.85))
         .padding(.top, 4)
     }
 
@@ -1418,7 +1418,7 @@ private struct QuickSetupSheet: View {
                     .disabled(isLoading)
                     Text("Supports subscription URLs, Xray JSON, Happ, V2Box, AJK, Shadowrocket, Hiddify, WARP, and direct node URIs. Open Servers to scan a QR code, pick a QR photo, or generate Cloudflare WARP.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
                 .listRowBackground(XenZTheme.card)
 

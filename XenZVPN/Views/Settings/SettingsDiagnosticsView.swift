@@ -4,6 +4,7 @@ import XenZCore
 
 struct SettingsDiagnosticsView: View {
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var commandClient: TunnelCommandClient
@@ -57,6 +58,7 @@ struct SettingsDiagnosticsView: View {
     }
 
     var body: some View {
+        let _ = isAMOLED
         Form {
             if vpnManager.isConnected && !subscriptionService.settings.autoApplySettingsLive {
                 SettingsApplyChangesBanner(applyCoordinator: applyCoordinator)
@@ -67,6 +69,8 @@ struct SettingsDiagnosticsView: View {
         }
         .scrollContentBackground(.hidden)
         .background(XenZTheme.background)
+        .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .navigationTitle("Diagnostics & About")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $activeSheet) { sheet in
@@ -110,7 +114,7 @@ struct SettingsDiagnosticsView: View {
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
             }
 
@@ -123,7 +127,7 @@ struct SettingsDiagnosticsView: View {
                     Spacer()
                     Text(geoAssetsBadgeText)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
             }
 
@@ -147,6 +151,7 @@ struct SettingsDiagnosticsView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var runtimeAndAboutSection: some View {
@@ -165,6 +170,7 @@ struct SettingsDiagnosticsView: View {
             SettingsSharedHelpers.infoRow("IPC Mode", SharedContainerStore.shared.ipcTransportDescription)
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 }
 
@@ -173,9 +179,11 @@ struct VPNPrivacyConsentSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     let onAccept: () -> Void
 
     var body: some View {
+        let _ = isAMOLED
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -189,7 +197,7 @@ struct VPNPrivacyConsentSheet: View {
                             .multilineTextAlignment(.center)
                         Text("Please review how XenZVPN handles your network traffic before installing the iOS VPN configuration.")
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(XenZTheme.textSecondary)
                             .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
@@ -250,12 +258,14 @@ struct VPNPrivacyConsentSheet: View {
                         dismiss()
                     }
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
                     .frame(maxWidth: .infinity)
                 }
                 .padding(20)
             }
             .background(XenZTheme.background)
+            .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .navigationTitle("Privacy Consent")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -278,7 +288,7 @@ struct VPNPrivacyConsentSheet: View {
                     .foregroundStyle(XenZTheme.textPrimary)
                 Text(detail)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
         }
     }

@@ -121,7 +121,9 @@ struct RootTabView: View {
 
                 SubscriptionsView()
                     .safeAreaInset(edge: .bottom, spacing: 0) {
-                        floatingMiniBar
+                        if subscriptionService.settings.showFloatingStatusBar {
+                            floatingMiniBar
+                        }
                     }
                     .tabItem {
                         Label("Servers", systemImage: "server.rack")
@@ -130,7 +132,9 @@ struct RootTabView: View {
 
                 InspectHubView()
                     .safeAreaInset(edge: .bottom, spacing: 0) {
-                        floatingMiniBar
+                        if subscriptionService.settings.showFloatingStatusBar {
+                            floatingMiniBar
+                        }
                     }
                     .tabItem {
                         Label("Inspect", systemImage: "waveform.path.ecg")
@@ -139,7 +143,9 @@ struct RootTabView: View {
 
                 SettingsView()
                     .safeAreaInset(edge: .bottom, spacing: 0) {
-                        floatingMiniBar
+                        if subscriptionService.settings.showFloatingStatusBar {
+                            floatingMiniBar
+                        }
                     }
                     .tabItem {
                         Label("Settings", systemImage: "slider.horizontal.3")
@@ -574,7 +580,7 @@ struct RootTabView: View {
 
                 Text("Authenticate with \(authManager.biometryDisplayName) to continue.")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
 
@@ -642,6 +648,7 @@ struct RootTabView: View {
 // MARK: - Floating Mini-Status Bar (Non-Connect Tabs)
 
 private struct FloatingMiniStatusBar: View {
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @ObservedObject var telemetryStore: TunnelTelemetryStore
     let flag: String
     let serverName: String
@@ -673,6 +680,7 @@ private struct FloatingMiniStatusBar: View {
     }
 
     var body: some View {
+        let _ = isAMOLED
         HStack(spacing: 10) {
             Button(action: onTapBar) {
                 HStack(spacing: 9) {

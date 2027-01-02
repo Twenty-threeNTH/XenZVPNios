@@ -1852,9 +1852,9 @@ public enum RoutingMode: String, Codable, CaseIterable, Identifiable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .rule: return "Rule"
-        case .global: return "Global"
-        case .direct: return "Direct"
+        case .rule: return "Smart (Auto)"
+        case .global: return "All Traffic"
+        case .direct: return "Bypass All"
         }
     }
 
@@ -2955,6 +2955,8 @@ public struct VPNSettings: Codable, Hashable, Sendable {
     public var splitDNSDomains: [String: String]
     public var networkAutoProfiles: [NetworkAutoProfile]
     public var stealthAppIcon: String
+    public var showFloatingStatusBar: Bool
+    public var showExitMap: Bool
     public var settingsSchemaVersion: Int
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -3037,6 +3039,8 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         splitDNSDomains: [String: String] = [:],
         networkAutoProfiles: [NetworkAutoProfile] = [],
         stealthAppIcon: String = "",
+        showFloatingStatusBar: Bool = true,
+        showExitMap: Bool = true,
         settingsSchemaVersion: Int = VPNSettings.currentSchemaVersion
     ) {
         self.routingMode = routingMode
@@ -3113,6 +3117,8 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         self.splitDNSDomains = splitDNSDomains
         self.networkAutoProfiles = networkAutoProfiles
         self.stealthAppIcon = stealthAppIcon
+        self.showFloatingStatusBar = showFloatingStatusBar
+        self.showExitMap = showExitMap
         self.settingsSchemaVersion = settingsSchemaVersion
     }
 
@@ -3237,6 +3243,8 @@ public struct VPNSettings: Codable, Hashable, Sendable {
         splitDNSDomains = (try? c.decodeIfPresent([String: String].self, forKey: .splitDNSDomains)) ?? [:]
         networkAutoProfiles = (try? c.decodeIfPresent([LossyDecodable<NetworkAutoProfile>].self, forKey: .networkAutoProfiles))?.compactMap(\.value) ?? []
         stealthAppIcon = try c.decodeIfPresent(String.self, forKey: .stealthAppIcon) ?? ""
+        showFloatingStatusBar = try c.decodeIfPresent(Bool.self, forKey: .showFloatingStatusBar) ?? true
+        showExitMap = try c.decodeIfPresent(Bool.self, forKey: .showExitMap) ?? true
 
         // One-time migration from legacy slow v1 defaults without overriding future intentional v2 choices.
         if schemaVersion < 2 {

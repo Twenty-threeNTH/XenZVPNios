@@ -39,6 +39,7 @@ private enum SubscriptionsAlert: Identifiable {
 
 struct SubscriptionsView: View {
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var commandClient: TunnelCommandClient
@@ -52,6 +53,7 @@ struct SubscriptionsView: View {
     @State private var isImportingClipboard = false
 
     var body: some View {
+        let _ = isAMOLED
         NavigationStack {
             List {
                 if isImportingClipboard {
@@ -96,10 +98,8 @@ struct SubscriptionsView: View {
                         Button {
                             activeSheet = .rawConfigEditor
                         } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "curlybraces.square.fill")
-                                    .font(.title3)
-                                    .foregroundStyle(accent)
+                            HStack(spacing: 10) {
+                                XenZIconBadge(systemName: "curlybraces.square.fill", color: accent)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Raw JSON Editor")
                                         .font(.caption.weight(.semibold))
@@ -110,10 +110,9 @@ struct SubscriptionsView: View {
                                 }
                                 Spacer(minLength: 0)
                             }
-                            .padding(.horizontal, 12)
-                            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-                            .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 12))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.cardBorder, lineWidth: 1))
+                            .padding(12)
+                            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                            .xenZCard(cornerRadius: 16)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Open Raw JSON Config Editor")
@@ -121,10 +120,8 @@ struct SubscriptionsView: View {
                         NavigationLink {
                             NodeSecurityScannerView()
                         } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "shield.lefthalf.filled")
-                                    .font(.title3)
-                                    .foregroundStyle(XenZTheme.emerald)
+                            HStack(spacing: 10) {
+                                XenZIconBadge(systemName: "shield.lefthalf.filled", color: XenZTheme.emerald)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Security Scanner")
                                         .font(.caption.weight(.semibold))
@@ -135,10 +132,9 @@ struct SubscriptionsView: View {
                                 }
                                 Spacer(minLength: 0)
                             }
-                            .padding(.horizontal, 12)
-                            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-                            .background(XenZTheme.card, in: RoundedRectangle(cornerRadius: 12))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(XenZTheme.cardBorder, lineWidth: 1))
+                            .padding(12)
+                            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                            .xenZCard(cornerRadius: 16)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Open Node Security Scanner")
@@ -189,6 +185,8 @@ struct SubscriptionsView: View {
             .scrollContentBackground(.hidden)
             .background(XenZTheme.background)
             .navigationTitle("Subscriptions")
+            .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .refreshable {
                 await subscriptionService.refreshAllSubscriptions(onlyDue: false)
             }

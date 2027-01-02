@@ -24,6 +24,7 @@ struct XenZVPNApp: App {
     init() {
         let store = SharedContainerStore.shared
         store.ensureDirectories()
+        XenZTheme.isAMOLED = (store.loadSettings().appearanceMode == .amoled)
         _ = store.migrateSecretsToKeychainIfNeeded()
         MetricKitDiagnosticsService.shared.start()
         let setupOptions = LibXraySetupOptions()

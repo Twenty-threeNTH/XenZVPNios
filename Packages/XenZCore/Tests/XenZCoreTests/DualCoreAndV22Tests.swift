@@ -813,4 +813,33 @@ final class DualCoreAndV22Tests: XCTestCase {
         XCTAssertEqual(healthNode.latencyHistory.first?.latencyMs, 60)
         XCTAssertEqual(healthNode.latencyHistory.last?.latencyMs, 290)
     }
+
+    func testStep8RoutingLabelsAndInterfaceSettingsCompatibility() throws {
+        XCTAssertEqual(RoutingMode.rule.displayName, "Smart (Auto)")
+        XCTAssertEqual(RoutingMode.global.displayName, "All Traffic")
+        XCTAssertEqual(RoutingMode.direct.displayName, "Bypass All")
+        XCTAssertEqual(RoutingMode.rule.rawValue, "rule")
+        XCTAssertEqual(RoutingMode.global.rawValue, "global")
+        XCTAssertEqual(RoutingMode.direct.rawValue, "direct")
+
+        let defaults = VPNSettings()
+        XCTAssertTrue(defaults.showFloatingStatusBar)
+        XCTAssertTrue(defaults.showExitMap)
+
+        let fromEmpty = try JSONDecoder().decode(VPNSettings.self, from: Data("{}".utf8))
+        XCTAssertTrue(fromEmpty.showFloatingStatusBar)
+        XCTAssertTrue(fromEmpty.showExitMap)
+
+        var disabled = VPNSettings(showFloatingStatusBar: false, showExitMap: false)
+        let encoded = try JSONEncoder().encode(disabled)
+        let decoded = try JSONDecoder().decode(VPNSettings.self, from: encoded)
+        XCTAssertFalse(decoded.showFloatingStatusBar)
+        XCTAssertFalse(decoded.showExitMap)
+        XCTAssertEqual(decoded, disabled)
+
+        disabled.showFloatingStatusBar = true
+        let roundTripped = try JSONDecoder().decode(VPNSettings.self, from: JSONEncoder().encode(disabled))
+        XCTAssertTrue(roundTripped.showFloatingStatusBar)
+        XCTAssertFalse(roundTripped.showExitMap)
+    }
 }

@@ -39,6 +39,7 @@ enum MTUPreset: String, CaseIterable, Identifiable {
 
 struct SettingsNetworkView: View {
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @ObservedObject var applyCoordinator: SettingsApplyCoordinator
@@ -84,6 +85,7 @@ struct SettingsNetworkView: View {
     }
 
     var body: some View {
+        let _ = isAMOLED
         Form {
             if vpnManager.isConnected && !subscriptionService.settings.autoApplySettingsLive {
                 SettingsApplyChangesBanner(applyCoordinator: applyCoordinator)
@@ -98,6 +100,8 @@ struct SettingsNetworkView: View {
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
         .background(XenZTheme.background)
+        .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .navigationTitle("Connection & Network")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -143,6 +147,7 @@ struct SettingsNetworkView: View {
             Text("Applies balanced, gaming, weak-signal anti-censorship, or battery-saving profiles in one tap.")
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var networkAndGamingSection: some View {
@@ -163,7 +168,7 @@ struct SettingsNetworkView: View {
                     Spacer()
                     Text(SettingsSharedHelpers.routingBadgeText(for: subscriptionService.settings))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
             }
 
@@ -176,7 +181,7 @@ struct SettingsNetworkView: View {
                     Spacer()
                     Text(SettingsSharedHelpers.onDemandBadgeText(for: subscriptionService.settings))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
             }
 
@@ -196,7 +201,7 @@ struct SettingsNetworkView: View {
                         .foregroundStyle(XenZTheme.textPrimary)
                     Text("Disables Xray Multiplex for lower UDP jitter")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
             }
 
@@ -207,7 +212,7 @@ struct SettingsNetworkView: View {
             }
             Text(subscriptionService.settings.coreEnginePreference.summary)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
 
             SettingsSharedHelpers.infoRow("TUN Stack", "Xray Lightweight (kqueue)")
 
@@ -288,7 +293,7 @@ struct SettingsNetworkView: View {
                         .foregroundStyle(XenZTheme.textPrimary)
                     Text("Route AI services & Cloudflare CAPTCHA domains through WARP while keeping normal traffic on your active node")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
             }
 
@@ -314,6 +319,7 @@ struct SettingsNetworkView: View {
             Text("APNs Push Fast-Lane keeps Apple Push (17.0.0.0/8, TCP 2197/5223) direct with a 10-minute idle keepalive so notifications stay instant. Block IPv6 Leaks sinkholes ::/0 inside utun when IPv6 is disabled.")
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var speedAndProtocolSection: some View {
@@ -371,6 +377,7 @@ struct SettingsNetworkView: View {
             Text("Low Latency uses FakeIP (0ms DNS), MTU 1360, Block QUIC, and Google DoH without TFO/Mux. Balanced uses Auto MTU (1400/1380/1280), Block QUIC, and Google DoH. Compat uses MTU 1280, Google DoH, and allows QUIC for restrictive networks.")
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var autoFailoverSection: some View {
@@ -462,7 +469,7 @@ struct SettingsNetworkView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("URLTest Probe URL")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
                 TextField(
                     "https://www.gstatic.com/generate_204",
                     text: SettingsSharedHelpers.debouncedBinding(for: subscriptionService, \.urlTestURL)
@@ -486,6 +493,7 @@ struct SettingsNetworkView: View {
             Text("Primary → Backup 1 → Backup 2 silent failover triggers after consecutive probe failures and quarantines dead nodes for 30 minutes.")
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var resetSection: some View {
@@ -497,6 +505,7 @@ struct SettingsNetworkView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private func failoverNodeFallbackLabel(for id: UUID) -> String {

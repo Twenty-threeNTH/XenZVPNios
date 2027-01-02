@@ -27,6 +27,8 @@ final class SettingsApplyCoordinator: ObservableObject {
         copy.appearanceMode = .system
         copy.accentTheme = .cyan
         copy.appLanguage = .system
+        copy.showFloatingStatusBar = true
+        copy.showExitMap = true
         copy.hapticFeedbackEnabled = true
         copy.advancedSettingsMode = false
         copy.autoApplySettingsLive = true
@@ -242,6 +244,7 @@ final class SettingsApplyCoordinator: ObservableObject {
 
 struct ScenarioPresetsGridView: View {
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     var onApplied: (() -> Void)? = nil
@@ -264,6 +267,7 @@ struct ScenarioPresetsGridView: View {
     }
 
     var body: some View {
+        let _ = isAMOLED
         let matched = activePreset
         LazyVGrid(columns: columns, spacing: 10) {
             ForEach(ScenarioPreset.allCases) { preset in
@@ -296,7 +300,7 @@ struct ScenarioPresetsGridView: View {
                             .multilineTextAlignment(.leading)
                         Text(preset.summary)
                             .font(.caption2)
-                            .foregroundStyle(isSelected ? XenZTheme.onAccent.opacity(0.85) : .secondary)
+                            .foregroundStyle(isSelected ? XenZTheme.onAccent.opacity(0.85) : XenZTheme.textSecondary)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
                     }
@@ -356,13 +360,87 @@ struct SettingsApplyChangesRow: View {
 }
 
 struct SettingsApplyChangesBanner: View {
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @ObservedObject var applyCoordinator: SettingsApplyCoordinator
 
     var body: some View {
+        let _ = isAMOLED
         Section {
             SettingsApplyChangesRow(applyCoordinator: applyCoordinator)
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
+    }
+}
+
+private struct SettingsInfoRow: View {
+    let title: LocalizedStringKey
+    let value: String
+
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
+    @State private var didCopy = false
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        let _ = isAMOLED
+        HStack(spacing: 12) {
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(XenZTheme.textPrimary)
+            Spacer(minLength: 8)
+            HStack(spacing: 5) {
+                if didCopy {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(XenZTheme.emerald)
+                }
+                Text(value)
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(XenZTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .padding(.vertical, 4)
+        .frame(minHeight: 40)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            copyValue()
+        }
+        .contextMenu {
+            Button {
+                copyValue()
+            } label: {
+                Label("Copy", systemImage: "doc.on.doc")
+            }
+        }
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+        }
+        .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(Text("Double-tap to copy value"))
+    }
+
+    private func copyValue() {
+        ClipboardPrivacyHelper.copyPlain(value)
+        HapticsManager.selection()
+        resetTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.18)) {
+            didCopy = true
+        }
+        resetTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: 1_200_000_000)
+            } catch {
+                return
+            }
+            withAnimation(.easeInOut(duration: 0.18)) {
+                didCopy = false
+            }
+        }
     }
 }
 
@@ -413,15 +491,7 @@ enum SettingsSharedHelpers {
     }
 
     static func infoRow(_ title: LocalizedStringKey, _ value: String) -> some View {
-        HStack {
-            Text(title)
-                .foregroundStyle(XenZTheme.textPrimary)
-            Spacer()
-            Text(value)
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
+        SettingsInfoRow(title: title, value: value)
     }
 
     static func routingBadgeText(for settings: VPNSettings) -> String {
@@ -446,6 +516,7 @@ enum SettingsSharedHelpers {
 
 struct SettingsView: View {
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
 
@@ -486,7 +557,7 @@ struct SettingsView: View {
             sectionLabel: "Account & Appearance",
             icon: "paintbrush.fill",
             iconColor: XenZTheme.violet,
-            keywords: "appearance dark light amoled black theme accent color stealth app icon calculator notes weather language onboarding guided setup",
+            keywords: "appearance & interface appearance dark light amoled black theme accent color stealth app icon calculator notes weather language onboarding guided setup floating status bar mini bar exit map exit location map layout",
             destination: .appearance
         ),
         SettingsSearchEntry(
@@ -502,11 +573,11 @@ struct SettingsView: View {
         SettingsSearchEntry(
             id: "routing-gaming",
             title: "Scenario Presets, Routing & Gaming Mode",
-            subtitle: "One-tap presets, Rule/Global/Direct, Smart Routing, Mux toggle",
+            subtitle: "One-tap presets, Smart (Auto)/All Traffic/Bypass All, Smart Routing, Mux toggle",
             sectionLabel: "Connection & Network",
             icon: "gamecontroller.fill",
             iconColor: XenZTheme.emerald,
-            keywords: "scenario preset daily balanced gaming low ping weak 5g battery saver routing mode rule global direct smart rules traffic analytics mux multiplex",
+            keywords: "connection & speed scenario preset daily balanced gaming low ping weak 5g battery saver routing mode smart all traffic bypass all rule global direct smart rules traffic analytics mux multiplex",
             destination: .network
         ),
         SettingsSearchEntry(
@@ -556,7 +627,7 @@ struct SettingsView: View {
             sectionLabel: "DNS & Privacy",
             icon: "globe",
             iconColor: XenZTheme.cyan,
-            keywords: "dns doh dot preset adguard nextdns remote direct fakedns fakeip inspector auto-flush",
+            keywords: "dns & adblock split dns dns doh dot preset adguard nextdns remote direct fakedns fakeip inspector auto-flush",
             destination: .dnsPrivacy
         ),
         SettingsSearchEntry(
@@ -566,7 +637,7 @@ struct SettingsView: View {
             sectionLabel: "DNS & Privacy",
             icon: "shield.slash.fill",
             iconColor: XenZTheme.emerald,
-            keywords: "adblock ad block allowlist bypass domain filter",
+            keywords: "dns & adblock ad & tracker blocking adblock ad block allowlist bypass domain filter",
             destination: .dnsPrivacy
         ),
         SettingsSearchEntry(
@@ -648,6 +719,7 @@ struct SettingsView: View {
     }
 
     var body: some View {
+        let _ = isAMOLED
         NavigationStack {
             Form {
                 if !debouncedSearchQuery.isEmpty {
@@ -672,6 +744,8 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .background(XenZTheme.background)
+            .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .navigationTitle("Settings")
             .searchable(text: $searchText, prompt: "Search settings")
             .task(id: searchText) {
@@ -734,7 +808,7 @@ struct SettingsView: View {
                             : String(localized: "Shows manual Apply Changes banner while connected")
                     )
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
                 }
             }
 
@@ -743,25 +817,22 @@ struct SettingsView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     // MARK: - Simple Mode
 
-    @ViewBuilder
-    private var simpleModeContent: some View {
+    private var proStatusSection: some View {
         Section {
             proRow
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
+    }
 
-        Section {
-            ScenarioPresetsGridView()
-        } header: {
-            Text("Quick Presets")
-        } footer: {
-            Text("Tap a preset to tune routing, MTU, DNS, and battery behavior for your scenario.")
-        }
-        .listRowBackground(XenZTheme.card)
+    @ViewBuilder
+    private var simpleModeContent: some View {
+        proStatusSection
 
         Section("Essentials") {
             Picker("Routing Mode", selection: SettingsSharedHelpers.binding(for: subscriptionService, \.routingMode)) {
@@ -772,59 +843,60 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
 
             Toggle(
-                "AdBlock",
+                "Ad & Tracker Blocking",
                 isOn: SettingsSharedHelpers.dnsSettingBinding(for: subscriptionService, vpnManager: vpnManager, \.adBlockEnabled)
             )
-
-            Picker("DNS Preset", selection: Binding(
-                get: { subscriptionService.settings.dnsPreset },
-                set: { preset in
-                    HapticsManager.selection()
-                    subscriptionService.updateSettings { $0.applyDNSPreset(preset) }
-                    if !vpnManager.isConnected {
-                        _ = vpnManager.clearStaleDNSCacheFilesIfStopped()
-                    }
-                }
-            )) {
-                ForEach(DNSPreset.allCases) { preset in
-                    Text(preset.displayName).tag(preset)
-                }
-            }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
 
         Section("More") {
+            NavigationLink {
+                SettingsNetworkView(applyCoordinator: applyCoordinator)
+            } label: {
+                hubRow(
+                    icon: "bolt.horizontal.fill",
+                    color: XenZTheme.cyan,
+                    title: "Connection & Speed",
+                    subtitle: String(localized: "Routing mode, speed preset, and auto-failover")
+                )
+            }
+
+            NavigationLink {
+                SettingsDNSPrivacyView(applyCoordinator: applyCoordinator)
+            } label: {
+                hubRow(
+                    icon: "shield.lefthalf.filled",
+                    color: XenZTheme.emerald,
+                    title: "DNS & AdBlock",
+                    subtitle: String(localized: "Encrypted DNS, ad blocking, and split DNS")
+                )
+            }
+
             NavigationLink {
                 SettingsAppearanceView()
             } label: {
                 hubRow(
                     icon: "paintbrush.fill",
                     color: XenZTheme.violet,
-                    title: "Appearance & Language",
-                    subtitle: "\(subscriptionService.settings.appearanceMode.displayName) • \(subscriptionService.settings.appLanguage.displayName)"
+                    title: "Appearance & Interface",
+                    subtitle: "\(subscriptionService.settings.appearanceMode.displayName) • \(String(localized: "Floating bar & exit map"))"
                 )
             }
 
             NavigationLink {
-                SettingsSharingSyncView(applyCoordinator: applyCoordinator)
+                SettingsDiagnosticsView(applyCoordinator: applyCoordinator)
             } label: {
                 hubRow(
-                    icon: "icloud.fill",
-                    color: XenZTheme.cyan,
-                    title: "iCloud Sync & Backup",
-                    subtitle: "Encrypted backup, iCloud snapshot & LAN sharing"
+                    icon: "stethoscope",
+                    color: XenZTheme.amber,
+                    title: "Diagnostics & About",
+                    subtitle: String(localized: "Health check, version info, and reset")
                 )
-            }
-
-            Button {
-                HapticsManager.selection()
-                subscriptionService.updateSettings { $0.advancedSettingsMode = true }
-            } label: {
-                Label("Open Advanced Mode", systemImage: "slider.horizontal.3")
-                    .foregroundStyle(accent)
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     // MARK: - Search Results
@@ -835,7 +907,7 @@ struct SettingsView: View {
             if matches.isEmpty {
                 Text("No settings match \"\(debouncedSearchQuery)\".")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             } else {
                 ForEach(matches) { entry in
                     NavigationLink {
@@ -852,6 +924,7 @@ struct SettingsView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     // MARK: - Advanced Mode: 6-Section Hub
@@ -872,6 +945,7 @@ struct SettingsView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var connectionAndNetworkSection: some View {
@@ -889,6 +963,7 @@ struct SettingsView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var dnsAndPrivacySection: some View {
@@ -906,6 +981,7 @@ struct SettingsView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var antiDPISection: some View {
@@ -923,6 +999,7 @@ struct SettingsView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var sharingSyncAndSubscriptionsSection: some View {
@@ -940,6 +1017,7 @@ struct SettingsView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var diagnosticsAndAboutSection: some View {
@@ -956,22 +1034,21 @@ struct SettingsView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     // MARK: - Subviews & Builders
 
     private var proRow: some View {
         HStack(spacing: 12) {
-            Image(systemName: "crown.fill")
-                .font(.title2)
-                .foregroundStyle(XenZTheme.amber)
+            XenZIconBadge(systemName: "crown.fill", color: XenZTheme.amber)
             VStack(alignment: .leading, spacing: 2) {
                 Text("XenZVPN Pro")
                     .font(.headline)
                     .foregroundStyle(XenZTheme.textPrimary)
                 Text("All Pro features unlocked (v2.2.0)")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
             }
             Spacer()
             Text("PRO")
@@ -1010,32 +1087,26 @@ struct SettingsView: View {
         badge: String? = nil
     ) -> some View {
         HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(color.opacity(0.16))
-                    .frame(width: 30, height: 30)
-                Image(systemName: icon)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(color)
-            }
+            XenZIconBadge(systemName: icon, color: color)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.subheadline.weight(.medium))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(XenZTheme.textPrimary)
                 Text(subtitle)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 6)
             if let badge, !badge.isEmpty {
                 Text(badge)
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(XenZTheme.textSecondary)
                     .lineLimit(1)
             }
         }
         .padding(.vertical, 2)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var networkSubtitle: String {

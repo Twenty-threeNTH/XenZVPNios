@@ -2,6 +2,7 @@ import SwiftUI
 import XenZCore
 
 struct SettingsAntiDPIView: View {
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @ObservedObject var applyCoordinator: SettingsApplyCoordinator
@@ -18,6 +19,7 @@ struct SettingsAntiDPIView: View {
     @State private var showResetConfirmation = false
 
     var body: some View {
+        let _ = isAMOLED
         Form {
             if vpnManager.isConnected && !subscriptionService.settings.autoApplySettingsLive {
                 SettingsApplyChangesBanner(applyCoordinator: applyCoordinator)
@@ -30,6 +32,8 @@ struct SettingsAntiDPIView: View {
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
         .background(XenZTheme.background)
+        .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .navigationTitle("Anti-DPI & TLS")
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear {
@@ -81,7 +85,7 @@ struct SettingsAntiDPIView: View {
 
             Text(antiDPI.preset.summary)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(XenZTheme.textSecondary)
 
             if antiDPI.preset != .off {
                 Toggle("TLS ClientHello Fragment", isOn: Binding(
@@ -121,6 +125,7 @@ struct SettingsAntiDPIView: View {
             Text("Uses Xray-core v26 native streamSettings.finalmask for zero-warning TLS ClientHello fragmentation and WireGuard/Hysteria2/mKCP UDP noise.")
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var transportSecuritySection: some View {
@@ -135,6 +140,7 @@ struct SettingsAntiDPIView: View {
             Text("Rejects legacy TLS 1.0/1.1 handshakes when supported by the outbound transport.")
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var resetSection: some View {
@@ -146,6 +152,7 @@ struct SettingsAntiDPIView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private func antiDPITextRow(

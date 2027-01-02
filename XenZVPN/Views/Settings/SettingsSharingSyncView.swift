@@ -11,6 +11,7 @@ struct SettingsSharingSyncView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @EnvironmentObject private var subscriptionService: SubscriptionService
     @EnvironmentObject private var vpnManager: VPNConnectionManager
     @EnvironmentObject private var iCloudSyncService: ICloudSyncService
@@ -44,6 +45,7 @@ struct SettingsSharingSyncView: View {
     @FocusState private var focusedField: SharingSyncField?
 
     var body: some View {
+        let _ = isAMOLED
         Form {
             if vpnManager.isConnected && !subscriptionService.settings.autoApplySettingsLive {
                 SettingsApplyChangesBanner(applyCoordinator: applyCoordinator)
@@ -58,6 +60,8 @@ struct SettingsSharingSyncView: View {
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
         .background(XenZTheme.background)
+        .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .navigationTitle("Sharing & Sync")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -220,7 +224,7 @@ struct SettingsSharingSyncView: View {
                     } else {
                         Text("Not connected to Wi-Fi")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(XenZTheme.textSecondary)
                     }
                 }
 
@@ -268,7 +272,7 @@ struct SettingsSharingSyncView: View {
                     } label: {
                         Image(systemName: showLANPassword ? "eye.slash" : "eye")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(XenZTheme.textSecondary)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(showLANPassword ? String(localized: "Hide Password") : String(localized: "Show Password"))
@@ -347,7 +351,7 @@ struct SettingsSharingSyncView: View {
                                     .background(Color.white, in: RoundedRectangle(cornerRadius: 10))
                                 Text(hasCredentials ? "Scan HTTP proxy QR (includes credentials)" : "Scan HTTP proxy QR")
                                     .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(XenZTheme.textSecondary)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 4)
@@ -372,7 +376,7 @@ struct SettingsSharingSyncView: View {
 
                         Text("PlayStation / Apple TV / macOS: set HTTP or SOCKS5 host & port above, or paste the PAC snippet into Automatic Proxy Configuration.")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(XenZTheme.textSecondary)
                     }
                     .padding(10)
                     .background(XenZTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 12))
@@ -389,6 +393,7 @@ struct SettingsSharingSyncView: View {
             Text("Binds a mixed SOCKS5 & HTTP proxy strictly to your private RFC1918 Wi-Fi address on port \(port). Configure other devices on the same Wi-Fi network, then tap Apply Changes or reconnect.")
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private func gatewayCopyRow(label: String, value: String) -> some View {
@@ -457,7 +462,7 @@ struct SettingsSharingSyncView: View {
                             Spacer()
                             Text(syncedAt, style: .relative)
                                 .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(XenZTheme.textSecondary)
                         }
                     }
 
@@ -498,7 +503,7 @@ struct SettingsSharingSyncView: View {
                             .foregroundStyle(XenZTheme.textPrimary)
                         Text("iCloud Key-Value Sync requires an iCloud-entitled App Store or Developer-signed build. Use Encrypted Backup (.xenzbackup) below to transfer profiles securely via Files or AirDrop.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(XenZTheme.textSecondary)
                     }
                 }
                 .padding(.vertical, 2)
@@ -525,7 +530,7 @@ struct SettingsSharingSyncView: View {
 
                     Text("Stores LZFSE-compressed BackupCrypto v2 snapshots as CKAsset (no 900 KB KVS cap).")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
 
                     HStack(spacing: 10) {
                         Button {
@@ -570,12 +575,12 @@ struct SettingsSharingSyncView: View {
                             if let syncedAt = cloudKitSyncService.lastSyncDate {
                                 Text("CloudKit: \(syncedAt, style: .relative)")
                                     .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(XenZTheme.textSecondary)
                             }
                             if cloudKitSyncService.remoteSnapshotByteCount > 0 {
                                 Text("• \(SubscriptionUserInfo.formatBytes(Int64(cloudKitSyncService.remoteSnapshotByteCount)))")
                                     .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(XenZTheme.textSecondary)
                             }
                             Spacer()
                             Button("Delete", role: .destructive) {
@@ -600,7 +605,7 @@ struct SettingsSharingSyncView: View {
                 } else {
                     Text("Private CloudKit DB sync (CKAsset > 900 KB) is safely disabled when CloudKit entitlements are absent.")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(XenZTheme.textSecondary)
                 }
             }
             .padding(.vertical, 2)
@@ -620,6 +625,7 @@ struct SettingsSharingSyncView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var nearbyPeerSharingSection: some View {
@@ -742,6 +748,7 @@ struct SettingsSharingSyncView: View {
             Text("Transfers use MultipeerConnectivity (`xenzvpn-p2p`) with required link encryption plus BackupCrypto v2 (PBKDF2 600k + AES-256-GCM). Receiving devices must confirm before importing.")
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var subscriptionsAndLiveActivitySection: some View {
@@ -807,6 +814,7 @@ struct SettingsSharingSyncView: View {
             Text("Subscriptions, Alerts & Live Activity")
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private var resetSection: some View {
@@ -818,6 +826,7 @@ struct SettingsSharingSyncView: View {
             }
         }
         .listRowBackground(XenZTheme.card)
+        .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
     }
 
     private func pushICloudSnapshot() {
@@ -1099,6 +1108,7 @@ struct SettingsSharingSyncView: View {
 private struct NearbyPayloadConfirmSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.xenZAccent) private var accent
+    @Environment(\.xenZIsAMOLED) private var isAMOLED
     @EnvironmentObject private var subscriptionService: SubscriptionService
 
     let payload: NearbyPeerSharingService.PendingPeerPayload
@@ -1110,6 +1120,7 @@ private struct NearbyPayloadConfirmSheet: View {
     @State private var errorMessage: String?
 
     var body: some View {
+        let _ = isAMOLED
         NavigationStack {
             Form {
                 Section("Incoming Encrypted Transfer") {
@@ -1123,6 +1134,7 @@ private struct NearbyPayloadConfirmSheet: View {
                     SettingsSharedHelpers.infoRow("Encryption", "BackupCrypto v\(payload.envelope.version)")
                 }
                 .listRowBackground(XenZTheme.card)
+                .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
 
                 Section {
                     SecureField("Transfer Passphrase", text: $password)
@@ -1136,6 +1148,7 @@ private struct NearbyPayloadConfirmSheet: View {
                         : "Nodes will be merged into a local profile without overwriting existing settings.")
                 }
                 .listRowBackground(XenZTheme.card)
+                .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
 
                 if let errorMessage {
                     Section {
@@ -1144,6 +1157,7 @@ private struct NearbyPayloadConfirmSheet: View {
                             .foregroundStyle(XenZTheme.rose)
                     }
                     .listRowBackground(XenZTheme.card)
+                    .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
                 }
 
                 Section {
@@ -1166,9 +1180,12 @@ private struct NearbyPayloadConfirmSheet: View {
                     .disabled(isDecrypting || password.isEmpty)
                 }
                 .listRowBackground(XenZTheme.card)
+                .listRowSeparatorTint(XenZTheme.cardBorder.opacity(0.6))
             }
             .scrollContentBackground(.hidden)
             .background(XenZTheme.background)
+            .toolbarBackground(XenZTheme.background.opacity(0.94), for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .navigationTitle("Confirm Nearby Import")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
